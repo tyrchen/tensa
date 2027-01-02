@@ -145,437 +145,12 @@ inline float4 read_logit4(const device uchar* raw, size_t idx4, uint is_f32) {
     return float4(reinterpret_cast<const device bfloat4*>(raw)[idx4]);
 }
 
-kernel void gpu_sample_top_p_native(
-    const device uchar* logits_raw [[buffer(0)]],
-    device uint* out_ids [[buffer(1)]],
-    device float* out_probs [[buffer(2)]],
-    const device uint* vocab_map [[buffer(3)]],
-    constant SampleParams& p [[buffer(4)]],
-    uint tgid [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]],
-    uint sg_id [[simdgroup_index_in_threadgroup]]
-) {
-    uint s = tgid;
-    if (s >= p.S) {
-        return;
-    }
-    size_t row_base = size_t(s) * size_t(p.V);
-    uint v4 = p.V & ~3u;
-    bool aligned4 = ((row_base & 3u) == 0u);
-
-    // Pass 1: vectorized 4-wide scan for row max logit & argmax.
-    float best_v = -INFINITY;
-    uint best_i = 0u;
-    if (aligned4) {
-        size_t base4 = row_base >> 2;
-        for (uint i = tid * 4; i < v4; i += 256 * 4) {
-            float4 v = read_logit4(logits_raw, base4 + (i >> 2), p.src_is_f32);
-            if (v.x > best_v) { best_v = v.x; best_i = i; }
-            if (v.y > best_v) { best_v = v.y; best_i = i + 1; }
-            if (v.z > best_v) { best_v = v.z; best_i = i + 2; }
-            if (v.w > best_v) { best_v = v.w; best_i = i + 3; }
-        }
-        for (uint i = v4 + tid; i < p.V; i += 256) {
-            float v = read_logit(logits_raw, row_base + i, p.src_is_f32);
-            if (v > best_v) { best_v = v; best_i = i; }
-        }
-    } else {
-        for (uint i = tid; i < p.V; i += 256) {
-            float v = read_logit(logits_raw, row_base + i, p.src_is_f32);
-            if (v > best_v) { best_v = v; best_i = i; }
-        }
-    }
-
-    threadgroup float sg_max[8];
-    threadgroup uint sg_idx[8];
-    float sm = simd_max(best_v);
-    uint cand = (best_v == sm) ? best_i : p.V;
-    uint si = simd_min(cand);
-    if (lane == 0) {
-        sg_max[sg_id] = sm;
-        sg_idx[sg_id] = si;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg_id == 0) {
-        float v = (lane < 8) ? sg_max[lane] : -INFINITY;
-        uint ix = (lane < 8) ? sg_idx[lane] : p.V;
-        float gm = simd_max(v);
-        uint c2 = (v == gm) ? ix : p.V;
-        uint gi = simd_min(c2);
-        if (lane == 0) {
-            sg_max[0] = gm;
-            sg_idx[0] = gi;
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    float max_logit = sg_max[0];
-    uint argmax_id = sg_idx[0];
-
-    // Greedy fast path (`inv_temp <= 0`)
-    if (p.inv_temp <= 0.0f || !isfinite(max_logit)) {
-        if (tid == 0) {
-            out_ids[s] =
-                (p.use_vocab_map != 0u && argmax_id < p.V) ? vocab_map[argmax_id] : argmax_id;
-            out_probs[s] = 1.0f;
-        }
-        return;
-    }
-
-    // Pass 2: build 256-bin histogram over `delta = (max_logit - v) * inv_temp` in [0, 16.0]
-    // and compute exact `sum_exp`.
-    constexpr uint NBINS = 256;
-    constexpr float MAX_DELTA = 16.0f;
-    constexpr float BIN_SCALE = float(NBINS - 1) / MAX_DELTA;
-
-    threadgroup atomic_uint hist_cnt[NBINS];
-    threadgroup float hist_prob_sg[NBINS];
-    hist_prob_sg[tid] = 0.0f;
-    atomic_store_explicit(&hist_cnt[tid], 0u, memory_order_relaxed);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    float local_sum = 0.0f;
-    float min_p_cut = (p.min_p > 0.0f && p.min_p < 1.0f) ? (-log(p.min_p)) : 1e9f;
-
-    if (aligned4) {
-        size_t base4 = row_base >> 2;
-        for (uint i = tid * 4; i < v4; i += 256 * 4) {
-            float4 v = read_logit4(logits_raw, base4 + (i >> 2), p.src_is_f32);
-            float vals[4] = {v.x, v.y, v.z, v.w};
-            #pragma clang loop unroll(full)
-            for (uint k = 0; k < 4; ++k) {
-                if (isfinite(vals[k])) {
-                    float delta = (max_logit - vals[k]) * p.inv_temp;
-                    local_sum += exp(-delta);
-                    if (delta <= min_p_cut) {
-                        uint bin = (delta >= MAX_DELTA) ? (NBINS - 1) : uint(delta * BIN_SCALE);
-                        atomic_fetch_add_explicit(&hist_cnt[bin], 1u, memory_order_relaxed);
-                    }
-                }
-            }
-        }
-        for (uint i = v4 + tid; i < p.V; i += 256) {
-            float v = read_logit(logits_raw, row_base + i, p.src_is_f32);
-            if (!isfinite(v)) continue;
-            float delta = (max_logit - v) * p.inv_temp;
-            local_sum += exp(-delta);
-            if (delta <= min_p_cut) {
-                uint bin = (delta >= MAX_DELTA) ? (NBINS - 1) : uint(delta * BIN_SCALE);
-                atomic_fetch_add_explicit(&hist_cnt[bin], 1u, memory_order_relaxed);
-            }
-        }
-    } else {
-        for (uint i = tid; i < p.V; i += 256) {
-            float v = read_logit(logits_raw, row_base + i, p.src_is_f32);
-            if (!isfinite(v)) continue;
-            float delta = (max_logit - v) * p.inv_temp;
-            local_sum += exp(-delta);
-            if (delta <= min_p_cut) {
-                uint bin = (delta >= MAX_DELTA) ? (NBINS - 1) : uint(delta * BIN_SCALE);
-                atomic_fetch_add_explicit(&hist_cnt[bin], 1u, memory_order_relaxed);
-            }
-        }
-    }
-
-    float sg_sum = simd_sum(local_sum);
-    if (lane == 0) {
-        sg_max[sg_id] = sg_sum;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg_id == 0) {
-        float tot = simd_sum((lane < 8) ? sg_max[lane] : 0.0f);
-        if (lane == 0) {
-            sg_max[0] = tot;
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    float total_sum = max(sg_max[0], 1e-30f);
-
-    // Estimate probability mass per bin using bin center `exp(-bin / BIN_SCALE)` * count
-    // (bin width 0.0625 gives <0.3% bin quantization error on top_p cutoff, zero atomics on float!).
-    uint bin_c = atomic_load_explicit(&hist_cnt[tid], memory_order_relaxed);
-    float bin_delta_mid = (float(tid) + 0.5f) / BIN_SCALE;
-    hist_prob_sg[tid] = float(bin_c) * exp(-bin_delta_mid);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    threadgroup float tg_delta_cut[1];
-    if (tid == 0) {
-        float target_mass = p.top_p * total_sum;
-        float cum_mass = 0.0f;
-        uint cum_cnt = 0u;
-        float cut = min(MAX_DELTA, min_p_cut);
-        for (uint b = 0; b < NBINS; ++b) {
-            uint c = atomic_load_explicit(&hist_cnt[b], memory_order_relaxed);
-            if (c == 0u) {
-                continue;
-            }
-            cum_cnt += c;
-            cum_mass += hist_prob_sg[b];
-            float b_hi = float(b + 1) / BIN_SCALE;
-            if ((p.top_k > 0u && cum_cnt >= p.top_k) || (p.top_p < 1.0f && cum_mass >= target_mass)) {
-                cut = min(b_hi, min_p_cut);
-                break;
-            }
-        }
-        tg_delta_cut[0] = max(cut, 0.0f);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    float delta_cut = tg_delta_cut[0];
-
-    // Pass 3a: compute exact kept mass per thread (`thread_mass[tid]`).
-    threadgroup float thread_mass[256];
-    float my_mass = 0.0f;
-    if (aligned4) {
-        size_t base4 = row_base >> 2;
-        for (uint i = tid * 4; i < v4; i += 256 * 4) {
-            float4 v = read_logit4(logits_raw, base4 + (i >> 2), p.src_is_f32);
-            float vals[4] = {v.x, v.y, v.z, v.w};
-            #pragma clang loop unroll(full)
-            for (uint k = 0; k < 4; ++k) {
-                if (isfinite(vals[k])) {
-                    float delta = (max_logit - vals[k]) * p.inv_temp;
-                    if (delta <= delta_cut) {
-                        my_mass += exp(-delta);
-                    }
-                }
-            }
-        }
-        for (uint i = v4 + tid; i < p.V; i += 256) {
-            float v = read_logit(logits_raw, row_base + i, p.src_is_f32);
-            if (!isfinite(v)) continue;
-            float delta = (max_logit - v) * p.inv_temp;
-            if (delta <= delta_cut) my_mass += exp(-delta);
-        }
-    } else {
-        for (uint i = tid; i < p.V; i += 256) {
-            float v = read_logit(logits_raw, row_base + i, p.src_is_f32);
-            if (!isfinite(v)) continue;
-            float delta = (max_logit - v) * p.inv_temp;
-            if (delta <= delta_cut) my_mass += exp(-delta);
-        }
-    }
-    thread_mass[tid] = my_mass;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    // Prefix sum across 256 threads + pick winning thread.
-    threadgroup uint win_tid[1];
-    threadgroup float win_rem[1];
-    threadgroup float kept_total[1];
-    if (tid == 0) {
-        float total_kept = 0.0f;
-        for (uint t = 0; t < 256; ++t) {
-            total_kept += thread_mass[t];
-        }
-        kept_total[0] = max(total_kept, 1e-30f);
-        float draw = u01_from_seed(p.rng_seed, s) * total_kept;
-        float acc = 0.0f;
-        uint wt = 0u;
-        float rem = draw;
-        for (uint t = 0; t < 256; ++t) {
-            if (acc + thread_mass[t] > draw) {
-                wt = t;
-                rem = draw - acc;
-                break;
-            }
-            acc += thread_mass[t];
-            wt = t;
-            rem = 0.0f;
-        }
-        win_tid[0] = wt;
-        win_rem[0] = rem;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    // Pass 3b: only the winning thread scans its stride to locate the exact winning token!
-    if (tid == win_tid[0]) {
-        float acc = 0.0f;
-        uint chosen = argmax_id;
-        float chosen_w = 1.0f;
-        bool found = false;
-        if (aligned4) {
-            size_t base4 = row_base >> 2;
-            for (uint i = tid * 4; i < v4 && !found; i += 256 * 4) {
-                float4 v = read_logit4(logits_raw, base4 + (i >> 2), p.src_is_f32);
-                float vals[4] = {v.x, v.y, v.z, v.w};
-                for (uint k = 0; k < 4; ++k) {
-                    if (isfinite(vals[k])) {
-                        float delta = (max_logit - vals[k]) * p.inv_temp;
-                        if (delta <= delta_cut) {
-                            float w = exp(-delta);
-                            chosen = i + k;
-                            chosen_w = w;
-                            acc += w;
-                            if (acc >= win_rem[0]) {
-                                found = true;
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-            for (uint i = v4 + tid; i < p.V && !found; i += 256) {
-                float v = read_logit(logits_raw, row_base + i, p.src_is_f32);
-                if (!isfinite(v)) continue;
-                float delta = (max_logit - v) * p.inv_temp;
-                if (delta <= delta_cut) {
-                    float w = exp(-delta);
-                    chosen = i;
-                    chosen_w = w;
-                    acc += w;
-                    if (acc >= win_rem[0]) break;
-                }
-            }
-        } else {
-            for (uint i = tid; i < p.V; i += 256) {
-                float v = read_logit(logits_raw, row_base + i, p.src_is_f32);
-                if (!isfinite(v)) continue;
-                float delta = (max_logit - v) * p.inv_temp;
-                if (delta <= delta_cut) {
-                    float w = exp(-delta);
-                    chosen = i;
-                    chosen_w = w;
-                    acc += w;
-                    if (acc >= win_rem[0]) break;
-                }
-            }
-        }
-        out_ids[s] = (p.use_vocab_map != 0u && chosen < p.V) ? vocab_map[chosen] : chosen;
-        out_probs[s] = chosen_w / kept_total[0];
-    }
-}
-
-// ---------------------------------------------------------------------------
-// 3. GPU Exact Probability Extractor for Lossless Leviathan Speculative Verification
-//    For each row `s in 0..K`: given target logits `logits[s, V]` and drafted token `draft_id[s]`,
-//    computes exact `p_target(draft_id[s])` (after temp/top_p/min_p truncation!) so host can
-//    execute exact Leviathan acceptance `u < p_target / p_draft` in 0.001 ms!
-//    Grid (threadgroups): (K, 1, 1), Threadgroup: (256, 1, 1).
-// ---------------------------------------------------------------------------
-
-kernel void gpu_target_prob_of_token_native(
-    const device uchar* logits_raw [[buffer(0)]],
-    const device int* draft_ids [[buffer(1)]],
-    device float* out_target_probs [[buffer(2)]],
-    const device int* orig_to_compact [[buffer(3)]],
-    constant SampleParams& p [[buffer(4)]],
-    uint tgid [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]],
-    uint sg_id [[simdgroup_index_in_threadgroup]]
-) {
-    uint s = tgid;
-    if (s >= p.S) {
-        return;
-    }
-    size_t row_base = size_t(s) * size_t(p.V);
-    int raw_tok = draft_ids[s];
-    int mapped_tok = raw_tok;
-    if (p.use_vocab_map != 0u) {
-        mapped_tok = (raw_tok >= 0 && uint(raw_tok) < p.full_vocab)
-            ? orig_to_compact[uint(raw_tok)]
-            : -1;
-    }
-    uint tok = (mapped_tok >= 0) ? uint(mapped_tok) : p.V;
-
-    uint v4 = p.V & ~3u;
-    bool aligned4 = ((row_base & 3u) == 0u);
-    float best_v = -INFINITY;
-    if (aligned4) {
-        size_t base4 = row_base >> 2;
-        for (uint i = tid * 4; i < v4; i += 256 * 4) {
-            float4 v = read_logit4(logits_raw, base4 + (i >> 2), p.src_is_f32);
-            best_v = max(best_v, max(max(v.x, v.y), max(v.z, v.w)));
-        }
-        for (uint i = v4 + tid; i < p.V; i += 256) {
-            best_v = max(best_v, read_logit(logits_raw, row_base + i, p.src_is_f32));
-        }
-    } else {
-        for (uint i = tid; i < p.V; i += 256) {
-            best_v = max(best_v, read_logit(logits_raw, row_base + i, p.src_is_f32));
-        }
-    }
-    threadgroup float sg_buf[8];
-    float sm = simd_max(best_v);
-    if (lane == 0) sg_buf[sg_id] = sm;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg_id == 0) {
-        float gm = simd_max((lane < 8) ? sg_buf[lane] : -INFINITY);
-        if (lane == 0) sg_buf[0] = gm;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    float max_logit = sg_buf[0];
-
-    float min_p_cut = (p.min_p > 0.0f && p.min_p < 1.0f) ? (-log(p.min_p)) : 1e9f;
-    float local_sum = 0.0f;
-    if (aligned4) {
-        size_t base4 = row_base >> 2;
-        for (uint i = tid * 4; i < v4; i += 256 * 4) {
-            float4 v = read_logit4(logits_raw, base4 + (i >> 2), p.src_is_f32);
-            float vals[4] = {v.x, v.y, v.z, v.w};
-            #pragma clang loop unroll(full)
-            for (uint k = 0; k < 4; ++k) {
-                if (isfinite(vals[k])) {
-                    float delta = (max_logit - vals[k]) * p.inv_temp;
-                    if (delta <= min_p_cut) local_sum += exp(-delta);
-                }
-            }
-        }
-        for (uint i = v4 + tid; i < p.V; i += 256) {
-            float v = read_logit(logits_raw, row_base + i, p.src_is_f32);
-            if (!isfinite(v)) continue;
-            float delta = (max_logit - v) * p.inv_temp;
-            if (delta <= min_p_cut) local_sum += exp(-delta);
-        }
-    } else {
-        for (uint i = tid; i < p.V; i += 256) {
-            float v = read_logit(logits_raw, row_base + i, p.src_is_f32);
-            if (!isfinite(v)) continue;
-            float delta = (max_logit - v) * p.inv_temp;
-            if (delta <= min_p_cut) local_sum += exp(-delta);
-        }
-    }
-    float ss = simd_sum(local_sum);
-    if (lane == 0) sg_buf[sg_id] = ss;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg_id == 0) {
-        float tot = simd_sum((lane < 8) ? sg_buf[lane] : 0.0f);
-        if (lane == 0) {
-            float tv = (tok < p.V) ? read_logit(logits_raw, row_base + tok, p.src_is_f32) : -INFINITY;
-            float td = isfinite(tv) ? ((max_logit - tv) * p.inv_temp) : 1e9f;
-            float prob = (td <= min_p_cut && tot > 0.0f) ? (exp(-td) / tot) : 0.0f;
-            out_target_probs[s] = prob;
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// 4. Batched Speculative Draft & Exact Rejection Sampling (`clade:RFC-129` M2)
-// ---------------------------------------------------------------------------
-
-struct BatchedSampleSlotDesc {
-    float inv_temp;
-    float top_p;
-    float min_p;
-    uint top_k;
-    uint rng_seed;
-    uint _pad0;
-    uint _pad1;
-    uint _pad2;
-};
-
-struct BatchedMtpSampleParams {
-    uint B;
-    uint V;
-    uint use_vocab_map;
-    uint sparse_m;
-    uint stage_salt;
-    uint mode;
-};
-
 constant uint MTP_SPARSE_MAX = 64u;
 constant uint MTP_HT_SIZE = 256u;
 constant uint MTP_EMPTY_TOK = 0xFFFFFFFFu;
+constant uint SAMP_NBINS = 256u;
+constant float SAMP_MAX_DELTA = 16.0f;
+constant float SAMP_BIN_SCALE = float(SAMP_NBINS - 1u) / SAMP_MAX_DELTA;
 
 inline float philox_u01(uint seed, uint salt, uint key) {
     uint hi = seed ^ (salt * 0x9E3779B9u);
@@ -645,19 +220,16 @@ inline float mtp_histogram_cutoff(
     float total_sum,
     float min_p_cut
 ) {
-    constexpr uint NBINS = 256u;
-    constexpr float MAX_DELTA = 16.0f;
-    constexpr float BIN_SCALE = float(NBINS - 1u) / MAX_DELTA;
     float target_mass = top_p * total_sum;
     float cum_mass = 0.0f;
     uint cum_cnt = 0u;
-    float cut = min(MAX_DELTA, min_p_cut);
-    for (uint b = 0u; b < NBINS; ++b) {
+    float cut = min(SAMP_MAX_DELTA, min_p_cut);
+    for (uint b = 0u; b < SAMP_NBINS; ++b) {
         uint c = atomic_load_explicit(&hist_cnt[b], memory_order_relaxed);
         if (c == 0u) continue;
         cum_cnt += c;
         cum_mass += hist_prob[b];
-        float b_hi = float(b + 1u) / BIN_SCALE;
+        float b_hi = float(b + 1u) / SAMP_BIN_SCALE;
         if ((top_k > 0u && cum_cnt >= top_k) || (top_p < 1.0f && cum_mass >= target_mass)) {
             cut = min(b_hi, min_p_cut);
             break;
@@ -665,6 +237,358 @@ inline float mtp_histogram_cutoff(
     }
     return max(cut, 0.0f);
 }
+
+inline void sampler_row_argmax(
+    const device uchar* logits_raw,
+    size_t row_base,
+    uint V,
+    uint is_f32,
+    uint tid,
+    uint lane,
+    uint sg_id,
+    threadgroup float* sg_max,
+    threadgroup uint* sg_idx,
+    thread float& max_logit,
+    thread uint& argmax_id
+) {
+    uint v4 = V & ~3u;
+    float best_v = -INFINITY;
+    uint best_i = 0u;
+    if ((row_base & 3u) == 0u) {
+        size_t base4 = row_base >> 2;
+        for (uint i = tid * 4u; i < v4; i += 256u * 4u) {
+            float4 v = read_logit4(logits_raw, base4 + (i >> 2), is_f32);
+            if (v.x > best_v) { best_v = v.x; best_i = i; }
+            if (v.y > best_v) { best_v = v.y; best_i = i + 1u; }
+            if (v.z > best_v) { best_v = v.z; best_i = i + 2u; }
+            if (v.w > best_v) { best_v = v.w; best_i = i + 3u; }
+        }
+        for (uint i = v4 + tid; i < V; i += 256u) {
+            float v = read_logit(logits_raw, row_base + i, is_f32);
+            if (v > best_v) { best_v = v; best_i = i; }
+        }
+    } else {
+        for (uint i = tid; i < V; i += 256u) {
+            float v = read_logit(logits_raw, row_base + i, is_f32);
+            if (v > best_v) { best_v = v; best_i = i; }
+        }
+    }
+    mtp_block_argmax_kv(best_v, best_i, lane, sg_id, sg_max, sg_idx, max_logit, argmax_id);
+}
+
+inline float sampler_build_hist_total(
+    const device uchar* logits_raw,
+    size_t row_base,
+    uint V,
+    uint is_f32,
+    float max_logit,
+    float inv_temp,
+    float min_p_cut,
+    uint tid,
+    uint lane,
+    uint sg_id,
+    threadgroup atomic_uint* hist_cnt,
+    threadgroup float* hist_prob,
+    threadgroup float* sg_buf
+) {
+    atomic_store_explicit(&hist_cnt[tid], 0u, memory_order_relaxed);
+    hist_prob[tid] = 0.0f;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float local_sum = 0.0f;
+    uint v4 = V & ~3u;
+    if ((row_base & 3u) == 0u) {
+        size_t base4 = row_base >> 2;
+        for (uint i = tid * 4u; i < v4; i += 256u * 4u) {
+            float4 v = read_logit4(logits_raw, base4 + (i >> 2), is_f32);
+            float vals[4] = {v.x, v.y, v.z, v.w};
+            #pragma clang loop unroll(full)
+            for (uint k = 0u; k < 4u; ++k) {
+                if (isfinite(vals[k])) {
+                    float delta = (max_logit - vals[k]) * inv_temp;
+                    local_sum += exp(-delta);
+                    if (delta <= min_p_cut) {
+                        uint bin = (delta >= SAMP_MAX_DELTA) ? (SAMP_NBINS - 1u) : uint(delta * SAMP_BIN_SCALE);
+                        atomic_fetch_add_explicit(&hist_cnt[bin], 1u, memory_order_relaxed);
+                    }
+                }
+            }
+        }
+        for (uint i = v4 + tid; i < V; i += 256u) {
+            float v = read_logit(logits_raw, row_base + i, is_f32);
+            if (!isfinite(v)) continue;
+            float delta = (max_logit - v) * inv_temp;
+            local_sum += exp(-delta);
+            if (delta <= min_p_cut) {
+                uint bin = (delta >= SAMP_MAX_DELTA) ? (SAMP_NBINS - 1u) : uint(delta * SAMP_BIN_SCALE);
+                atomic_fetch_add_explicit(&hist_cnt[bin], 1u, memory_order_relaxed);
+            }
+        }
+    } else {
+        for (uint i = tid; i < V; i += 256u) {
+            float v = read_logit(logits_raw, row_base + i, is_f32);
+            if (!isfinite(v)) continue;
+            float delta = (max_logit - v) * inv_temp;
+            local_sum += exp(-delta);
+            if (delta <= min_p_cut) {
+                uint bin = (delta >= SAMP_MAX_DELTA) ? (SAMP_NBINS - 1u) : uint(delta * SAMP_BIN_SCALE);
+                atomic_fetch_add_explicit(&hist_cnt[bin], 1u, memory_order_relaxed);
+            }
+        }
+    }
+    float total_sum = max(mtp_block_sum(local_sum, lane, sg_id, sg_buf), 1e-30f);
+    uint bin_c = atomic_load_explicit(&hist_cnt[tid], memory_order_relaxed);
+    hist_prob[tid] = float(bin_c) * exp(-(float(tid) + 0.5f) / SAMP_BIN_SCALE);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return total_sum;
+}
+
+kernel void gpu_sample_top_p_native(
+    const device uchar* logits_raw [[buffer(0)]],
+    device uint* out_ids [[buffer(1)]],
+    device float* out_probs [[buffer(2)]],
+    const device uint* vocab_map [[buffer(3)]],
+    constant SampleParams& p [[buffer(4)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg_id [[simdgroup_index_in_threadgroup]]
+) {
+    uint s = tgid;
+    if (s >= p.S) return;
+    size_t row_base = size_t(s) * size_t(p.V);
+    uint v4 = p.V & ~3u;
+    bool aligned4 = ((row_base & 3u) == 0u);
+
+    threadgroup float sg_max[8];
+    threadgroup uint sg_idx[8];
+    float max_logit = -INFINITY;
+    uint argmax_id = 0u;
+    sampler_row_argmax(logits_raw, row_base, p.V, p.src_is_f32, tid, lane, sg_id, sg_max, sg_idx, max_logit, argmax_id);
+
+    if (p.inv_temp <= 0.0f || !isfinite(max_logit)) {
+        if (tid == 0u) {
+            out_ids[s] = (p.use_vocab_map != 0u && argmax_id < p.V) ? vocab_map[argmax_id] : argmax_id;
+            out_probs[s] = 1.0f;
+        }
+        return;
+    }
+
+    threadgroup atomic_uint hist_cnt[SAMP_NBINS];
+    threadgroup float hist_prob[SAMP_NBINS];
+    float min_p_cut = (p.min_p > 0.0f && p.min_p < 1.0f) ? (-log(p.min_p)) : 1e9f;
+    float total_sum = sampler_build_hist_total(
+        logits_raw, row_base, p.V, p.src_is_f32, max_logit, p.inv_temp, min_p_cut,
+        tid, lane, sg_id, hist_cnt, hist_prob, sg_max
+    );
+
+    threadgroup float tg_delta_cut[1];
+    if (tid == 0u) {
+        tg_delta_cut[0] = mtp_histogram_cutoff(hist_cnt, hist_prob, p.top_k, p.top_p, total_sum, min_p_cut);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float delta_cut = tg_delta_cut[0];
+
+    threadgroup float thread_mass[256];
+    float my_mass = 0.0f;
+    if (aligned4) {
+        size_t base4 = row_base >> 2;
+        for (uint i = tid * 4u; i < v4; i += 256u * 4u) {
+            float4 v = read_logit4(logits_raw, base4 + (i >> 2), p.src_is_f32);
+            float vals[4] = {v.x, v.y, v.z, v.w};
+            #pragma clang loop unroll(full)
+            for (uint k = 0u; k < 4u; ++k) {
+                if (isfinite(vals[k])) {
+                    float delta = (max_logit - vals[k]) * p.inv_temp;
+                    if (delta <= delta_cut) my_mass += exp(-delta);
+                }
+            }
+        }
+        for (uint i = v4 + tid; i < p.V; i += 256u) {
+            float v = read_logit(logits_raw, row_base + i, p.src_is_f32);
+            if (!isfinite(v)) continue;
+            float delta = (max_logit - v) * p.inv_temp;
+            if (delta <= delta_cut) my_mass += exp(-delta);
+        }
+    } else {
+        for (uint i = tid; i < p.V; i += 256u) {
+            float v = read_logit(logits_raw, row_base + i, p.src_is_f32);
+            if (!isfinite(v)) continue;
+            float delta = (max_logit - v) * p.inv_temp;
+            if (delta <= delta_cut) my_mass += exp(-delta);
+        }
+    }
+    thread_mass[tid] = my_mass;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    threadgroup uint win_tid[1];
+    threadgroup float win_rem[1];
+    threadgroup float kept_total[1];
+    if (tid == 0u) {
+        float total_kept = 0.0f;
+        for (uint t = 0u; t < 256u; ++t) total_kept += thread_mass[t];
+        kept_total[0] = max(total_kept, 1e-30f);
+        float draw = u01_from_seed(p.rng_seed, s) * total_kept;
+        float acc = 0.0f;
+        uint wt = 0u;
+        float rem = draw;
+        for (uint t = 0u; t < 256u; ++t) {
+            if (acc + thread_mass[t] > draw) {
+                wt = t;
+                rem = draw - acc;
+                break;
+            }
+            acc += thread_mass[t];
+            wt = t;
+            rem = 0.0f;
+        }
+        win_tid[0] = wt;
+        win_rem[0] = rem;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid == win_tid[0]) {
+        float acc = 0.0f;
+        uint chosen = argmax_id;
+        float chosen_w = 1.0f;
+        bool found = false;
+        if (aligned4) {
+            size_t base4 = row_base >> 2;
+            for (uint i = tid * 4u; i < v4 && !found; i += 256u * 4u) {
+                float4 v = read_logit4(logits_raw, base4 + (i >> 2), p.src_is_f32);
+                float vals[4] = {v.x, v.y, v.z, v.w};
+                for (uint k = 0u; k < 4u; ++k) {
+                    if (isfinite(vals[k])) {
+                        float delta = (max_logit - vals[k]) * p.inv_temp;
+                        if (delta <= delta_cut) {
+                            float w = exp(-delta);
+                            chosen = i + k;
+                            chosen_w = w;
+                            acc += w;
+                            if (acc >= win_rem[0]) { found = true; break; }
+                        }
+                    }
+                }
+            }
+            for (uint i = v4 + tid; i < p.V && !found; i += 256u) {
+                float v = read_logit(logits_raw, row_base + i, p.src_is_f32);
+                if (!isfinite(v)) continue;
+                float delta = (max_logit - v) * p.inv_temp;
+                if (delta <= delta_cut) {
+                    float w = exp(-delta);
+                    chosen = i;
+                    chosen_w = w;
+                    acc += w;
+                    if (acc >= win_rem[0]) break;
+                }
+            }
+        } else {
+            for (uint i = tid; i < p.V; i += 256u) {
+                float v = read_logit(logits_raw, row_base + i, p.src_is_f32);
+                if (!isfinite(v)) continue;
+                float delta = (max_logit - v) * p.inv_temp;
+                if (delta <= delta_cut) {
+                    float w = exp(-delta);
+                    chosen = i;
+                    chosen_w = w;
+                    acc += w;
+                    if (acc >= win_rem[0]) break;
+                }
+            }
+        }
+        out_ids[s] = (p.use_vocab_map != 0u && chosen < p.V) ? vocab_map[chosen] : chosen;
+        out_probs[s] = chosen_w / kept_total[0];
+    }
+}
+
+kernel void gpu_target_prob_of_token_native(
+    const device uchar* logits_raw [[buffer(0)]],
+    const device int* draft_ids [[buffer(1)]],
+    device float* out_target_probs [[buffer(2)]],
+    const device int* orig_to_compact [[buffer(3)]],
+    constant SampleParams& p [[buffer(4)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg_id [[simdgroup_index_in_threadgroup]]
+) {
+    uint s = tgid;
+    if (s >= p.S) return;
+    size_t row_base = size_t(s) * size_t(p.V);
+    int raw_tok = draft_ids[s];
+    int mapped_tok = raw_tok;
+    if (p.use_vocab_map != 0u) {
+        mapped_tok = (raw_tok >= 0 && uint(raw_tok) < p.full_vocab) ? orig_to_compact[uint(raw_tok)] : -1;
+    }
+    uint tok = (mapped_tok >= 0) ? uint(mapped_tok) : p.V;
+
+    threadgroup float sg_buf[8];
+    threadgroup uint sg_idx[8];
+    float max_logit = -INFINITY;
+    uint argmax_id = 0u;
+    sampler_row_argmax(logits_raw, row_base, p.V, p.src_is_f32, tid, lane, sg_id, sg_buf, sg_idx, max_logit, argmax_id);
+
+    float min_p_cut = (p.min_p > 0.0f && p.min_p < 1.0f) ? (-log(p.min_p)) : 1e9f;
+    float local_sum = 0.0f;
+    uint v4 = p.V & ~3u;
+    if ((row_base & 3u) == 0u) {
+        size_t base4 = row_base >> 2;
+        for (uint i = tid * 4u; i < v4; i += 256u * 4u) {
+            float4 v = read_logit4(logits_raw, base4 + (i >> 2), p.src_is_f32);
+            float vals[4] = {v.x, v.y, v.z, v.w};
+            #pragma clang loop unroll(full)
+            for (uint k = 0u; k < 4u; ++k) {
+                if (isfinite(vals[k])) {
+                    float delta = (max_logit - vals[k]) * p.inv_temp;
+                    if (delta <= min_p_cut) local_sum += exp(-delta);
+                }
+            }
+        }
+        for (uint i = v4 + tid; i < p.V; i += 256u) {
+            float v = read_logit(logits_raw, row_base + i, p.src_is_f32);
+            if (!isfinite(v)) continue;
+            float delta = (max_logit - v) * p.inv_temp;
+            if (delta <= min_p_cut) local_sum += exp(-delta);
+        }
+    } else {
+        for (uint i = tid; i < p.V; i += 256u) {
+            float v = read_logit(logits_raw, row_base + i, p.src_is_f32);
+            if (!isfinite(v)) continue;
+            float delta = (max_logit - v) * p.inv_temp;
+            if (delta <= min_p_cut) local_sum += exp(-delta);
+        }
+    }
+    float tot = mtp_block_sum(local_sum, lane, sg_id, sg_buf);
+    if (tid == 0u) {
+        float tv = (tok < p.V) ? read_logit(logits_raw, row_base + tok, p.src_is_f32) : -INFINITY;
+        float td = isfinite(tv) ? ((max_logit - tv) * p.inv_temp) : 1e9f;
+        out_target_probs[s] = (td <= min_p_cut && tot > 0.0f) ? (exp(-td) / tot) : 0.0f;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Batched Speculative Draft & Exact Rejection Sampling (`clade:RFC-129` M2)
+// ---------------------------------------------------------------------------
+
+struct BatchedSampleSlotDesc {
+    float inv_temp;
+    float top_p;
+    float min_p;
+    uint top_k;
+    uint rng_seed;
+    uint _pad0;
+    uint _pad1;
+    uint _pad2;
+};
+
+struct BatchedMtpSampleParams {
+    uint B;
+    uint V;
+    uint use_vocab_map;
+    uint sparse_m;
+    uint stage_salt;
+    uint mode;
+};
 
 kernel void gpu_mtp_draft_sample_batched_native(
     const device bfloat* logits_bf16 [[buffer(0)]],
@@ -699,19 +623,11 @@ kernel void gpu_mtp_draft_sample_batched_native(
     threadgroup uint s_q_id[64];
     threadgroup float s_q_w[64];
 
-    // Pass 1: exact row max & argmax.
-    float my_best = -INFINITY;
-    uint my_arg = 0u;
-    for (uint i = tid; i < p.V; i += 256u) {
-        float v = float(logits_bf16[row_base + i]);
-        if (v > my_best) {
-            my_best = v;
-            my_arg = i;
-        }
-    }
+    // Pass 1 & 2: exact row max/argmax and 256-bin histogram via shared helpers.
+    const device uchar* logits_raw = reinterpret_cast<const device uchar*>(logits_bf16);
     float max_logit = -INFINITY;
     uint argmax_id = 0u;
-    mtp_block_argmax_kv(my_best, my_arg, lane, sg_id, sg_max, sg_idx, max_logit, argmax_id);
+    sampler_row_argmax(logits_raw, row_base, p.V, 0u, tid, lane, sg_id, sg_max, sg_idx, max_logit, argmax_id);
     uint argmax_orig = (p.use_vocab_map != 0u && argmax_id < p.V) ? vocab_map[argmax_id] : argmax_id;
 
     if (sd.inv_temp <= 0.0f || !isfinite(max_logit)) {
@@ -719,38 +635,16 @@ kernel void gpu_mtp_draft_sample_batched_native(
             out_draft_dist[size_t(s) * size_t(sparse_m) + tid] =
                 (tid == 0u) ? uint2(argmax_orig, as_type<uint>(1.0f)) : uint2(MTP_EMPTY_TOK, 0u);
         }
-        if (tid == 0u) {
-            out_draft_ids[s] = argmax_orig;
-        }
+        if (tid == 0u) out_draft_ids[s] = argmax_orig;
         return;
     }
 
-    // Pass 2: 256-bin histogram.
-    atomic_store_explicit(&hist_cnt[tid], 0u, memory_order_relaxed);
-    hist_prob[tid] = 0.0f;
-    if (tid == 0u) {
-        atomic_store_explicit(&q_count, 0u, memory_order_relaxed);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
+    if (tid == 0u) atomic_store_explicit(&q_count, 0u, memory_order_relaxed);
     float min_p_cut = (sd.min_p > 0.0f && sd.min_p < 1.0f) ? (-log(sd.min_p)) : 1e9f;
-    float local_sum = 0.0f;
-    for (uint i = tid; i < p.V; i += 256u) {
-        float v = float(logits_bf16[row_base + i]);
-        if (isfinite(v)) {
-            float delta = (max_logit - v) * sd.inv_temp;
-            local_sum += exp(-delta);
-            if (delta <= min_p_cut) {
-                uint bin = (delta >= MAX_DELTA) ? (NBINS - 1u) : uint(delta * BIN_SCALE);
-                atomic_fetch_add_explicit(&hist_cnt[bin], 1u, memory_order_relaxed);
-            }
-        }
-    }
-    float total_sum = max(mtp_block_sum(local_sum, lane, sg_id, sg_max), 1e-30f);
-
-    uint bin_c = atomic_load_explicit(&hist_cnt[tid], memory_order_relaxed);
-    hist_prob[tid] = float(bin_c) * exp(-(float(tid) + 0.5f) / BIN_SCALE);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float total_sum = sampler_build_hist_total(
+        logits_raw, row_base, p.V, 0u, max_logit, sd.inv_temp, min_p_cut,
+        tid, lane, sg_id, hist_cnt, hist_prob, sg_max
+    );
 
     if (tid == 0u) {
         float delta_cut = mtp_histogram_cutoff(hist_cnt, hist_prob, sd.top_k, sd.top_p, total_sum, min_p_cut);
@@ -888,59 +782,27 @@ kernel void gpu_mtp_verify_sample_batched_native(
     threadgroup uint ht_id[256];
     threadgroup float ht_prob[256];
 
-    // Pass 1: exact row max & argmax.
-    float my_best = -INFINITY;
-    uint my_arg = 0u;
-    for (uint i = tid; i < p.V; i += 256u) {
-        float v = float(logits_bf16[row_base + i]);
-        if (v > my_best) {
-            my_best = v;
-            my_arg = i;
-        }
-    }
+    // Pass 1 & 2: exact row max/argmax and 256-bin histogram via shared helpers.
+    const device uchar* logits_raw = reinterpret_cast<const device uchar*>(logits_bf16);
     float max_logit = -INFINITY;
     uint argmax_id = 0u;
-    mtp_block_argmax_kv(my_best, my_arg, lane, sg_id, sg_max, sg_idx, max_logit, argmax_id);
+    sampler_row_argmax(logits_raw, row_base, p.V, 0u, tid, lane, sg_id, sg_max, sg_idx, max_logit, argmax_id);
     uint argmax_orig = (p.use_vocab_map != 0u && argmax_id < p.V) ? vocab_map[argmax_id] : argmax_id;
 
     if (sd.inv_temp <= 0.0f || !isfinite(max_logit)) {
         if (tid == 0u) {
             out_tok_ids[s] = argmax_orig;
-            if (p.mode == 1u) {
-                out_accepted[s] = (draft_ids[s] == argmax_orig) ? 1u : 0u;
-            } else {
-                out_accepted[s] = 1u;
-            }
+            out_accepted[s] = (p.mode == 1u) ? ((draft_ids[s] == argmax_orig) ? 1u : 0u) : 1u;
         }
         return;
     }
 
-    // Pass 2: 256-bin histogram.
-    atomic_store_explicit(&hist_cnt[tid], 0u, memory_order_relaxed);
-    hist_prob[tid] = 0.0f;
-    if (tid == 0u) {
-        tg_draft_w = 0.0f;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
+    if (tid == 0u) tg_draft_w = 0.0f;
     float min_p_cut = (sd.min_p > 0.0f && sd.min_p < 1.0f) ? (-log(sd.min_p)) : 1e9f;
-    float local_sum = 0.0f;
-    for (uint i = tid; i < p.V; i += 256u) {
-        float v = float(logits_bf16[row_base + i]);
-        if (isfinite(v)) {
-            float delta = (max_logit - v) * sd.inv_temp;
-            local_sum += exp(-delta);
-            if (delta <= min_p_cut) {
-                uint bin = (delta >= MAX_DELTA) ? (NBINS - 1u) : uint(delta * BIN_SCALE);
-                atomic_fetch_add_explicit(&hist_cnt[bin], 1u, memory_order_relaxed);
-            }
-        }
-    }
-    float total_sum = max(mtp_block_sum(local_sum, lane, sg_id, sg_max), 1e-30f);
-
-    uint bin_c = atomic_load_explicit(&hist_cnt[tid], memory_order_relaxed);
-    hist_prob[tid] = float(bin_c) * exp(-(float(tid) + 0.5f) / BIN_SCALE);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float total_sum = sampler_build_hist_total(
+        logits_raw, row_base, p.V, 0u, max_logit, sd.inv_temp, min_p_cut,
+        tid, lane, sg_id, hist_cnt, hist_prob, sg_max
+    );
 
     if (tid == 0u) {
         tg_delta_cut = mtp_histogram_cutoff(hist_cnt, hist_prob, sd.top_k, sd.top_p, total_sum, min_p_cut);
@@ -1235,54 +1097,23 @@ kernel void gpu_tree_verify_sample_w8_native(
     threadgroup float tg_delta_cut;
     threadgroup float tg_child_w[8];
 
-    // Pass 1: exact row max & argmax.
-    float my_best = -INFINITY;
-    uint my_arg = 0u;
-    for (uint i = tid; i < tp.v; i += 256u) {
-        float val = read_logit(logits_raw, row_base + i, is_f32);
-        if (val > my_best) {
-            my_best = val;
-            my_arg = i;
-        }
-    }
+    // Pass 1 & 2: exact row max/argmax and 256-bin histogram via shared helpers.
     float max_logit = -INFINITY;
     uint argmax_id = 0u;
-    mtp_block_argmax_kv(my_best, my_arg, lane, sg_id, sg_max, sg_idx, max_logit, argmax_id);
+    sampler_row_argmax(logits_raw, row_base, tp.v, is_f32, tid, lane, sg_id, sg_max, sg_idx, max_logit, argmax_id);
     uint argmax_orig = (use_vm && argmax_id < tp.v) ? vocab_map[argmax_id] : argmax_id;
 
     if (sd.inv_temp <= 0.0f || !isfinite(max_logit)) {
-        if (tid == 0u) {
-            out_tok_ids[u] = argmax_orig;
-        }
+        if (tid == 0u) out_tok_ids[u] = argmax_orig;
         return;
     }
 
-    // Pass 2: 256-bin histogram -> exact top_k / top_p / min_p delta cutoff.
-    atomic_store_explicit(&hist_cnt[tid], 0u, memory_order_relaxed);
-    hist_prob[tid] = 0.0f;
-    if (tid < 8u) {
-        tg_child_w[tid] = 0.0f;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
+    if (tid < 8u) tg_child_w[tid] = 0.0f;
     float min_p_cut = (sd.min_p > 0.0f && sd.min_p < 1.0f) ? (-log(sd.min_p)) : 1e9f;
-    float local_sum = 0.0f;
-    for (uint i = tid; i < tp.v; i += 256u) {
-        float val = read_logit(logits_raw, row_base + i, is_f32);
-        if (isfinite(val)) {
-            float delta = (max_logit - val) * sd.inv_temp;
-            local_sum += exp(-delta);
-            if (delta <= min_p_cut) {
-                uint bin = (delta >= MAX_DELTA) ? (NBINS - 1u) : uint(delta * BIN_SCALE);
-                atomic_fetch_add_explicit(&hist_cnt[bin], 1u, memory_order_relaxed);
-            }
-        }
-    }
-    float total_sum = max(mtp_block_sum(local_sum, lane, sg_id, sg_max), 1e-30f);
-
-    uint bin_c = atomic_load_explicit(&hist_cnt[tid], memory_order_relaxed);
-    hist_prob[tid] = float(bin_c) * exp(-(float(tid) + 0.5f) / BIN_SCALE);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float total_sum = sampler_build_hist_total(
+        logits_raw, row_base, tp.v, is_f32, max_logit, sd.inv_temp, min_p_cut,
+        tid, lane, sg_id, hist_cnt, hist_prob, sg_max
+    );
 
     if (tid == 0u) {
         tg_delta_cut = mtp_histogram_cutoff(hist_cnt, hist_prob, sd.top_k, sd.top_p, total_sum, min_p_cut);

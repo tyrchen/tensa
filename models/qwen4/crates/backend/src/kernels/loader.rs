@@ -1,12 +1,11 @@
 //! Kernel library loading and pipeline initialization for [`Qwen4Kernels`].
 
 use tensa_core::{KernelLibrary, Placement, Result};
-use tensa_ops::SharedGgufMoeOps;
 
 use super::{
     ARGMAX_MULTIBLOCK_BLOCKS, BatchedSlotKernels, DFlash2Kernels, FUSED_ATOMIC_MAX_S,
-    GgufMoeKernels, LM_HEAD_ARGMAX_TILES, MarlinKernels, MxfpKernels, P4AdvancedKernels,
-    QuantKernels, Qwen4Kernels, SpecTreeKernels, VisionKernels,
+    LM_HEAD_ARGMAX_TILES, MarlinKernels, MxfpKernels, P4AdvancedKernels, QuantKernels,
+    Qwen4Kernels, SharedOps, SpecTreeKernels, VisionKernels,
 };
 use crate::qwen4_backend::Qwen4Backend;
 
@@ -28,15 +27,14 @@ impl<B: Qwen4Backend> Qwen4Kernels<B> {
     /// Returns [`BackendError::Pipeline`] if any kernel fails to load.
     pub fn load_with_gguf_moe(dev: &B, enable_gguf_moe: bool) -> Result<Self> {
         let lib = dev.load_qwen4_library()?;
-        let gguf_moe = if enable_gguf_moe {
+        let ops = if enable_gguf_moe {
             let ops_lib = dev.load_tensa_ops_library()?;
-            let ops = SharedGgufMoeOps::from_library(&ops_lib)?;
-            Some(GgufMoeKernels {
-                _library: ops_lib,
-                ops,
-            })
+            Some(SharedOps::from_library(dev, ops_lib, true)?)
         } else {
-            None
+            match dev.load_tensa_ops_library() {
+                Ok(ops_lib) => Some(SharedOps::from_library(dev, ops_lib, false)?),
+                Err(_) => None,
+            }
         };
         let tuning = dev.launch_tuning();
         let quant = QuantKernels::load(dev, &lib, tuning)?;
@@ -138,20 +136,19 @@ impl<B: Qwen4Backend> Qwen4Kernels<B> {
         };
         let (
             argmax_bf16_multiblock,
-            argmax_bf16_two_stage,
+            argmax_bf16_stage2,
             argmax_partial_vals,
             argmax_partial_idxs,
             argmax_done,
         ) = if tuning.multiblock_argmax {
             let max_blocks = ARGMAX_MULTIBLOCK_BLOCKS.max(LM_HEAD_ARGMAX_TILES) as usize;
             let slots = (FUSED_ATOMIC_MAX_S as usize) * max_blocks * 4;
-            if let (Ok(s1), Ok(s2)) = (
-                lib.kernel("gpu_argmax_bf16_stage1_native"),
-                lib.kernel("gpu_argmax_bf16_stage2_native"),
-            ) {
+            if ops.is_some()
+                && let Ok(s2) = lib.kernel("gpu_argmax_bf16_stage2_native")
+            {
                 (
                     None,
-                    Some((s1, s2)),
+                    Some(s2),
                     Some(dev.alloc_zeroed_buffer(slots, Placement::Device)?),
                     Some(dev.alloc_zeroed_buffer(slots, Placement::Device)?),
                     None,
@@ -373,7 +370,6 @@ impl<B: Qwen4Backend> Qwen4Kernels<B> {
                 ],
             ],
             hc_inject_add: lib.kernel("hc_inject_add_native")?,
-            swiglu_split: lib.kernel("swiglu_split_last_native")?,
             moe_shared_fused: [
                 [
                     lib.kernel("moe_shared_gate_up_swiglu_qmv_8b")?,
@@ -436,7 +432,6 @@ impl<B: Qwen4Backend> Qwen4Kernels<B> {
             ple_gate_norm: lib.kernel("ple_gate_norm_native")?,
             ple_short_conv_add: lib.kernel("ple_short_conv_add_native")?,
             argmax_bf16: lib.kernel("gpu_argmax_bf16_native")?,
-            rms_norm_full: lib.kernel("rms_norm_full_native")?,
             mtp_add_broadcast: lib.kernel("mtp_add_broadcast_native")?,
             mtp_pack_token: lib.kernel("mtp_pack_token_native")?,
             mtp_copy_bf16_slice: lib.kernel("mtp_copy_bf16_slice_native")?,
@@ -471,7 +466,7 @@ impl<B: Qwen4Backend> Qwen4Kernels<B> {
             gdn_step_norm_gated_solo_int8: lib.kernel("gdn_step_norm_gated_solo_int8_native").ok(),
             moe_down_shared_combine,
             argmax_bf16_multiblock,
-            argmax_bf16_two_stage,
+            argmax_bf16_stage2,
             hc_splitk4_down,
             hc_splitk4_f32_down,
             hc_splitk4_up_mix,
@@ -487,7 +482,7 @@ impl<B: Qwen4Backend> Qwen4Kernels<B> {
             argmax_partial_idxs,
             argmax_done,
             dummy_vocab_map: dev.buffer_from_slice(&[0_u32])?,
-            gguf_moe,
+            ops,
             library: lib,
         };
         // Persist newly compiled pipelines to on-disk `MTLBinaryArchive` (`clade:DES-478` V5-P3)

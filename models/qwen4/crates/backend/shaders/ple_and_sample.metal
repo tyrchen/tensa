@@ -26,6 +26,43 @@ struct PleHashParams {
     float weight_scale;
 };
 
+inline bfloat ple_dequant_elem(
+    long mixed,
+    uint h,
+    uint d,
+    const device long* head_sizes,
+    const device long* head_row_offs,
+    const device uchar* table_w,
+    const device bfloat* table_s,
+    const device bfloat* table_b,
+    constant PleHashParams& p
+) {
+    long sz = head_sizes[h];
+    long r = mixed % sz;
+    if (r < 0) r += sz;
+    size_t global_row = size_t(head_row_offs[h] + r);
+    size_t row_bytes = (size_t(p.head_dim) * size_t(p.bits)) >> 3;
+    uint n_groups = p.head_dim / p.group_size;
+    uint g_idx = d / p.group_size;
+    const device uchar* wp = table_w + global_row * row_bytes;
+    uint q = 0u;
+    if (p.bits == 4u) {
+        uchar bv = wp[d >> 1];
+        q = (d & 1u) ? ((bv >> 4) & 0xFu) : (bv & 0xFu);
+    } else if (p.bits == 3u) {
+        uint grp = d >> 3;
+        uint rem = d & 7u;
+        const device uchar* ptr = wp + grp * 3u;
+        uint bits24 = uint(ptr[0]) | (uint(ptr[1]) << 8) | (uint(ptr[2]) << 16);
+        q = (bits24 >> (rem * 3u)) & 0x7u;
+    } else if (p.bits == 8u) {
+        q = uint(wp[d]);
+    }
+    float sc = float(table_s[global_row * size_t(n_groups) + g_idx]);
+    float bi = float(table_b[global_row * size_t(n_groups) + g_idx]);
+    return bfloat(fma(float(q), sc, bi) * p.weight_scale);
+}
+
 kernel void ple_ngram_hash_lookup_native(
     const device int* prev_tail [[buffer(0)]],      // [ngram_size - 1]
     const device int* token_ids [[buffer(1)]],      // [S]
@@ -68,37 +105,8 @@ kernel void ple_ngram_hash_lookup_native(
         prev_tok = tok;
         mixed = mixed ^ (tok * mults[order]);
     }
-    long sz = head_sizes[h];
-    long r = mixed % sz;
-    if (r < 0) {
-        r += sz;
-    }
-
-    size_t global_row = size_t(head_row_offs[h] + r);
-    size_t row_bytes = (size_t(p.head_dim) * size_t(p.bits)) >> 3;
-    uint n_groups = p.head_dim / p.group_size;
-    uint g_idx = d / p.group_size;
-
-    const device uchar* wp = table_w + global_row * row_bytes;
-    uint q = 0;
-    if (p.bits == 4) {
-        uchar bv = wp[d >> 1];
-        q = (d & 1) ? ((bv >> 4) & 0xFu) : (bv & 0xFu);
-    } else if (p.bits == 3) {
-        uint grp = d >> 3;
-        uint rem = d & 7u;
-        const device uchar* ptr = wp + grp * 3u;
-        uint bits24 = uint(ptr[0]) | (uint(ptr[1]) << 8) | (uint(ptr[2]) << 16);
-        q = (bits24 >> (rem * 3u)) & 0x7u;
-    } else if (p.bits == 8) {
-        q = uint(wp[d]);
-    }
-    float sc = float(table_s[global_row * size_t(n_groups) + g_idx]);
-    float bi = float(table_b[global_row * size_t(n_groups) + g_idx]);
-    float val = fma(float(q), sc, bi) * p.weight_scale;
-
     emb_out[size_t(s) * size_t(p.num_heads * p.head_dim) + size_t(h) * size_t(p.head_dim) + d] =
-        bfloat(val);
+        ple_dequant_elem(mixed, h, d, head_sizes, head_row_offs, table_w, table_s, table_b, p);
 }
 
 // ---------------------------------------------------------------------------
@@ -301,77 +309,10 @@ kernel void gpu_argmax_bf16_native(
 }
 
 // ---------------------------------------------------------------------------
-// 4b. Two-Stage Barrier-Synchronized Multi-Block BF16 Argmax (128 TGs/token, portable M1-M5+).
-//     Stage 1: Grid (128, S, 1), TG (256, 1, 1) -> writes partial_vals/partial_idxs [S, 128].
-//     (Host inserts hardware `batch.barrier()` guaranteeing L1->L2 visibility on all Apple GPUs!)
-//     Stage 2: Grid (S, 1, 1), TG (256, 1, 1) -> reduces 128 partials -> out_ids [S].
+// 4b. Stage-2 Barrier-Synchronized Multi-Block BF16 Argmax (portable M1-M5+, optional vocab_map).
+//     Stage 1 uses `tensa-ops` `infer_argmax_stage1_bf16` (or fused `qmv_lm_head_argmax_*`).
+//     Stage 2: Grid (S, 1, 1), TG (256, 1, 1) -> reduces partials -> out_ids [S].
 // ---------------------------------------------------------------------------
-kernel void gpu_argmax_bf16_stage1_native(
-    const device bfloat* logits [[buffer(0)]],
-    device float* partial_vals [[buffer(1)]],
-    device uint* partial_idxs [[buffer(2)]],
-    constant ArgmaxParams& p [[buffer(3)]],
-    uint2 tgid [[threadgroup_position_in_grid]],
-    uint2 num_tgs [[threadgroups_per_grid]],
-    uint tid [[thread_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]],
-    uint sg_idx [[simdgroup_index_in_threadgroup]]
-) {
-    uint blk = tgid.x;
-    uint s = tgid.y;
-    uint nb = num_tgs.x;
-    if (s >= p.S || blk >= nb) return;
-
-    const device bfloat* row = logits + size_t(s) * size_t(p.V);
-    uint chunk = (p.V + nb - 1u) / nb;
-    chunk = (chunk + 3u) & ~3u;
-    uint start = blk * chunk;
-    uint end = min(start + chunk, p.V);
-
-    float best_v = -INFINITY;
-    uint best_i = p.V;
-    if (start < end) {
-        uint end4 = start + ((end - start) & ~3u);
-        for (uint i = start + tid * 4u; i < end4; i += 256u * 4u) {
-            bfloat4 v = *reinterpret_cast<const device bfloat4*>(row + i);
-            float f0 = float(v.x), f1 = float(v.y), f2 = float(v.z), f3 = float(v.w);
-            if (f0 > best_v) { best_v = f0; best_i = i; }
-            if (f1 > best_v) { best_v = f1; best_i = i + 1u; }
-            if (f2 > best_v) { best_v = f2; best_i = i + 2u; }
-            if (f3 > best_v) { best_v = f3; best_i = i + 3u; }
-        }
-        for (uint i = end4 + tid; i < end; i += 256u) {
-            float f = float(row[i]);
-            if (f > best_v) { best_v = f; best_i = i; }
-        }
-    }
-
-    float sg_max = simd_max(best_v);
-    uint cand = (best_v == sg_max) ? best_i : p.V;
-    uint sg_win = simd_min(cand);
-
-    threadgroup float tg_vals[8];
-    threadgroup uint tg_idxs[8];
-    if (lane == 0u) {
-        tg_vals[sg_idx] = sg_max;
-        tg_idxs[sg_idx] = sg_win;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    if (sg_idx == 0u) {
-        float v = (lane < 8u) ? tg_vals[lane] : -INFINITY;
-        uint id = (lane < 8u) ? tg_idxs[lane] : p.V;
-        float b_max = simd_max(v);
-        uint c2 = (v == b_max) ? id : p.V;
-        uint b_win = simd_min(c2);
-        if (lane == 0u) {
-            size_t po = size_t(s) * size_t(nb) + size_t(blk);
-            partial_vals[po] = b_max;
-            partial_idxs[po] = b_win;
-        }
-    }
-}
-
 kernel void gpu_argmax_bf16_stage2_native(
     const device float* partial_vals [[buffer(0)]],
     const device uint* partial_idxs [[buffer(1)]],
@@ -470,37 +411,8 @@ kernel void ple_ngram_hash_lookup_batched_native(
         prev_tok = tok;
         mixed = mixed ^ (tok * mults[order]);
     }
-    long sz = head_sizes[h];
-    long r = mixed % sz;
-    if (r < 0) {
-        r += sz;
-    }
-
-    size_t global_row = size_t(head_row_offs[h] + r);
-    size_t row_bytes = (size_t(p.head_dim) * size_t(p.bits)) >> 3;
-    uint n_groups = p.head_dim / p.group_size;
-    uint g_idx = d / p.group_size;
-
-    const device uchar* wp = table_w + global_row * row_bytes;
-    uint q = 0u;
-    if (p.bits == 4u) {
-        uchar bv = wp[d >> 1];
-        q = (d & 1u) ? ((bv >> 4) & 0xFu) : (bv & 0xFu);
-    } else if (p.bits == 3u) {
-        uint grp = d >> 3;
-        uint rem = d & 7u;
-        const device uchar* ptr = wp + grp * 3u;
-        uint bits24 = uint(ptr[0]) | (uint(ptr[1]) << 8) | (uint(ptr[2]) << 16);
-        q = (bits24 >> (rem * 3u)) & 0x7u;
-    } else if (p.bits == 8u) {
-        q = uint(wp[d]);
-    }
-    float sc = float(table_s[global_row * size_t(n_groups) + g_idx]);
-    float bi = float(table_b[global_row * size_t(n_groups) + g_idx]);
-    float val = fma(float(q), sc, bi) * p.weight_scale;
-
     emb_out[size_t(b) * size_t(p.num_heads * p.head_dim) + size_t(h) * size_t(p.head_dim) + d] =
-        bfloat(val);
+        ple_dequant_elem(mixed, h, d, head_sizes, head_row_offs, table_w, table_s, table_b, p);
 }
 
 // 6. Batched PLE dilated short-conv1d + SiLU + residual add across B slots in ONE launch.
@@ -607,37 +519,8 @@ kernel void ple_ngram_hash_lookup_tree_w8_native(
         prev_tok = tok;
         mixed = mixed ^ (tok * mults[order]);
     }
-    long sz = head_sizes[h];
-    long r = mixed % sz;
-    if (r < 0) {
-        r += sz;
-    }
-
-    size_t global_row = size_t(head_row_offs[h] + r);
-    size_t row_bytes = (size_t(p.head_dim) * size_t(p.bits)) >> 3;
-    uint n_groups = p.head_dim / p.group_size;
-    uint g_idx = d / p.group_size;
-
-    const device uchar* wp = table_w + global_row * row_bytes;
-    uint q = 0u;
-    if (p.bits == 4u) {
-        uchar bv = wp[d >> 1];
-        q = (d & 1u) ? ((bv >> 4) & 0xFu) : (bv & 0xFu);
-    } else if (p.bits == 3u) {
-        uint grp = d >> 3;
-        uint rem = d & 7u;
-        const device uchar* ptr = wp + grp * 3u;
-        uint bits24 = uint(ptr[0]) | (uint(ptr[1]) << 8) | (uint(ptr[2]) << 16);
-        q = (bits24 >> (rem * 3u)) & 0x7u;
-    } else if (p.bits == 8u) {
-        q = uint(wp[d]);
-    }
-    float sc = float(table_s[global_row * size_t(n_groups) + g_idx]);
-    float bi = float(table_b[global_row * size_t(n_groups) + g_idx]);
-    float val = fma(float(q), sc, bi) * p.weight_scale;
-
     emb_out[size_t(s) * size_t(p.num_heads * p.head_dim) + size_t(h) * size_t(p.head_dim) + d] =
-        bfloat(val);
+        ple_dequant_elem(mixed, h, d, head_sizes, head_row_offs, table_w, table_s, table_b, p);
 }
 
 kernel void ple_short_conv_add_tree_w8_native(

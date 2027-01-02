@@ -366,7 +366,7 @@ mod cuda_impl {
             let unit = QWEN4_CUDA_BUNDLE.translation_unit();
             assert!(!unit.contains("#include \"common.cuh\""));
             assert!(unit.contains("dflash_attn_gqa_bf16"));
-            assert!(unit.contains("dflash_bf16_gemm"));
+            assert!(unit.contains("dflash_topk_tiles_bf16"));
             assert!(unit.contains("moe_gate_up_swiglu_qmv_4b_paged"));
             assert!(unit.contains("moe_down_combine_qmv_4b_paged"));
             // V4-P6 P3/P4/v4 CUDA kernel parity checks:
@@ -392,12 +392,10 @@ mod cuda_impl {
                 "qsa_kv_dequantize_q8_native",
                 "moe_gate_up_swiglu_qmv_3b",
                 "moe_down_combine_qmv_3b",
-                "lora_project_a_bf16_native",
-                "lora_add_b_bf16_native",
                 "qsa_dense_sdpa_splitkv_s1_native",
                 "qsa_indexed_sdpa_splitkv_s1_native",
                 "qsa_sdpa_splitkv_reduce_gated_native",
-                "vision_bf16_gemm_bias_native",
+                "vision_gelu_bf16_native",
                 "vision_pos_interp_add_bf16_native",
                 "vision_layernorm_bf16_native",
                 "vision_qkv_rope2d_split_bf16_native",
