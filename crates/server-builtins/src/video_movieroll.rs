@@ -4,7 +4,6 @@
 #![forbid(unsafe_code)]
 
 use std::{
-    any::Any,
     collections::HashMap,
     path::PathBuf,
     sync::{
@@ -15,7 +14,6 @@ use std::{
 };
 
 use axum::{
-    Json,
     body::{Body, Bytes},
     extract::{Path as AxumPath, State},
     http::{HeaderMap, StatusCode, header},
@@ -30,29 +28,26 @@ use tensa_movieroll::{
     MovieRollModelRegistry, MovieRollPipeline, MovieRollRequest, MuxMode, Qwen25VlTextEncoder,
     RgbFrame, StreamingMp4Muxer, TaskMode, VramTier, VramTierPlanner,
 };
-use tensa_runtime::{
-    AcquireOptions, JobState, LoadedModel, ModelCapability, ModelDescriptor, ModelLoader,
-    Result as RuntimeResult, RuntimeError,
-};
-use tensa_server::{
-    TensaServerState,
-    routes::{api_error, parse_keep_alive_header},
-};
+use tensa_runtime::{JobState, ModelCapability, Result as RuntimeResult, RuntimeError};
+use tensa_server::{TensaServerState, routes::api_error};
 use tokio::{
     io::{AsyncReadExt as _, AsyncSeekExt as _},
     sync::Notify,
 };
 
-use crate::video::{VideoGenerationApiRequest, decode_base64_frame};
+use crate::{
+    media_common::{
+        bad_request, bridge_shutdown_to_cancel, define_model_loader, drop_gpu_resource,
+        impl_loaded_model, is_model_family, spawn_media_job,
+    },
+    video::{VideoGenerationApiRequest, decode_base64_frame},
+};
 
-/// Maximum concurrent live fMP4 stream handles retained in [`LIVE_STREAMS`].
+/// Maximum concurrent live fMP4 stream handles retained in [`live_streams`].
 const MAX_LIVE_STREAMS: usize = 64;
 
 /// Live fragmented MP4 stream handle shared between the rolling MovieRoll worker and
 /// `GET /v1/videos/generations/{id}/stream` subscribers.
-///
-/// Holds `Arc<tempfile::TempDir>` so the backing file remains readable until every active HTTP
-/// subscriber finishes draining, then automatically cleans up on drop.
 #[derive(Debug)]
 struct LiveMp4Stream {
     _temp_dir: Arc<tempfile::TempDir>,
@@ -98,7 +93,6 @@ fn live_streams() -> &'static Mutex<HashMap<String, Arc<LiveMp4Stream>>> {
 fn register_live_stream(job_id: &str, stream_handle: Arc<LiveMp4Stream>) {
     if let Ok(mut guard) = live_streams().lock() {
         if guard.len() >= MAX_LIVE_STREAMS {
-            // Evict the oldest finished entry (or oldest entry overall) to stay strictly bounded.
             let victim = guard
                 .iter()
                 .filter(|(_, s)| s.done.load(Ordering::Acquire) || s.failed.load(Ordering::Acquire))
@@ -141,9 +135,8 @@ pub struct LoadedMovieRoll {
 }
 
 impl LoadedMovieRoll {
-    /// Loads a MovieRoll checkpoint directory (`config.json` + `model.safetensors`, shared `vae/`,
-    /// `text_encoder/llm`, and optional lazy `text_encoder/byt5-small`) onto the shared GPU
-    /// `backend` (`clade:RFC-170`, `clade:DES-578`).
+    /// Loads a MovieRoll checkpoint directory onto the shared GPU `backend` (`clade:RFC-170`,
+    /// `clade:DES-578`).
     ///
     /// # Errors
     /// Returns [`RuntimeError::LoadFailed`] if discovery, VRAM planning, shader initialization, or
@@ -155,10 +148,11 @@ impl LoadedMovieRoll {
         shared_root: Option<PathBuf>,
         estimated_floor_bytes: u64,
     ) -> RuntimeResult<Self> {
-        let map_err = |err: tensa_movieroll::MovieRollError| RuntimeError::LoadFailed {
+        let load_err = |reason: String| RuntimeError::LoadFailed {
             id: model_id.clone(),
-            reason: err.to_string(),
+            reason,
         };
+        let map_err = |err: tensa_movieroll::MovieRollError| load_err(err.to_string());
         let mut reg = MovieRollModelRegistry::new(model_dir);
         if let Some(root) = shared_root {
             reg = reg.with_shared_root(root);
@@ -166,19 +160,17 @@ impl LoadedMovieRoll {
         let paths = reg.discover().map_err(&map_err)?;
         #[allow(clippy::disallowed_methods)]
         let config_raw = std::fs::read_to_string(&paths.config_path).map_err(|err| {
-            RuntimeError::LoadFailed {
-                id: model_id.clone(),
-                reason: format!("failed reading `{}`: {err}", paths.config_path.display()),
-            }
+            load_err(format!(
+                "failed reading `{}`: {err}",
+                paths.config_path.display()
+            ))
         })?;
-        let arch: MovieRollArchConfig =
-            serde_json::from_str(&config_raw).map_err(|err| RuntimeError::LoadFailed {
-                id: model_id.clone(),
-                reason: format!(
-                    "invalid MovieRoll arch config `{}`: {err}",
-                    paths.config_path.display()
-                ),
-            })?;
+        let arch: MovieRollArchConfig = serde_json::from_str(&config_raw).map_err(|err| {
+            load_err(format!(
+                "invalid MovieRoll arch config `{}`: {err}",
+                paths.config_path.display()
+            ))
+        })?;
         arch.validate().map_err(&map_err)?;
 
         let total_bytes = backend.recommended_max_working_set_bytes();
@@ -216,13 +208,14 @@ impl LoadedMovieRoll {
             !vram_plan.stage_text_encoder_release,
         )
         .map_err(&map_err)?;
-        let byt5 = match paths.byt5_dir.as_deref() {
-            Some(dir) => Some(
+        let byt5 = paths
+            .byt5_dir
+            .as_deref()
+            .map(|dir| {
                 LazyByT5GlyphEncoder::new(Arc::clone(&gpu), dir, paths.config.byt5_max_length)
-                    .map_err(&map_err)?,
-            ),
-            None => None,
-        };
+                    .map_err(&map_err)
+            })
+            .transpose()?;
         let text = Arc::new(DualTextEncoder::new(
             qwen,
             byt5,
@@ -284,8 +277,8 @@ impl LoadedMovieRoll {
                 .with_attention_policy(attn_policy),
         );
 
-        let allocated_after = backend.current_allocated_bytes() as u64;
-        let delta_bytes = allocated_after.saturating_sub(allocated_before);
+        let delta_bytes =
+            (backend.current_allocated_bytes() as u64).saturating_sub(allocated_before);
         let vae_dedicated_bytes = if vae_shared {
             0
         } else {
@@ -297,19 +290,20 @@ impl LoadedMovieRoll {
 
         let device_name = gpu.device_name();
         let metal4_nax = gpu.supports_metal4_nax();
-        let mut runtime_metadata = std::collections::BTreeMap::new();
-        runtime_metadata.insert("sampling_mode".to_owned(), format!("{sampling_mode:?}"));
-        runtime_metadata.insert("quant_format".to_owned(), format!("{quant_format:?}"));
-        runtime_metadata.insert(
-            "resident_blocks".to_owned(),
-            vram_plan.resident_blocks.to_string(),
-        );
-        runtime_metadata.insert(
-            "stage_text_encoder_release".to_owned(),
-            vram_plan.stage_text_encoder_release.to_string(),
-        );
-        runtime_metadata.insert("device".to_owned(), device_name.clone());
-        runtime_metadata.insert("metal4_nax".to_owned(), metal4_nax.to_string());
+        let runtime_metadata = std::collections::BTreeMap::from([
+            ("sampling_mode".to_owned(), format!("{sampling_mode:?}")),
+            ("quant_format".to_owned(), format!("{quant_format:?}")),
+            (
+                "resident_blocks".to_owned(),
+                vram_plan.resident_blocks.to_string(),
+            ),
+            (
+                "stage_text_encoder_release".to_owned(),
+                vram_plan.stage_text_encoder_release.to_string(),
+            ),
+            ("device".to_owned(), device_name.clone()),
+            ("metal4_nax".to_owned(), metal4_nax.to_string()),
+        ]);
 
         tracing::info!(
             model_id = %model_id,
@@ -340,8 +334,8 @@ impl LoadedMovieRoll {
     #[must_use]
     pub fn memory_snapshot(&self) -> DeviceMemorySnapshot {
         let total_bytes = self.backend.recommended_max_working_set_bytes();
-        let allocated = self.backend.current_allocated_bytes() as u64;
-        let other_allocated = allocated.saturating_sub(self.resident_weight_bytes);
+        let other_allocated = (self.backend.current_allocated_bytes() as u64)
+            .saturating_sub(self.resident_weight_bytes);
         DeviceMemorySnapshot {
             total_bytes,
             available_bytes: total_bytes.saturating_sub(other_allocated),
@@ -376,90 +370,44 @@ impl LoadedMovieRoll {
 
 impl Drop for LoadedMovieRoll {
     fn drop(&mut self) {
-        if let Some(pipeline) = self.pipeline.take() {
-            self.backend.with_autoreleasepool(|| {
-                pipeline.clear_prompt_cache();
-                drop(pipeline);
-            });
-            tracing::info!(
-                model_id = %self.model_id,
-                allocated_mib = self.backend.current_allocated_bytes() / (1024 * 1024),
-                "MovieRoll pipeline evicted and reclaimed memory"
-            );
-        }
+        drop_gpu_resource(
+            &mut self.pipeline,
+            &self.backend,
+            &self.model_id,
+            "MovieRoll pipeline",
+            |p| p.clear_prompt_cache(),
+        );
     }
 }
 
-impl LoadedModel for LoadedMovieRoll {
-    fn memory_bytes(&self) -> u64 {
-        self.memory_bytes
-    }
+impl_loaded_model!(LoadedMovieRoll);
 
-    fn capabilities(&self) -> &[ModelCapability] {
-        &self.capabilities
-    }
-
-    fn runtime_metadata(&self) -> std::collections::BTreeMap<String, String> {
-        self.runtime_metadata.clone()
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-}
-
-/// On-demand [`ModelLoader`] for MovieRoll sharing a single [`tensa::DefaultBackend`].
-#[derive(Debug)]
-pub struct MovieRollLoader {
-    backend: Arc<tensa::DefaultBackend>,
-    model_dir: PathBuf,
-    shared_root: Option<PathBuf>,
-}
-
-impl MovieRollLoader {
-    /// Creates a new on-demand MovieRoll loader sharing `backend`.
-    #[must_use]
-    pub const fn new(
+define_model_loader! {
+    /// On-demand [`tensa_runtime::ModelLoader`] for MovieRoll sharing a single
+    /// [`tensa::DefaultBackend`].
+    pub struct MovieRollLoader {
         backend: Arc<tensa::DefaultBackend>,
         model_dir: PathBuf,
         shared_root: Option<PathBuf>,
-    ) -> Self {
-        Self {
-            backend,
-            model_dir,
-            shared_root,
-        }
     }
-}
-
-impl ModelLoader for MovieRollLoader {
-    fn load(&self, desc: &ModelDescriptor) -> RuntimeResult<Box<dyn LoadedModel>> {
+    load(this, desc) => {
         let dir = desc
             .source_path
             .clone()
-            .unwrap_or_else(|| self.model_dir.clone());
-        let loaded = LoadedMovieRoll::load_on(
-            Arc::clone(&self.backend),
+            .unwrap_or_else(|| this.model_dir.clone());
+        LoadedMovieRoll::load_on(
+            Arc::clone(&this.backend),
             desc.id.clone(),
             dir,
-            self.shared_root.clone(),
+            this.shared_root.clone(),
             desc.estimated_bytes,
-        )?;
-        Ok(Box::new(loaded))
+        )
     }
 }
 
 /// Returns `true` when `model_id` resolves to a registered MovieRoll model.
 pub(crate) fn is_movieroll_video_model(state: &TensaServerState, model_id: &str) -> bool {
-    if state
-        .models
-        .list_models()
-        .iter()
-        .any(|m| m.descriptor.id == model_id && m.descriptor.family == "movieroll")
-    {
-        return true;
-    }
-    model_id.to_ascii_lowercase().starts_with("movieroll")
+    is_model_family(state, model_id, "movieroll", "movieroll")
 }
 
 /// Dispatches an async MovieRoll streaming video generation job (`POST /v1/videos/generations`).
@@ -469,358 +417,216 @@ pub(crate) fn handle_create_movieroll_video_job(
     model_id: String,
     prompt: String,
     req: VideoGenerationApiRequest,
-) -> Response {
+) -> Result<Response, Response> {
     let raw_events = match req.events {
         Some(list) if !list.is_empty() => list,
+        _ if !prompt.is_empty() => vec![prompt.clone()],
         _ => {
-            if prompt.is_empty() {
-                return api_error(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_prompt",
-                    "either `prompt` or non-empty `events` must be provided",
-                );
-            }
-            vec![prompt.clone()]
+            return Err(bad_request(
+                "invalid_prompt",
+                "either `prompt` or non-empty `events` must be provided",
+            ));
         }
     };
-    let mut events = Vec::with_capacity(raw_events.len());
-    for raw in raw_events {
-        match EventPrompt::new(raw) {
-            Ok(ev) => events.push(ev),
-            Err(err) => {
-                return api_error(StatusCode::BAD_REQUEST, "invalid_events", err.to_string());
-            }
-        }
-    }
+    let events: Vec<EventPrompt> = raw_events
+        .into_iter()
+        .map(|raw| EventPrompt::new(raw).map_err(|e| bad_request("invalid_events", e.to_string())))
+        .collect::<Result<_, _>>()?;
     let display_prompt = if prompt.is_empty() {
         events.first().map(|e| e.prompt.clone()).unwrap_or_default()
     } else {
         prompt
     };
 
-    let anchor_image = match req.image.as_deref() {
-        Some(raw) => match decode_base64_frame(raw) {
-            Ok(f) => match RgbFrame::new(f.width, f.height, f.rgb24) {
-                Ok(img) => Some(img),
-                Err(err) => {
-                    return api_error(StatusCode::BAD_REQUEST, "invalid_image", err.to_string());
-                }
-            },
-            Err(msg) => return api_error(StatusCode::BAD_REQUEST, "invalid_image", msg),
-        },
-        None => None,
-    };
+    let anchor_image = req
+        .image
+        .as_deref()
+        .map(|raw| {
+            let f = decode_base64_frame(raw).map_err(|m| bad_request("invalid_image", m))?;
+            RgbFrame::new(f.width, f.height, f.rgb24)
+                .map_err(|e| bad_request("invalid_image", e.to_string()))
+        })
+        .transpose()?;
 
-    let task = if anchor_image.is_some() {
+    let has_first_frame = anchor_image.is_some();
+    let task = if has_first_frame {
         TaskMode::I2v
     } else {
         TaskMode::T2v
     };
-    let width = req.width.unwrap_or(864);
-    let height = req.height.unwrap_or(480);
+    let (width, height) = (req.width.unwrap_or(864), req.height.unwrap_or(480));
     let fps = req.frame_rate.unwrap_or(16.0);
     let stream_playback = req.stream_playback.unwrap_or(false);
-    let has_first_frame = anchor_image.is_some();
 
-    let mr_req = MovieRollRequest::new(events, task, width, height, req.num_frames, fps, req.seed)
-        .with_context_noise_override(req.context_noise)
-        .with_negative_prompt(req.negative_prompt)
-        .with_stream_playback(stream_playback);
-    // Perform model-agnostic resolution/frame sanity checks up front (leaving sampling_mode and
-    // chunk_size constraints to the loaded model's exact config).
     if width == 0
         || height == 0
         || !width.is_multiple_of(16)
         || !height.is_multiple_of(16)
         || req.num_frames == 0
     {
-        return api_error(
-            StatusCode::BAD_REQUEST,
+        return Err(bad_request(
             "invalid_movieroll_request",
             format!(
                 "width ({width}) and height ({height}) must be positive multiples of 16 and \
                  num_frames ({}) must be positive",
                 req.num_frames
             ),
-        );
+        ));
     }
 
-    let keep_alive = parse_keep_alive_header(&headers);
-    let (record, cancel_token) = state.jobs.create(ModelCapability::Video, &model_id);
-    let job_id = record.id.clone();
+    let mr_req = MovieRollRequest::new(events, task, width, height, req.num_frames, fps, req.seed)
+        .with_context_noise_override(req.context_noise)
+        .with_negative_prompt(req.negative_prompt)
+        .with_stream_playback(stream_playback);
     let title: String = display_prompt.chars().take(120).collect();
-
-    let bg_state = state.clone();
-    let bg_job_id = job_id.clone();
-    let bg_model_id = model_id.clone();
-    let _work_guard = state.work_tracker().track();
-
-    tokio::spawn(async move {
-        let _work_guard = _work_guard;
-        if cancel_token.is_cancelled() || bg_state.shutdown.is_triggered() {
-            return;
-        }
-        let started = Instant::now();
-        let _ = bg_state.jobs.update_progress_with_meta(
-            &bg_job_id,
-            JobState::LoadingModel,
-            0.02,
-            format!("loading {bg_model_id}"),
-            Some(serde_json::json!({
-                "stageKey": "loading",
-                "modelFamily": "movieroll",
-                "width": mr_req.width,
-                "height": mr_req.height,
-                "numFrames": mr_req.num_frames,
-                "eventsCount": mr_req.events.len(),
-                "streamPlayback": mr_req.stream_playback,
-            })),
-        );
-
-        let opts = AcquireOptions {
-            keep_alive,
-            ..AcquireOptions::default()
-        };
-        let lease = match bg_state.models.acquire(&bg_model_id, opts).await {
-            Ok(l) => l,
-            Err(err) => {
-                let _ = bg_state.jobs.fail(&bg_job_id, err.to_string());
-                return;
-            }
-        };
-        if cancel_token.is_cancelled() || bg_state.shutdown.is_triggered() {
-            drop(lease);
-            return;
-        }
-        let Some(loaded) = lease.downcast_ref::<LoadedMovieRoll>() else {
-            let _ = bg_state.jobs.fail(
-                &bg_job_id,
-                format!("model `{bg_model_id}` is not a MovieRoll video pipeline"),
-            );
-            return;
-        };
-        let Some(pipeline) = loaded.pipeline() else {
-            let _ = bg_state.jobs.fail(
-                &bg_job_id,
-                format!("model `{bg_model_id}` MovieRoll pipeline already evicted"),
-            );
-            return;
-        };
-        let memory_snapshot = loaded.memory_snapshot();
-        let progress_backend = loaded.shared_backend();
-        let device_name = loaded.device_name().to_owned();
-        let metal4_nax = loaded.metal4_nax();
-
-        let tmp_dir = match tempfile::Builder::new()
-            .prefix("tensa-movieroll-")
-            .tempdir()
-        {
-            Ok(d) => d,
-            Err(err) => {
-                let _ = bg_state
-                    .jobs
-                    .fail(&bg_job_id, format!("tempdir creation failed: {err}"));
-                return;
-            }
-        };
-        let out_mp4 = tmp_dir.path().join("output.mp4");
-        let out_mp4_bg = out_mp4.clone();
-        let live_stream = if mr_req.stream_playback {
-            let handle = LiveMp4Stream::new(tmp_dir, out_mp4.clone());
-            register_live_stream(&bg_job_id, Arc::clone(&handle));
-            Some(handle)
-        } else {
-            // Keep tmp_dir alive via `LiveMp4Stream` only while rolling finishes.
-            Some(LiveMp4Stream::new(tmp_dir, out_mp4.clone()))
-        };
-        let live_for_bg = live_stream.as_ref().map(Arc::clone);
-        let jobs_handle = bg_state.jobs.clone();
-        let progress_job_id = bg_job_id.clone();
-
-        // Zero-polling cancellation bridge: `CancelToken::as_atomic()` is flipped immediately by
-        // `JobManager::cancel`, and `ShutdownSignal::wait()` bridges daemon shutdown into the
-        // exact same `AtomicBool`.
-        let cancel_flag = cancel_token.as_atomic();
-        let cancel_flag_shutdown = Arc::clone(&cancel_flag);
-        let shutdown_watcher = bg_state.shutdown.clone();
-        let shutdown_bridge = tokio::spawn(async move {
-            shutdown_watcher.wait().await;
-            cancel_flag_shutdown.store(true, Ordering::Relaxed);
-        });
-
-        let req_for_bg = mr_req.clone();
-        let stream_url_for_meta = req_for_bg
-            .stream_playback
-            .then(|| format!("/v1/videos/generations/{progress_job_id}/stream"));
-        let run_res = tokio::task::spawn_blocking(move || {
-            let mux_mode = if req_for_bg.stream_playback {
-                MuxMode::FragmentedMp4
-            } else {
-                MuxMode::FastStartMp4
-            };
-            let mut muxer = StreamingMp4Muxer::start(
-                &out_mp4_bg,
-                req_for_bg.width,
-                req_for_bg.height,
-                req_for_bg.fps,
-                mux_mode,
-            )?;
-            let stats = pipeline.generate(
-                &req_for_bg,
-                anchor_image.as_ref(),
-                memory_snapshot,
-                VramTier::Auto,
-                Some(&cancel_flag),
-                |chunk| {
-                    muxer.push_frames(&chunk.frames)?;
-                    if let Some(ref ls) = live_for_bg {
-                        ls.notify_chunk();
-                    }
-                    Ok(())
-                },
-                |ev| {
-                    let frac = ev.fraction.clamp(0.03, 0.99);
-                    let msg = format!(
-                        "MovieRoll rolling round {}/{} ({} frames)",
-                        ev.round, ev.total_rounds, ev.frames_emitted
-                    );
-                    let gpu_mib =
-                        (progress_backend.current_allocated_bytes() as f64) / (1024.0 * 1024.0);
-                    let _ = jobs_handle.update_progress_with_meta(
-                        &progress_job_id,
-                        JobState::Running,
-                        frac,
-                        msg.clone(),
-                        Some(serde_json::json!({
-                            "stageKey": ev.stage,
-                            "message": msg,
-                            "modelFamily": "movieroll",
-                            "round": ev.round,
-                            "totalRounds": ev.total_rounds,
-                            "framesEmitted": ev.frames_emitted,
-                            "progressPct": frac * 100.0,
-                            "gpuAllocatedMib": gpu_mib,
-                            "elapsedSecs": started.elapsed().as_secs_f32(),
-                            "streamUrl": stream_url_for_meta,
-                        })),
-                    );
-                },
-            )?;
-            let _ = muxer.finish()?;
-            if let Some(ref ls) = live_for_bg {
-                ls.mark_done();
-            }
-            Ok::<_, tensa_movieroll::MovieRollError>(stats)
-        })
-        .await;
-
-        shutdown_bridge.abort();
-        drop(lease);
-        if cancel_token.is_cancelled() {
-            if let Some(ref ls) = live_stream {
-                ls.mark_failed();
-            }
-            unregister_live_stream(&bg_job_id);
-            return;
-        }
-
-        match run_res {
-            Ok(Ok(stats)) => {
-                if let Some(ref ls) = live_stream {
-                    ls.mark_done();
-                }
-                match tokio::fs::read(&out_mp4).await {
-                    Ok(mp4_bytes) => {
-                        let event_prompts: Vec<&str> =
-                            mr_req.events.iter().map(|e| e.prompt.as_str()).collect();
-                        let video_meta = serde_json::json!({
-                            "modelFamily": "movieroll",
-                            "samplingMode": format!("{:?}", stats.sampling_mode),
-                            "prompt": display_prompt,
-                            "events": event_prompts,
-                            "eventsCount": mr_req.events.len(),
-                            "width": mr_req.width,
-                            "height": mr_req.height,
-                            "numFrames": stats.total_frames,
-                            "chunksEmitted": stats.chunks_emitted,
-                            "kvRecomputeCount": stats.kv_recompute_count,
-                            "promptCacheHits": stats.prompt_cache_hits,
-                            "frameRate": mr_req.fps,
-                            "seed": mr_req.seed,
-                            "hasFirstFrame": has_first_frame,
-                            "streamPlayback": mr_req.stream_playback,
-                            "generationSecs": (stats.total_ms as f64) / 1000.0,
-                            "textEncodeMs": stats.text_encode_ms,
-                            "rolloutMs": stats.rollout_ms,
-                            "deviceName": device_name,
-                            "metal4Nax": metal4_nax,
-                        });
-                        match bg_state
-                            .artifacts
-                            .put_bytes_with_metadata(
-                                ModelCapability::Video,
-                                &bg_model_id,
-                                "video/mp4",
-                                "mp4",
-                                &title,
-                                &mp4_bytes,
-                                Some(video_meta.clone()),
-                            )
-                            .await
-                        {
-                            Ok(meta) => {
-                                let _ = bg_state.jobs.complete_with_meta(
-                                    &bg_job_id,
-                                    Some(meta.id),
-                                    Some(serde_json::json!({ "result": video_meta })),
-                                );
-                            }
-                            Err(err) => {
-                                let _ = bg_state.jobs.fail(
-                                    &bg_job_id,
-                                    format!("failed to persist MP4 artifact: {err}"),
-                                );
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        let _ = bg_state
-                            .jobs
-                            .fail(&bg_job_id, format!("failed reading output MP4: {err}"));
-                    }
-                }
-                // Once persisted to ArtifactStore, remove from live registry (active HTTP
-                // subscribers keep their `Arc<LiveMp4Stream>` until EOF).
-                unregister_live_stream(&bg_job_id);
-            }
-            Ok(Err(err)) => {
-                if let Some(ref ls) = live_stream {
-                    ls.mark_failed();
-                }
-                unregister_live_stream(&bg_job_id);
-                let _ = bg_state.jobs.fail(&bg_job_id, err.to_string());
-            }
-            Err(join_err) => {
-                if let Some(ref ls) = live_stream {
-                    ls.mark_failed();
-                }
-                unregister_live_stream(&bg_job_id);
-                let _ = bg_state.jobs.fail(
-                    &bg_job_id,
-                    format!("MovieRoll video worker panicked: {join_err}"),
-                );
-            }
-        }
+    let loading_meta = serde_json::json!({
+        "stageKey": "loading",
+        "modelFamily": "movieroll",
+        "width": mr_req.width,
+        "height": mr_req.height,
+        "numFrames": mr_req.num_frames,
+        "eventsCount": mr_req.events.len(),
+        "streamPlayback": mr_req.stream_playback,
     });
 
-    (StatusCode::ACCEPTED, Json(record)).into_response()
+    Ok(spawn_media_job(
+        state,
+        &headers,
+        ModelCapability::Video,
+        model_id,
+        title,
+        loading_meta,
+        move |ctx, lease| async move {
+            let started = Instant::now();
+            let Some(loaded) = lease.downcast_ref::<LoadedMovieRoll>() else {
+                ctx.fail(format!(
+                    "model `{}` is not a MovieRoll video pipeline",
+                    ctx.model_id
+                ));
+                return;
+            };
+            let Some(pipeline) = loaded.pipeline() else {
+                ctx.fail(format!(
+                    "model `{}` MovieRoll pipeline already evicted",
+                    ctx.model_id
+                ));
+                return;
+            };
+            let memory_snapshot = loaded.memory_snapshot();
+            let progress_backend = loaded.shared_backend();
+            let device_name = loaded.device_name().to_owned();
+            let metal4_nax = loaded.metal4_nax();
+
+            let Some(tmp_dir) = ctx.create_tempdir("tensa-movieroll-") else {
+                return;
+            };
+            let out_mp4 = tmp_dir.path().join("output.mp4");
+            let live_stream = LiveMp4Stream::new(tmp_dir, out_mp4.clone());
+            if mr_req.stream_playback {
+                register_live_stream(&ctx.job_id, Arc::clone(&live_stream));
+            }
+            let live_bg = Arc::clone(&live_stream);
+            let jobs_handle = ctx.state.jobs.clone();
+            let progress_job_id = ctx.job_id.clone();
+            let cancel_flag = ctx.cancel_token.as_atomic();
+            let shutdown_bridge =
+                bridge_shutdown_to_cancel(ctx.state.shutdown.clone(), Arc::clone(&cancel_flag));
+            let req_bg = mr_req.clone();
+            let out_mp4_bg = out_mp4.clone();
+            let stream_url_for_meta = req_bg
+                .stream_playback
+                .then(|| format!("/v1/videos/generations/{progress_job_id}/stream"));
+
+            let run_res = tokio::task::spawn_blocking(move || {
+                let mux_mode = if req_bg.stream_playback {
+                    MuxMode::FragmentedMp4
+                } else {
+                    MuxMode::FastStartMp4
+                };
+                let mut muxer = StreamingMp4Muxer::start(
+                    &out_mp4_bg,
+                    req_bg.width,
+                    req_bg.height,
+                    req_bg.fps,
+                    mux_mode,
+                )?;
+                let stats = pipeline.generate(
+                    &req_bg,
+                    anchor_image.as_ref(),
+                    memory_snapshot,
+                    VramTier::Auto,
+                    Some(&cancel_flag),
+                    |chunk| {
+                        muxer.push_frames(&chunk.frames)?;
+                        live_bg.notify_chunk();
+                        Ok(())
+                    },
+                    |ev| {
+                        let frac = ev.fraction.clamp(0.03, 0.99);
+                        let msg = format!(
+                            "MovieRoll rolling round {}/{} ({} frames)",
+                            ev.round, ev.total_rounds, ev.frames_emitted
+                        );
+                        let gpu_mib =
+                            (progress_backend.current_allocated_bytes() as f64) / (1024.0 * 1024.0);
+                        let _ = jobs_handle.update_progress_with_meta(
+                            &progress_job_id,
+                            JobState::Running,
+                            frac,
+                            msg.clone(),
+                            Some(serde_json::json!({
+                                "stageKey": ev.stage,
+                                "message": msg,
+                                "modelFamily": "movieroll",
+                                "round": ev.round,
+                                "totalRounds": ev.total_rounds,
+                                "framesEmitted": ev.frames_emitted,
+                                "progressPct": frac * 100.0,
+                                "gpuAllocatedMib": gpu_mib,
+                                "elapsedSecs": started.elapsed().as_secs_f32(),
+                                "streamUrl": stream_url_for_meta,
+                            })),
+                        );
+                    },
+                )?;
+                let _ = muxer.finish()?;
+                live_bg.mark_done();
+                Ok::<_, tensa_movieroll::MovieRollError>(stats)
+            })
+            .await;
+
+            shutdown_bridge.abort();
+            drop(lease);
+            if ctx.cancel_token.is_cancelled() || !matches!(run_res, Ok(Ok(_))) {
+                live_stream.mark_failed();
+            } else {
+                live_stream.mark_done();
+            }
+            ctx.finish_mp4_job(&out_mp4, "MovieRoll video worker", run_res, |stats| {
+                let event_prompts: Vec<&str> =
+                    mr_req.events.iter().map(|e| e.prompt.as_str()).collect();
+                serde_json::json!({
+                    "modelFamily": "movieroll", "samplingMode": format!("{:?}", stats.sampling_mode),
+                    "prompt": display_prompt, "events": event_prompts,
+                    "eventsCount": mr_req.events.len(), "width": mr_req.width,
+                    "height": mr_req.height, "numFrames": stats.total_frames,
+                    "chunksEmitted": stats.chunks_emitted,
+                    "kvRecomputeCount": stats.kv_recompute_count,
+                    "promptCacheHits": stats.prompt_cache_hits, "frameRate": mr_req.fps,
+                    "seed": mr_req.seed, "hasFirstFrame": has_first_frame,
+                    "streamPlayback": mr_req.stream_playback,
+                    "generationSecs": (stats.total_ms as f64) / 1000.0,
+                    "textEncodeMs": stats.text_encode_ms, "rolloutMs": stats.rollout_ms,
+                    "deviceName": device_name, "metal4Nax": metal4_nax,
+                })
+            })
+            .await;
+            unregister_live_stream(&ctx.job_id);
+        },
+    ))
 }
 
 /// Live incremental fragmented MP4 endpoint (`GET /v1/videos/generations/{id}/stream`).
-///
-/// Streams newly muxed `ftyp+moov` and `moof+mdat` fragments as each MovieRoll chunk completes
-/// when `stream_playback = true`, and seamlessly falls back to the finalized artifact once the
-/// job completes.
 pub(crate) async fn handle_stream_movieroll_video(
     State(state): State<TensaServerState>,
     AxumPath(job_id): AxumPath<String>,
@@ -834,7 +640,6 @@ pub(crate) async fn handle_stream_movieroll_video(
                     return None;
                 }
                 loop {
-                    // Register waiter BEFORE inspecting file/state so we never miss a wakeup.
                     let notified = live.notify.notified();
                     match read_next_mp4_chunk(&live.path, offset).await {
                         Ok(Some(chunk)) => {
@@ -851,8 +656,6 @@ pub(crate) async fn handle_stream_movieroll_video(
                                 || shutdown.is_triggered()
                             {
                                 drop(notified);
-                                // Final drain check after `done` to guarantee no trailing moof/mdat
-                                // bytes are dropped.
                                 if let Ok(Some(tail)) =
                                     read_next_mp4_chunk(&live.path, offset).await
                                 {
@@ -871,7 +674,6 @@ pub(crate) async fn handle_stream_movieroll_video(
                             if live.failed.load(Ordering::Acquire) {
                                 return None;
                             }
-                            // File may not have been created by ffmpeg yet; wait briefly.
                             if err.kind() == std::io::ErrorKind::NotFound
                                 && !live.done.load(Ordering::Acquire)
                             {
@@ -898,7 +700,6 @@ pub(crate) async fn handle_stream_movieroll_video(
             .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
     }
 
-    // Fallback: if job already completed, serve the persisted MP4 artifact directly.
     let Ok(job) = state.jobs.get(&job_id) else {
         return api_error(
             StatusCode::NOT_FOUND,
@@ -958,7 +759,6 @@ mod tests {
         register_live_stream(job_id, Arc::clone(&stream_handle));
         assert!(lookup_live_stream(job_id).is_some());
 
-        // Simulate chunk 0 and chunk 1 arriving asynchronously.
         let writer_handle = Arc::clone(&stream_handle);
         let writer_path = path.clone();
         let writer = tokio::spawn(async move {
@@ -1003,7 +803,6 @@ mod tests {
 
         unregister_live_stream(job_id);
         drop(stream_handle);
-        // Once all subscribers and registry drop the handle, the TempDir is cleaned up.
         assert!(!dir_path.exists());
     }
 }
