@@ -90,10 +90,10 @@
               <p class="kpi-sub" data-i18n="m1_s">Zero [S, V] logits materialization for both SFT cross-entropy and linear RL policy gradients</p>
             </div>
             <div class="card">
-              <span class="badge badge-metal">PACKED VARLEN · 1.5B Q4</span>
-              <p class="kpi-num">2.96×</p>
-              <p class="kpi-label" data-i18n="m2_l">Apple M5 Pro Packed SFT Speedup</p>
-              <p class="kpi-sub" data-i18n="m2_s">478–536 tok/s on M5 Pro (0.85 s) · 298 tok/s on Tesla T4 (2.06×) · 1.84 GiB total VRAM</p>
+              <span class="badge badge-cuda">A100 SFT · 2027-01</span>
+              <p class="kpi-num">9,388 <span style="font-size:0.5em;font-weight:600;color:var(--ink-2)">tok/s</span></p>
+              <p class="kpi-label" data-i18n="m2_l">Qwen3-1.7B BF16 SFT (6.03× PyTorch+PEFT)</p>
+              <p class="kpi-sub" data-i18n="m2_s">Q4 QLoRA 7,881 tok/s (2.79 GiB, 6.86× bnb) · M5 Pro 1.5B 536 tok/s (2.96×) · 191.6 TF E2E layer</p>
             </div>
             <div class="card">
               <span class="badge badge-cuda">PYTORCH 2.11 PARITY</span>
@@ -496,6 +496,12 @@ tensa train runs --limit 20</code></pre>
                   <td class="num">Router 100% · Cartridge <code>fd_cos=0.9812</code></td>
                 </tr>
                 <tr>
+                  <td><strong>NVIDIA A100-40GB Full Training Shootout vs PyTorch 2.14.1 (2027-01-01)</strong></td>
+                  <td class="num"><code>af82ae4c</code></td>
+                  <td class="num">M5 Pro: 9/9 Metal · 6/6 CPU</td>
+                  <td class="num"><strong>SFT 6.03×–6.86× · 8/9 Univ (19.67× JIT) · 5/5 Audio (15.2× STFT) · 191.6 TF Layer (1.15× compile)</strong></td>
+                </tr>
+                <tr>
                   <td><strong>NVRTC + <code>ptxas -v</code> Multi-Arch Compile</strong></td>
                   <td class="num"><code>sm_75/80/89/90</code></td>
                   <td class="num">Metal AOT 0 warnings</td>
@@ -540,8 +546,8 @@ tensa train runs --limit 20</code></pre>
         copy: "复制",
         m1_l: "151k/262k 大词表 LM-Head 固定工作区",
         m1_s: "SFT 交叉熵与线性 RL 策略梯度均永不物化 [S, V] logits",
-        m2_l: "Apple M5 Pro Packed Varlen SFT 加速",
-        m2_s: "M5 Pro 478–536 tok/s (0.85 s) · Tesla T4 298 tok/s (2.06×) · 总显存仅 1.84 GiB",
+        m2_l: "A100 Qwen3-1.7B BF16 SFT（快于 PyTorch+PEFT 6.03×）",
+        m2_s: "Q4 QLoRA 7,881 tok/s（2.79 GiB，6.86× bnb）· M5 Pro 1.5B 536 tok/s（2.96×）· 191.6 TF 单层",
         m3_l: "与 PyTorch 2.11 FP64 自动微分梯度余弦",
         m3_s: "T4 实机验证 112/112 Qwen2/Qwen3 SFT 与 RL 梯度 · CUDA 0 字节寄存器溢出",
         m4_l: "1.5B Context Cartridge 上下文弹匣产物",

@@ -6,7 +6,7 @@
     <title>tensa — Pure-Rust Native GPU Inference &amp; Training</title>
     <meta
       name="description"
-      content="Run 12 multimodal model families and fine-tune or RL-train LLMs natively on Apple Silicon (Metal) and NVIDIA GPUs (CUDA) with one Rust binary. Zero Python, zero PyTorch."
+      content="Run 22 multimodal model families and fine-tune or RL-train LLMs natively on Apple Silicon (Metal) and NVIDIA GPUs (CUDA) with one Rust binary. Zero Python, zero PyTorch."
     />
     <script>
       try {
@@ -71,8 +71,9 @@
               One binary for local multimodal inference (LLMs, realtime voice, ASR, TTS, music, video, images, SVG) and LLM post-training (SFT, DPO, GRPO, Model Router, Context Cartridge). Starts at 0.00 GiB GPU memory and releases everything when idle.
             </p>
             <div class="hero-actions">
-              <a class="btn-primary" href="inference.html" data-i18n="cta_inf">Inference (12 Models) →</a>
+              <a class="btn-primary" href="inference.html" data-i18n="cta_inf">Inference (22 Models) →</a>
               <a class="btn-secondary" href="training.html" data-i18n="cta_trn">Native Training →</a>
+              <a class="btn-secondary" href="benchmarks.html" data-i18n="cta_bench">2027-01 Benchmarks</a>
               <a class="btn-secondary" href="api.html" data-i18n="cta_api">API &amp; CLI Reference</a>
             </div>
             <div class="install-shell">
@@ -98,7 +99,7 @@
             <div class="stage-kicker" data-i18n="cap_kicker">Inference &amp; Training</div>
             <h2 data-i18n="cap_title">One runtime for serving and fine-tuning.</h2>
             <p data-i18n="cap_desc">
-              Serve 12 model families over OpenAI and Anthropic APIs, or fine-tune and RL-train dense LLMs on the same machine—no Python environment, no PyTorch, and no separate inference server.
+              Serve 22 model families over OpenAI and Anthropic APIs, or fine-tune and RL-train dense LLMs on the same machine—no Python environment, no PyTorch, and no separate inference server.
             </p>
           </div>
 
@@ -106,12 +107,12 @@
             <!-- Inference -->
             <div class="card">
               <span class="badge badge-metal" data-i18n="inf_badge">INFERENCE</span>
-              <h3 data-i18n="inf_h3">12 model families, loaded on demand</h3>
+              <h3 data-i18n="inf_h3">22 model families, loaded on demand</h3>
               <p data-i18n="inf_p">
-                Chat &amp; multimodal vision LLMs (Qwen4 &amp; Gemma 4), full-duplex voice agents, text/vision routing, 10 ms speech recognition, 48 kHz TTS &amp; voice cloning, stereo music, video, images, and SVG vectorization.
+                Chat &amp; multimodal vision LLMs (Qwen4, Nemotron-H, Qwen3, Gemma 4, Inkling-2), full-duplex voice agents, text/vision routing, 10 ms ASR, 48 kHz TTS &amp; voice cloning, stereo music, video, images, and SVG vectorization.
               </p>
               <ul>
-                <li data-i18n="inf_li1"><strong>Qwen4-35B-A3B &amp; Gemma 4 Dense</strong>: Qwen4 hits <code>265.9 tok/s</code> solo / <code>2,431.6 tok/s</code> B=32 on A100-80GB (<code>1.23–2.10×</code> vLLM); native Gemma 4 (E2B–31B + Vision, BF16/Q8/Q4) reaches <code>6,596.7 tok/s</code> BF16 prefill &amp; <code>85.9 tok/s</code> Q4 decode on Apple M5 Pro.</li>
+                <li data-i18n="inf_li1"><strong>Verified vs vLLM 0.36.0 (2027-01 A100)</strong>: <code>Qwen3-1.7B</code> BF16 starts <code>16.96×</code> faster (<code>8.81 s</code> vs <code>149.4 s</code>), uses <code>4.79×</code> less VRAM, beats vLLM at B=1 (<code>254.9 tok/s</code>, <code>1.11×</code>), and hits <code>11,643 tok/s</code> with FP8 KV <code>batch-infer</code>; <code>Nemotron-30B-NVFP4</code> hits <code>1,524.5 tok/s</code> B=16 Distinct (<code>+10.6%</code> vs vLLM); <code>Qwen4-35B</code> hits <code>2,431.6 tok/s</code> B=32 on A100-80GB (<code>1.23–2.10×</code> vLLM).</li>
                 <li data-i18n="inf_li2"><strong>1M-Token Context</strong>: <code>PagedQ4Nvme</code> holds <code>1,048,000</code> tokens in <code>456.2 MiB</code> RAM+VRAM and reloads cold NVMe snapshots in <code>291.7 ms</code> (<code>9,268×</code> faster than prefill).</li>
                 <li data-i18n="inf_li3"><strong>Speech, Audio &amp; Routing</strong>: Cohere ASR <code>77×–130× RT</code> (<code>2.09×</code> faster-whisper), VoxCPM2 <code>4.4× RT</code>, IndexTTS-2.5 <code>3.65× RT</code>, ACE-Music <code>1.6× RT</code>, Strands Decider <code>1.32 ms/q</code>.</li>
                 <li data-i18n="inf_li4"><strong>Drop-In APIs &amp; Studio UI</strong>: Works directly with OpenAI SDKs, Claude Code (Anthropic Messages API), OpenAI Realtime WebSocket, and an embedded 10-tab web Studio with multimodal vision chat.</li>
@@ -144,14 +145,14 @@
           <div class="stage-head">
             <div class="stage-kicker" data-i18n="kpi_kicker">Benchmarks</div>
             <h2 data-i18n="kpi_title">Measured on real hardware.</h2>
-            <p data-i18n="kpi_desc">Tested on Apple M5 Pro, Apple M4 Max, NVIDIA A100-SXM4-80GB, NVIDIA G4 Blackwell, and NVIDIA Tesla T4.</p>
+            <p data-i18n="kpi_desc">Tested on NVIDIA A100-SXM4-40GB (2027-01-01), NVIDIA A100-SXM4-80GB, NVIDIA G4 Blackwell, Apple M5 Pro, Apple M4 Max, and NVIDIA Tesla T4.</p>
           </div>
           <div class="grid-4">
             <div class="card">
-              <span class="badge badge-cuda">INFERENCE · A100-80GB</span>
-              <p class="kpi-num">2,431.6 <span style="font-size:0.5em;font-weight:600;color:var(--ink-2)">tok/s</span></p>
-              <p class="kpi-label" data-i18n="k1_l">Qwen4-35B HTTP/SSE (B=32 Distinct)</p>
-              <p class="kpi-sub" data-i18n="k1_s">1.23× vLLM · 4,392 tok/s pure engine · 0.00 GiB after unload</p>
+              <span class="badge badge-cuda">INFERENCE · A100 (2027-01)</span>
+              <p class="kpi-num">16.96×</p>
+              <p class="kpi-label" data-i18n="k1_l">Faster Startup &amp; 11,643 tok/s FP8 KV</p>
+              <p class="kpi-sub" data-i18n="k1_s">Qwen3-1.7B 8.81 s vs vLLM 149.4 s (4.79× less VRAM) · Nemotron B=16 1,524.5 tok/s (+10.6%) · 0.00 GiB idle</p>
             </div>
             <div class="card">
               <span class="badge badge-metal">LONG CONTEXT · M4 MAX</span>
@@ -160,13 +161,13 @@
               <p class="kpi-sub" data-i18n="k2_s">291.7 ms cold NVMe snapshot reload (9,268× vs prefill) · 12/12 needles</p>
             </div>
             <div class="card">
-              <span class="badge badge-accent">TRAINING · M5 PRO &amp; T4</span>
-              <p class="kpi-num">1.84 <span style="font-size:0.5em;font-weight:600;color:var(--ink-2)">GiB</span></p>
-              <p class="kpi-label" data-i18n="k3_l">Peak VRAM for 1.5B Q4 QLoRA + 8-bit AdamW</p>
-              <p class="kpi-sub" data-i18n="k3_s">1.00 MiB Apple CCE loss · 536 tok/s on M5 Pro (2.96×) · 298 tok/s on T4 (2.06×)</p>
+              <span class="badge badge-accent">TRAINING · A100 (2027-01)</span>
+              <p class="kpi-num">9,388 <span style="font-size:0.5em;font-weight:600;color:var(--ink-2)">tok/s</span></p>
+              <p class="kpi-label" data-i18n="k3_l">Qwen3-1.7B BF16 SFT &amp; 191.6 TF Layer</p>
+              <p class="kpi-sub" data-i18n="k3_s">6.03×–6.86× vs PyTorch+PEFT · 8/9 Universal (19.67× JIT) &amp; 5/5 Audio CUDA wins · 1.15× torch.compile</p>
             </div>
             <div class="card">
-              <span class="badge badge-purple">ACCURACY · PYTORCH 2.11</span>
+              <span class="badge badge-purple">ACCURACY · PYTORCH PARITY</span>
               <p class="kpi-num">0.9998</p>
               <p class="kpi-label" data-i18n="k4_l">Gradient Cosine vs PyTorch FP64 Autograd</p>
               <p class="kpi-sub" data-i18n="k4_s">112/112 Qwen2 &amp; Qwen3 SFT/RL gradients checked · 0 bytes CUDA register spill</p>
@@ -280,7 +281,7 @@ curl -sf -X POST http://127.0.0.1:8420/v1/train/sessions \
               <div>
                 <span class="badge badge-metal" data-i18n="n1_b">SERVE MODELS</span>
                 <h3 data-i18n="n1_h">Run LLMs, voice, music &amp; video locally</h3>
-                <p data-i18n="n1_p">Browse all 12 supported model families, compare throughput against vLLM, Ollama, mlx-vlm and faster-whisper, and copy per-model commands.</p>
+                <p data-i18n="n1_p">Browse all 22 supported model families, compare throughput against vLLM, Ollama, mlx-vlm and faster-whisper, and copy per-model commands.</p>
               </div>
               <strong style="color:var(--metal)" data-i18n="n1_cta">Inference guide →</strong>
             </a>
@@ -333,9 +334,10 @@ curl -sf -X POST http://127.0.0.1:8420/v1/train/sessions \
         nav_rel: "版本发布",
         hero_kicker: "纯 Rust · Apple Silicon (Metal) 与 NVIDIA GPU (CUDA)",
         hero_title: '在本地 GPU 上直接推理与训练。<br /><span class="hero-accent">无需 Python，无需 PyTorch。</span>',
-        hero_lead: "一个原生二进制，同时覆盖 12 类多模态推理（Qwen4 / Gemma 4 图文大语言模型、实时语音、ASR、TTS、音乐、视频、生图、SVG）与大语言模型后训练（SFT、DPO、GRPO、模型路由、上下文压缩）。启动空载 0.00 GiB，空闲自动释放显存。",
-        cta_inf: "多模态推理（12 类模型）→",
+        hero_lead: "一个原生二进制，同时覆盖 22 类多模态推理（Qwen4 / Nemotron-H / Qwen3 / Gemma 4 图文大语言模型、实时语音、ASR、TTS、音乐、视频、生图、SVG）与大语言模型后训练（SFT、DPO、GRPO、模型路由、上下文压缩）。启动空载 0.00 GiB，空闲自动释放显存。",
+        cta_inf: "多模态推理（22 类模型）→",
         cta_trn: "原生 GPU 训练 →",
+        cta_bench: "2027-01 性能基准",
         cta_api: "API 与 CLI 参考",
         copy: "复制",
         install_cap: "macOS Apple Silicon (Metal 2/3/4 NAX) · Linux x86_64 与 ARM64 (CUDA) · SHA-256 校验",
@@ -343,9 +345,9 @@ curl -sf -X POST http://127.0.0.1:8420/v1/train/sessions \
         cap_title: "一套运行时，覆盖本地推理与微调。",
         cap_desc: "对外提供兼容 OpenAI 与 Anthropic 的本地模型服务，也可以直接在同一台机器上做微调与强化学习——不需要配置 Python 环境、不需要装 PyTorch，也不用额外部署推理进程。",
         inf_badge: "多模态推理",
-        inf_h3: "12 类模型，按需加载、用完即放",
-        inf_p: "覆盖对话与多模态视觉大语言模型（Qwen4 与 Gemma 4）、全双工实时语音、图文路由决策、10 ms 语音识别、48 kHz 语音合成与克隆、立体声音乐、视频、文生图和图像转 SVG。",
-        inf_li1: "<strong>Qwen4-35B-A3B 与 Gemma 4 Dense</strong>：Qwen4 在 A100-80GB 单路 <code>265.9 tok/s</code>、B=32 异构并发 <code>2,431.6 tok/s</code>（<code>1.23–2.10×</code> vLLM）；原生 Gemma 4（E2B–31B + 视觉，BF16/Q8/Q4）在 M5 Pro 达 <code>6,596.7 tok/s</code> BF16 预填充与 <code>85.9 tok/s</code> Q4 解码。",
+        inf_h3: "22 类模型，按需加载、用完即放",
+        inf_p: "覆盖对话与多模态视觉大语言模型（Qwen4、Nemotron-H、Qwen3、Gemma 4、Inkling-2）、全双工实时语音、图文路由决策、10 ms 语音识别、48 kHz 语音合成与克隆、立体声音乐、视频、文生图和图像转 SVG。",
+        inf_li1: "<strong>2027-01 A100 直面对决 vLLM 0.36.0</strong>：<code>Qwen3-1.7B</code> BF16 冷启动快 <code>16.96×</code>（<code>8.81 s</code> vs <code>149.4 s</code>）、显存省 <code>4.79×</code>、B=1 解码 <code>254.9 tok/s</code>（<code>1.11×</code> vLLM）、FP8 KV <code>batch-infer</code> 达 <code>11,643 tok/s</code>；<code>Nemotron-30B-NVFP4</code> B=16 异构 <code>1,524.5 tok/s</code>（<code>+10.6%</code> vLLM）；<code>Qwen4-35B</code> 在 A100-80GB 达 <code>2,431.6 tok/s</code>（<code>1.23–2.10×</code> vLLM）。",
         inf_li2: "<strong>百万 Token 长上下文</strong>：<code>PagedQ4Nvme</code> 在 <code>1,048,000</code> token 下总 KV 占用恒定 <code>456.2 MiB</code>，NVMe 快照冷重载仅 <code>291.7 ms</code>（比重新预填充快 <code>9,268×</code>）。",
         inf_li3: "<strong>语音、音频与路由</strong>：Cohere ASR <code>77×–130× RT</code>（<code>2.09×</code> faster-whisper）、VoxCPM2 <code>4.4× RT</code>、IndexTTS-2.5 <code>3.65× RT</code>、ACE-Music <code>1.6× RT</code>、Strands Decider <code>1.32 ms/q</code>。",
         inf_li4: "<strong>直接接入现有生态</strong>：兼容 OpenAI SDK、Claude Code（Anthropic Messages API）、OpenAI Realtime WebSocket，并内置支持多模态识图的 10 标签页 Web Studio。",
@@ -360,14 +362,14 @@ curl -sf -X POST http://127.0.0.1:8420/v1/train/sessions \
         trn_cta: "查看训练指南与实测 →",
         kpi_kicker: "真机实测",
         kpi_title: "全部数据来自真实硬件。",
-        kpi_desc: "实测硬件涵盖 Apple M5 Pro、Apple M4 Max、NVIDIA A100-SXM4-80GB、NVIDIA G4 Blackwell 与 NVIDIA Tesla T4。",
-        k1_l: "Qwen4-35B HTTP/SSE 异构并发 (B=32)",
-        k1_s: "1.23× vLLM · 纯引擎 4,392 tok/s · 卸载后显存归零",
+        kpi_desc: "实测硬件涵盖 NVIDIA A100-SXM4-40GB（2027-01-01）、NVIDIA A100-SXM4-80GB、NVIDIA G4 Blackwell、Apple M5 Pro、Apple M4 Max 与 NVIDIA Tesla T4。",
+        k1_l: "冷启动加速与 11,643 tok/s FP8 KV 批推",
+        k1_s: "Qwen3-1.7B 8.81 s vs vLLM 149.4 s（省 4.79× 显存）· Nemotron B=16 1,524.5 tok/s（+10.6%）· 卸载归零",
         k2_l: "1,048,000 Token 总 KV 内存占用",
         k2_s: "NVMe 快照 291.7 ms 冷重载（9,268×）· 12/12 大海捞针全过",
-        k3_l: "1.5B Q4 QLoRA + 8-bit AdamW 峰值显存",
-        k3_s: "1.00 MiB Apple CCE · M5 Pro 536 tok/s (2.96×) · T4 298 tok/s (2.06×)",
-        k4_l: "与 PyTorch 2.11 FP64 自动微分的梯度余弦",
+        k3_l: "Qwen3-1.7B BF16 SFT 与 191.6 TF 单层",
+        k3_s: "快于 PyTorch+PEFT 6.03×–6.86× · 通用 CUDA 8/9（19.67× JIT）与音频 5/5 全胜 · 超 torch.compile 1.15×",
+        k4_l: "与 PyTorch FP64 自动微分的梯度余弦",
         k4_s: "112/112 Qwen2 & Qwen3 SFT/RL 梯度全对拍 · CUDA 0 字节寄存器溢出",
         qs_kicker: "快速上手",
         qs_title: "打开终端直接用。",
@@ -379,7 +381,7 @@ curl -sf -X POST http://127.0.0.1:8420/v1/train/sessions \
         next_title: "选一个场景直接开始。",
         n1_b: "本地推理",
         n1_h: "在本地跑大模型、语音、音乐和视频",
-        n1_p: "查看全部 12 类支持模型、与 vLLM / Ollama / mlx-vlm / faster-whisper 的实测对比，以及对应命令行用法。",
+        n1_p: "查看全部 22 类支持模型、与 vLLM / Ollama / mlx-vlm / faster-whisper 的实测对比，以及对应命令行用法。",
         n1_cta: "进入推理指南 →",
         n2_b: "微调与强化学习",
         n2_h: "在 Mac 或单卡 GPU 上微调模型",
