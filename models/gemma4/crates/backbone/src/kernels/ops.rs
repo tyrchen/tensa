@@ -8,7 +8,7 @@ use crate::params::{
     ClampParams, ElemParams, EmbedGatherParams, GatherRowsParams, GegluSplitParams,
     PleCombineParams, QNormRopeParams, QkvNormRopeSplitParams, QkvWriteKvParams,
     ResidualAddRmsNormParams, RmsNormClampedParams, RmsNormParams, RmsNormResidualAddRmsNormParams,
-    RmsNormResidualAddScaledParams, RopeParamsGpu, ScatterRowsParams,
+    RmsNormResidualAddScaledParams,
 };
 
 impl<B: Gemma4Backend> Gemma4Kernels<B> {
@@ -204,7 +204,7 @@ impl<B: Gemma4Backend> Gemma4Kernels<B> {
         batch.dispatch_threadgroups((1, num_layers as usize, s as usize), (256, 1, 1))
     }
 
-    /// Encodes in-place half-rotated RoPE on `[S, H, D]` using `pos_ids[s]`.
+    /// Encodes in-place half-rotated RoPE on `[S, H, D]` using `pos_ids[s]` via `tensa-ops`.
     #[allow(clippy::too_many_arguments)]
     pub fn rope_half(
         &self,
@@ -217,22 +217,16 @@ impl<B: Gemma4Backend> Gemma4Kernels<B> {
         heads: u32,
         head_dim: u32,
     ) -> CoreResult<()> {
-        let params = RopeParamsGpu {
-            s,
-            heads,
-            head_dim,
-            _pad: 0,
-        };
-        batch.set_kernel(&self.rope_half_bf16)?;
-        batch.set_buffer(0, x)?;
-        batch.set_buffer(1, pos_ids)?;
-        batch.set_buffer(2, cos_tbl)?;
-        batch.set_buffer(3, sin_tbl)?;
-        batch.set_bytes(4, &params)?;
-        let half_d = (head_dim / 2) as usize;
-        batch.dispatch_threads(
-            (half_d, heads as usize, s as usize),
-            (half_d.min(128), 1, 1),
+        self.train_ops.rope_fwd_bf16(
+            batch,
+            B::reborrow(x),
+            pos_ids,
+            cos_tbl,
+            sin_tbl,
+            x,
+            s as usize,
+            heads as usize,
+            head_dim as usize,
         )
     }
 
@@ -272,7 +266,7 @@ impl<B: Gemma4Backend> Gemma4Kernels<B> {
         batch.dispatch_threadgroups((total_heads as usize, params.s as usize, 1), (256, 1, 1))
     }
 
-    /// Encodes `out[i] = gelu_pytorch_tanh(gate[i]) * up[i]`.
+    /// Encodes `out[i] = gelu_pytorch_tanh(gate[i]) * up[i]` via `tensa-ops`.
     pub fn geglu_mul(
         &self,
         batch: &mut B::Batch,
@@ -281,18 +275,8 @@ impl<B: Gemma4Backend> Gemma4Kernels<B> {
         out: B::View<'_>,
         count: u32,
     ) -> CoreResult<()> {
-        let params = ElemParams {
-            count,
-            scalar: 1.0,
-            _pad0: 0,
-            _pad1: 0,
-        };
-        batch.set_kernel(&self.geglu_mul_bf16)?;
-        batch.set_buffer(0, gate)?;
-        batch.set_buffer(1, up)?;
-        batch.set_buffer(2, out)?;
-        batch.set_bytes(3, &params)?;
-        batch.dispatch_threads((count as usize, 1, 1), (256, 1, 1))
+        self.train_ops
+            .geglu_bf16(batch, gate, up, out, count as usize)
     }
 
     /// Encodes fused split GeGLU reading `[m, 2 * inter]` gate+up projection -> `[m, inter]`.
@@ -415,7 +399,7 @@ impl<B: Gemma4Backend> Gemma4Kernels<B> {
         )
     }
 
-    /// Encodes GPU row scatter (`dst[dst_row_offset + r, d] = src[r, d]`).
+    /// Encodes GPU row scatter (`dst[dst_row_offset + r, d] = src[r, d]`) via `tensa-ops`.
     pub fn scatter_rows(
         &self,
         batch: &mut B::Batch,
@@ -425,18 +409,15 @@ impl<B: Gemma4Backend> Gemma4Kernels<B> {
         width: u32,
         dst_row_offset: u32,
     ) -> CoreResult<()> {
-        let params = ScatterRowsParams {
-            num_rows,
-            width,
-            dst_row_offset,
-            _pad: 0,
-        };
-        batch.set_kernel(&self.scatter_rows_bf16)?;
-        batch.set_buffer(0, src)?;
-        batch.set_buffer(1, dst)?;
-        batch.set_bytes(2, &params)?;
-        let tg_x = (width as usize).min(256);
-        batch.dispatch_threads((width as usize, num_rows as usize, 1), (tg_x, 1, 1))
+        self.train_ops.copy_rows_bf16(
+            batch,
+            src,
+            dst,
+            num_rows as usize,
+            width as usize,
+            0,
+            dst_row_offset as usize,
+        )
     }
 
     /// Encodes fused post-subblock RMSNorm(`delta`, `post_w`) + residual add into `hidden` +
