@@ -239,6 +239,81 @@ impl<B: Backend> SharedPagedInferOps<B> {
         enc.dispatch_threadgroups((total_heads, params.num_tokens as usize, 1), (32, 1, 1))
     }
 
+    /// Fused packed-QKV (`[num_tokens, q_dim + 2 * kv_dim]`) optional per-head Q/K RMSNorm + RoPE
+    /// + FP8 E4M3 quantize & paged KV scatter in a single warp-level launch.
+    ///
+    /// When `params.write_k_rot != 0` (cold FA2 prefill), also materializes contiguous BF16
+    /// `k_rot_out` and `v_out` (`[num_tokens, kv_dim]`) with zero extra copy kernel.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] on invalid head geometry or if the kernel is
+    /// unavailable on this backend.
+    #[allow(clippy::too_many_arguments)]
+    pub fn paged_qkv_packed_norm_rope_scatter_fp8<E: KernelEncoder<B>>(
+        &self,
+        enc: &mut E,
+        qkv_raw: B::View<'_>,
+        q_norm_w: B::View<'_>,
+        k_norm_w: B::View<'_>,
+        pos_ids: B::View<'_>,
+        cos_tbl: B::View<'_>,
+        sin_tbl: B::View<'_>,
+        slot_mapping: B::View<'_>,
+        q_rot_out: B::View<'_>,
+        k_rot_out: B::View<'_>,
+        v_out: B::View<'_>,
+        k_pool_fp8: B::View<'_>,
+        v_pool_fp8: B::View<'_>,
+        k_scales: B::View<'_>,
+        v_scales: B::View<'_>,
+        params: PagedQkvNormRopeScatterParams,
+    ) -> Result<()> {
+        if params.num_tokens == 0 || (params.n_heads == 0 && params.n_kv_heads == 0) {
+            return Ok(());
+        }
+        if params.block_size == 0
+            || params.head_dim == 0
+            || !params.head_dim.is_multiple_of(2)
+            || (params.head_dim as usize) > PAGED_INFER_MAX_HEAD_DIM
+        {
+            return Err(BackendError::InvalidArgs {
+                kernel: "paged_qkv_packed_norm_rope_scatter_fp8",
+                reason: format!(
+                    "invalid block_size={} or head_dim={} (must be even in \
+                     2..={PAGED_INFER_MAX_HEAD_DIM})",
+                    params.block_size, params.head_dim
+                ),
+            });
+        }
+        let Some(kernel) = self.paged_qkv_packed_norm_rope_scatter_fp8.as_ref() else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "paged_qkv_packed_norm_rope_scatter_fp8",
+                reason: "fused packed-QKV norm+RoPE+FP8-scatter kernel is not available on this \
+                         backend"
+                    .to_owned(),
+            });
+        };
+        let total_heads = (params.n_heads as usize).saturating_add(params.n_kv_heads as usize);
+        enc.set_kernel(kernel)?;
+        enc.set_buffer(0, qkv_raw)?;
+        enc.set_buffer(1, q_norm_w)?;
+        enc.set_buffer(2, k_norm_w)?;
+        enc.set_buffer(3, pos_ids)?;
+        enc.set_buffer(4, cos_tbl)?;
+        enc.set_buffer(5, sin_tbl)?;
+        enc.set_buffer(6, slot_mapping)?;
+        enc.set_buffer(7, q_rot_out)?;
+        enc.set_buffer(8, k_rot_out)?;
+        enc.set_buffer(9, v_out)?;
+        enc.set_buffer(10, k_pool_fp8)?;
+        enc.set_buffer(11, v_pool_fp8)?;
+        enc.set_buffer(12, k_scales)?;
+        enc.set_buffer(13, v_scales)?;
+        enc.set_bytes(14, &params)?;
+        enc.dispatch_threadgroups((total_heads, params.num_tokens as usize, 1), (32, 1, 1))
+    }
+
     /// Runs SM80+ BF16 Tensor Core Paged GQA Prefill FA2 over block-paged KV pools for a single
     /// contiguous sequence span `[q_offset .. q_offset + q_len)` attending causally to
     /// `0 .. kv_len` (`clade:RES-312` Wave 3A).
@@ -516,6 +591,129 @@ impl<B: Backend> SharedPagedInferOps<B> {
         enc.dispatch_threadgroups(
             (params.n_heads as usize, params.num_queries as usize, 1),
             (128, 1, 1),
+        )
+    }
+
+    /// Runs two-pass Split-KV FlashDecoding over FP8 E4M3 physical block pools.
+    ///
+    /// Falls back transparently to single-pass [`Self::paged_gqa_decode_fp8`] when `num_splits <=
+    /// 1` or when the backend does not provide dedicated Split-KV FP8 kernels.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] on invalid head geometry, block size, or split count.
+    #[allow(clippy::too_many_arguments)]
+    pub fn paged_gqa_decode_splitkv_fp8<E: tensa_core::CommandList + KernelEncoder<B>>(
+        &self,
+        enc: &mut E,
+        q: B::View<'_>,
+        k_pool_fp8: B::View<'_>,
+        v_pool_fp8: B::View<'_>,
+        k_scales: B::View<'_>,
+        v_scales: B::View<'_>,
+        block_tables: B::View<'_>,
+        query_seq_idx: B::View<'_>,
+        query_kv_len: B::View<'_>,
+        split_m: B::View<'_>,
+        split_l: B::View<'_>,
+        split_o: B::View<'_>,
+        out: B::View<'_>,
+        params: PagedGqaDecodeParams,
+        num_splits: u32,
+    ) -> Result<()> {
+        if params.num_queries == 0 || params.n_heads == 0 {
+            return Ok(());
+        }
+        validate_paged_gqa_params("paged_gqa_decode_splitkv_fp8", &params)?;
+        if num_splits <= 1
+            || (num_splits as usize) > PAGED_SPLITKV_MAX_SPLITS
+            || !self.has_splitkv_fp8()
+        {
+            return self.paged_gqa_decode_fp8(
+                enc,
+                q,
+                k_pool_fp8,
+                v_pool_fp8,
+                k_scales,
+                v_scales,
+                block_tables,
+                query_seq_idx,
+                query_kv_len,
+                out,
+                params,
+            );
+        }
+        let Some(pass1) = self.paged_gqa_decode_splitkv_pass1_fp8.as_ref() else {
+            return self.paged_gqa_decode_fp8(
+                enc,
+                q,
+                k_pool_fp8,
+                v_pool_fp8,
+                k_scales,
+                v_scales,
+                block_tables,
+                query_seq_idx,
+                query_kv_len,
+                out,
+                params,
+            );
+        };
+        let Some(reduce) = self.paged_gqa_decode_splitkv_reduce_bf16.as_ref() else {
+            return self.paged_gqa_decode_fp8(
+                enc,
+                q,
+                k_pool_fp8,
+                v_pool_fp8,
+                k_scales,
+                v_scales,
+                block_tables,
+                query_seq_idx,
+                query_kv_len,
+                out,
+                params,
+            );
+        };
+        let sp = PagedGqaSplitKvParams {
+            num_queries: params.num_queries,
+            n_heads: params.n_heads,
+            n_kv_heads: params.n_kv_heads,
+            head_dim: params.head_dim,
+            max_blocks_per_seq: params.max_blocks_per_seq,
+            block_size: params.block_size,
+            scale: params.scale,
+            num_splits,
+        };
+        enc.set_kernel(pass1)?;
+        enc.set_buffer(0, q)?;
+        enc.set_buffer(1, k_pool_fp8)?;
+        enc.set_buffer(2, v_pool_fp8)?;
+        enc.set_buffer(3, k_scales)?;
+        enc.set_buffer(4, v_scales)?;
+        enc.set_buffer(5, block_tables)?;
+        enc.set_buffer(6, query_seq_idx)?;
+        enc.set_buffer(7, query_kv_len)?;
+        enc.set_buffer(8, B::reborrow(split_m))?;
+        enc.set_buffer(9, B::reborrow(split_l))?;
+        enc.set_buffer(10, B::reborrow(split_o))?;
+        enc.set_bytes(11, &sp)?;
+        enc.dispatch_threadgroups(
+            (
+                params.n_heads as usize,
+                params.num_queries as usize,
+                num_splits as usize,
+            ),
+            (128, 1, 1),
+        )?;
+        enc.barrier()?;
+        enc.set_kernel(reduce)?;
+        enc.set_buffer(0, split_m)?;
+        enc.set_buffer(1, split_l)?;
+        enc.set_buffer(2, split_o)?;
+        enc.set_buffer(3, out)?;
+        enc.set_bytes(4, &sp)?;
+        enc.dispatch_threadgroups(
+            (params.n_heads as usize, params.num_queries as usize, 1),
+            (32, 1, 1),
         )
     }
 }

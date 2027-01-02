@@ -7,6 +7,7 @@ mod handlers;
 
 use std::{
     collections::{BTreeMap, VecDeque},
+    fmt,
     path::PathBuf,
     sync::{
         Arc,
@@ -17,21 +18,23 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
+use tensa_core::{Backend as _, DeviceKind};
 use tensa_lm_train::{
     AdapterInfo, BaseQuantMode, CartridgeInfo, CausalLmInferenceEngine, CausalLmModel, ChatMessage,
-    ContinuousBatchConfig, ContinuousBatchEngine, ModelRouter, RouterPrediction, SamplingParams,
-    extract_truncated_hidden, validate_registry_name,
+    ContinuousBatchConfig, ContinuousBatchEngine, KvCacheDType, ModelRouter, RouterPrediction,
+    SamplingParams, extract_truncated_hidden, validate_registry_name,
 };
 use tokio::sync::{mpsc, oneshot, watch};
 
 use self::batch::run_serve_continuous_batch;
 pub use self::handlers::build_causal_lm_v1_router;
 pub(crate) use self::handlers::{chat_for_mounted_adapter, chat_for_service};
-use crate::chat_runtime::{
-    ChatCompletionOutput, ChatFinishReason, ChatStreamDelta, ChatStreamEvent, ChatUsage,
-};
+use crate::chat_runtime::ChatFinishReason;
 
-const ACTOR_QUEUE_CAP: usize = 32;
+const ACTOR_QUEUE_CAP: usize = 128;
+
+pub(super) type PromptEncoderFn = dyn Fn(&[ChatMessage]) -> Result<Vec<u32>, String> + Send + Sync;
+pub(super) type TokenDecoderFn = dyn Fn(&[u32]) -> Result<String, String> + Send + Sync;
 
 /// Startup configuration for [`CausalLmService`].
 #[derive(Debug, Clone)]
@@ -114,15 +117,34 @@ impl ArtifactKind {
     }
 }
 
+/// Raw token-ID stream event emitted by the GPU actor thread so all UTF-8 incremental decoding
+/// runs off the GPU critical path in parallel on Tokio worker threads.
+pub(super) enum RawStreamEvent {
+    Token(u32),
+    Done {
+        prompt_tokens: usize,
+        completion_tokens: usize,
+        finish_reason: ChatFinishReason,
+    },
+}
+
+/// Raw completion token IDs returned for non-streaming requests so final detokenization runs off
+/// the GPU worker thread.
+pub(super) struct RawCompletionOutput {
+    pub completion_ids: Vec<u32>,
+    pub prompt_tokens: usize,
+    pub finish_reason: ChatFinishReason,
+}
+
 pub(super) struct GenerateRequest {
-    pub messages: Vec<ChatMessage>,
+    pub prompt_ids: Vec<u32>,
     pub params: SamplingParams,
     pub adapter: Option<String>,
     pub cartridge: Option<String>,
     pub seed: u64,
     pub ready_tx: Option<oneshot::Sender<Result<(), String>>>,
-    pub stream_tx: Option<mpsc::UnboundedSender<ChatStreamEvent>>,
-    pub reply: oneshot::Sender<Result<ChatCompletionOutput, String>>,
+    pub stream_tx: Option<mpsc::UnboundedSender<RawStreamEvent>>,
+    pub reply: Option<oneshot::Sender<Result<RawCompletionOutput, String>>>,
 }
 
 pub(super) enum ActorCmd {
@@ -150,59 +172,52 @@ pub(super) enum ActorCmd {
     Shutdown,
 }
 
-pub(super) fn emit_stream_delta(
-    tx: Option<&mpsc::UnboundedSender<ChatStreamEvent>>,
-    delta: String,
+pub(super) fn emit_raw_stream_token(
+    tx: Option<&mpsc::UnboundedSender<RawStreamEvent>>,
+    tok_id: u32,
 ) -> bool {
     match tx {
-        Some(tx) if delta.is_empty() => !tx.is_closed(),
-        Some(tx) => tx
-            .send(ChatStreamEvent::Delta(ChatStreamDelta::Text(delta)))
-            .is_ok(),
+        Some(tx) => tx.send(RawStreamEvent::Token(tok_id)).is_ok(),
         None => true,
     }
 }
 
-pub(super) fn finalize_generation(
-    engine: &CausalLmInferenceEngine<tensa::DefaultBackend>,
-    completion_ids: &[u32],
+pub(super) fn finalize_raw_generation(
+    completion_ids: Vec<u32>,
     prompt_tokens: usize,
     finish_reason: ChatFinishReason,
-    stream_tx: Option<&mpsc::UnboundedSender<ChatStreamEvent>>,
-) -> Result<ChatCompletionOutput, String> {
-    let mut out = ChatCompletionOutput {
-        text: String::new(),
-        reasoning: String::new(),
-        tool_calls: Vec::new(),
-        finish_reason,
-        matched_stop: None,
-        usage: ChatUsage {
+    stream_tx: Option<&mpsc::UnboundedSender<RawStreamEvent>>,
+    reply: Option<oneshot::Sender<Result<RawCompletionOutput, String>>>,
+) {
+    if let Some(tx) = stream_tx {
+        let _ = tx.send(RawStreamEvent::Done {
             prompt_tokens,
             completion_tokens: completion_ids.len(),
-            cached_tokens: 0,
-        },
-    };
-    if let Some(tx) = stream_tx {
-        let _ = tx.send(ChatStreamEvent::Done(out.clone()));
+            finish_reason,
+        });
     }
-    out.text = engine
-        .model()
-        .tokenizer()
-        .decode(completion_ids, true)
-        .map_err(|e| e.to_string())?;
-    Ok(out)
+    if let Some(reply_tx) = reply {
+        let _ = reply_tx.send(Ok(RawCompletionOutput {
+            completion_ids,
+            prompt_tokens,
+            finish_reason,
+        }));
+    }
 }
 
-pub(super) fn prepare_or_reject(
+pub(super) fn validate_or_reject(
     engine: &CausalLmInferenceEngine<tensa::DefaultBackend>,
     mut req: GenerateRequest,
-) -> Option<(Vec<u32>, GenerateRequest)> {
+) -> Option<GenerateRequest> {
     if req.params.stop_token_ids.is_empty() {
         req.params
             .stop_token_ids
             .extend_from_slice(&engine.model().config().eos_token_ids);
     }
     let res = (|| {
+        if req.prompt_ids.is_empty() {
+            return Err("prompt tokenized to 0 tokens".to_owned());
+        }
         if let Some(ref a) = req.adapter
             && !engine.list_adapters().iter().any(|info| &info.name == a)
         {
@@ -213,17 +228,17 @@ pub(super) fn prepare_or_reject(
         {
             return Err(format!("unknown cartridge `{c}`"));
         }
-        engine
-            .encode_chat_prompt(&req.messages)
-            .map_err(|e| e.to_string())
+        Ok(())
     })();
     match res {
-        Ok(ids) => Some((ids, req)),
+        Ok(()) => Some(req),
         Err(err) => {
             if let Some(rtx) = req.ready_tx.take() {
                 let _ = rtx.send(Err(err.clone()));
             }
-            let _ = req.reply.send(Err(err));
+            if let Some(reply_tx) = req.reply.take() {
+                let _ = reply_tx.send(Err(err));
+            }
             None
         }
     }
@@ -271,25 +286,78 @@ fn handle_route(
     })
 }
 
+pub(super) fn parse_serve_kv_dtype(raw: Option<&str>, is_sm80_cuda: bool) -> KvCacheDType {
+    match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("fp8" | "fp8_e4m3" | "e4m3") => KvCacheDType::Fp8E4M3,
+        Some("bf16") => KvCacheDType::Bf16,
+        _ => {
+            if is_sm80_cuda {
+                KvCacheDType::Fp8E4M3
+            } else {
+                KvCacheDType::Bf16
+            }
+        }
+    }
+}
+
+fn resolve_serve_kv_dtype(dev: &tensa::DefaultBackend) -> KvCacheDType {
+    let caps = dev.caps();
+    let is_sm80_cuda = caps.kind == DeviceKind::Cuda && caps.has_matrix_units;
+    let raw = std::env::var("TENSA_SERVE_KV_DTYPE").ok();
+    parse_serve_kv_dtype(raw.as_deref(), is_sm80_cuda)
+}
+
+fn resolve_serve_max_num_seqs(dev: &tensa::DefaultBackend) -> usize {
+    if let Ok(raw) = std::env::var("TENSA_SERVE_MAX_NUM_SEQS")
+        && let Ok(parsed) = raw.trim().parse::<usize>()
+        && parsed > 0
+    {
+        return parsed.clamp(1, 1024);
+    }
+    let ws_gib = dev.recommended_max_working_set_bytes() / (1024 * 1024 * 1024);
+    if ws_gib >= 16 { 64 } else { 32 }
+}
+
+fn resolve_serve_async_overlap() -> bool {
+    std::env::var("TENSA_SERVE_ASYNC_OVERLAP")
+        .map_or(true, |v| v != "0" && !v.eq_ignore_ascii_case("false"))
+}
+
 fn ensure_batch_engine<'a>(
     slot: &'a mut Option<ContinuousBatchEngine<tensa::DefaultBackend>>,
     engine: &CausalLmInferenceEngine<tensa::DefaultBackend>,
 ) -> Option<&'a mut ContinuousBatchEngine<tensa::DefaultBackend>> {
     if slot.is_none() {
+        let dev = engine.model().dev.as_ref();
+        let max_num_seqs = resolve_serve_max_num_seqs(dev);
+        let kv_dtype = resolve_serve_kv_dtype(dev);
+        let enable_async_overlap = resolve_serve_async_overlap();
         let cfg = ContinuousBatchConfig {
-            max_num_seqs: 32,
-            max_num_batched_tokens: 2048,
+            max_num_seqs,
+            max_num_batched_tokens: 4096,
             max_model_len: engine
                 .model()
                 .config()
                 .max_position_embeddings
                 .clamp(512, 4096),
             gpu_memory_utilization: 0.50,
+            kv_dtype,
             enable_prefix_cache: true,
+            enable_async_overlap,
             ..ContinuousBatchConfig::default()
         };
         match ContinuousBatchEngine::new(Arc::clone(engine.model()), cfg) {
-            Ok(cb) => *slot = Some(cb),
+            Ok(cb) => {
+                tracing::info!(
+                    max_num_seqs = cb.config().max_num_seqs,
+                    max_num_batched_tokens = cb.config().max_num_batched_tokens,
+                    kv_dtype = ?cb.config().kv_dtype,
+                    async_overlap = cb.config().enable_async_overlap,
+                    kv_blocks = cb.stats().kv.total_blocks,
+                    "initialized CausalLmService ContinuousBatchEngine"
+                );
+                *slot = Some(cb);
+            }
             Err(err) => tracing::warn!(
                 error = %err,
                 "ContinuousBatchEngine init failed; falling back to single-stream engine"
@@ -300,13 +368,26 @@ fn ensure_batch_engine<'a>(
 }
 
 /// Cloneable handle to the dedicated single-thread Causal LM inference & routing actor.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct CausalLmService {
     model_id: String,
     allowed_artifact_root: Option<PathBuf>,
     tx: mpsc::Sender<ActorCmd>,
     stopped: Arc<AtomicBool>,
     done: watch::Receiver<bool>,
+    prompt_encoder: Arc<PromptEncoderFn>,
+    token_decoder: Arc<TokenDecoderFn>,
+    eos_token_ids: Arc<[u32]>,
+}
+
+impl fmt::Debug for CausalLmService {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CausalLmService")
+            .field("model_id", &self.model_id)
+            .field("allowed_artifact_root", &self.allowed_artifact_root)
+            .field("stopped", &self.stopped.load(Ordering::Relaxed))
+            .finish_non_exhaustive()
+    }
 }
 
 impl CausalLmService {
@@ -381,6 +462,22 @@ impl CausalLmService {
         let (done_tx, done) = watch::channel(false);
         let mid = model_id.clone();
 
+        // Clone only CPU-side tokenizer/template handles (zero GPU buffer references!) so HTTP
+        // handlers tokenize prompts and decode output tokens in parallel on Tokio workers without
+        // retaining model weights across `shutdown()`.
+        let tok_for_encode = engine.model().tokenizer().clone();
+        let tmpl_for_encode = engine.model().chat_template().clone();
+        let prompt_encoder: Arc<PromptEncoderFn> = Arc::new(move |messages: &[ChatMessage]| {
+            tmpl_for_encode
+                .encode_generation_prompt(&tok_for_encode, messages)
+                .map_err(|e| e.to_string())
+        });
+        let tok_for_decode = engine.model().tokenizer().clone();
+        let token_decoder: Arc<TokenDecoderFn> = Arc::new(move |ids: &[u32]| {
+            tok_for_decode.decode(ids, true).map_err(|e| e.to_string())
+        });
+        let eos_token_ids: Arc<[u32]> = Arc::from(engine.model().config().eos_token_ids.as_slice());
+
         struct DoneOnDrop(watch::Sender<bool>);
         impl Drop for DoneOnDrop {
             fn drop(&mut self) {
@@ -448,8 +545,7 @@ impl CausalLmService {
                             let _ = reply.send(removed);
                         }
                         ActorCmd::Generate(req) => {
-                            let Some((prompt_ids, mut req)) = prepare_or_reject(&engine, req)
-                            else {
+                            let Some(mut req) = validate_or_reject(&engine, req) else {
                                 continue;
                             };
                             if let Some(rtx) = req.ready_tx.take() {
@@ -458,7 +554,7 @@ impl CausalLmService {
                             if req.adapter.is_none()
                                 && req.cartridge.is_none()
                                 && let Some(cb) = ensure_batch_engine(&mut batch_engine, &engine)
-                                && prompt_ids.len() < cb.config().max_model_len
+                                && req.prompt_ids.len() < cb.config().max_model_len
                             {
                                 run_serve_continuous_batch(
                                     cb,
@@ -466,42 +562,44 @@ impl CausalLmService {
                                     &mut rx,
                                     &mut deferred_cmds,
                                     &stopped_worker,
-                                    prompt_ids,
                                     req,
                                 );
                                 continue;
                             }
-                            let res = engine
-                                .generate_stream(
-                                    &prompt_ids,
-                                    &req.params,
-                                    req.adapter.as_deref(),
-                                    req.cartridge.as_deref(),
-                                    req.seed,
-                                    |_tid, delta| {
-                                        !stopped_worker.load(Ordering::Acquire)
-                                            && emit_stream_delta(
-                                                req.stream_tx.as_ref(),
-                                                delta.to_owned(),
-                                            )
-                                    },
-                                )
-                                .map_err(|e| e.to_string())
-                                .and_then(|rollout| {
+                            let prompt_tokens = req.prompt_ids.len();
+                            let stream_tx = req.stream_tx.take();
+                            let reply = req.reply.take();
+                            match engine.generate_stream(
+                                &req.prompt_ids,
+                                &req.params,
+                                req.adapter.as_deref(),
+                                req.cartridge.as_deref(),
+                                req.seed,
+                                |tid, _delta| {
+                                    !stopped_worker.load(Ordering::Acquire)
+                                        && emit_raw_stream_token(stream_tx.as_ref(), tid)
+                                },
+                            ) {
+                                Ok(rollout) => {
                                     let reason = if rollout.finished_eos {
                                         ChatFinishReason::Stop
                                     } else {
                                         ChatFinishReason::Length
                                     };
-                                    finalize_generation(
-                                        &engine,
-                                        &rollout.completion_ids,
-                                        prompt_ids.len(),
+                                    finalize_raw_generation(
+                                        rollout.completion_ids,
+                                        prompt_tokens,
                                         reason,
-                                        req.stream_tx.as_ref(),
-                                    )
-                                });
-                            let _ = req.reply.send(res);
+                                        stream_tx.as_ref(),
+                                        reply,
+                                    );
+                                }
+                                Err(err) => {
+                                    if let Some(reply_tx) = reply {
+                                        let _ = reply_tx.send(Err(err.to_string()));
+                                    }
+                                }
+                            }
                         }
                         ActorCmd::Route {
                             router_name,
@@ -529,7 +627,26 @@ impl CausalLmService {
             tx,
             stopped,
             done,
+            prompt_encoder,
+            token_decoder,
+            eos_token_ids,
         })
+    }
+
+    pub(super) fn encode_prompt(&self, messages: &[ChatMessage]) -> Result<Vec<u32>, String> {
+        (self.prompt_encoder)(messages)
+    }
+
+    pub(super) fn decode_tokens(&self, ids: &[u32]) -> Result<String, String> {
+        (self.token_decoder)(ids)
+    }
+
+    pub(super) fn token_decoder(&self) -> Arc<TokenDecoderFn> {
+        Arc::clone(&self.token_decoder)
+    }
+
+    pub(super) fn eos_token_ids(&self) -> &[u32] {
+        &self.eos_token_ids
     }
 
     pub(super) async fn ask<T>(
@@ -607,10 +724,11 @@ impl CausalLmService {
         temperature: f32,
         seed: u64,
     ) -> Result<String, String> {
+        let prompt_ids = self.encode_prompt(&messages)?;
         let out = self
             .ask(|reply| {
                 ActorCmd::Generate(GenerateRequest {
-                    messages,
+                    prompt_ids,
                     adapter,
                     cartridge: None,
                     params: SamplingParams {
@@ -618,16 +736,49 @@ impl CausalLmService {
                         temperature: temperature.clamp(0.0, 2.0),
                         top_k: 0,
                         top_p: 0.95,
-                        stop_token_ids: Vec::new(),
+                        stop_token_ids: self.eos_token_ids.to_vec(),
                     },
                     seed,
                     ready_tx: None,
                     stream_tx: None,
-                    reply,
+                    reply: Some(reply),
                 })
             })
             .await
             .map_err(str::to_owned)??;
-        Ok(out.text)
+        self.decode_tokens(&out.completion_ids)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_should_parse_serve_kv_dtype_override_and_sm80_default() {
+        assert_eq!(parse_serve_kv_dtype(None, true), KvCacheDType::Fp8E4M3);
+        assert_eq!(parse_serve_kv_dtype(None, false), KvCacheDType::Bf16);
+        assert_eq!(
+            parse_serve_kv_dtype(Some("auto"), true),
+            KvCacheDType::Fp8E4M3
+        );
+        assert_eq!(
+            parse_serve_kv_dtype(Some("auto"), false),
+            KvCacheDType::Bf16
+        );
+        assert_eq!(
+            parse_serve_kv_dtype(Some("fp8"), false),
+            KvCacheDType::Fp8E4M3
+        );
+        assert_eq!(
+            parse_serve_kv_dtype(Some("FP8_E4M3"), false),
+            KvCacheDType::Fp8E4M3
+        );
+        assert_eq!(
+            parse_serve_kv_dtype(Some("e4m3"), false),
+            KvCacheDType::Fp8E4M3
+        );
+        assert_eq!(parse_serve_kv_dtype(Some("bf16"), true), KvCacheDType::Bf16);
+        assert_eq!(parse_serve_kv_dtype(Some("BF16"), true), KvCacheDType::Bf16);
     }
 }

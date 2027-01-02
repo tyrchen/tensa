@@ -327,6 +327,7 @@ fn run_batch_infer_on_backend<B: TrainBackend + PagedInferBackend>(
             enable_prefix_cache: !args.no_prefix_cache,
             enable_cuda_graph_buckets: true,
             explicit_num_blocks: None,
+            ..ContinuousBatchConfig::default()
         },
     )?;
 

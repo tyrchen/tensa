@@ -38,12 +38,14 @@ pub struct SharedPagedInferOps<B: Backend> {
     paged_kv_scatter_fp8: B::Kernel,
     paged_qkv_norm_rope_scatter_bf16: Option<B::Kernel>,
     paged_qkv_packed_norm_rope_scatter_bf16: Option<B::Kernel>,
+    paged_qkv_packed_norm_rope_scatter_fp8: Option<B::Kernel>,
     paged_gqa_decode_bf16: B::Kernel,
     paged_gqa_decode_splitkv_pass1_bf16: Option<B::Kernel>,
     paged_gqa_decode_splitkv_reduce_bf16: Option<B::Kernel>,
     paged_gqa_prefill_fa2_d64_bf16: Option<B::Kernel>,
     paged_gqa_prefill_fa2_d128_bf16: Option<B::Kernel>,
     paged_gqa_decode_fp8: B::Kernel,
+    paged_gqa_decode_splitkv_pass1_fp8: Option<B::Kernel>,
     gather_rows_bf16: B::Kernel,
     argmax_stage1_bf16: B::Kernel,
     gumbel_max_stage1_bf16: B::Kernel,
@@ -81,6 +83,9 @@ impl<B: Backend> SharedPagedInferOps<B> {
             paged_qkv_packed_norm_rope_scatter_bf16: lib
                 .kernel("paged_qkv_packed_norm_rope_scatter_bf16")
                 .ok(),
+            paged_qkv_packed_norm_rope_scatter_fp8: lib
+                .kernel("paged_qkv_packed_norm_rope_scatter_fp8")
+                .ok(),
             paged_gqa_decode_bf16: lib.kernel("paged_gqa_decode_bf16")?,
             paged_gqa_decode_splitkv_pass1_bf16: lib
                 .kernel("paged_gqa_decode_splitkv_pass1_bf16")
@@ -95,6 +100,9 @@ impl<B: Backend> SharedPagedInferOps<B> {
                 .then(|| lib.kernel("paged_gqa_prefill_fa2_d128_bf16").ok())
                 .flatten(),
             paged_gqa_decode_fp8: lib.kernel("paged_gqa_decode_fp8")?,
+            paged_gqa_decode_splitkv_pass1_fp8: lib
+                .kernel("paged_gqa_decode_splitkv_pass1_fp8")
+                .ok(),
             gather_rows_bf16: lib.kernel("paged_gather_rows_bf16")?,
             argmax_stage1_bf16: lib.kernel("paged_argmax_rows_stage1_bf16")?,
             gumbel_max_stage1_bf16: lib.kernel("paged_gumbel_max_rows_stage1_bf16")?,
@@ -110,6 +118,14 @@ impl<B: Backend> SharedPagedInferOps<B> {
             && self.paged_gqa_decode_splitkv_reduce_bf16.is_some()
     }
 
+    /// Returns whether two-pass Split-KV FP8 E4M3 paged GQA decode kernels are available on this
+    /// backend.
+    #[must_use]
+    pub const fn has_splitkv_fp8(&self) -> bool {
+        self.paged_gqa_decode_splitkv_pass1_fp8.is_some()
+            && self.paged_gqa_decode_splitkv_reduce_bf16.is_some()
+    }
+
     /// Returns whether the fused Q/K RMSNorm + RoPE + paged BF16 KV scatter kernel is available.
     #[must_use]
     pub const fn has_fused_qkv_norm_rope_scatter_bf16(&self) -> bool {
@@ -121,6 +137,13 @@ impl<B: Backend> SharedPagedInferOps<B> {
     #[must_use]
     pub const fn has_fused_qkv_packed_norm_rope_scatter_bf16(&self) -> bool {
         self.paged_qkv_packed_norm_rope_scatter_bf16.is_some()
+    }
+
+    /// Returns whether the fused packed-QKV (`[T, q_dim + 2 * kv_dim]`) RMSNorm + RoPE + FP8
+    /// E4M3 paged KV scatter kernel is available.
+    #[must_use]
+    pub const fn has_fused_qkv_packed_norm_rope_scatter_fp8(&self) -> bool {
+        self.paged_qkv_packed_norm_rope_scatter_fp8.is_some()
     }
 
     /// Returns whether SM80+ Tensor Core paged FA2 prefill kernels (`head_dim <= 128`) are

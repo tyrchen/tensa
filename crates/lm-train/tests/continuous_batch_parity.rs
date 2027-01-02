@@ -711,3 +711,400 @@ fn test_should_route_fp8_kv_cold_prefill_through_fa2_single_and_varlen() {
         .assert_invariants()
         .expect("fp8 invariants");
 }
+
+fn verify_async_overlap_parity_on_backend<B: TrainBackend + PagedInferBackend>(
+    dev: Arc<B>,
+    batch_sizes: &[usize],
+    seed: usize,
+) {
+    let model = build_synthetic_model(dev, CausalLmFamily::Qwen3, BaseQuantMode::Bf16, seed);
+
+    for &b in batch_sizes {
+        let mut reqs = Vec::with_capacity(b);
+        for i in 0..b {
+            let prompt: Vec<u32> = (0..(12 + (i % 9)))
+                .map(|t| 5 + ((t + i * 3) as u32) % 60)
+                .collect();
+            let max_new = 4 + (i % 7);
+            reqs.push(BatchRequest {
+                prompt_ids: prompt,
+                params: SamplingParams {
+                    max_new_tokens: max_new,
+                    temperature: 0.0,
+                    top_k: 0,
+                    top_p: 1.0,
+                    stop_token_ids: vec![2],
+                },
+                seed: 100 + i as u64,
+            });
+        }
+
+        let make_cfg = |overlap: bool| ContinuousBatchConfig {
+            max_num_seqs: b.max(4),
+            max_num_batched_tokens: 1024,
+            max_model_len: 128,
+            explicit_num_blocks: Some((b * 4).max(32)),
+            enable_prefix_cache: true,
+            enable_cuda_graph_buckets: true,
+            enable_async_overlap: overlap,
+            ..ContinuousBatchConfig::default()
+        };
+
+        let mut sync_eng =
+            ContinuousBatchEngine::new(Arc::clone(&model), make_cfg(false)).expect("sync engine");
+        let mut async_eng =
+            ContinuousBatchEngine::new(Arc::clone(&model), make_cfg(true)).expect("async engine");
+
+        let sync_out = sync_eng.run_all(reqs.clone()).expect("sync run");
+        let async_out = async_eng.run_all(reqs).expect("async run");
+
+        assert_eq!(sync_out.len(), async_out.len());
+        for (i, (s, a)) in sync_out.iter().zip(&async_out).enumerate() {
+            assert_eq!(
+                a.completion_ids, s.completion_ids,
+                "async vs sync greedy mismatch at B={b}, seq={i}"
+            );
+            assert_eq!(a.finish_reason, s.finish_reason);
+        }
+        assert_eq!(sync_eng.stats().async_overlap_steps, 0);
+        assert!(
+            async_eng.stats().async_overlap_steps > 0,
+            "expected async overlap to engage at B={b}"
+        );
+        assert_eq!(async_eng.stats().kv.active_blocks, 0);
+        async_eng
+            .kv_cache()
+            .assert_invariants()
+            .expect("async invariants");
+    }
+
+    // Staggered arrival + mid-batch EOS + mid-flight cancel (both API cancel and callback cancel)
+    // + uniform GumbelMax + HostGeneral top_p parity!
+    let mut probe_eng = ContinuousBatchEngine::new(
+        Arc::clone(&model),
+        ContinuousBatchConfig {
+            max_num_seqs: 8,
+            max_num_batched_tokens: 256,
+            max_model_len: 128,
+            explicit_num_blocks: Some(64),
+            enable_async_overlap: false,
+            ..ContinuousBatchConfig::default()
+        },
+    )
+    .expect("probe");
+    let base_prompt: Vec<u32> = (10..24).collect();
+    let probe_out = probe_eng
+        .run_all(vec![BatchRequest {
+            prompt_ids: base_prompt.clone(),
+            params: SamplingParams {
+                max_new_tokens: 10,
+                temperature: 0.0,
+                top_k: 0,
+                top_p: 1.0,
+                stop_token_ids: vec![2],
+            },
+            seed: 42,
+        }])
+        .expect("probe run");
+    // Pick the first generated token at index >= 2 that did not appear earlier so seq 0 genuinely
+    // stops mid-batch during async decode (falling back to index 3 if all tokens repeat).
+    let (synthetic_eos, expected_eos_len) = (2..probe_out[0].completion_ids.len())
+        .find_map(|idx| {
+            let tok = probe_out[0].completion_ids[idx];
+            (!probe_out[0].completion_ids[..idx].contains(&tok)).then_some((tok, idx + 1))
+        })
+        .unwrap_or_else(|| {
+            let tok = probe_out[0].completion_ids[3];
+            let first = probe_out[0]
+                .completion_ids
+                .iter()
+                .position(|&t| t == tok)
+                .unwrap_or(3);
+            (tok, first + 1)
+        });
+
+    let run_complex_scenario = |overlap: bool| {
+        let mut eng = ContinuousBatchEngine::new(
+            Arc::clone(&model),
+            ContinuousBatchConfig {
+                max_num_seqs: 16,
+                max_num_batched_tokens: 256,
+                max_model_len: 128,
+                explicit_num_blocks: Some(96),
+                enable_prefix_cache: true,
+                enable_cuda_graph_buckets: true,
+                enable_async_overlap: overlap,
+                ..ContinuousBatchConfig::default()
+            },
+        )
+        .expect("complex eng");
+
+        let id_eos = eng
+            .submit(BatchRequest {
+                prompt_ids: base_prompt.clone(),
+                params: SamplingParams {
+                    max_new_tokens: 10,
+                    temperature: 0.0,
+                    top_k: 0,
+                    top_p: 1.0,
+                    stop_token_ids: vec![synthetic_eos],
+                },
+                seed: 1,
+            })
+            .expect("submit eos");
+        let id_keep = eng
+            .submit(BatchRequest {
+                prompt_ids: (20..35).collect(),
+                params: SamplingParams {
+                    max_new_tokens: 12,
+                    temperature: 0.0,
+                    top_k: 0,
+                    top_p: 1.0,
+                    stop_token_ids: vec![2],
+                },
+                seed: 2,
+            })
+            .expect("submit keep");
+        let id_cb_cancel = eng
+            .submit(BatchRequest {
+                prompt_ids: (30..44).collect(),
+                params: SamplingParams {
+                    max_new_tokens: 12,
+                    temperature: 0.0,
+                    top_k: 0,
+                    top_p: 1.0,
+                    stop_token_ids: vec![2],
+                },
+                seed: 3,
+            })
+            .expect("submit cb cancel");
+        let id_api_cancel = eng
+            .submit(BatchRequest {
+                prompt_ids: (40..54).collect(),
+                params: SamplingParams {
+                    max_new_tokens: 12,
+                    temperature: 0.0,
+                    top_k: 0,
+                    top_p: 1.0,
+                    stop_token_ids: vec![2],
+                },
+                seed: 4,
+            })
+            .expect("submit api cancel");
+
+        let mut results = std::collections::BTreeMap::new();
+        let mut cb_tokens = 0_usize;
+        let mut api_cancelled = false;
+        let mut staggered_submitted = false;
+        let mut id_staggered = 0_u64;
+
+        while eng.has_pending() {
+            let done = eng
+                .step_with_callback(|req_id, _tok| {
+                    if req_id == id_cb_cancel {
+                        cb_tokens += 1;
+                        if cb_tokens >= 3 {
+                            return false;
+                        }
+                    }
+                    true
+                })
+                .expect("step");
+            for item in done {
+                results.insert(item.request_id, item);
+            }
+            eng.kv_cache().assert_invariants().expect("step inv");
+
+            if !api_cancelled && eng.stats().decode_steps >= 2 {
+                assert!(eng.cancel(id_api_cancel));
+                api_cancelled = true;
+                eng.kv_cache().assert_invariants().expect("cancel inv");
+            }
+            if !staggered_submitted && eng.stats().decode_steps >= 3 {
+                id_staggered = eng
+                    .submit(BatchRequest {
+                        prompt_ids: (50..66).collect(),
+                        params: SamplingParams {
+                            max_new_tokens: 8,
+                            temperature: 0.0,
+                            top_k: 0,
+                            top_p: 1.0,
+                            stop_token_ids: vec![2],
+                        },
+                        seed: 5,
+                    })
+                    .expect("submit staggered");
+                staggered_submitted = true;
+            }
+        }
+        assert_eq!(eng.stats().kv.active_blocks, 0);
+        eng.kv_cache().assert_invariants().expect("final inv");
+        (id_eos, id_keep, id_cb_cancel, id_staggered, results)
+    };
+
+    let (s_eos, s_keep, s_cb, s_stag, s_map) = run_complex_scenario(false);
+    let (a_eos, a_keep, a_cb, a_stag, a_map) = run_complex_scenario(true);
+
+    assert_eq!(s_map[&s_eos].finish_reason, FinishReason::Stop);
+    assert_eq!(a_map[&a_eos].finish_reason, FinishReason::Stop);
+    assert_eq!(a_map[&a_eos].completion_ids, s_map[&s_eos].completion_ids);
+    assert_eq!(a_map[&a_keep].completion_ids, s_map[&s_keep].completion_ids);
+    assert_eq!(a_map[&a_cb].finish_reason, FinishReason::Cancelled);
+    assert_eq!(a_map[&a_cb].completion_ids, s_map[&s_cb].completion_ids);
+    assert_eq!(a_map[&a_stag].completion_ids, s_map[&s_stag].completion_ids);
+
+    // Simultaneous all-EOS while speculative step t+1 is in flight -> active_blocks == 0!
+    let mut all_eos_eng = ContinuousBatchEngine::new(
+        Arc::clone(&model),
+        ContinuousBatchConfig {
+            max_num_seqs: 4,
+            max_num_batched_tokens: 128,
+            max_model_len: 128,
+            explicit_num_blocks: Some(32),
+            enable_async_overlap: true,
+            ..ContinuousBatchConfig::default()
+        },
+    )
+    .expect("all eos");
+    let eos_reqs: Vec<BatchRequest> = (0..4)
+        .map(|_| BatchRequest {
+            prompt_ids: base_prompt.clone(),
+            params: SamplingParams {
+                max_new_tokens: 10,
+                temperature: 0.0,
+                top_k: 0,
+                top_p: 1.0,
+                stop_token_ids: vec![synthetic_eos],
+            },
+            seed: 42,
+        })
+        .collect();
+    let eos_out = all_eos_eng.run_all(eos_reqs).expect("all eos run");
+    for item in &eos_out {
+        assert_eq!(item.finish_reason, FinishReason::Stop);
+        assert_eq!(item.completion_ids.len(), expected_eos_len);
+    }
+    assert_eq!(all_eos_eng.stats().kv.active_blocks, 0);
+    all_eos_eng
+        .kv_cache()
+        .assert_invariants()
+        .expect("all eos inv");
+
+    // Uniform GumbelMax (temp > 0, top_p = 1.0, top_k = 0) exact sync vs async parity!
+    let gumbel_reqs: Vec<BatchRequest> = (0..4)
+        .map(|i| BatchRequest {
+            prompt_ids: (10 + i * 3..22 + i * 3).collect(),
+            params: SamplingParams {
+                max_new_tokens: 8,
+                temperature: 0.7,
+                top_k: 0,
+                top_p: 1.0,
+                stop_token_ids: vec![2],
+            },
+            seed: 777,
+        })
+        .collect();
+    let mut g_sync = ContinuousBatchEngine::new(
+        Arc::clone(&model),
+        ContinuousBatchConfig {
+            max_num_seqs: 4,
+            max_num_batched_tokens: 128,
+            max_model_len: 128,
+            explicit_num_blocks: Some(32),
+            enable_async_overlap: false,
+            ..ContinuousBatchConfig::default()
+        },
+    )
+    .expect("g_sync");
+    let mut g_async = ContinuousBatchEngine::new(
+        Arc::clone(&model),
+        ContinuousBatchConfig {
+            max_num_seqs: 4,
+            max_num_batched_tokens: 128,
+            max_model_len: 128,
+            explicit_num_blocks: Some(32),
+            enable_async_overlap: true,
+            ..ContinuousBatchConfig::default()
+        },
+    )
+    .expect("g_async");
+    let g_sync_out = g_sync.run_all(gumbel_reqs.clone()).expect("g_sync run");
+    let g_async_out = g_async.run_all(gumbel_reqs).expect("g_async run");
+    for (s, a) in g_sync_out.iter().zip(&g_async_out) {
+        assert_eq!(a.completion_ids, s.completion_ids);
+    }
+    assert!(g_async.stats().async_overlap_steps > 0);
+}
+
+#[test]
+fn test_should_match_async_overlap_exact_parity_across_batches_staggered_eos_and_cancel() {
+    let cpu = Arc::new(CpuContext::new());
+    verify_async_overlap_parity_on_backend(cpu, &[1, 4, 8, 16, 32], 1777);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn test_should_match_async_overlap_exact_parity_on_metal() {
+    let metal = Arc::new(tensa_metal::MetalContext::new().expect("metal"));
+    verify_async_overlap_parity_on_backend(metal, &[1, 4, 8, 16], 1888);
+}
+
+#[test]
+fn test_should_preserve_fp8_kv_parity_and_fine_buckets_under_async_overlap() {
+    let cpu = Arc::new(CpuContext::new());
+    let model = build_synthetic_model(cpu, CausalLmFamily::Qwen3, BaseQuantMode::Bf16, 1999);
+
+    let make_engine = |kv_dtype: KvCacheDType| {
+        ContinuousBatchEngine::new(
+            Arc::clone(&model),
+            ContinuousBatchConfig {
+                max_num_seqs: 32,
+                max_num_batched_tokens: 1024,
+                max_model_len: 128,
+                explicit_num_blocks: Some(128),
+                kv_dtype,
+                enable_prefix_cache: true,
+                enable_cuda_graph_buckets: true,
+                enable_async_overlap: true,
+                ..ContinuousBatchConfig::default()
+            },
+        )
+        .expect("engine")
+    };
+
+    let mut bf16 = make_engine(KvCacheDType::Bf16);
+    let mut fp8 = make_engine(KvCacheDType::Fp8E4M3);
+
+    // 32 requests with staggered lengths so bucket shrinks 32 -> 24 -> 16 -> 12 -> 8 -> 6 -> 4 -> 1
+    let reqs: Vec<BatchRequest> = (0..32)
+        .map(|i| BatchRequest {
+            prompt_ids: (0..(10 + (i % 8)))
+                .map(|t| 5 + ((t + i * 2) as u32) % 60)
+                .collect(),
+            params: SamplingParams {
+                max_new_tokens: 2 + (i % 9),
+                temperature: 0.0,
+                top_k: 0,
+                top_p: 1.0,
+                stop_token_ids: vec![2],
+            },
+            seed: 500 + i as u64,
+        })
+        .collect();
+
+    let bf16_out = bf16.run_all(reqs.clone()).expect("bf16 run");
+    let fp8_out = fp8.run_all(reqs).expect("fp8 run");
+    assert_eq!(bf16_out.len(), 32);
+    assert_eq!(fp8_out.len(), 32);
+
+    // Cold FA2 prefill first token must match 100% identically between BF16 and FP8 KV!
+    for (i, (b, f)) in bf16_out.iter().zip(&fp8_out).enumerate() {
+        assert_eq!(
+            f.completion_ids[0], b.completion_ids[0],
+            "FP8 vs BF16 cold prefill first token mismatch at seq {i}"
+        );
+    }
+    assert!(fp8.stats().async_overlap_steps > 0);
+    assert_eq!(fp8.stats().kv.active_blocks, 0);
+    fp8.kv_cache().assert_invariants().expect("fp8 final inv");
+}

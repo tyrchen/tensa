@@ -19,8 +19,9 @@ use tensa_lm_train::{ChatMessage, SamplingParams, validate_registry_name};
 use tensa_server::{TensaServerState, routes::api_error};
 use tokio::sync::{mpsc, oneshot};
 
-use super::{ActorCmd, ArtifactKind, CausalLmService, GenerateRequest};
+use super::{ActorCmd, ArtifactKind, CausalLmService, GenerateRequest, RawStreamEvent};
 use crate::chat_runtime::{
+    ChatCompletionOutput, ChatStreamDelta, ChatStreamEvent, ChatUsage, OwnedIncrementalDecoder,
     new_wire_id,
     openai::{
         ChatSseConfig, ChatSseUsageMode, OpenAiChatRequest, build_chat_completion_json,
@@ -422,40 +423,95 @@ async fn chat_for_service_inner(
         validate_registry_name(c).map_err(|e| bad_req("invalid_cartridge", e.to_string()))?;
     }
 
+    // Encode chat template + BPE prompt in parallel on the Tokio worker thread (off the GPU actor
+    // critical path!).
+    let prompt_ids = svc
+        .encode_prompt(&messages)
+        .map_err(|e| bad_req("generation_failed", e))?;
+
     let params = SamplingParams {
         max_new_tokens,
         temperature,
         top_k: req.openai.top_k.unwrap_or(0),
         top_p,
-        stop_token_ids: Vec::new(),
+        stop_token_ids: svc.eos_token_ids().to_vec(),
     };
     let seed = req.openai.seed.unwrap_or(42);
     let resp_model = req.openai.model.unwrap_or_else(|| svc.model_id.clone());
     let completion_id = new_wire_id("chatcmpl", '-');
     let created = unix_timestamp();
 
-    let (reply_tx, reply_rx) = oneshot::channel();
-    let (stream_tx, srx) = req.openai.stream.then(mpsc::unbounded_channel).unzip();
-    let (ready_tx, rrx) = req.openai.stream.then(oneshot::channel).unzip();
-    svc.tx
-        .send(ActorCmd::Generate(GenerateRequest {
-            messages,
-            params,
-            adapter,
-            cartridge: req.cartridge,
-            seed,
-            ready_tx,
-            stream_tx,
-            reply: reply_tx,
-        }))
-        .await
-        .map_err(|_| actor_err("Causal LM worker exited"))?;
+    if req.openai.stream {
+        let (raw_tx, mut raw_rx) = mpsc::unbounded_channel::<RawStreamEvent>();
+        let (ready_tx, ready_rx) = oneshot::channel();
+        svc.tx
+            .send(ActorCmd::Generate(GenerateRequest {
+                prompt_ids,
+                params,
+                adapter,
+                cartridge: req.cartridge,
+                seed,
+                ready_tx: Some(ready_tx),
+                stream_tx: Some(raw_tx),
+                reply: None,
+            }))
+            .await
+            .map_err(|_| actor_err("Causal LM worker exited"))?;
 
-    if let (Some(srx), Some(ready_rx)) = (srx, rrx) {
         ready_rx
             .await
             .map_err(|_| actor_err("Causal LM worker dropped precheck reply"))?
             .map_err(|e| bad_req("generation_failed", e))?;
+
+        let (sse_tx, srx) = mpsc::unbounded_channel::<ChatStreamEvent>();
+        let token_decoder = svc.token_decoder();
+        tokio::spawn(async move {
+            let mut inc = OwnedIncrementalDecoder::new();
+            loop {
+                let maybe_ev = tokio::select! {
+                    biased;
+                    () = sse_tx.closed() => break,
+                    ev = raw_rx.recv() => ev,
+                };
+                let Some(ev) = maybe_ev else {
+                    break;
+                };
+                match ev {
+                    RawStreamEvent::Token(tok_id) => {
+                        let delta = inc
+                            .push(tok_id, |ids| token_decoder(ids))
+                            .unwrap_or_default();
+                        if !delta.is_empty()
+                            && sse_tx
+                                .send(ChatStreamEvent::Delta(ChatStreamDelta::Text(delta)))
+                                .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    RawStreamEvent::Done {
+                        prompt_tokens,
+                        completion_tokens,
+                        finish_reason,
+                    } => {
+                        let _ = sse_tx.send(ChatStreamEvent::Done(ChatCompletionOutput {
+                            text: String::new(),
+                            reasoning: String::new(),
+                            tool_calls: Vec::new(),
+                            finish_reason,
+                            matched_stop: None,
+                            usage: ChatUsage {
+                                prompt_tokens,
+                                completion_tokens,
+                                cached_tokens: 0,
+                            },
+                        }));
+                        break;
+                    }
+                }
+            }
+        });
+
         let usage_mode = if req.openai.stream_options.is_none_or(|s| s.include_usage) {
             ChatSseUsageMode::InlineFinalChunk
         } else {
@@ -479,10 +535,40 @@ async fn chat_for_service_inner(
         ));
     }
 
-    let output = reply_rx
+    let (reply_tx, reply_rx) = oneshot::channel();
+    svc.tx
+        .send(ActorCmd::Generate(GenerateRequest {
+            prompt_ids,
+            params,
+            adapter,
+            cartridge: req.cartridge,
+            seed,
+            ready_tx: None,
+            stream_tx: None,
+            reply: Some(reply_tx),
+        }))
+        .await
+        .map_err(|_| actor_err("Causal LM worker exited"))?;
+
+    let raw_output = reply_rx
         .await
         .map_err(|_| actor_err("Causal LM worker dropped reply"))?
         .map_err(|e| bad_req("generation_failed", e))?;
+    let text = svc
+        .decode_tokens(&raw_output.completion_ids)
+        .map_err(|e| bad_req("generation_failed", e))?;
+    let output = ChatCompletionOutput {
+        text,
+        reasoning: String::new(),
+        tool_calls: Vec::new(),
+        finish_reason: raw_output.finish_reason,
+        matched_stop: None,
+        usage: ChatUsage {
+            prompt_tokens: raw_output.prompt_tokens,
+            completion_tokens: raw_output.completion_ids.len(),
+            cached_tokens: 0,
+        },
+    };
     Ok(json_ok(build_chat_completion_json(
         &completion_id,
         created,

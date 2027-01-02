@@ -69,7 +69,8 @@ impl<B: Backend> FusedModelWeights<B> {
         let kv_dim = cfg.kv_dim();
         let qkv_dim = q_dim.saturating_add(kv_dim.saturating_mul(2));
         let inter = cfg.intermediate_size;
-        let allow_qkv = paged_ops.has_fused_qkv_packed_norm_rope_scatter_bf16();
+        let allow_qkv = paged_ops.has_fused_qkv_packed_norm_rope_scatter_bf16()
+            || paged_ops.has_fused_qkv_packed_norm_rope_scatter_fp8();
         let allow_gate_up = !cfg.use_geglu();
 
         let mut planned_bytes = 0_usize;
