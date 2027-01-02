@@ -11,16 +11,21 @@
 #![warn(rust_2024_compatibility, missing_docs, missing_debug_implementations)]
 #![allow(clippy::disallowed_methods)]
 
+mod common;
+
 use std::{collections::HashMap, io::Cursor, path::PathBuf};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
+use common::{
+    SpeakerStSpec, TestResult, build_byte_level_vocab as build_vocab_with_offset,
+    default_speaker_meta, f32_to_bytes, sampling_params, synth_sine,
+};
 use hound::{SampleFormat, WavSpec, WavWriter};
 use safetensors::{Dtype, SafeTensors, tensor::TensorView};
 use tensa_index_tts::core::{
-    CfgRate, CfmParams, DurationFactor, EmoAlpha, EngineConfig, Language, RepetitionPenalty,
-    SampleRate, SamplerRng, SamplingParams, SeenTokenBitSet, SpeakerContext, SpeakerSource,
-    SpeechContext, SynthesisRequest, SynthesisText, Temperature, TopK, TopP, VoiceExtractRequest,
-    VoiceId, VoiceStore,
+    CfgRate, CfmParams, DurationFactor, EmoAlpha, EngineConfig, Language, SampleRate, SamplerRng,
+    SamplingParams, SeenTokenBitSet, SpeakerContext, SpeakerSource, SpeechContext,
+    SynthesisRequest, SynthesisText, VoiceExtractRequest, VoiceId, VoiceStore,
     align::{
         ALIGNER_NAME, ALIGNER_VERSION, AlignmentOutput, AlignmentQuality, AlignmentRequest,
         AlignmentTimings, Attention, CODE_FRAME_SECS, Conditioning, Interval, MAX_ALIGN_CODES,
@@ -44,114 +49,11 @@ use tensa_index_tts::core::{
         ModelWeightKind, SafeTensorsLoader, SpkProjWeights, nearest_expand_indices,
         resolve_model_dir, sample_next_token,
     },
-    voice::{
-        CONDS_DIM, CONDS_FRAMES, EMO_PROTOTYPE_COUNTS, EMO_PROTOTYPE_ROWS, EmoMatrix,
-        PROMPT_CONDITION_DIM, REF_MEL_BINS, STYLE_DIM,
-    },
+    voice::{CONDS_DIM, EMO_PROTOTYPE_COUNTS, EMO_PROTOTYPE_ROWS, EmoMatrix, STYLE_DIM},
 };
 
-type TestResult = Result<(), Box<dyn std::error::Error>>;
-
 fn build_byte_level_vocab(extra_merges: &[(&[u8], u32)]) -> String {
-    let mut lines = String::new();
-    for b in 0_u8..=255_u8 {
-        let encoded = BASE64_STANDARD.encode([b]);
-        lines.push_str(&format!("{encoded} {}\n", u32::from(b) + 10));
-    }
-    for &(bytes, rank) in extra_merges {
-        let encoded = BASE64_STANDARD.encode(bytes);
-        lines.push_str(&format!("{encoded} {rank}\n"));
-    }
-    lines
-}
-
-fn synth_sine(sr: u32, freq: f32, secs: f32, amp: f32) -> Vec<f32> {
-    let n = (sr as f32 * secs).round() as usize;
-    (0..n)
-        .map(|i| (std::f32::consts::TAU * freq * i as f32 / sr as f32).sin() * amp)
-        .collect()
-}
-
-fn make_npy_f32(shape: &[usize], data: &[f32]) -> Vec<u8> {
-    let shape_str = if shape.len() == 1 {
-        format!("({},)", shape[0])
-    } else {
-        let parts: Vec<String> = shape.iter().map(usize::to_string).collect();
-        format!("({})", parts.join(", "))
-    };
-    let mut header = format!("{{'descr': '<f4', 'fortran_order': False, 'shape': {shape_str}, }}");
-    // Pad header so (10 + header_len) is divisible by 64 and ends with '\n'.
-    while (10 + header.len() + 1) % 64 != 0 {
-        header.push(' ');
-    }
-    header.push('\n');
-    let mut out = Vec::with_capacity(10 + header.len() + data.len() * 4);
-    out.extend_from_slice(b"\x93NUMPY");
-    out.push(1);
-    out.push(0);
-    out.extend_from_slice(&(header.len() as u16).to_le_bytes());
-    out.extend_from_slice(header.as_bytes());
-    for &v in data {
-        out.extend_from_slice(&v.to_le_bytes());
-    }
-    out
-}
-
-fn make_stored_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
-    let mut buf = Vec::new();
-    let mut central = Vec::new();
-    for &(name, data) in entries {
-        let local_offset = buf.len() as u32;
-        let name_bytes = name.as_bytes();
-        // Local file header (method 0 = stored)
-        buf.extend_from_slice(&0x0403_4b50_u32.to_le_bytes());
-        buf.extend_from_slice(&20_u16.to_le_bytes()); // version needed
-        buf.extend_from_slice(&0_u16.to_le_bytes()); // flags
-        buf.extend_from_slice(&0_u16.to_le_bytes()); // compression = stored
-        buf.extend_from_slice(&0_u16.to_le_bytes()); // mod time
-        buf.extend_from_slice(&0_u16.to_le_bytes()); // mod date
-        buf.extend_from_slice(&0_u32.to_le_bytes()); // crc32 (unchecked for stored test fixture)
-        buf.extend_from_slice(&(data.len() as u32).to_le_bytes());
-        buf.extend_from_slice(&(data.len() as u32).to_le_bytes());
-        buf.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
-        buf.extend_from_slice(&0_u16.to_le_bytes()); // extra len
-        buf.extend_from_slice(name_bytes);
-        buf.extend_from_slice(data);
-
-        // Central directory header
-        central.extend_from_slice(&0x0201_4b50_u32.to_le_bytes());
-        central.extend_from_slice(&20_u16.to_le_bytes());
-        central.extend_from_slice(&20_u16.to_le_bytes());
-        central.extend_from_slice(&0_u16.to_le_bytes());
-        central.extend_from_slice(&0_u16.to_le_bytes());
-        central.extend_from_slice(&0_u16.to_le_bytes());
-        central.extend_from_slice(&0_u16.to_le_bytes());
-        central.extend_from_slice(&0_u32.to_le_bytes());
-        central.extend_from_slice(&(data.len() as u32).to_le_bytes());
-        central.extend_from_slice(&(data.len() as u32).to_le_bytes());
-        central.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
-        central.extend_from_slice(&0_u16.to_le_bytes());
-        central.extend_from_slice(&0_u16.to_le_bytes());
-        central.extend_from_slice(&0_u16.to_le_bytes());
-        central.extend_from_slice(&0_u16.to_le_bytes());
-        central.extend_from_slice(&0_u32.to_le_bytes());
-        central.extend_from_slice(&local_offset.to_le_bytes());
-        central.extend_from_slice(name_bytes);
-    }
-    let cd_offset = buf.len() as u32;
-    let cd_size = central.len() as u32;
-    buf.extend_from_slice(&central);
-
-    // End of central directory record
-    buf.extend_from_slice(&0x0605_4b50_u32.to_le_bytes());
-    buf.extend_from_slice(&0_u16.to_le_bytes());
-    buf.extend_from_slice(&0_u16.to_le_bytes());
-    buf.extend_from_slice(&(entries.len() as u16).to_le_bytes());
-    buf.extend_from_slice(&(entries.len() as u16).to_le_bytes());
-    buf.extend_from_slice(&cd_size.to_le_bytes());
-    buf.extend_from_slice(&cd_offset.to_le_bytes());
-    buf.extend_from_slice(&0_u16.to_le_bytes());
-    buf
+    build_vocab_with_offset(10, extra_merges)
 }
 
 // ============================================================================
@@ -1155,8 +1057,8 @@ fn deep_e2e_emo_matrix_prototype_cosine_selection_exactness() -> TestResult {
             emo[r * CONDS_DIM + c] = (r + 1) as f32;
         }
     }
-    let spk_bytes: Vec<u8> = spk.iter().flat_map(|v| v.to_le_bytes()).collect();
-    let emo_bytes: Vec<u8> = emo.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let spk_bytes = f32_to_bytes(&spk);
+    let emo_bytes = f32_to_bytes(&emo);
     let st_bytes = safetensors::serialize(
         vec![
             (
@@ -1217,59 +1119,90 @@ fn deep_e2e_speaker_context_golden_fixture_and_missing_metadata_or_dtype_guards(
     }
 
     // Reject missing metadata / wrong dtype (F16 instead of F32) / missing `style`.
-    let conds_b = vec![0u8; CONDS_FRAMES * CONDS_DIM * 4];
-    let prompt_b = vec![0u8; 4 * PROMPT_CONDITION_DIM * 4];
-    let mel_b = vec![0u8; REF_MEL_BINS * 4 * 4];
-    let style_f16 = vec![0u8; STYLE_DIM * 2];
-    let meta = HashMap::from([
-        ("format_version".to_owned(), "1".to_owned()),
-        ("model_id".to_owned(), "test".to_owned()),
-        ("source_audio_blake3".to_owned(), "0".repeat(64)),
-        ("emo_alpha".to_owned(), "1.0".to_owned()),
-    ]);
-
-    let wrong_dtype = safetensors::serialize(
-        vec![
-            (
-                "conds",
-                TensorView::new(Dtype::F32, vec![1, CONDS_FRAMES, CONDS_DIM], &conds_b)?,
-            ),
-            (
-                "prompt_condition",
-                TensorView::new(Dtype::F32, vec![1, 4, PROMPT_CONDITION_DIM], &prompt_b)?,
-            ),
-            (
-                "ref_mel",
-                TensorView::new(Dtype::F32, vec![1, REF_MEL_BINS, 4], &mel_b)?,
-            ),
-            (
-                "style",
-                TensorView::new(Dtype::F16, vec![1, STYLE_DIM], &style_f16)?,
-            ),
-        ],
-        Some(meta.clone()),
-    )?;
+    let wrong_dtype = SpeakerStSpec {
+        style: Some((Dtype::F16, vec![1, STYLE_DIM], vec![0u8; STYLE_DIM * 2])),
+        meta: Some(default_speaker_meta("1")),
+        ..Default::default()
+    }
+    .serialize()?;
     assert!(SpeakerContext::from_safetensors_bytes(&wrong_dtype).is_err());
 
-    let missing_style = safetensors::serialize(
-        vec![
-            (
-                "conds",
-                TensorView::new(Dtype::F32, vec![1, CONDS_FRAMES, CONDS_DIM], &conds_b)?,
-            ),
-            (
-                "prompt_condition",
-                TensorView::new(Dtype::F32, vec![1, 4, PROMPT_CONDITION_DIM], &prompt_b)?,
-            ),
-            (
-                "ref_mel",
-                TensorView::new(Dtype::F32, vec![1, REF_MEL_BINS, 4], &mel_b)?,
-            ),
-        ],
-        Some(meta),
-    )?;
+    let missing_style = SpeakerStSpec {
+        style: None,
+        meta: Some(default_speaker_meta("1")),
+        ..Default::default()
+    }
+    .serialize()?;
     assert!(SpeakerContext::from_safetensors_bytes(&missing_style).is_err());
     Ok(())
+}
+
+fn make_npy_f32(shape: &[usize], data: &[f32]) -> Vec<u8> {
+    let shape_str = if shape.len() == 1 {
+        format!("({},)", shape[0])
+    } else {
+        format!(
+            "({})",
+            shape
+                .iter()
+                .map(usize::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    };
+    let mut hdr = format!("{{'descr': '<f4', 'fortran_order': False, 'shape': {shape_str}, }}");
+    while (10 + hdr.len() + 1) % 64 != 0 {
+        hdr.push(' ');
+    }
+    hdr.push('\n');
+    let mut out = Vec::with_capacity(10 + hdr.len() + data.len() * 4);
+    out.extend_from_slice(b"\x93NUMPY\x01\x00");
+    out.extend_from_slice(&(hdr.len() as u16).to_le_bytes());
+    out.extend_from_slice(hdr.as_bytes());
+    out.extend_from_slice(&f32_to_bytes(data));
+    out
+}
+
+fn make_stored_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let (mut buf, mut central) = (Vec::new(), Vec::new());
+    for &(name, data) in entries {
+        let (off, nb, len32, nlen) = (
+            (buf.len() as u32).to_le_bytes(),
+            name.as_bytes(),
+            (data.len() as u32).to_le_bytes(),
+            (name.len() as u16).to_le_bytes(),
+        );
+        buf.extend_from_slice(&[0x50, 0x4b, 0x03, 0x04, 20, 0]);
+        buf.extend_from_slice(&[0u8; 12]);
+        buf.extend_from_slice(&len32);
+        buf.extend_from_slice(&len32);
+        buf.extend_from_slice(&nlen);
+        buf.extend_from_slice(&[0, 0]);
+        buf.extend_from_slice(nb);
+        buf.extend_from_slice(data);
+
+        central.extend_from_slice(&[0x50, 0x4b, 0x01, 0x02, 20, 0, 20, 0]);
+        central.extend_from_slice(&[0u8; 12]);
+        central.extend_from_slice(&len32);
+        central.extend_from_slice(&len32);
+        central.extend_from_slice(&nlen);
+        central.extend_from_slice(&[0u8; 12]);
+        central.extend_from_slice(&off);
+        central.extend_from_slice(nb);
+    }
+    let (cd_off, cd_sz, cnt) = (
+        (buf.len() as u32).to_le_bytes(),
+        (central.len() as u32).to_le_bytes(),
+        (entries.len() as u16).to_le_bytes(),
+    );
+    buf.extend_from_slice(&central);
+    buf.extend_from_slice(&[0x50, 0x4b, 0x05, 0x06, 0, 0, 0, 0]);
+    buf.extend_from_slice(&cnt);
+    buf.extend_from_slice(&cnt);
+    buf.extend_from_slice(&cd_sz);
+    buf.extend_from_slice(&cd_off);
+    buf.extend_from_slice(&[0, 0]);
+    buf
 }
 
 #[test]
@@ -1308,7 +1241,7 @@ fn deep_e2e_spk_proj_weights_npz_valid_and_corrupt_guards() -> TestResult {
 fn deep_e2e_safetensors_loader_dead_weight_filtering_and_dedup() -> TestResult {
     // 1. SemanticModel: layer 16 kept, layer 17 + masked_spec_embed skipped, _mean/_std in buffers.
     let v4 = [1.0_f32, 2.0, 3.0, 4.0];
-    let b4: Vec<u8> = v4.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let b4 = f32_to_bytes(&v4);
     let sem_bytes = safetensors::serialize(
         vec![
             (
@@ -1484,26 +1417,14 @@ fn deep_e2e_sampler_top_p_nucleus_cutoff_and_always_keeps_top1() -> TestResult {
     let base_logits = [0.5_f32.ln(), 0.3_f32.ln(), 0.2_f32.ln()];
 
     // Tiny top_p = 0.01 must STILL keep the top-1 token (index 0) 100% of the time.
-    let p_tiny = SamplingParams::builder()
-        .greedy(false)
-        .top_k(TopK::new(0)?)
-        .top_p(TopP::new(0.01)?)
-        .temperature(Temperature::new(1.0)?)
-        .repetition_penalty(RepetitionPenalty::new(1.0)?)
-        .build();
+    let p_tiny = sampling_params(0, 0.01, 1.0)?;
     for _ in 0..40 {
         let mut l = base_logits;
         assert_eq!(sample_next_token(&mut l, &seen, &p_tiny, &mut rng)?, 0);
     }
 
     // top_p = 0.55 includes idx 0 (cum 0.5) and idx 1 (cum 0.8 > 0.55), excludes idx 2.
-    let p_mid = SamplingParams::builder()
-        .greedy(false)
-        .top_k(TopK::new(0)?)
-        .top_p(TopP::new(0.55)?)
-        .temperature(Temperature::new(1.0)?)
-        .repetition_penalty(RepetitionPenalty::new(1.0)?)
-        .build();
+    let p_mid = sampling_params(0, 0.55, 1.0)?;
     let mut saw_0 = false;
     let mut saw_1 = false;
     for _ in 0..120 {
@@ -1523,13 +1444,7 @@ fn deep_e2e_sampler_temperature_sharpness_and_top_k_zero_unbounded() -> TestResu
     let mut rng = SamplerRng::new(77);
 
     // Low temperature (0.05) sharpens [1.0, 0.5, 0.0, -0.5] heavily onto index 0.
-    let cold = SamplingParams::builder()
-        .greedy(false)
-        .top_k(TopK::new(0)?)
-        .top_p(TopP::new(1.0)?)
-        .temperature(Temperature::new(0.05)?)
-        .repetition_penalty(RepetitionPenalty::new(1.0)?)
-        .build();
+    let cold = sampling_params(0, 1.0, 0.05)?;
     let mut hits_zero_cold = 0usize;
     for _ in 0..80 {
         let mut l = [1.0_f32, 0.5, 0.0, -0.5];
@@ -1540,13 +1455,7 @@ fn deep_e2e_sampler_temperature_sharpness_and_top_k_zero_unbounded() -> TestResu
     assert_eq!(hits_zero_cold, 80);
 
     // High temperature (2.0) with top_k=0 spreads draws across all 4 tokens.
-    let hot = SamplingParams::builder()
-        .greedy(false)
-        .top_k(TopK::new(0)?)
-        .top_p(TopP::new(1.0)?)
-        .temperature(Temperature::new(2.0)?)
-        .repetition_penalty(RepetitionPenalty::new(1.0)?)
-        .build();
+    let hot = sampling_params(0, 1.0, 2.0)?;
     let mut counts = [0usize; 4];
     for _ in 0..200 {
         let mut l = [1.0_f32, 0.5, 0.0, -0.5];

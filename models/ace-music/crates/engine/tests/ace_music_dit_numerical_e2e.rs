@@ -28,26 +28,14 @@
     clippy::cast_sign_loss
 )]
 
+mod common;
+
+use common::{l2_dist, max_abs_diff};
 use tensa_ace_music::dit::{
     DEFAULT_AB3_STEPS, DIT_LATENT_CHANNELS, DitError, DitTowerConfig, OverlapContinuation,
     format_dit_lyrics_text, format_dit_prompt_text, integrate_ab3, seeded_noise, shifted_time_grid,
     sinusoid_timestep_f32,
 };
-
-fn l2_dist(a: &[f32], b: &[f32]) -> f32 {
-    a.iter()
-        .zip(b.iter())
-        .map(|(&x, &y)| (x - y) * (x - y))
-        .sum::<f32>()
-        .sqrt()
-}
-
-fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
-    a.iter()
-        .zip(b.iter())
-        .map(|(&x, &y)| (x - y).abs())
-        .fold(0.0f32, f32::max)
-}
 
 // ===========================================================================
 // Cross-platform CPU numerical & ODE invariants (18 tests)
@@ -533,148 +521,31 @@ mod metal_e2e {
 
     use half::bf16;
     use tensa_ace_music::{
-        dit::{
-            AudioRefinerWeights, DitError, DitFullAttnLayer, DitGdnLayer, DitLayer, DitModel,
-            DitProjections, DitTowerConfig, TextAttnWeights, TextEncoder, TextEncoderConfig,
-            TextEncoderLayer, TextGdnWeights, TextLayerMixer,
-        },
-        metal_runtime::{LinearWeight, MetalBuffer, MetalContext},
+        core::WeightPrecision,
+        dit::{DitError, DitModel, DitTowerConfig, TextEncoder},
+        metal_runtime::MetalContext,
     };
 
-    use super::{l2_dist, max_abs_diff};
-
-    fn shared_ctx() -> Arc<MetalContext> {
-        static CTX: OnceLock<Arc<MetalContext>> = OnceLock::new();
-        Arc::clone(CTX.get_or_init(|| Arc::new(MetalContext::new().expect("MetalContext"))))
-    }
-
-    fn det_bf16_buf(ctx: &MetalContext, n: usize, salt: usize, scale: f32) -> MetalBuffer {
-        let v: Vec<bf16> = (0..n)
-            .map(|i| bf16::from_f32((((i * 11 + salt * 13) % 23) as f32 - 11.0) * scale))
-            .collect();
-        ctx.buffer_from_slice(&v).expect("bf16 buf")
-    }
-
-    fn det_linear(ctx: &MetalContext, out_f: usize, in_f: usize, salt: usize) -> LinearWeight {
-        LinearWeight::Bf16 {
-            weight: det_bf16_buf(ctx, out_f * in_f, salt, 0.02),
-            bias: None,
-            in_features: in_f,
-            out_features: out_f,
-        }
-    }
+    use super::{
+        common::builders::{
+            build_mini_dit_with, build_mini_text_encoder as build_mini_te,
+            mini_dit_cfg as make_dit_cfg, shared_ctx,
+        },
+        l2_dist, max_abs_diff,
+    };
 
     fn mini_dit_cfg() -> DitTowerConfig {
-        DitTowerConfig {
-            hidden_size: 32,
-            intermediate_size: 64,
-            num_layers: 4,
-            full_attention_interval: 4,
-            latent_channels: 16,
-            timestep_dim: 32,
-            num_q_heads: 1,
-            num_kv_heads: 1,
-            head_dim: 32,
-            rotary_dim: 16,
-            rope_theta: 10_000_000.0,
-            gdn_num_k_heads: 1,
-            gdn_num_v_heads: 1,
-            gdn_head_k_dim: 32,
-            gdn_head_v_dim: 32,
-            gdn_conv_kernel: 4,
-            refiner_slots: 4,
-            rms_norm_eps: 1e-6,
-        }
+        make_dit_cfg(16)
     }
 
     fn build_mini_dit_with_refiner(ctx: Arc<MetalContext>, refiner_scale: f32) -> DitModel {
-        let cfg = mini_dit_cfg();
-        let conv_dim = cfg.gdn_conv_dim();
-        let val_dim = cfg.gdn_num_v_heads * cfg.gdn_head_v_dim;
-        let q_tot = cfg.num_q_heads * cfg.head_dim;
-        let kv_tot = cfg.num_kv_heads * cfg.head_dim;
-
-        let mut layers = Vec::with_capacity(cfg.num_layers);
-        for i in 0..cfg.num_layers {
-            let refiner = if i >= 2 {
-                Some(AudioRefinerWeights {
-                    key: det_bf16_buf(&ctx, cfg.refiner_slots * cfg.hidden_size, i + 50, 0.04),
-                    value: det_bf16_buf(&ctx, cfg.refiner_slots * cfg.hidden_size, i + 60, 0.04),
-                    scale: refiner_scale,
-                })
-            } else {
-                None
-            };
-            if cfg.is_full_attention(i) {
-                layers.push(DitLayer::FullAttn(DitFullAttnLayer {
-                    input_layernorm: det_bf16_buf(&ctx, cfg.hidden_size, i + 1, 0.01),
-                    q_proj: det_linear(&ctx, 2 * q_tot, cfg.hidden_size, i + 2),
-                    k_proj: det_linear(&ctx, kv_tot, cfg.hidden_size, i + 3),
-                    v_proj: det_linear(&ctx, kv_tot, cfg.hidden_size, i + 4),
-                    q_norm: det_bf16_buf(&ctx, cfg.head_dim, i + 5, 0.01),
-                    k_norm: det_bf16_buf(&ctx, cfg.head_dim, i + 6, 0.01),
-                    o_proj: det_linear(&ctx, cfg.hidden_size, q_tot, i + 7),
-                    refiner,
-                    post_layernorm: det_bf16_buf(&ctx, cfg.hidden_size, i + 8, 0.01),
-                    mlp_gate_up: det_linear(
-                        &ctx,
-                        2 * cfg.intermediate_size,
-                        cfg.hidden_size,
-                        i + 9,
-                    ),
-                    mlp_down: det_linear(&ctx, cfg.hidden_size, cfg.intermediate_size, i + 10),
-                }));
-            } else {
-                layers.push(DitLayer::Gdn(DitGdnLayer {
-                    input_layernorm: det_bf16_buf(&ctx, cfg.hidden_size, i + 11, 0.01),
-                    in_proj_qkv: det_linear(&ctx, conv_dim, cfg.hidden_size, i + 12),
-                    in_proj_z: det_linear(&ctx, val_dim, cfg.hidden_size, i + 13),
-                    in_proj_b: det_linear(&ctx, cfg.gdn_num_v_heads, cfg.hidden_size, i + 14),
-                    in_proj_a: det_linear(&ctx, cfg.gdn_num_v_heads, cfg.hidden_size, i + 15),
-                    conv1d_weight: det_bf16_buf(&ctx, conv_dim * cfg.gdn_conv_kernel, i + 16, 0.05),
-                    a_log_f32: ctx
-                        .buffer_from_slice(&vec![-0.8f32; cfg.gdn_num_v_heads])
-                        .expect("a_log"),
-                    dt_bias_f32: ctx
-                        .buffer_from_slice(&vec![0.25f32; cfg.gdn_num_v_heads])
-                        .expect("dt_bias"),
-                    norm_weight: ctx
-                        .buffer_from_slice(&vec![bf16::ONE; cfg.gdn_head_v_dim])
-                        .expect("norm"),
-                    out_proj: det_linear(&ctx, cfg.hidden_size, val_dim, i + 17),
-                    refiner,
-                    post_layernorm: det_bf16_buf(&ctx, cfg.hidden_size, i + 18, 0.01),
-                    mlp_gate_up: det_linear(
-                        &ctx,
-                        2 * cfg.intermediate_size,
-                        cfg.hidden_size,
-                        i + 19,
-                    ),
-                    mlp_down: det_linear(&ctx, cfg.hidden_size, cfg.intermediate_size, i + 20),
-                }));
-            }
-        }
-
-        let proj = DitProjections {
-            target_proj: det_linear(&ctx, cfg.hidden_size, cfg.latent_channels, 70),
-            src_proj: det_linear(&ctx, cfg.hidden_size, cfg.latent_channels, 71),
-            proj_in: det_linear(&ctx, cfg.hidden_size, 4 * cfg.hidden_size, 72),
-            music_token_embed: det_bf16_buf(&ctx, 64 * 16, 73, 0.05),
-            music_vocab_size: 64,
-            music_embed_dim: 16,
-            music_token_proj: det_linear(&ctx, cfg.hidden_size, 16, 74),
-            mask_embed: det_bf16_buf(&ctx, 2 * cfg.hidden_size, 75, 0.02),
-            time_embed: det_bf16_buf(&ctx, 16 * cfg.hidden_size, 76, 0.02),
-            time_embed_rows: 16,
-            silence_frame: vec![bf16::from_f32(0.01); cfg.latent_channels],
-            t_mlp_0: det_linear(&ctx, cfg.hidden_size, cfg.timestep_dim, 77),
-            t_mlp_2: det_linear(&ctx, cfg.hidden_size, cfg.hidden_size, 78),
-            null_vocal_token: vec![bf16::from_f32(0.1); cfg.hidden_size],
-            final_norm: det_bf16_buf(&ctx, cfg.hidden_size, 79, 0.01),
-            proj_out: det_linear(&ctx, cfg.hidden_size, cfg.hidden_size, 80),
-            flow_head: det_linear(&ctx, cfg.latent_channels, cfg.hidden_size, 81),
-        };
-        DitModel::from_parts(ctx, cfg, proj, layers).expect("mini dit")
+        build_mini_dit_with(
+            ctx,
+            mini_dit_cfg(),
+            WeightPrecision::Bf16,
+            refiner_scale,
+            64,
+        )
     }
 
     fn shared_dit() -> &'static DitModel {
@@ -683,71 +554,7 @@ mod metal_e2e {
     }
 
     fn build_mini_text_encoder(ctx: Arc<MetalContext>) -> TextEncoder {
-        let cfg = TextEncoderConfig {
-            vocab_size: 64,
-            hidden_size: 32,
-            intermediate_size: 64,
-            num_layers: 2,
-            num_heads: 2,
-            num_kv_heads: 1,
-            head_dim: 32,
-            rope_dim: 8,
-            rope_theta: 10_000.0,
-            gdn_num_v_heads: 2,
-            gdn_num_k_heads: 2,
-            gdn_head_dim: 32,
-            conv_kernel: 4,
-            rms_norm_eps: 1e-6,
-        };
-        let qkv_dim = (2 * cfg.gdn_num_k_heads + cfg.gdn_num_v_heads) * cfg.gdn_head_dim;
-        let v_dim = cfg.gdn_num_v_heads * cfg.gdn_head_dim;
-        let gdn = TextEncoderLayer {
-            input_layernorm: det_bf16_buf(&ctx, cfg.hidden_size, 1, 0.01),
-            post_attention_layernorm: det_bf16_buf(&ctx, cfg.hidden_size, 2, 0.01),
-            mixer: TextLayerMixer::Gdn(TextGdnWeights {
-                in_proj_qkv: det_linear(&ctx, qkv_dim, cfg.hidden_size, 3),
-                in_proj_z: det_linear(&ctx, v_dim, cfg.hidden_size, 4),
-                in_proj_a: det_linear(&ctx, cfg.gdn_num_v_heads, cfg.hidden_size, 5),
-                in_proj_b: det_linear(&ctx, cfg.gdn_num_v_heads, cfg.hidden_size, 6),
-                conv1d_weight: det_bf16_buf(&ctx, qkv_dim * cfg.conv_kernel, 7, 0.02),
-                a_log: ctx
-                    .buffer_from_slice(&vec![-0.5f32; cfg.gdn_num_v_heads])
-                    .expect("a_log"),
-                dt_bias: ctx
-                    .buffer_from_slice(&vec![0.1f32; cfg.gdn_num_v_heads])
-                    .expect("dt_bias"),
-                norm_weight: ctx
-                    .buffer_from_slice(&vec![bf16::ONE; cfg.gdn_head_dim])
-                    .expect("norm"),
-                out_proj: det_linear(&ctx, cfg.hidden_size, v_dim, 8),
-            }),
-            gate_proj: det_linear(&ctx, cfg.intermediate_size, cfg.hidden_size, 9),
-            up_proj: det_linear(&ctx, cfg.intermediate_size, cfg.hidden_size, 10),
-            down_proj: det_linear(&ctx, cfg.hidden_size, cfg.intermediate_size, 11),
-        };
-        let attn = TextEncoderLayer {
-            input_layernorm: det_bf16_buf(&ctx, cfg.hidden_size, 12, 0.01),
-            post_attention_layernorm: det_bf16_buf(&ctx, cfg.hidden_size, 13, 0.01),
-            mixer: TextLayerMixer::FullAttn(TextAttnWeights {
-                q_proj: det_linear(&ctx, cfg.num_heads * 2 * cfg.head_dim, cfg.hidden_size, 14),
-                k_proj: det_linear(&ctx, cfg.num_kv_heads * cfg.head_dim, cfg.hidden_size, 15),
-                v_proj: det_linear(&ctx, cfg.num_kv_heads * cfg.head_dim, cfg.hidden_size, 16),
-                o_proj: det_linear(&ctx, cfg.hidden_size, cfg.num_heads * cfg.head_dim, 17),
-                q_norm: det_bf16_buf(&ctx, cfg.head_dim, 18, 0.01),
-                k_norm: det_bf16_buf(&ctx, cfg.head_dim, 19, 0.01),
-            }),
-            gate_proj: det_linear(&ctx, cfg.intermediate_size, cfg.hidden_size, 20),
-            up_proj: det_linear(&ctx, cfg.intermediate_size, cfg.hidden_size, 21),
-            down_proj: det_linear(&ctx, cfg.hidden_size, cfg.intermediate_size, 22),
-        };
-        TextEncoder::new(
-            ctx.clone(),
-            cfg.clone(),
-            det_bf16_buf(&ctx, cfg.vocab_size * cfg.hidden_size, 23, 0.05),
-            vec![gdn, attn],
-            det_bf16_buf(&ctx, cfg.hidden_size, 24, 0.01),
-        )
-        .expect("mini text encoder")
+        build_mini_te(ctx, 64)
     }
 
     fn det_latents(frames: usize, ch: usize, salt: usize) -> Vec<f32> {

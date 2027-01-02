@@ -7,26 +7,26 @@
 #![warn(rust_2024_compatibility, missing_docs, missing_debug_implementations)]
 #![allow(clippy::disallowed_methods)]
 
+mod common;
+
 use std::{fs, time::Instant};
 
+use common::{
+    TestResult, assert_direct_units_invalid, assert_director_fmt_err, assert_director_plans_err,
+    assert_director_plans_invalid, assert_director_yaml_err, base_director_request,
+    offline_director,
+};
 use secrecy::SecretString;
 use tensa_index_tts::{
-    core::config::{
-        DurationFactor, EmotionVector, SpeakerSource, SynthesisRequest, SynthesisText, VoiceId,
-    },
+    core::config::{DurationFactor, EmotionVector, SynthesisRequest},
     director::{
         Director, DirectorConfig, DirectorError, ReadingStyle, control_ranges, plan_utterances,
         prepend_silence,
     },
 };
 
-type TestResult = Result<(), Box<dyn std::error::Error>>;
-
 fn base_req(script: &str) -> Result<SynthesisRequest, Box<dyn std::error::Error>> {
-    Ok(SynthesisRequest::builder()
-        .text(SynthesisText::new(script)?)
-        .speaker(SpeakerSource::VoiceId(VoiceId::new("speaker_01")?))
-        .build())
+    base_director_request("speaker_01", script)
 }
 
 #[test]
@@ -38,24 +38,23 @@ fn adv_director_empty_and_whitespace_only_tag_bodies_rejected() -> TestResult {
     ));
 
     // Whitespace-only or empty value bodies fail in plan_utterances.
-    for bad in [
-        "a[[ ]]b",
-        "a[[\t\n]]b",
-        "a[[=]]b",
-        "a[[=1.0]]b",
-        "a[[speed=]]b",
-        "a[[pause=]]b",
-        "a[[emo=]]b",
-        "a[[temp=]]b",
-        "a[[temperature=]]b",
-        "a[[lang=]]b",
-        "a[[voice=]]b",
-    ] {
-        assert!(
-            plan_utterances(&base_req(bad)?, 400).is_err(),
-            "expected rejection for malformed tag {bad:?}"
-        );
-    }
+    assert_director_plans_err(
+        "speaker_01",
+        &[
+            "a[[ ]]b",
+            "a[[\t\n]]b",
+            "a[[=]]b",
+            "a[[=1.0]]b",
+            "a[[speed=]]b",
+            "a[[pause=]]b",
+            "a[[emo=]]b",
+            "a[[temp=]]b",
+            "a[[temperature=]]b",
+            "a[[lang=]]b",
+            "a[[voice=]]b",
+        ],
+        400,
+    )?;
     Ok(())
 }
 
@@ -83,20 +82,18 @@ fn adv_director_overlapping_and_triple_bracket_sequences() -> TestResult {
 
 #[test]
 fn adv_director_deeply_nested_and_interleaved_malformed_tags() -> TestResult {
-    for bad in [
-        "一[[emo=calm:0.2[[speed=1.0]]]]二",
-        "一[[pause=[[pause=100]]]]二",
-        "一[[reset]][[unclosed",
-        "一[[pause=100\n]]二",
-        "[[speed=1.0",
-        "[[",
-    ] {
-        assert!(
-            plan_utterances(&base_req(bad)?, 300).is_err(),
-            "expected rejection for nested/malformed tag {bad:?}"
-        );
-    }
-    Ok(())
+    assert_director_plans_err(
+        "speaker_01",
+        &[
+            "一[[emo=calm:0.2[[speed=1.0]]]]二",
+            "一[[pause=[[pause=100]]]]二",
+            "一[[reset]][[unclosed",
+            "一[[pause=100\n]]二",
+            "[[speed=1.0",
+            "[[",
+        ],
+        300,
+    )
 }
 
 #[test]
@@ -131,42 +128,41 @@ fn adv_director_oversized_multibyte_utf8_256_vs_257_tag_boundary() -> TestResult
 
 #[test]
 fn adv_director_extreme_speed_values_zero_neg_huge_nan_inf_subnormal() -> TestResult {
-    for bad_speed in [
-        "0", "-0.0", "-1", "-999", "0.2499", "4.0001", "100", "1e38", "1e-40", "NaN", "nan", "inf",
-        "-inf", "infinity", "fast",
-    ] {
-        let script = format!("你好[[speed={bad_speed}]]世界");
-        assert!(
-            plan_utterances(&base_req(&script)?, 300).is_err(),
-            "speed={bad_speed} must be rejected"
-        );
-    }
-    Ok(())
+    assert_director_fmt_err(
+        "speaker_01",
+        "你好[[speed=",
+        "]]世界",
+        &[
+            "0", "-0.0", "-1", "-999", "0.2499", "4.0001", "100", "1e38", "1e-40", "NaN", "nan",
+            "inf", "-inf", "infinity", "fast",
+        ],
+        300,
+    )
 }
 
 #[test]
 fn adv_director_extreme_pause_values_negative_float_overflow_and_suffixes() -> TestResult {
-    for bad_pause in [
-        "-1",
-        "-5",
-        "-500ms",
-        "5001",
-        "999999",
-        "4294967296",
-        "99999999999999999999",
-        "100.5",
-        "100s",
-        "100MS",
-        "ms",
-        "NaN",
-        "inf",
-    ] {
-        let script = format!("你好[[pause={bad_pause}]]世界");
-        assert!(
-            plan_utterances(&base_req(&script)?, 300).is_err(),
-            "pause={bad_pause} must be rejected"
-        );
-    }
+    assert_director_fmt_err(
+        "speaker_01",
+        "你好[[pause=",
+        "]]世界",
+        &[
+            "-1",
+            "-5",
+            "-500ms",
+            "5001",
+            "999999",
+            "4294967296",
+            "99999999999999999999",
+            "100.5",
+            "100s",
+            "100MS",
+            "ms",
+            "NaN",
+            "inf",
+        ],
+        300,
+    )?;
 
     // Valid exact boundaries with and without `ms`.
     let p0 = plan_utterances(&base_req("甲[[pause=0ms]]乙[[pause=5000ms]]丙")?, 300)?;
@@ -178,38 +174,29 @@ fn adv_director_extreme_pause_values_negative_float_overflow_and_suffixes() -> T
 
 #[test]
 fn adv_director_extreme_temp_values_zero_neg_nan_inf_out_of_range() -> TestResult {
-    // Valid `Temperature` range is `0.05..=2.0`.
-    for bad_temp in [
+    let bad = [
         "0", "-0.5", "0.049", "2.001", "100", "NaN", "inf", "-inf", "hot",
-    ] {
-        for key in ["temp", "temperature"] {
-            let script = format!("你好[[{key}={bad_temp}]]世界");
-            assert!(
-                plan_utterances(&base_req(&script)?, 300).is_err(),
-                "{key}={bad_temp} must be rejected"
-            );
-        }
-    }
-    Ok(())
+    ];
+    assert_director_fmt_err("speaker_01", "你好[[temp=", "]]世界", &bad, 300)?;
+    assert_director_fmt_err("speaker_01", "你好[[temperature=", "]]世界", &bad, 300)
 }
 
 #[test]
 fn adv_director_unknown_emotion_names_and_case_sensitivity_matrix() -> TestResult {
-    // Unknown emotion names must be rejected.
-    for unknown in [
-        "furious",
-        "excited",
-        "bored",
-        "neutral_x",
-        "开心极了",
-        "123",
-    ] {
-        let script = format!("甲[[emo={unknown}:0.5]]乙");
-        assert!(
-            plan_utterances(&base_req(&script)?, 300).is_err(),
-            "unknown emotion {unknown:?} must be rejected"
-        );
-    }
+    assert_director_fmt_err(
+        "speaker_01",
+        "甲[[emo=",
+        ":0.5]]乙",
+        &[
+            "furious",
+            "excited",
+            "bored",
+            "neutral_x",
+            "开心极了",
+            "123",
+        ],
+        300,
+    )?;
 
     // Case-insensitive emotion names and NONE reset work deterministically.
     let plan = plan_utterances(
@@ -231,25 +218,25 @@ fn adv_director_unknown_emotion_names_and_case_sensitivity_matrix() -> TestResul
 
 #[test]
 fn adv_director_emotion_weight_adversarial_nan_inf_negative_and_positional() -> TestResult {
-    for bad_emo in [
-        "calm:NaN",
-        "calm:inf",
-        "calm:-inf",
-        "calm:-0.01",
-        "calm:1.01",
-        "calm:999",
-        "calm:",
-        ":0.5",
-        ",,,",
-        "0.1,0.2,0.3,0.4,0.5,0.6,0.7,1.5",
-        "0.1,0.2,0.3,0.4,0.5,0.6,0.7,NaN",
-    ] {
-        let script = format!("甲[[emo={bad_emo}]]乙");
-        assert!(
-            plan_utterances(&base_req(&script)?, 300).is_err(),
-            "invalid emo spec {bad_emo:?} must be rejected"
-        );
-    }
+    assert_director_fmt_err(
+        "speaker_01",
+        "甲[[emo=",
+        "]]乙",
+        &[
+            "calm:NaN",
+            "calm:inf",
+            "calm:-inf",
+            "calm:-0.01",
+            "calm:1.01",
+            "calm:999",
+            "calm:",
+            ":0.5",
+            ",,,",
+            "0.1,0.2,0.3,0.4,0.5,0.6,0.7,1.5",
+            "0.1,0.2,0.3,0.4,0.5,0.6,0.7,NaN",
+        ],
+        300,
+    )?;
 
     // Valid 8-element positional vector succeeds.
     let pos = plan_utterances(&base_req("甲[[emo=0.1,0,0.2,0,0,0.3,0,0.4]]乙")?, 300)?;
@@ -266,24 +253,22 @@ fn adv_director_emotion_weight_adversarial_nan_inf_negative_and_positional() -> 
 
 #[test]
 fn adv_director_command_name_case_and_whitespace_strictness() -> TestResult {
-    for bad in [
-        "甲[[PAUSE=100]]乙",
-        "甲[[Speed=1.0]]乙",
-        "甲[[EMO=calm:0.3]]乙",
-        "甲[[TEMP=0.8]]乙",
-        "甲[[VOICE=tyr]]乙",
-        "甲[[LANG=en]]乙",
-        "甲[[RESET]]乙",
-        "甲[[reset=true]]乙",
-        "甲[[ pause=100 ]]乙",
-        "甲[[pause = 100]]乙",
-    ] {
-        assert!(
-            plan_utterances(&base_req(bad)?, 300).is_err(),
-            "strict command syntax must reject {bad:?}"
-        );
-    }
-    Ok(())
+    assert_director_plans_err(
+        "speaker_01",
+        &[
+            "甲[[PAUSE=100]]乙",
+            "甲[[Speed=1.0]]乙",
+            "甲[[EMO=calm:0.3]]乙",
+            "甲[[TEMP=0.8]]乙",
+            "甲[[VOICE=tyr]]乙",
+            "甲[[LANG=en]]乙",
+            "甲[[RESET]]乙",
+            "甲[[reset=true]]乙",
+            "甲[[ pause=100 ]]乙",
+            "甲[[pause = 100]]乙",
+        ],
+        300,
+    )
 }
 
 #[test]
@@ -358,20 +343,15 @@ fn adv_director_utf8_source_ranges_cover_exact_slices_with_multibyte_controls() 
 
 #[test]
 fn adv_director_only_controls_and_whitespace_rejected() -> TestResult {
-    for script in [
-        "[[reset]]",
-        "[[speed=1.0]][[emo=calm:0.3]]   \n\n\t[[reset]]",
-        "[[voice=alice]][[lang=en]][[temp=0.7]]",
-    ] {
-        assert!(
-            matches!(
-                plan_utterances(&base_req(script)?, 300),
-                Err(DirectorError::Invalid(_))
-            ),
-            "control-only script {script:?} must be rejected"
-        );
-    }
-    Ok(())
+    assert_director_plans_invalid(
+        "speaker_01",
+        &[
+            "[[reset]]",
+            "[[speed=1.0]][[emo=calm:0.3]]   \n\n\t[[reset]]",
+            "[[voice=alice]][[lang=en]][[temp=0.7]]",
+        ],
+        300,
+    )
 }
 
 #[test]
@@ -524,47 +504,38 @@ fn adv_director_reading_style_and_emotion_serde_roundtrip() -> TestResult {
 #[tokio::test]
 async fn adv_director_config_yaml_adversarial_validation() -> TestResult {
     let dir = tempfile::tempdir()?;
+    assert_director_yaml_err(
+        dir.path(),
+        &[
+            (
+                "unknown_field.yaml",
+                "model: deepseek-flash\nunknownField: 123\n",
+            ),
+            ("timeout_zero.yaml", "timeoutSecs: 0\n"),
+            ("timeout_over.yaml", "timeoutSecs: 121\n"),
+            ("tokens_low.yaml", "maxTokens: 255\n"),
+            ("tokens_high.yaml", "maxTokens: 8193\n"),
+            ("model_empty.yaml", "model: \"\"\n"),
+            ("model_slash.yaml", "model: \"deepseek/bad\"\n"),
+            ("model_space.yaml", "model: \"deepseek flash\"\n"),
+        ],
+        false,
+    )
+    .await?;
 
-    for (name, yaml) in [
-        (
-            "unknown_field.yaml",
-            "model: deepseek-flash\nunknownField: 123\n",
-        ),
-        ("timeout_zero.yaml", "timeoutSecs: 0\n"),
-        ("timeout_over.yaml", "timeoutSecs: 121\n"),
-        ("tokens_low.yaml", "maxTokens: 255\n"),
-        ("tokens_high.yaml", "maxTokens: 8193\n"),
-        ("model_empty.yaml", "model: \"\"\n"),
-        ("model_slash.yaml", "model: \"deepseek/bad\"\n"),
-        ("model_space.yaml", "model: \"deepseek flash\"\n"),
-    ] {
-        let path = dir.path().join(name);
-        fs::write(&path, yaml)?;
-        assert!(
-            DirectorConfig::from_yaml_file(&path).await.is_err(),
-            "expected config rejection for {name}"
-        );
-    }
-
-    // Over 64 KiB YAML file must be rejected cleanly.
-    let huge_path = dir.path().join("huge.yaml");
     let huge = format!("# {}\nmodel: deepseek-flash\n", "x".repeat(66_000));
-    fs::write(&huge_path, huge)?;
-    assert!(matches!(
-        DirectorConfig::from_yaml_file(&huge_path).await,
-        Err(DirectorError::Invalid(_))
-    ));
+    assert_director_yaml_err(dir.path(), &[("huge.yaml", huge.as_str())], true).await?;
 
-    // Valid exact boundary config accepted.
     let ok_path = dir.path().join("ok.yaml");
     fs::write(
         &ok_path,
         "model: deepseek-v4.1_flash\ntimeoutSecs: 120\nmaxTokens: 8192\n",
     )?;
     let cfg = DirectorConfig::from_yaml_file(&ok_path).await?;
-    assert_eq!(cfg.model, "deepseek-v4.1_flash");
-    assert_eq!(cfg.timeout_secs, 120);
-    assert_eq!(cfg.max_tokens, 8192);
+    assert_eq!(
+        (cfg.model.as_str(), cfg.timeout_secs, cfg.max_tokens),
+        ("deepseek-v4.1_flash", 120, 8192)
+    );
     Ok(())
 }
 
@@ -608,66 +579,28 @@ fn adv_director_api_key_adversarial_rejection_and_debug_redaction() -> TestResul
 
 #[tokio::test]
 async fn adv_director_direct_units_offline_adversarial_limits() -> TestResult {
-    let director = Director::new(
-        DirectorConfig::default(),
-        SecretString::from("sk-offline-test"),
-    )?;
-
-    // 0 units
-    assert!(matches!(
-        director
-            .direct_units(&[], ReadingStyle::Natural, None)
-            .await,
-        Err(DirectorError::Invalid(_))
-    ));
-    // 129 units
-    let many = vec!["hello"; 129];
-    assert!(matches!(
-        director
-            .direct_units(&many, ReadingStyle::Natural, None)
-            .await,
-        Err(DirectorError::Invalid(_))
-    ));
-    // Whitespace-only, `[[` control injection, NUL byte
-    for bad in ["   ", "text [[pause=100]]", "bad\0unit"] {
-        assert!(matches!(
-            director
-                .direct_units(&[bad], ReadingStyle::Natural, None)
-                .await,
-            Err(DirectorError::Invalid(_))
-        ));
-    }
-    // Total > 16,384 bytes
-    let huge = "a".repeat(16_385);
-    assert!(matches!(
-        director
-            .direct_units(&[huge.as_str()], ReadingStyle::Natural, None)
-            .await,
-        Err(DirectorError::Invalid(_))
-    ));
-    // Brief > 1,024 bytes or with NUL
-    let long_brief = "b".repeat(1_025);
-    assert!(matches!(
-        director
-            .direct_units(&["ok"], ReadingStyle::Poetry, Some(long_brief.as_str()))
-            .await,
-        Err(DirectorError::Invalid(_))
-    ));
-    assert!(matches!(
-        director
-            .direct_units(&["ok"], ReadingStyle::Poetry, Some("bad\0brief"))
-            .await,
-        Err(DirectorError::Invalid(_))
-    ));
+    let director = offline_director()?;
+    let (many, huge, long_brief) = (vec!["hello"; 129], "a".repeat(16_385), "b".repeat(1_025));
+    assert_direct_units_invalid(
+        &director,
+        &[
+            (&[], ReadingStyle::Natural, None),
+            (&many, ReadingStyle::Natural, None),
+            (&["   "], ReadingStyle::Natural, None),
+            (&["text [[pause=100]]"], ReadingStyle::Natural, None),
+            (&["bad\0unit"], ReadingStyle::Natural, None),
+            (&[huge.as_str()], ReadingStyle::Natural, None),
+            (&["ok"], ReadingStyle::Poetry, Some(&long_brief)),
+            (&["ok"], ReadingStyle::Poetry, Some("bad\0brief")),
+        ],
+    )
+    .await;
     Ok(())
 }
 
 #[tokio::test]
 async fn adv_director_annotate_offline_adversarial_limits() -> TestResult {
-    let director = Director::new(
-        DirectorConfig::default(),
-        SecretString::from("sk-offline-test"),
-    )?;
+    let director = offline_director()?;
 
     let huge = "a".repeat(16_385);
     let too_many_stanzas = "line\n\n".repeat(129);
