@@ -28,6 +28,10 @@ use pulp::{Arch, Simd, WithSimd};
 ))]
 use crate::quant::quantize_activations_group_i8;
 use crate::quant::{QuantizedActivationsI8, linear_q4_group_batch, linear_q4_group_vec};
+pub use crate::quant_packed_batch::{
+    dequant_row_q4_packed, linear_q4_packed_batch, linear_q4_packed_batch_prequant,
+    linear_q4_packed_batch_prequant_row_range,
+};
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 use crate::quant_sdot::unpack_q4_u4x16;
 #[cfg(all(

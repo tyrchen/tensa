@@ -24,8 +24,10 @@ pub use crate::{
         linear_q8_i8_vec, linear_q8_i8_vec_prequant, quantize_vec_i8,
     },
     quant_packed::{
-        PackedQ4Rhs, linear_q4_group_batch_prequant_row_range, linear_q4_group_vec_prequant,
-        linear_q4_packed_vec, linear_q4_packed_vec_prequant, pack_q4_rhs_4row,
+        PackedQ4Rhs, dequant_row_q4_packed, linear_q4_group_batch_prequant_row_range,
+        linear_q4_group_vec_prequant, linear_q4_packed_batch, linear_q4_packed_batch_prequant,
+        linear_q4_packed_batch_prequant_row_range, linear_q4_packed_vec,
+        linear_q4_packed_vec_prequant, pack_q4_rhs_4row,
     },
     quant_q4_split16::{
         dequant_row_q4_split16_g64, dot_q4_split16_g64_i8, linear_q4_split16_g64_batch_prequant,

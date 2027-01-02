@@ -29,6 +29,7 @@ mod packed_gemm;
 pub mod quant;
 mod quant_i8;
 mod quant_packed;
+mod quant_packed_batch;
 mod quant_q4_split16;
 mod quant_sdot;
 pub mod rnn;
