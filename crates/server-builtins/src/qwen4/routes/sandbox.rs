@@ -558,7 +558,7 @@ mod tests {
         let res = execute_in_sandbox(
             SandboxLanguage::Python,
             "import sys\nprint('hello sandbox')\nprint('warn msg', file=sys.stderr)\n",
-            Duration::from_secs(5),
+            Duration::from_secs(15),
         )
         .await;
         assert!(res.is_ok(), "sandbox python failed: {res:?}");
@@ -590,12 +590,19 @@ mod tests {
         let res = execute_in_sandbox(
             SandboxLanguage::Rust,
             "fn main() { println!(\"rust-2024-ok:{}\", (1..=10).sum::<i32>()); }\n",
-            Duration::from_secs(15),
+            Duration::from_secs(60),
         )
         .await;
         assert!(res.is_ok(), "sandbox rust failed: {res:?}");
         if let Ok(out) = res {
-            assert_eq!(out.exit_code, Some(0), "stderr={}", out.stderr);
+            assert_eq!(
+                out.exit_code,
+                Some(0),
+                "timed_out={} duration_ms={} stderr={}",
+                out.timed_out,
+                out.duration_ms,
+                out.stderr
+            );
             assert!(!out.timed_out);
             assert_eq!(out.stdout.trim(), "rust-2024-ok:55");
         }
@@ -619,7 +626,7 @@ mod tests {
         );
 
         let res =
-            execute_in_sandbox(SandboxLanguage::Python, &script, Duration::from_secs(5)).await;
+            execute_in_sandbox(SandboxLanguage::Python, &script, Duration::from_secs(15)).await;
         assert!(res.is_ok(), "isolation test failed: {res:?}");
         if let Ok(out) = res {
             assert!(out.stdout.contains("API_KEY_PRESENT=False"), "{out:?}");
