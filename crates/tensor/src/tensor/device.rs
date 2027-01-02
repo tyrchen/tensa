@@ -77,13 +77,37 @@ impl<B: PrimBackend> Device<B> {
         };
         let use_batching = matches!(kind, DeviceKind::Metal | DeviceKind::Cuda);
         let allocator = CachingAllocator::new(Arc::clone(&backend));
+        let queue = Arc::new(Mutex::new(Vec::with_capacity(MAX_QUEUED_GPU_OPS)));
+        let flush_lock = Arc::new(Mutex::new(()));
+        if use_batching {
+            let weak_backend = Arc::downgrade(&backend);
+            let weak_ops = Arc::downgrade(&ops);
+            let weak_queue = Arc::downgrade(&queue);
+            let weak_flush_lock = Arc::downgrade(&flush_lock);
+            allocator.set_oom_flush_hook(Arc::new(move || {
+                let (Some(b), Some(o), Some(q), Some(fl)) = (
+                    weak_backend.upgrade(),
+                    weak_ops.upgrade(),
+                    weak_queue.upgrade(),
+                    weak_flush_lock.upgrade(),
+                ) else {
+                    return;
+                };
+                // Non-blocking lock attempt avoids re-entrant deadlock if an allocation ever
+                // occurs inside a custom flush path; another flushing thread is already draining.
+                let Ok(_guard) = fl.try_lock() else {
+                    return;
+                };
+                let _ = flush_queued_ops::<B>(&b, &o, &q);
+            }));
+        }
         Ok(Self {
             backend,
             ops,
             allocator,
             rng: Arc::new(Mutex::new(PhiloxState::new(0))),
-            queue: Arc::new(Mutex::new(Vec::with_capacity(MAX_QUEUED_GPU_OPS))),
-            flush_lock: Arc::new(Mutex::new(())),
+            queue,
+            flush_lock,
             optim_fused_ops: Arc::new(Mutex::new(None)),
             use_batching,
             placement,
@@ -160,45 +184,7 @@ impl<B: PrimBackend> Device<B> {
             .flush_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let ops = {
-            let mut guard = self
-                .queue
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if guard.is_empty() {
-                return Ok(());
-            }
-            std::mem::take(&mut *guard)
-        };
-        let mut cmd = self.backend.begin_concurrent_batch(true)?;
-        let mut written: Vec<usize> = Vec::with_capacity(32);
-        let mut read: Vec<usize> = Vec::with_capacity(64);
-        for op in &ops {
-            let mut read_haz = false;
-            let mut write_haz = false;
-            op.visit_hazards(
-                |r| {
-                    if written.contains(&r) {
-                        read_haz = true;
-                    }
-                },
-                |w| {
-                    if written.contains(&w) || read.contains(&w) {
-                        write_haz = true;
-                    }
-                },
-            );
-            if read_haz || write_haz {
-                cmd.barrier()?;
-                written.clear();
-                read.clear();
-            }
-            self.ops.encode_queued(&self.backend, &mut cmd, op)?;
-            op.visit_hazards(|r| read.push(r), |w| written.push(w));
-        }
-        cmd.commit_and_wait()?;
-        drop(ops);
-        Ok(())
+        flush_queued_ops::<B>(&self.backend, &self.ops, &self.queue)
     }
 
     /// Enqueues a custom fused kernel callback (`CustomFunction`, `SharedTrainOps`, `SharedQatOps`)
@@ -382,4 +368,49 @@ impl<B: PrimBackend> ResourceLifecycle for Device<B> {
             cache_misses: s.cache_misses,
         }
     }
+}
+
+fn flush_queued_ops<B: Backend>(
+    backend: &B,
+    prim_ops: &PrimOps<B>,
+    queue: &Mutex<Vec<QueuedPrim<B>>>,
+) -> Result<()> {
+    let ops = {
+        let mut guard = queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.is_empty() {
+            return Ok(());
+        }
+        std::mem::take(&mut *guard)
+    };
+    let mut cmd = backend.begin_concurrent_batch(true)?;
+    let mut written: Vec<usize> = Vec::with_capacity(32);
+    let mut read: Vec<usize> = Vec::with_capacity(64);
+    for op in &ops {
+        let mut read_haz = false;
+        let mut write_haz = false;
+        op.visit_hazards(
+            |r| {
+                if written.contains(&r) {
+                    read_haz = true;
+                }
+            },
+            |w| {
+                if written.contains(&w) || read.contains(&w) {
+                    write_haz = true;
+                }
+            },
+        );
+        if read_haz || write_haz {
+            cmd.barrier()?;
+            written.clear();
+            read.clear();
+        }
+        prim_ops.encode_queued(backend, &mut cmd, op)?;
+        op.visit_hazards(|r| read.push(r), |w| written.push(w));
+    }
+    cmd.commit_and_wait()?;
+    drop(ops);
+    Ok(())
 }

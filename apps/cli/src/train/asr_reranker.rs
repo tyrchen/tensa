@@ -77,6 +77,7 @@ fn run_train_aut_asr(args: TrainAsrArgs) -> Result<()> {
     let batch_size = args.batch_size.max(1);
     let grad_accum = args.grad_accum.max(1);
     let grad_checkpoint = args.grad_checkpoint && !args.no_grad_checkpoint;
+    let adamw_8bit = args.adamw_8bit && !args.no_adamw_8bit;
     if args.plan || args.plan_json || args.dry_run {
         let teacher_spec = args
             .teacher_model
@@ -93,6 +94,7 @@ fn run_train_aut_asr(args: TrainAsrArgs) -> Result<()> {
                 )
                 .with_teacher_spec(&spec, teacher_spec.as_ref())
                 .with_batch_and_checkpoint(&spec, batch_size, grad_accum, grad_checkpoint)
+                .with_adamw_8bit(&spec, adamw_8bit)
                 .with_max_steps(args.max_steps);
         let mut out = io::stdout().lock();
         if args.plan_json {
@@ -134,6 +136,7 @@ fn run_train_aut_asr(args: TrainAsrArgs) -> Result<()> {
                     "batchSize": batch_size,
                     "gradAccum": grad_accum,
                     "gradCheckpoint": grad_checkpoint,
+                    "adamw8bit": adamw_8bit,
                     "maxSteps": args.max_steps,
                     "warmupSteps": args.warmup_steps,
                     "logEvery": args.log_every,
@@ -164,6 +167,7 @@ fn run_train_aut_asr(args: TrainAsrArgs) -> Result<()> {
         batch_size,
         grad_accum,
         grad_checkpoint,
+        adamw_8bit,
         seed: args.seed,
         max_steps: args.max_steps,
         warmup_steps: args.warmup_steps,
@@ -821,6 +825,8 @@ mod tests {
             grad_accum: 1,
             grad_checkpoint: true,
             no_grad_checkpoint: false,
+            adamw_8bit: true,
+            no_adamw_8bit: false,
             max_steps: None,
             warmup_steps: 0,
             log_every: 10,

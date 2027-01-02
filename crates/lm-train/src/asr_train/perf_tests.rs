@@ -610,16 +610,103 @@ fn test_should_estimate_plan_vram_with_checkpoint_batch_and_bf16_teacher() {
         .with_teacher_spec(&student_spec, Some(&teacher_spec))
         .with_batch_and_checkpoint(&student_spec, 4, 1, false);
 
+    let p_ckpt_b4_fp32_opt = p_ckpt_b4.clone().with_adamw_8bit(&student_spec, false);
+
     assert_eq!(p_ckpt_b1.total_steps, 25);
     assert_eq!(p_ckpt_b4.total_steps, 25);
+    assert!(p_ckpt_b1.adamw_8bit);
+    assert!(!p_ckpt_b4_fp32_opt.adamw_8bit);
     assert!(p_ckpt_b1.teacher_total_params > 1_500_000_000);
     assert!(
         p_ckpt_b4.estimated_peak_bytes > p_ckpt_b1.estimated_peak_bytes,
         "batch_size=4 should estimate more peak memory than batch_size=1"
     );
     assert!(
+        p_ckpt_b4_fp32_opt.estimated_peak_bytes
+            > p_ckpt_b4.estimated_peak_bytes + 4 * 1024 * 1024 * 1024,
+        "FP32 AdamW should estimate >4 GiB more VRAM than 8-bit AdamW on 0.6B student"
+    );
+    assert!(
         p_nockpt_b4.estimated_peak_bytes > p_ckpt_b4.estimated_peak_bytes + 4 * 1024 * 1024 * 1024,
         "grad_checkpoint=false should estimate multi-GiB more activation VRAM than true"
+    );
+}
+
+#[test]
+fn test_should_keep_live_bytes_flat_across_steps_for_adamw_8bit_and_fp32() {
+    let spec = perf_test_spec(16, 4);
+    let mut final_live_by_mode = [0_usize; 2];
+
+    for (mode_idx, adamw_8bit) in [true, false].into_iter().enumerate() {
+        let dev = Device::new(Arc::new(CpuContext::new())).expect("cpu dev");
+        let cfg = AutAsrTrainConfig {
+            wrapper: MultimodalWrapperConfig {
+                encoder_policy: SubmodulePolicy::Full,
+                projector_policy: SubmodulePolicy::Full,
+                llm_policy: SubmodulePolicy::Full,
+                ..MultimodalWrapperConfig::default()
+            },
+            lr: 5e-4,
+            weight_decay: 0.01,
+            kl_coef: 0.0,
+            epochs: 4,
+            batch_size: 2,
+            grad_accum: 1,
+            grad_checkpoint: true,
+            adamw_8bit,
+            seed: 13,
+            max_steps: Some(4),
+            warmup_steps: 1,
+            log_every: 1,
+            max_grad_norm: 1.0,
+            kd_kl_coef: 0.5,
+            kd_topk: 8,
+            kd_temp: 2.0,
+            ..AutAsrTrainConfig::default()
+        };
+        let mut trainer = AutAsrTrainer::new(&dev, spec.clone(), cfg).expect("trainer");
+        let teacher = AutAsrTeacher::from_spec_frozen(&dev, spec.clone()).expect("teacher");
+        trainer.attach_teacher(teacher).expect("attach teacher");
+
+        let samples = vec![
+            AutAsrSample::new(deterministic_mel(&dev, 16, 24, 0.2), vec![2, 5, 7]),
+            AutAsrSample::new(deterministic_mel(&dev, 16, 36, 0.8), vec![3, 6, 9, 11]),
+        ];
+
+        let mut step_live_bytes = Vec::new();
+        let hist = trainer
+            .fit_with_callbacks(
+                &samples,
+                |m| {
+                    assert!(m.total_loss.is_finite() && m.ce_loss.is_finite());
+                    step_live_bytes.push(dev.allocator_stats().live_bytes);
+                },
+                |_| {},
+            )
+            .expect("fit 4 steps");
+
+        assert_eq!(hist.len(), 4);
+        assert_eq!(step_live_bytes.len(), 4);
+        // After Step 1 initializes optimizer states, live_bytes must stay flat across Steps 2..4
+        // with zero retained autograd graph or activation leaks.
+        for s in 1..4 {
+            assert_eq!(
+                step_live_bytes[s],
+                step_live_bytes[0],
+                "[adamw_8bit={adamw_8bit}] live_bytes grew from step 1 ({}) to step {} ({})",
+                step_live_bytes[0],
+                s + 1,
+                step_live_bytes[s]
+            );
+        }
+        final_live_by_mode[mode_idx] = step_live_bytes[3];
+    }
+
+    assert!(
+        final_live_by_mode[0] < final_live_by_mode[1],
+        "adamw_8bit=true live_bytes ({}) must be strictly smaller than fp32 ({})",
+        final_live_by_mode[0],
+        final_live_by_mode[1]
     );
 }
 

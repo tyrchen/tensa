@@ -170,6 +170,20 @@ pub struct TrainAsrArgs {
     /// Disable per-layer activation gradient checkpointing.
     #[arg(long, default_value_t = false)]
     pub no_grad_checkpoint: bool,
+    /// Use GPU-native 8-bit blockwise quantized AdamW optimizer states (~4x lower optimizer VRAM;
+    /// default `true`; pass `--no-adamw-8bit` or `--adamw-8bit=false` for FP32 AdamW states).
+    #[arg(
+        long,
+        default_value_t = true,
+        action = clap::ArgAction::Set,
+        num_args = 0..=1,
+        default_missing_value = "true",
+        overrides_with = "no_adamw_8bit"
+    )]
+    pub adamw_8bit: bool,
+    /// Disable 8-bit quantized AdamW optimizer states (use FP32 m/v moments).
+    #[arg(long, default_value_t = false)]
+    pub no_adamw_8bit: bool,
     /// Optional maximum optimizer steps cap across all epochs.
     #[arg(long)]
     pub max_steps: Option<usize>,

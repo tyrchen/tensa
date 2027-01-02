@@ -140,6 +140,19 @@ pub(crate) fn register_cpu_ext_kernels(lib: &mut CpuLibraryBuilder) {
         Ok(())
     });
 
+    lib.register("prim_cast_i32_to_f32", |args| {
+        let count = args.bytes_as::<u32>(2)? as usize;
+        let src = args.buffer_slice::<i32>(0, count)?;
+        let dst = args.buffer_mut_slice::<f32>(1, count)?;
+        for (d, &s) in dst.iter_mut().zip(src.iter()) {
+            #[allow(clippy::cast_precision_loss)]
+            {
+                *d = s as f32;
+            }
+        }
+        Ok(())
+    });
+
     lib.register("prim_cumsum_f32", |args| {
         let p = args.bytes_as::<ExtCumsumParams>(2)?;
         let (outer, len, inner) = (p.outer as usize, p.len as usize, p.inner as usize);

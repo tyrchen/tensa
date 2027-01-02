@@ -69,6 +69,10 @@ pub struct AutAsrTrainPlan {
     /// Whether activation gradient checkpointing is enabled across AudioTower & Decoder layers.
     #[serde(default = "default_grad_checkpoint")]
     pub grad_checkpoint: bool,
+    /// Whether GPU-native 8-bit blockwise AdamW optimizer states are enabled (~4x lower optimizer
+    /// VRAM).
+    #[serde(default = "default_adamw_8bit")]
+    pub adamw_8bit: bool,
     /// Total frozen teacher parameters when online KD is enabled (`0` otherwise).
     #[serde(default)]
     pub teacher_total_params: usize,
@@ -117,6 +121,23 @@ impl AutAsrTrainPlan {
             self.teacher_total_params,
             self.batch_size,
             self.grad_checkpoint,
+            self.adamw_8bit,
+        );
+        self
+    }
+
+    /// Configures 8-bit vs FP32 AdamW optimizer states, updating the peak memory estimate.
+    #[must_use]
+    pub fn with_adamw_8bit(mut self, spec: &AutAsrModelSpec, adamw_8bit: bool) -> Self {
+        self.adamw_8bit = adamw_8bit;
+        self.estimated_peak_bytes = estimate_peak_vram_bytes(
+            spec,
+            self.encoder_total_params + self.projector_total_params + self.llm_total_params,
+            self.total_trainable_params,
+            self.teacher_total_params,
+            self.batch_size,
+            self.grad_checkpoint,
+            self.adamw_8bit,
         );
         self
     }
@@ -146,6 +167,7 @@ impl AutAsrTrainPlan {
             self.teacher_total_params,
             self.batch_size,
             self.grad_checkpoint,
+            self.adamw_8bit,
         );
         self
     }
@@ -213,10 +235,10 @@ impl AutAsrTrainPlan {
         format!(
             "tensa train asr plan | arch={} | model_type={}\n  Policies         : encoder={:?}, \
              projector={:?}, llm={:?}\n{qat_line}{kd_line}  Execution        : batch_size={}, \
-             grad_accum={}, grad_checkpoint={}\n  Encoder params   : {:.2} M trainable / {:.2} M \
-             total\n  Projector params : {:.2} M trainable / {:.2} M total\n  LLM params       : \
-             {:.2} M trainable / {:.2} M total\n  Total trainable  : {:.2} M | examples={} | \
-             epochs={} | steps={}\n  Est. peak memory : {:.1} MiB\n",
+             grad_accum={}, grad_checkpoint={}, adamw_8bit={}\n  Encoder params   : {:.2} M \
+             trainable / {:.2} M total\n  Projector params : {:.2} M trainable / {:.2} M total\n  \
+             LLM params       : {:.2} M trainable / {:.2} M total\n  Total trainable  : {:.2} M | \
+             examples={} | epochs={} | steps={}\n  Est. peak memory : {:.1} MiB\n",
             self.arch,
             self.model_type,
             self.encoder_policy,
@@ -225,6 +247,7 @@ impl AutAsrTrainPlan {
             self.batch_size,
             self.grad_accum,
             self.grad_checkpoint,
+            self.adamw_8bit,
             self.encoder_trainable_params as f64 / 1e6,
             self.encoder_total_params as f64 / 1e6,
             self.projector_trainable_params as f64 / 1e6,
@@ -276,13 +299,16 @@ fn estimate_peak_vram_bytes(
     teacher_total_params: usize,
     batch_size: usize,
     grad_checkpoint: bool,
+    adamw_8bit: bool,
 ) -> usize {
     let b = batch_size.max(1);
     // Student master weights in FP32 (4 B/param) + step-scoped BF16 autocast weight cache
-    // (2 B/param) + FP32 gradients & AdamW m/v moments (12 B/trainable param).
+    // (2 B/param) + FP32 gradients (4 B/trainable param) + AdamW m/v moments (2 B/trainable param
+    // for block-256 8-bit states vs 8 B/trainable param for FP32 states).
     let student_weights = student_total_params.saturating_mul(4);
     let bf16_cache = student_total_params.saturating_mul(2);
-    let grad_and_optim = total_trainable_params.saturating_mul(12);
+    let optim_bytes_per_param = if adamw_8bit { 6 } else { 12 };
+    let grad_and_optim = total_trainable_params.saturating_mul(optim_bytes_per_param);
     // Frozen BF16 teacher weights (2 B/param on GPU).
     let teacher_weights = teacher_total_params.saturating_mul(2);
 
@@ -431,6 +457,7 @@ pub fn estimate_aut_asr_plan(
         0,
         eff_batch,
         default_grad_checkpoint(),
+        default_adamw_8bit(),
     );
 
     AutAsrTrainPlan {
@@ -456,6 +483,7 @@ pub fn estimate_aut_asr_plan(
         batch_size: eff_batch,
         grad_accum: 1,
         grad_checkpoint: default_grad_checkpoint(),
+        adamw_8bit: default_adamw_8bit(),
         teacher_total_params: 0,
         total_steps,
         estimated_peak_bytes,
@@ -491,6 +519,10 @@ pub struct AutAsrTrainConfig {
     /// `true`).
     #[serde(default = "default_grad_checkpoint")]
     pub grad_checkpoint: bool,
+    /// Use GPU-native 8-bit blockwise quantized AdamW optimizer states (~4x lower optimizer VRAM;
+    /// default `true`).
+    #[serde(default = "default_adamw_8bit")]
+    pub adamw_8bit: bool,
     /// Deterministic PRNG seed used for length-bucketed batch shuffling (default `42`).
     #[serde(default = "default_seed")]
     pub seed: u64,
@@ -541,6 +573,10 @@ const fn default_grad_checkpoint() -> bool {
     true
 }
 
+const fn default_adamw_8bit() -> bool {
+    true
+}
+
 const fn default_seed() -> u64 {
     42
 }
@@ -568,6 +604,7 @@ impl Default for AutAsrTrainConfig {
             batch_size: default_batch_size(),
             grad_accum: default_grad_accum(),
             grad_checkpoint: default_grad_checkpoint(),
+            adamw_8bit: default_adamw_8bit(),
             seed: default_seed(),
             max_steps: None,
             warmup_steps: 0,

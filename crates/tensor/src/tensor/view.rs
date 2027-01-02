@@ -325,11 +325,22 @@ impl<B: PrimBackend> Tensor<B> {
                 })?;
                 Ok(dst)
             }
+            (DType::I32, DType::F32) => {
+                let dst = Self::alloc_uninit(&self.device, src.shape().clone(), DType::F32)?;
+                self.device.enqueue(QueuedPrim::Ext(
+                    crate::prim_ops::ext::ExtQueuedPrim::CastI32ToF32 {
+                        src: Arc::clone(&src.storage),
+                        dst: Arc::clone(&dst.storage),
+                        count: src.numel(),
+                    },
+                ))?;
+                Ok(dst)
+            }
             (DType::BF16, DType::F16) | (DType::F16, DType::BF16) => {
                 src.to_dtype(DType::F32)?.to_dtype(target)
             }
             _ => Err(TensorError::DType {
-                expected: "F32, BF16, or F16",
+                expected: "F32, BF16, F16, or I32->F32",
                 got: target,
             }),
         }

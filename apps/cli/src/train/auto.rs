@@ -298,6 +298,8 @@ pub(super) fn run_train_auto(args: TrainAutoArgs) -> Result<()> {
                 grad_accum: 1,
                 grad_checkpoint: true,
                 no_grad_checkpoint: false,
+                adamw_8bit: true,
+                no_adamw_8bit: false,
                 max_steps: None,
                 warmup_steps: 0,
                 log_every: 10,

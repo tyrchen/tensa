@@ -147,7 +147,8 @@ impl MemoryPolicy {
         )
     }
 
-    /// Computes bytes permanently reserved for the OS, WindowServer, and kernel subsystems.
+    /// Computes bytes permanently reserved for the OS, WindowServer, and kernel subsystems on
+    /// unified-memory hosts (`unified_memory == true`).
     #[must_use]
     pub fn os_reserve_bytes(&self, total_bytes: u64) -> u64 {
         if total_bytes == 0 {
@@ -159,6 +160,20 @@ impl MemoryPolicy {
         }
         let pct = total_bytes.saturating_mul(self.os_reserve_pct) / 100;
         pct.clamp(self.min_os_reserve_bytes, self.max_os_reserve_bytes)
+    }
+
+    /// Computes driver/context safety margin reserved on discrete GPUs (`unified_memory == false`,
+    /// e.g. NVIDIA CUDA).
+    ///
+    /// Discrete GPUs do not share VRAM with the host OS or desktop compositor, so only a small
+    /// safety margin (`min(256 MiB, total / 64)`) is reserved rather than the 12% unified-memory
+    /// OS headroom.
+    #[must_use]
+    pub fn discrete_vram_reserve_bytes(&self, total_bytes: u64) -> u64 {
+        if total_bytes == 0 {
+            return 0;
+        }
+        (total_bytes / 64).min(256 * MIB)
     }
 
     /// Computes wired-memory safety margin reserved below `wired_limit_bytes`.
@@ -194,8 +209,12 @@ impl MemoryPolicy {
         if telemetry.pressure >= MemoryPressure::Warning {
             return 0;
         }
-        let os_reserve = self.os_reserve_bytes(telemetry.total_bytes);
-        let avail_after_reserve = telemetry.available_bytes.saturating_sub(os_reserve);
+        let reserve = if telemetry.unified_memory {
+            self.os_reserve_bytes(telemetry.total_bytes)
+        } else {
+            self.discrete_vram_reserve_bytes(telemetry.total_bytes)
+        };
+        let avail_after_reserve = telemetry.available_bytes.saturating_sub(reserve);
         let wired_headroom = self.wired_headroom_bytes(telemetry);
         avail_after_reserve
             .min(wired_headroom)
@@ -678,6 +697,52 @@ mod tests {
         assert_eq!(policy.wired_headroom_bytes(&wired_tight), 2 * GIB);
         assert!(policy.check_wiring(&wired_tight, 3 * GIB).is_err());
         assert!(policy.check_wiring(&wired_tight, GIB).is_ok());
+    }
+
+    #[test]
+    fn test_policy_uses_compact_reserve_on_discrete_gpu_and_preserves_unified_memory() {
+        let policy = MemoryPolicy::default();
+
+        // Discrete A100-40GB (39.50 GiB): reserves 256 MiB instead of 12% (4.74 GiB).
+        let a100_40g = MemoryTelemetry {
+            total_bytes: (39 * GIB) + (512 * MIB),
+            available_bytes: (39 * GIB) + (512 * MIB),
+            wired_bytes: 0,
+            wired_limit_bytes: 0,
+            device_allocated_bytes: 0,
+            recommended_working_set_bytes: (39 * GIB) + (512 * MIB),
+            pressure: MemoryPressure::Normal,
+            unified_memory: false,
+        };
+        assert_eq!(
+            policy.discrete_vram_reserve_bytes(a100_40g.total_bytes),
+            256 * MIB
+        );
+        assert_eq!(
+            policy.safe_available_bytes(&a100_40g, 0),
+            a100_40g.available_bytes - 256 * MIB
+        );
+        // 38 GiB fits comfortably on discrete A100-40GB now (previously failed at 34.76 GiB!).
+        assert!(
+            policy
+                .check_alloc(&a100_40g, 38 * GIB, 0, "discrete_training")
+                .is_ok()
+        );
+
+        // Discrete 80GB GPU also caps driver reserve at 256 MiB (not 8 GiB).
+        assert_eq!(policy.discrete_vram_reserve_bytes(80 * GIB), 256 * MIB);
+
+        // Small synthetic discrete budget (1 GiB) scales down to total / 64 = 16 MiB.
+        assert_eq!(policy.discrete_vram_reserve_bytes(GIB), 16 * MIB);
+
+        // Apple Silicon unified memory retains the full 12% OS reserve unchanged.
+        let unified = sample_64g_telemetry(32, 6);
+        let unified_reserve = policy.os_reserve_bytes(unified.total_bytes);
+        assert_eq!(unified_reserve, (64 * GIB * 12) / 100);
+        assert_eq!(
+            policy.safe_available_bytes(&unified, 0),
+            32 * GIB - unified_reserve
+        );
     }
 
     #[test]

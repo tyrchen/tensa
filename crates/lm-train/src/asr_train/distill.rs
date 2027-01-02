@@ -96,6 +96,9 @@ impl<B: PrimBackend + TrainBackend> AutAsrTeacher<B> {
         if dev.backend().caps().kind != DeviceKind::Cpu {
             let _ = teacher.cast_weights_bf16()?;
         }
+        // Release temporary FP32 load/LoRA-fold/cast buffers immediately so the caching allocator
+        // does not pin multi-GiB idle teacher scratch across training steps.
+        dev.trim_cache();
         Ok(teacher)
     }
 
