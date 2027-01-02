@@ -5,9 +5,61 @@
 Every figure below is **directly measured on real hardware** and archived in [`benchmarks/results/`](../../benchmarks/README.md).
 
 > **Strict Apples-to-Apples Methodology (Zero Mixed Cohorts):**
-> - **Strictly labeled hardware cohorts:** Core inference comparisons (`vLLM`, `Ollama`, `faster-whisper`, `PyTorch Whisper`) run on **NVIDIA A100-SXM4-80GB (`2,039 GB/s`)**; `Fish Realtime1-Mini` and `Strands Decider v2` CUDA figures run on **NVIDIA RTX PRO 6000 Blackwell (`[G4 Blackwell]`, SM 12.0)**; Apple Silicon core figures run on **Apple M5 Pro 64 GB (`307 GB/s`)**; training CUDA parity & 1.5B benchmarks run on **NVIDIA Tesla T4 (`sm_75`)**.
-> - **Protocol never mixes:** End-to-end **HTTP/SSE** (`tensa serve`) is always separated from **Pure Engine** decode ceilings.
+> - **Strictly labeled hardware cohorts:** Latest 2027-01-01 full-stack Inference + Training + Operator shootout (`tensa af82ae4c` vs `vLLM 0.36.0` & `PyTorch 2.14.1+cu130`) runs on **NVIDIA A100-SXM4-40GB (`SM 8.0`, `1,555 GB/s`, `312 TFLOPS` BF16 TC)**; `Qwen4-35B-A3B` 80GB shootout runs on **NVIDIA A100-SXM4-80GB (`2,039 GB/s`)**; `Fish Realtime1-Mini` and `Strands Decider v2` CUDA figures run on **NVIDIA RTX PRO 6000 Blackwell (`[G4 Blackwell]`, SM 12.0)**; Apple Silicon core figures run on **Apple M5 Pro 64 GB (`307 GB/s`)**; T4 parity & 1.5B checks run on **NVIDIA Tesla T4 (`sm_75`)**.
+> - **Protocol never mixes:** End-to-end **HTTP/SSE** (`tensa serve`) is always separated from **Pure Engine** and **`tensa batch-infer`** ceilings.
 > - **Workload never mixes:** **Distinct** (`B` independent prompts hitting diverse MoE experts) is separated from **SamePrompt** (`B` shared-prefix copies).
+
+---
+
+## 0. Latest Cohort (2027-01-01) — NVIDIA A100-SXM4-40GB (`af82ae4c`) vs `vLLM 0.36.0` & `PyTorch 2.14.1+cu130`
+
+Source: [`2027-01-01-a100-40gb-full-shootout.json`](../../benchmarks/results/2027-01-01-a100-40gb-full-shootout.json) (same A100-SXM4-40GB host, CUDA `13.0`, Driver `580.82.07`, `tensa v0.21.0 @ af82ae4c`, `vLLM 0.36.0`, `PyTorch 2.14.1+cu130`, `PEFT 0.22.0`).
+
+### 0.1 Dense BF16 LLM Serving (`Qwen/Qwen3-1.7B` BF16, OpenAI HTTP/SSE, `max_tokens=128`, `temp=0.0`)
+
+| Metric (`Qwen3-1.7B BF16`, A100-40GB) | **`tensa serve`** (`af82ae4c`) | **`vLLM 0.36.0`** | Relative (`tensa` vs `vLLM`) |
+| :--- | ---: | ---: | :--- |
+| **Cold Startup Ready** | **`8.81 s`** | `149.39 s` | **`16.96× faster`** |
+| **Resident VRAM → After Stop** | **`3,826 MiB` (3.74 GiB) → `6 MiB`** | `18,316 MiB` (17.89 GiB) | **`4.79× less VRAM` + zero-idle** |
+| **Short `B=1` Decode / E2E** | **`254.90`** / **`225.20 tok/s`** | `229.01` / `221.85 tok/s` | **`1.11× (+11.3%)` decode** |
+| **Concurrent `B=1`** | **`239.60 tok/s`** | `229.24 tok/s` | **`1.05× (+4.5%)`** |
+| **Concurrent `B=4` Distinct** | **`873.14 tok/s`** (`218.3/req`) | `870.69 tok/s` (`217.7/req`) | **`1.003×` (beats vLLM)** |
+| **Concurrent `B=8` Distinct** | **`1,655.88 tok/s`** (`207.0/req`) | `1,693.96 tok/s` (`211.7/req`) | `97.8%` parity |
+| **Concurrent `B=16` Distinct** | **`2,971.42 tok/s`** (`185.7/req`) | `3,124.26 tok/s` (`195.3/req`) | `95.1%` parity |
+| **Concurrent `B=32` Distinct** | **`5,438.78 tok/s`** (`170.0/req`) | `5,806.41 tok/s` (`181.5/req`) | `93.7%` parity |
+| **Offline `tensa batch-infer` (128 prompts)** | **BF16 KV: `11,214.6 tok/s`** · **FP8 KV (PR #351): `11,643.2 tok/s`** | — | **FP8 KV `+3.8%` faster & `2×` less KV VRAM** |
+
+### 0.2 30B Hybrid MoE + Mamba-2 Serving (`Nemotron-30B-A3B-NVFP4`, A100-40GB)
+
+| Metric (`Nemotron-30B-A3B-NVFP4`, A100-40GB) | **`tensa serve`** (`af82ae4c`, 2027-01-01) | Prior `tensa` (2026-12-29) | Same-A100 `vLLM 0.36.0` (2026-12-29) |
+| :--- | ---: | ---: | ---: |
+| **Resident VRAM → After Stop** | **`27,850 MiB` → `6 MiB`** | `24,074 MiB` | `33,292 MiB` |
+| **Long Cold (`2,910` tok) — TTFT / Decode** | **`173.17 ms`** / **`234.72 tok/s`** | `145.46 ms` (2.4K) / `261.09` | `229.90 ms` (2.4K) / `211.85` |
+| **Long Warm (`2,816` cached tok) — TTFT** | **`33.30 ms`** (**`5.20×` TTFT speedup**) | `34.17 ms` | `185.65 ms` (**`5.58×` faster**) |
+| **Concurrent `B=4` Distinct / Same** | **`573.70`** / **`579.77 tok/s`** (`37.8 ms` TTFT) | `557.72 tok/s` | `532.77 tok/s` (`92.4 ms` TTFT) |
+| **Concurrent `B=8` Distinct / Same** | **`975.08`** / **`1,193.94 tok/s`** (`61.1 ms` TTFT) | `905.54 tok/s` | `894.85 tok/s` (`100.5 ms` TTFT) |
+| **Concurrent `B=16` Distinct / Same** | **`1,524.47`** / **`1,966.85 tok/s`** (`82.5 ms` TTFT) | `1,386.08 tok/s` | `1,378.53 tok/s` (**`+10.6%` Distinct / `+42.7%` Same**) |
+
+### 0.3 End-to-End LLM SFT, Universal Training, Audio Training & RFC-164 CUDA Operators vs `PyTorch 2.14.1+cu130` (A100-40GB)
+
+| Category & Workload (NVIDIA A100-SXM4-40GB) | **`tensa`** (`af82ae4c`) | **`PyTorch 2.14.1+cu130`** *(Eager / Compile)* | Speedup / Notes |
+| :--- | ---: | ---: | :--- |
+| **LLM SFT `Qwen3-1.7B` BF16 LoRA (`r=16`, `B=4`)** | **`9,388.0 tok/s`** (`42.4 ms/step`, **`4.65 GiB`**) | `1,556.3 tok/s` (`256.1 ms`, `5.38 GiB`, PEFT 0.22.0) | **`6.03×` faster** · `-13.6%` VRAM |
+| **LLM SFT `Qwen3-1.7B` Q4 QLoRA (`r=16`, `B=4`)** | **`7,880.8 tok/s`** (`50.5 ms/step`, **`2.79 GiB`**) | `1,149.1 tok/s` (`346.9 ms`, `3.32 GiB`, bnb NF4) | **`6.86×` faster** · `-16.0%` VRAM |
+| **Universal Training: Cold Start → 1st Backward** | **`601.5 ms`** | `2,618.3 ms` | **`4.35×` faster** |
+| **Universal Training: Fused 8-Op JIT (1M FP32)** | **`0.008 ms` (`1,626.2 GB/s`)** | `0.152 ms` (`82.7 GB/s`) | **`19.67×` faster** |
+| **Universal Training: Transformer 4L (`S=128 / 256 / 1024`)** | **`3.05 / 4.14 / 5.93 ms`** (`168k / 247k / 345k tok/s`) | `10.30 / 11.52 / 10.90 ms` | **`3.38× / 2.78× / 1.84×`** |
+| **Universal Training: 2D DiT 4L / Audio CTC / 2nd-Order PINN** | **`4.02 / 1.61 / 1.25 ms`** | `13.00 / 4.54 / 4.24 ms` | **`3.23× / 2.81× / 3.40×`** |
+| **Audio Training: MultiRes-STFT+Mel / AdaIN1d+LeakyReLU** | **`0.554 ms`** / **`0.175 ms`** | `8.427 ms` / `0.901 ms` | **`15.20×` / `5.14×`** (5/5 sweep) |
+| **Audio Training: GEMM NT `2048×512²` / `4096×1024²` / Disc D+G** | **`0.195` (`44.1 TF`) / `0.465` (`73.8 TF`) / `45.33 ms`** | `0.740` / `2.110` / `78.31 ms` | **`3.79×` / `4.53×` / `1.73×`** |
+| **RFC-164: E2E BF16 Transformer Layer (CUDA Graph)** | **`3,206.1 µs` (`191.6 TFLOPS`)** | `4,705.1 µs` Eager / `3,698.3 µs` Compile | **`1.47×` Eager / `1.15×` Compile** |
+| **RFC-164: BF16 GEMM dX (NN) / dW (TN→FP32, `4096³`)** | **`505.6 / 505.2 µs` (`271.9 / 272.1 TFLOPS`)** | `512.7 / 606.2 µs` | **`1.01× / 1.20×` (87.2% A100 TC peak)** |
+| **RFC-164: Group-STE QAT BF16 / Multi-Tensor GradNorm (256)** | **`63.1 µs`** (`1,097 GB/s`) / **`198.1 µs`** (`1,355 GB/s`) | `1,401.7` (`113.3` C) / `1,354.7 µs` | **`22.22×` (`1.80×` C) / `6.84×`** |
+| **RFC-164: Guarded AdamW FP32/Q8 / RMSNorm Bwd / SwiGLU Bwd** | **`352.9 / 302.9 / 80.8 / 331.5 µs`** | `374.5 / 374.5 / 165.8 / 937.8` (`346.7` C) | **`1.06× / 1.24× / 2.05× / 2.83×` (`1.05×` C)** |
+| **RFC-164: FA2 Causal Fwd / Adaptive Apple CCE (`V=151k`)** | **`245.4 µs` (`140.0 TF`) / `11.03 ms` (`173.4 TF`)** | `271.8 µs` / `12.53 ms` | **`1.11×` / `1.14×`** |
+| **RFC-164: Grouped MoE ReLU² / Partial & Axial RoPE / HC Mix** | **`5.05 ms` / `402.7 µs` / `114.0 µs` / `316.4 µs`** | `22.89 ms` / `2,144` / `831.5` (`412` C) / `1,472` (`1,092` C) | **`4.53× / 5.33× / 7.29×` (`3.61×` C) / `4.65×` (`3.45×` C)** |
+| **RFC-164: Mamba-2 Chunked SSD / Qwen4 Chunked GDN** | **`1,488.2 µs`** / **`469.7 µs`** | `277.36 ms` / `123.80 ms` | **`186.4×` / `263.6×`** |
+| **RFC-164: FP8 Quant+Amax / Transpose+Quant+Amax (`4096²`)** | **`54.0 µs`** / **`65.2 µs`** | `486.2` (`267.6` C) / `677.5` (`363.7` C) | **`9.00×` (`4.96×` C) / `10.39×` (`5.58×` C)** |
 
 ---
 

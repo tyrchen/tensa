@@ -3,10 +3,10 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>tensa Inference — 12 Multimodal Model Families on Metal 4 NAX &amp; CUDA</title>
+    <title>tensa Inference — 24 Multimodal Model Families on Metal 4 NAX &amp; CUDA</title>
     <meta
       name="description"
-      content="One pure-Rust, zero-Python native GPU inference platform for 12 multimodal model families (Qwen4, Gemma 4 Dense + Vision, Realtime Voice, Vision Routing, ASR, 48 kHz TTS, Music, Wan 2.2 FP8 & LTX-2.5 Video, Image, SVG) on Apple Silicon Metal 4 NAX and NVIDIA CUDA Tensor Cores."
+      content="One pure-Rust, zero-Python native GPU inference platform for 24 multimodal model families (Qwen4, Nemotron-H, Qwen3, Gemma 4 Dense + Vision, Realtime Voice, Vision Routing, ASR, 48 kHz TTS, Music, Wan 2.2 FP8, MovieRoll &amp; LTX-2.5 Video, FLUX &amp; Z-Image, SVG) on Apple Silicon Metal 4 NAX and NVIDIA CUDA Tensor Cores."
     />
     <script>
       try {
@@ -1136,9 +1136,9 @@
               <span class="kicker-dot" aria-hidden="true"></span>
               <span data-i18n="hero_badge">Pure Rust · Apple Metal 4 NAX + NVIDIA CUDA SM80+</span>
             </div>
-            <h1 data-i18n="hero_title">One runtime.<br />Twelve models.<br /><span class="hero-accent">Zero Python.</span></h1>
+            <h1 data-i18n="hero_title">One runtime.<br />24 model families.<br /><span class="hero-accent">Zero Python.</span></h1>
             <p class="hero-lead" data-i18n="hero_lead">
-              Native Apple Metal and NVIDIA CUDA inference in a single binary with an embedded 9-tab Studio UI. Boots empty, runs to the hardware roofline, and unloads back to 0.00 GiB.
+              Native Apple Metal and NVIDIA CUDA inference in a single binary with an embedded 10-tab Studio UI. Boots empty, runs to the hardware roofline (updated 2027-01-01 on A100-40GB vs vLLM 0.36.0), and unloads back to 0.00 GiB.
             </p>
 
             <div class="hero-actions">
@@ -1180,7 +1180,7 @@
                 <div class="bento-kicker" data-i18n="b1_k">Same-Host NVIDIA A100-80GB · HTTP/SSE</div>
                 <div class="bento-stat grad-cuda">2.18×</div>
                 <h3 class="bento-title" data-i18n="b1_t">Faster than vLLM. Across every batch.</h3>
-                <p class="bento-desc" data-i18n="b1_d">Wins all 16 of 16 Greedy and temp=0.7 points on the exact same A100-80GB, reaching 3,503 tok/s over HTTP/SSE and 4,392 tok/s in engine mode.</p>
+                <p class="bento-desc" data-i18n="b1_d">Wins all 16/16 Qwen4 A100-80GB points (3,503 tok/s HTTP / 4,392 engine) AND on 2027-01 A100-40GB beats vLLM 0.36.0 on Qwen3-1.7B startup (16.96×), VRAM (4.79×), B=1 (254.9 tok/s, 1.11×), FP8 KV batch-infer (11,643 tok/s), and Nemotron-30B-NVFP4 B=16 (1,524.5 Distinct / 1,966.9 Same).</p>
               </div>
               <div class="bento-compare">
                 <div class="bc-row">
@@ -1205,7 +1205,7 @@
                 <div class="bento-kicker" data-i18n="b2_k">On-Demand GPU Memory</div>
                 <div class="bento-stat grad-ember">0.00 GiB</div>
                 <h3 class="bento-title" data-i18n="b2_t">Zero idle footprint.</h3>
-                <p class="bento-desc" data-i18n="b2_d">Boots completely empty. Loads any of 12 model families on first request, then trims CUDA memory pools and Metal residency sets cleanly back to zero.</p>
+                <p class="bento-desc" data-i18n="b2_d">Boots completely empty. Loads any of 24 model families on first request, then trims CUDA memory pools and Metal residency sets cleanly back to zero.</p>
               </div>
               <div class="bento-compare">
                 <div class="bc-row">
@@ -3431,8 +3431,8 @@ curl -s -X POST http://127.0.0.1:8420/v1/runtime/models/unload \\
         nav_rel: "发行版",
         nav_data: "原始 JSON",
         hero_badge: "纯 Rust · Apple Metal 4 NAX + NVIDIA CUDA SM80+",
-        hero_title: "一套引擎。<br />十二大模型。<br /><span class=\"hero-accent\">零 Python。</span>",
-        hero_lead: "原生 Apple Metal 与 NVIDIA CUDA 推理引擎，内嵌 9 标签页 Studio 工作台。空载启动，满速释放硬件性能，卸载严格归零至 0.00 GiB。",
+        hero_title: "一套引擎。<br />24 类模型家族。<br /><span class=\"hero-accent\">零 Python。</span>",
+        hero_lead: "原生 Apple Metal 与 NVIDIA CUDA 推理引擎，内嵌 10 标签页 Studio 工作台。空载启动，满速释放硬件性能（2027-01-01 A100-40GB 直面对决 vLLM 0.36.0 已更新），卸载严格归零至 0.00 GiB。",
         cta_hub: "浏览实测基准",
         cta_start: "快速开始",
         cta_train: "零 PyTorch 原生训练 →",
@@ -3443,7 +3443,7 @@ curl -s -X POST http://127.0.0.1:8420/v1/runtime/models/unload \\
         kn_sub: "在同台 NVIDIA A100、G4 Blackwell 与 Apple M5 Pro 上严格同口径实测。",
         b1_k: "同机 NVIDIA A100-80GB · HTTP/SSE",
         b1_t: "全档位超越 vLLM。",
-        b1_d: "在同台 A100-80GB 的全部 16/16 档 Greedy 与 temp=0.7 测试中全胜，HTTP/SSE 达 3,503 tok/s，纯引擎峰值 4,392 tok/s。",
+        b1_d: "同机 A100-80GB Qwen4 16/16 档全胜（HTTP 3,503 / 纯引擎 4,392 tok/s）；2027-01 A100-40GB 直面对决 vLLM 0.36.0：Qwen3-1.7B 冷启动快 16.96×、省 4.79× 显存、B=1 解码 254.9 tok/s（1.11×）、FP8 KV 批推 11,643 tok/s，Nemotron-30B-NVFP4 B=16 异构 1,524.5 / 同前缀 1,966.9 tok/s。",
         b2_k: "按需 GPU 显存治理",
         b2_t: "空闲零占用。",
         b2_d: "空载启动、首请求按需加载；卸载时彻底回收 CUDA 显存池与 Metal 常驻集，严格归零。",

@@ -247,4 +247,4 @@ curl -sf -X DELETE "http://127.0.0.1:8420/v1/train/sessions/${SID}" | jq
 
 ## Verified Real-Hardware Training Numbers
 
-Full tables and PyTorch 2.11 FP64/BF16 autograd parity results are archived in [Benchmarks](benchmarks.md#7-native-zero-pytorch-training-benchmarks-apple-m5-pro--nvidia-tesla-t4).
+Full tables — including the latest **2027-01-01 NVIDIA A100-SXM4-40GB full-stack shootout vs `PyTorch 2.14.1+cu130` & `PEFT 0.22.0`** (`Qwen3-1.7B` SFT `9,388 tok/s` BF16 / `7,881 tok/s` Q4, 8/9 Universal CUDA wins `1.84×–19.67×`, 5/5 Audio CUDA wins `1.73×–15.20×`, and `191.6 TFLOPS` E2E BF16 Transformer Layer `1.47×` Eager / `1.15×` `torch.compile`), plus Apple M5 Pro and Tesla T4 PyTorch FP64 autograd parity results — are archived in [Benchmarks](benchmarks.md).

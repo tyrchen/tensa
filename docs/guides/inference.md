@@ -2,7 +2,7 @@
 
 > **Back to:** [README](../../README.md) · [Training Guide](training.md) · [Benchmarks](benchmarks.md) · [Architecture](architecture.md) · [Interactive Inference Hub (GH Pages)](https://tyrchen.github.io/tensa/inference.html)
 
-`tensa` runs **12 multimodal model families** natively in pure Rust across **Apple Silicon (Metal 2/3/4.1 NAX)** and **NVIDIA GPUs (CUDA SM75–SM90+ Tensor Cores)** behind one unified binary, zero-idle on-demand GPU lifecycle (`0.00 GiB` idle memory), OpenAI / Anthropic / Realtime / Decide APIs, and an embedded 10-tab React 19 Studio UI.
+`tensa` runs **24 multimodal model families** natively in pure Rust across **Apple Silicon (Metal 2/3/4.1 NAX)** and **NVIDIA GPUs (CUDA SM75–SM90+ Tensor Cores)** behind one unified binary, zero-idle on-demand GPU lifecycle (`0.00 GiB` idle memory), OpenAI / Anthropic / Realtime / Decide APIs, and an embedded 10-tab React 19 Studio UI. See [Benchmarks](benchmarks.md) for the latest **2027-01-01 NVIDIA A100-SXM4-40GB shootout vs `vLLM 0.36.0`** (`Qwen3-1.7B` BF16 `16.96×` faster startup, `4.79×` less VRAM, `1.11×` `B=1` decode, `11,643 tok/s` FP8 KV `batch-infer`; `Nemotron-30B-A3B-NVFP4` `1,524.5 tok/s` `B=16` Distinct / `1,966.9` Same).
 
 ---
 
