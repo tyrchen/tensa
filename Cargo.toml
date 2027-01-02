@@ -125,7 +125,7 @@ winnow = "1.0.4"
 # tensa foundation crates
 tensa = { version = "0.20", path = "crates/tensa" }
 tensa-audio-train = { version = "0.21", path = "crates/audio-train" }
-tensa-lm-train = { version = "0.23", path = "crates/lm-train" }
+tensa-lm-train = { version = "0.24", path = "crates/lm-train" }
 tensa-ops = { version = "0.20", path = "crates/ops" }
 tensa-model-kit = { version = "0.20", path = "crates/model-kit" }
 tensa-conformance = { path = "crates/conformance" }
@@ -148,7 +148,7 @@ tensa-optim = { version = "0.20", path = "crates/optim" }
 tensa-pocketpy-sys = { version = "0.20", path = "crates/pocketpy-sys" }
 tensa-script = { version = "0.20", path = "crates/script" }
 tensa-server = { version = "0.21", path = "crates/server", default-features = false }
-tensa-server-builtins = { version = "0.20", path = "crates/server-builtins", default-features = false }
+tensa-server-builtins = { version = "0.21", path = "crates/server-builtins", default-features = false }
 tensa-studio = { version = "0.20", path = "crates/studio" }
 tensa-tensor = { version = "0.20", path = "crates/tensor" }
 tensa-vision-train = { version = "0.20", path = "crates/vision-train" }
@@ -221,7 +221,7 @@ tensa-qwen3 = { version = "0.20", path = "models/qwen3/crates/engine" }
 tensa-embedding-gemma2 = { version = "0.20", path = "models/embedding-gemma2/crates/engine" }
 
 # inkling2 looped MoE model crate (clade:DES-525, clade:PLAN-121)
-tensa-inkling2 = { version = "0.20", path = "models/inkling2/crates/engine" }
+tensa-inkling2 = { version = "0.21", path = "models/inkling2/crates/engine" }
 
 # nemotron hybrid Mamba-2 + ReLU^2 MoE model crate (clade:RFC-160, clade:PLAN-122)
 tensa-nemotron = { version = "0.21", path = "models/nemotron/crates/engine" }
