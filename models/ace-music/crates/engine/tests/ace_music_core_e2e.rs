@@ -12,6 +12,8 @@
     clippy::expect_used
 )]
 
+mod common;
+
 use std::{
     collections::HashSet,
     fs,
@@ -24,6 +26,7 @@ use std::{
     thread,
 };
 
+use common::create_mock_model_tree as build_mock_model_tree;
 use tempfile::tempdir;
 use tensa_ace_music::core::{
     ATTRIBUTION_TEXT, ATTRIBUTION_URL, BUILTIN_PRESETS, Bpm, CONTEXT_FRAMES, Caption, CoreError,
@@ -38,37 +41,6 @@ use tensa_ace_music::core::{
     validate_song_id,
 };
 use validator::Validate as _;
-
-fn build_mock_model_tree(root: &Path) {
-    fs::create_dir_all(root.join("lm/loop")).expect("mkdir lm/loop");
-    fs::create_dir_all(root.join("dit/tokenizer")).expect("mkdir dit/tokenizer");
-    fs::create_dir_all(root.join("decoder")).expect("mkdir decoder");
-
-    fs::write(
-        root.join("config.json"),
-        r#"{"model":"ace-music-v1-flash"}"#,
-    )
-    .expect("write root config");
-    fs::write(root.join("lm/model.safetensors"), b"lm-stub").expect("write lm weights");
-    fs::write(root.join("lm/loop/weights.safetensors"), b"loop-stub").expect("write loop weights");
-    fs::write(
-        root.join("lm/loop/config.json"),
-        r#"{"injection":"orthoinj","ortho_eps":1e-6}"#,
-    )
-    .expect("write loop config");
-    fs::write(root.join("dit/weights.safetensors"), b"dit-stub").expect("write dit weights");
-    fs::write(
-        root.join("dit/config.json"),
-        r#"{"patch_size":1,"sampler":{"num_steps":50,"cfg_scale":1.0,"shift":1.0}}"#,
-    )
-    .expect("write dit config");
-    fs::write(root.join("decoder/weights.safetensors"), b"dec-stub").expect("write dec weights");
-    fs::write(
-        root.join("decoder/config.json"),
-        r#"{"width":128,"latent_channels":128,"fft_size":4096,"hop_size":480,"samples_per_latent":1920,"chunk_frames":128,"chunk_overlap":32}"#,
-    )
-    .expect("write dec config");
-}
 
 fn sample_save_input(id: Option<&str>, title: &str) -> SaveSongInput {
     SaveSongInput {

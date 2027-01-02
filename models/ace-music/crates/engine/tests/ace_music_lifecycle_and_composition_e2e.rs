@@ -37,6 +37,8 @@
     clippy::cast_sign_loss
 )]
 
+mod common;
+
 use std::{
     fs,
     path::Path,
@@ -47,6 +49,7 @@ use std::{
     time::Duration,
 };
 
+use common::{create_mock_model_tree_with_steps, decode_i24_le, wait_for_session_event};
 use tempfile::tempdir;
 use tensa_ace_music::{
     core::{
@@ -66,15 +69,6 @@ use tensa_ace_music::{
 };
 use tokenizers::Tokenizer;
 use validator::Validate as _;
-
-fn decode_i24_le(b: [u8; 3]) -> i32 {
-    let raw = i32::from(b[0]) | (i32::from(b[1]) << 8) | (i32::from(b[2]) << 16);
-    if (raw & 0x0080_0000) != 0 {
-        raw | !0x00FF_FFFF
-    } else {
-        raw
-    }
-}
 
 fn build_wordlevel_tokenizer(entries: &[(&str, u32)], unk: &str) -> Tokenizer {
     let mut vocab = serde_json::Map::new();
@@ -100,33 +94,7 @@ fn build_wordlevel_tokenizer(entries: &[(&str, u32)], unk: &str) -> Tokenizer {
 }
 
 fn create_valid_mock_tree(root: &Path) {
-    fs::create_dir_all(root.join("lm/loop")).expect("mkdir lm/loop");
-    fs::create_dir_all(root.join("dit/tokenizer")).expect("mkdir dit/tokenizer");
-    fs::create_dir_all(root.join("decoder")).expect("mkdir decoder");
-    fs::write(
-        root.join("config.json"),
-        r#"{"model":"ace-music-v1-flash"}"#,
-    )
-    .expect("write config");
-    fs::write(root.join("lm/model.safetensors"), b"stub").expect("write lm");
-    fs::write(root.join("lm/loop/weights.safetensors"), b"stub").expect("write loop");
-    fs::write(
-        root.join("lm/loop/config.json"),
-        r#"{"injection":"orthoinj","ortho_eps":1e-6}"#,
-    )
-    .expect("write loop cfg");
-    fs::write(root.join("dit/weights.safetensors"), b"stub").expect("write dit");
-    fs::write(
-        root.join("dit/config.json"),
-        r#"{"patch_size":1,"sampler":{"num_steps":15,"cfg_scale":1.0,"shift":1.0}}"#,
-    )
-    .expect("write dit cfg");
-    fs::write(root.join("decoder/weights.safetensors"), b"stub").expect("write dec");
-    fs::write(
-        root.join("decoder/config.json"),
-        r#"{"width":128,"latent_channels":128,"fft_size":4096,"hop_size":480,"samples_per_latent":1920,"chunk_frames":128,"chunk_overlap":32}"#,
-    )
-    .expect("write dec cfg");
+    create_mock_model_tree_with_steps(root, 15);
 }
 
 // ===========================================================================
@@ -805,17 +773,10 @@ async fn pipeline_cpu_actor_concurrent_submissions_and_fifo_eviction() {
             .build();
         let sid = handle.submit(req).await.expect("submit");
         // Wait for each batch to finish so FIFO eviction runs cleanly.
-        let (replayed, mut rx) = handle.subscribe(&sid).expect("sub");
-        let mut done = replayed
-            .iter()
-            .any(|e| matches!(e, SessionEvent::Completed { .. }));
-        while !done {
-            if let Ok(Ok(SessionEvent::Completed { .. })) =
-                tokio::time::timeout(Duration::from_secs(5), rx.recv()).await
-            {
-                done = true;
-            }
-        }
+        wait_for_session_event(&handle, &sid, Duration::from_secs(5), |e| {
+            matches!(e, SessionEvent::Completed { .. })
+        })
+        .await;
         ids.push(sid);
     }
 
@@ -889,17 +850,10 @@ async fn pipeline_cpu_actor_failed_backend_error_propagation_and_recovery() {
         .build();
 
     let s1 = handle.submit(req.clone()).await.expect("s1");
-    let (rep1, mut rx1) = handle.subscribe(&s1).expect("sub1");
-    let mut failed = rep1
-        .iter()
-        .any(|e| matches!(e, SessionEvent::Failed { .. }));
-    while !failed {
-        if let Ok(Ok(SessionEvent::Failed { .. })) =
-            tokio::time::timeout(Duration::from_secs(5), rx1.recv()).await
-        {
-            failed = true;
-        }
-    }
+    wait_for_session_event(&handle, &s1, Duration::from_secs(5), |e| {
+        matches!(e, SessionEvent::Failed { .. })
+    })
+    .await;
     let snap1 = handle.snapshot(&s1).expect("snap1");
     assert_eq!(snap1.status, SessionStatus::Failed);
     assert!(
@@ -915,17 +869,10 @@ async fn pipeline_cpu_actor_failed_backend_error_propagation_and_recovery() {
 
     // Session 2 immediately succeeds on the same actor!
     let s2 = handle.submit(req).await.expect("s2");
-    let (rep2, mut rx2) = handle.subscribe(&s2).expect("sub2");
-    let mut done = rep2
-        .iter()
-        .any(|e| matches!(e, SessionEvent::Completed { .. }));
-    while !done {
-        if let Ok(Ok(SessionEvent::Completed { .. })) =
-            tokio::time::timeout(Duration::from_secs(5), rx2.recv()).await
-        {
-            done = true;
-        }
-    }
+    wait_for_session_event(&handle, &s2, Duration::from_secs(5), |e| {
+        matches!(e, SessionEvent::Completed { .. })
+    })
+    .await;
     assert_eq!(
         handle.snapshot(&s2).map(|s| s.status),
         Some(SessionStatus::Completed)
@@ -949,17 +896,10 @@ async fn pipeline_cpu_actor_panicking_backend_isolation_and_recovery() {
         .build();
 
     let s1 = handle.submit(req.clone()).await.expect("s1");
-    let (rep1, mut rx1) = handle.subscribe(&s1).expect("sub1");
-    let mut failed = rep1
-        .iter()
-        .any(|e| matches!(e, SessionEvent::Failed { .. }));
-    while !failed {
-        if let Ok(Ok(SessionEvent::Failed { .. })) =
-            tokio::time::timeout(Duration::from_secs(5), rx1.recv()).await
-        {
-            failed = true;
-        }
-    }
+    wait_for_session_event(&handle, &s1, Duration::from_secs(5), |e| {
+        matches!(e, SessionEvent::Failed { .. })
+    })
+    .await;
     let snap1 = handle.snapshot(&s1).expect("snap1");
     assert_eq!(snap1.status, SessionStatus::Failed);
     assert!(
@@ -971,17 +911,10 @@ async fn pipeline_cpu_actor_panicking_backend_isolation_and_recovery() {
 
     // Actor remains alive and completes session 2 cleanly!
     let s2 = handle.submit(req).await.expect("s2");
-    let (rep2, mut rx2) = handle.subscribe(&s2).expect("sub2");
-    let mut done = rep2
-        .iter()
-        .any(|e| matches!(e, SessionEvent::Completed { .. }));
-    while !done {
-        if let Ok(Ok(SessionEvent::Completed { .. })) =
-            tokio::time::timeout(Duration::from_secs(5), rx2.recv()).await
-        {
-            done = true;
-        }
-    }
+    wait_for_session_event(&handle, &s2, Duration::from_secs(5), |e| {
+        matches!(e, SessionEvent::Completed { .. })
+    })
+    .await;
     assert_eq!(
         handle.snapshot(&s2).map(|s| s.status),
         Some(SessionStatus::Completed)
@@ -1036,32 +969,20 @@ async fn pipeline_cpu_actor_cancel_queued_before_running() {
     // Cancel queued s2 immediately while s1 holds the single concurrency permit.
     handle.cancel(&s2).await.expect("cancel s2");
 
-    let (rep2, mut rx2) = handle.subscribe(&s2).expect("sub2");
-    let mut cancelled = rep2.iter().any(|e| matches!(e, SessionEvent::Cancelled));
-    while !cancelled {
-        if let Ok(Ok(SessionEvent::Cancelled)) =
-            tokio::time::timeout(Duration::from_secs(5), rx2.recv()).await
-        {
-            cancelled = true;
-        }
-    }
+    wait_for_session_event(&handle, &s2, Duration::from_secs(5), |e| {
+        matches!(e, SessionEvent::Cancelled)
+    })
+    .await;
     assert_eq!(
         handle.snapshot(&s2).map(|s| s.status),
         Some(SessionStatus::Cancelled)
     );
 
     // Wait for s1 to finish; backend.generate must have executed ONLY ONCE (for s1)!
-    let (rep1, mut rx1) = handle.subscribe(&s1).expect("sub1");
-    let mut done1 = rep1
-        .iter()
-        .any(|e| matches!(e, SessionEvent::Completed { .. }));
-    while !done1 {
-        if let Ok(Ok(SessionEvent::Completed { .. })) =
-            tokio::time::timeout(Duration::from_secs(5), rx1.recv()).await
-        {
-            done1 = true;
-        }
-    }
+    wait_for_session_event(&handle, &s1, Duration::from_secs(5), |e| {
+        matches!(e, SessionEvent::Completed { .. })
+    })
+    .await;
     assert_eq!(backend.executed.load(Ordering::SeqCst), 1);
     actor.stop().await;
 }
@@ -1134,17 +1055,10 @@ async fn pipeline_cpu_actor_subscribe_replay_preserves_lifecycle_under_progress_
         .build();
 
     let sid = handle.submit(req).await.expect("submit");
-    let (rep, mut rx) = handle.subscribe(&sid).expect("sub");
-    let mut done = rep
-        .iter()
-        .any(|e| matches!(e, SessionEvent::Completed { .. }));
-    while !done {
-        if let Ok(Ok(SessionEvent::Completed { .. })) =
-            tokio::time::timeout(Duration::from_secs(5), rx.recv()).await
-        {
-            done = true;
-        }
-    }
+    wait_for_session_event(&handle, &sid, Duration::from_secs(5), |e| {
+        matches!(e, SessionEvent::Completed { .. })
+    })
+    .await;
 
     // Late subscriber AFTER completion must still see Started, PlanReady, and Completed!
     let (late_replay, _rx2) = handle.subscribe(&sid).expect("late sub");
@@ -1187,17 +1101,10 @@ async fn pipeline_cpu_actor_unload_models_delegation_and_reload_on_submit() {
         .duration(Some(DurationSecs::new(1).expect("dur")))
         .build();
     let sid = handle.submit(req).await.expect("submit");
-    let (rep, mut rx) = handle.subscribe(&sid).expect("sub");
-    let mut done = rep
-        .iter()
-        .any(|e| matches!(e, SessionEvent::Completed { .. }));
-    while !done {
-        if let Ok(Ok(SessionEvent::Completed { .. })) =
-            tokio::time::timeout(Duration::from_secs(5), rx.recv()).await
-        {
-            done = true;
-        }
-    }
+    wait_for_session_event(&handle, &sid, Duration::from_secs(5), |e| {
+        matches!(e, SessionEvent::Completed { .. })
+    })
+    .await;
     assert!(handle.is_model_loaded());
     actor.stop().await;
 }
@@ -1255,554 +1162,52 @@ mod metal_e2e {
         time::Duration,
     };
 
-    use half::{bf16, f16};
+    use half::bf16;
     use tempfile::tempdir;
     use tensa_ace_music::{
         core::{
             BUILTIN_PRESETS, Caption, DurationSecs, ExecutionMode, GenerationRequest, LoopDepth,
             ModelManifest, SamplingParams, Seed, Stage, WeightPrecision,
         },
-        decoder::{
-            Bottleneck1dWeights, DecoderBlockSpec, DecoderBlockWeights, DecoderError, SpecDecoder,
-            StereoPcm,
-        },
-        dit::{
-            AudioRefinerWeights, DitError, DitFullAttnLayer, DitGdnLayer, DitLayer, DitModel,
-            DitProjections, DitTowerConfig, OverlapContinuation, TextAttnWeights, TextEncoder,
-            TextEncoderConfig, TextEncoderLayer, TextGdnWeights, TextLayerMixer,
-        },
+        decoder::{DecoderError, SpecDecoder, StereoPcm},
+        dit::{DitError, DitModel, OverlapContinuation, TextEncoder},
         lm::{
-            DeterministicRng, FullAttnLayerWeights, GdnLayerWeights, LmError, LmState,
-            LoopBoundaryWeights, LoopedQwen35Config, LoopedQwen35Model, PhysicalLayerWeights,
-            VocabLayout, apply_stage_vocab_mask, parse_plan_yaml, sample_from_logits,
+            DeterministicRng, LmError, LmState, LoopedQwen35Model, VocabLayout,
+            apply_stage_vocab_mask, parse_plan_yaml, sample_from_logits,
         },
-        metal_runtime::{
-            LinearWeight, MetalBuffer, MetalContext, quantize_bf16_to_int4_g32,
-            quantize_bf16_to_int8_g32,
-        },
+        metal_runtime::MetalContext,
         pipeline::{
             GenerationBackend, GenerationOutput, MetalMusicEngine, MusicActor, PipelineError,
             PipelineResult, SessionEvent, SessionStatus, master_and_encode_wav,
         },
     };
 
-    use super::{build_wordlevel_tokenizer, create_valid_mock_tree};
-
-    fn shared_ctx() -> Arc<MetalContext> {
-        static CTX: OnceLock<Arc<MetalContext>> = OnceLock::new();
-        Arc::clone(CTX.get_or_init(|| Arc::new(MetalContext::new().expect("MetalContext"))))
-    }
-
-    fn det_bf16_buf(ctx: &MetalContext, n: usize, salt: usize, scale: f32) -> MetalBuffer {
-        let v: Vec<bf16> = (0..n)
-            .map(|i| bf16::from_f32((((i * 11 + salt * 7) % 23) as f32 - 11.0) * scale))
-            .collect();
-        ctx.buffer_from_slice(&v).expect("bf16 buf")
-    }
-
-    fn det_f32_buf(ctx: &MetalContext, n: usize, val: f32) -> MetalBuffer {
-        ctx.buffer_from_slice(&vec![val; n]).expect("f32 buf")
-    }
-
-    fn det_f16_buf(ctx: &MetalContext, n: usize, salt: usize, scale: f32) -> MetalBuffer {
-        let v: Vec<f16> = (0..n)
-            .map(|i| f16::from_f32((((i * 5 + salt * 3) % 13) as f32 - 6.0) * scale))
-            .collect();
-        ctx.buffer_from_slice(&v).expect("f16 buf")
-    }
-
-    fn det_linear(
-        ctx: &MetalContext,
-        out_f: usize,
-        in_f: usize,
-        salt: usize,
-        precision: WeightPrecision,
-    ) -> LinearWeight {
-        let vals: Vec<bf16> = (0..out_f * in_f)
-            .map(|i| bf16::from_f32((((i * 7 + salt * 5) % 19) as f32 - 9.0) * 0.02))
-            .collect();
-        match precision {
-            WeightPrecision::Int8 if in_f.is_multiple_of(32) => {
-                quantize_bf16_to_int8_g32(ctx, &vals, out_f, in_f, None).expect("q8")
-            }
-            WeightPrecision::Int4 if in_f.is_multiple_of(32) => {
-                quantize_bf16_to_int4_g32(ctx, &vals, out_f, in_f, None).expect("q4")
-            }
-            _ => LinearWeight::Bf16 {
-                weight: ctx.buffer_from_slice(&vals).expect("w"),
-                bias: None,
-                in_features: in_f,
-                out_features: out_f,
+    use super::{
+        build_wordlevel_tokenizer,
+        common::{
+            builders::{
+                build_mini_decoder as build_mini_dec, build_mini_dit_with, build_mini_lm as mk_lm,
+                build_mini_text_encoder as mk_te, mini_dit_cfg, mini_lm_cfg_4layer, shared_ctx,
             },
-        }
-    }
-
-    fn mini_lm_cfg(depth: LoopDepth) -> LoopedQwen35Config {
-        LoopedQwen35Config {
-            hidden_size: 32,
-            intermediate_size: 64,
-            num_physical_layers: 4,
-            core_start: 1,
-            core_end: 3,
-            full_attention_interval: 2,
-            num_q_heads: 2,
-            num_kv_heads: 1,
-            head_dim: 32,
-            rotary_dim: 16,
-            rope_theta: 10_000_000.0,
-            gdn_num_k_heads: 1,
-            gdn_num_v_heads: 1,
-            gdn_head_k_dim: 32,
-            gdn_head_v_dim: 32,
-            gdn_conv_kernel: 4,
-            vocab_size: 64,
-            rms_norm_eps: 1e-6,
-            max_seq_len: 48,
-            loop_depth: depth,
-        }
-    }
-
-    fn mini_vocab() -> VocabLayout {
-        VocabLayout {
-            vocab_size: 64,
-            text_limit: 40,
-            first_music_id: 44,
-            last_music_id: 59,
-            eos_token_id: 62,
-            im_end_token_id: 63,
-            think_end_token_id: 42,
-        }
-    }
+            cosine_sim, mini_vocab, wait_for_session_event,
+        },
+        create_valid_mock_tree,
+    };
 
     fn build_mini_lm(
         ctx: Arc<MetalContext>,
         depth: LoopDepth,
         precision: WeightPrecision,
     ) -> LoopedQwen35Model {
-        let cfg = mini_lm_cfg(depth);
-        let conv_dim = cfg.gdn_conv_dim();
-        let val_dim = cfg.gdn_num_v_heads * cfg.gdn_head_v_dim;
-        let q_tot = cfg.num_q_heads * cfg.head_dim;
-        let kv_tot = cfg.num_kv_heads * cfg.head_dim;
-
-        let mut layers = Vec::with_capacity(cfg.num_physical_layers);
-        for i in 0..cfg.num_physical_layers {
-            if cfg.is_full_attention(i) {
-                layers.push(PhysicalLayerWeights::FullAttn(FullAttnLayerWeights {
-                    input_layernorm: det_bf16_buf(&ctx, cfg.hidden_size, i + 1, 0.01),
-                    q_proj: det_linear(&ctx, 2 * q_tot, cfg.hidden_size, i + 2, precision),
-                    k_proj: det_linear(&ctx, kv_tot, cfg.hidden_size, i + 3, precision),
-                    v_proj: det_linear(&ctx, kv_tot, cfg.hidden_size, i + 4, precision),
-                    q_norm: det_bf16_buf(&ctx, cfg.head_dim, i + 5, 0.01),
-                    k_norm: det_bf16_buf(&ctx, cfg.head_dim, i + 6, 0.01),
-                    o_proj: det_linear(&ctx, cfg.hidden_size, q_tot, i + 7, precision),
-                    post_layernorm: det_bf16_buf(&ctx, cfg.hidden_size, i + 8, 0.01),
-                    mlp_gate_up: det_linear(
-                        &ctx,
-                        2 * cfg.intermediate_size,
-                        cfg.hidden_size,
-                        i + 9,
-                        precision,
-                    ),
-                    mlp_down: det_linear(
-                        &ctx,
-                        cfg.hidden_size,
-                        cfg.intermediate_size,
-                        i + 10,
-                        precision,
-                    ),
-                }));
-            } else {
-                layers.push(PhysicalLayerWeights::Gdn(GdnLayerWeights {
-                    input_layernorm: det_bf16_buf(&ctx, cfg.hidden_size, i + 11, 0.01),
-                    in_proj_qkv: det_linear(&ctx, conv_dim, cfg.hidden_size, i + 12, precision),
-                    in_proj_z: det_linear(&ctx, val_dim, cfg.hidden_size, i + 13, precision),
-                    in_proj_b: det_linear(
-                        &ctx,
-                        cfg.gdn_num_v_heads,
-                        cfg.hidden_size,
-                        i + 14,
-                        WeightPrecision::Bf16,
-                    ),
-                    in_proj_a: det_linear(
-                        &ctx,
-                        cfg.gdn_num_v_heads,
-                        cfg.hidden_size,
-                        i + 15,
-                        WeightPrecision::Bf16,
-                    ),
-                    conv1d_weight: det_bf16_buf(&ctx, conv_dim * cfg.gdn_conv_kernel, i + 16, 0.04),
-                    a_log_f32: det_f32_buf(&ctx, cfg.gdn_num_v_heads, -1.0),
-                    dt_bias_f32: det_f32_buf(&ctx, cfg.gdn_num_v_heads, 0.1),
-                    norm_weight: ctx
-                        .buffer_from_slice(&vec![bf16::ONE; cfg.gdn_head_v_dim])
-                        .expect("norm"),
-                    out_proj: det_linear(&ctx, cfg.hidden_size, val_dim, i + 17, precision),
-                    post_layernorm: det_bf16_buf(&ctx, cfg.hidden_size, i + 18, 0.01),
-                    mlp_gate_up: det_linear(
-                        &ctx,
-                        2 * cfg.intermediate_size,
-                        cfg.hidden_size,
-                        i + 19,
-                        precision,
-                    ),
-                    mlp_down: det_linear(
-                        &ctx,
-                        cfg.hidden_size,
-                        cfg.intermediate_size,
-                        i + 20,
-                        precision,
-                    ),
-                }));
-            }
-        }
-
-        let loop_boundary = LoopBoundaryWeights {
-            projection: det_linear(
-                &ctx,
-                cfg.hidden_size,
-                cfg.hidden_size,
-                99,
-                WeightPrecision::Bf16,
-            ),
-            scale_f32: det_f32_buf(&ctx, cfg.hidden_size, 0.5),
-            decay_f32: det_f32_buf(&ctx, cfg.hidden_size, 0.7),
-            initial_state: det_bf16_buf(&ctx, cfg.max_seq_len * cfg.hidden_size, 101, 0.01),
-            ortho_eps: Some(1e-6),
-        };
-        LoopedQwen35Model::from_parts(
-            Arc::clone(&ctx),
-            cfg,
-            det_bf16_buf(&ctx, cfg.vocab_size * cfg.hidden_size, 103, 0.04),
-            layers,
-            loop_boundary,
-            det_bf16_buf(&ctx, cfg.hidden_size, 107, 0.01),
-        )
-        .expect("mini lm")
+        mk_lm(ctx, mini_lm_cfg_4layer(depth), precision, Some(1e-6))
     }
 
     fn build_mini_text_encoder(ctx: Arc<MetalContext>) -> TextEncoder {
-        let cfg = TextEncoderConfig {
-            vocab_size: 64,
-            hidden_size: 32,
-            intermediate_size: 64,
-            num_layers: 2,
-            num_heads: 2,
-            num_kv_heads: 1,
-            head_dim: 32,
-            rope_dim: 8,
-            rope_theta: 10_000.0,
-            gdn_num_v_heads: 2,
-            gdn_num_k_heads: 2,
-            gdn_head_dim: 32,
-            conv_kernel: 4,
-            rms_norm_eps: 1e-6,
-        };
-        let qkv_dim = (2 * cfg.gdn_num_k_heads + cfg.gdn_num_v_heads) * cfg.gdn_head_dim;
-        let v_dim = cfg.gdn_num_v_heads * cfg.gdn_head_dim;
-        let gdn = TextEncoderLayer {
-            input_layernorm: det_bf16_buf(&ctx, cfg.hidden_size, 1, 0.01),
-            post_attention_layernorm: det_bf16_buf(&ctx, cfg.hidden_size, 2, 0.01),
-            mixer: TextLayerMixer::Gdn(TextGdnWeights {
-                in_proj_qkv: det_linear(&ctx, qkv_dim, cfg.hidden_size, 3, WeightPrecision::Bf16),
-                in_proj_z: det_linear(&ctx, v_dim, cfg.hidden_size, 4, WeightPrecision::Bf16),
-                in_proj_a: det_linear(
-                    &ctx,
-                    cfg.gdn_num_v_heads,
-                    cfg.hidden_size,
-                    5,
-                    WeightPrecision::Bf16,
-                ),
-                in_proj_b: det_linear(
-                    &ctx,
-                    cfg.gdn_num_v_heads,
-                    cfg.hidden_size,
-                    6,
-                    WeightPrecision::Bf16,
-                ),
-                conv1d_weight: det_bf16_buf(&ctx, qkv_dim * cfg.conv_kernel, 7, 0.02),
-                a_log: det_f32_buf(&ctx, cfg.gdn_num_v_heads, -0.5),
-                dt_bias: det_f32_buf(&ctx, cfg.gdn_num_v_heads, 0.1),
-                norm_weight: ctx
-                    .buffer_from_slice(&vec![bf16::ONE; cfg.gdn_head_dim])
-                    .expect("norm"),
-                out_proj: det_linear(&ctx, cfg.hidden_size, v_dim, 8, WeightPrecision::Bf16),
-            }),
-            gate_proj: det_linear(
-                &ctx,
-                cfg.intermediate_size,
-                cfg.hidden_size,
-                9,
-                WeightPrecision::Bf16,
-            ),
-            up_proj: det_linear(
-                &ctx,
-                cfg.intermediate_size,
-                cfg.hidden_size,
-                10,
-                WeightPrecision::Bf16,
-            ),
-            down_proj: det_linear(
-                &ctx,
-                cfg.hidden_size,
-                cfg.intermediate_size,
-                11,
-                WeightPrecision::Bf16,
-            ),
-        };
-        let attn = TextEncoderLayer {
-            input_layernorm: det_bf16_buf(&ctx, cfg.hidden_size, 12, 0.01),
-            post_attention_layernorm: det_bf16_buf(&ctx, cfg.hidden_size, 13, 0.01),
-            mixer: TextLayerMixer::FullAttn(TextAttnWeights {
-                q_proj: det_linear(
-                    &ctx,
-                    cfg.num_heads * 2 * cfg.head_dim,
-                    cfg.hidden_size,
-                    14,
-                    WeightPrecision::Bf16,
-                ),
-                k_proj: det_linear(
-                    &ctx,
-                    cfg.num_kv_heads * cfg.head_dim,
-                    cfg.hidden_size,
-                    15,
-                    WeightPrecision::Bf16,
-                ),
-                v_proj: det_linear(
-                    &ctx,
-                    cfg.num_kv_heads * cfg.head_dim,
-                    cfg.hidden_size,
-                    16,
-                    WeightPrecision::Bf16,
-                ),
-                o_proj: det_linear(
-                    &ctx,
-                    cfg.hidden_size,
-                    cfg.num_heads * cfg.head_dim,
-                    17,
-                    WeightPrecision::Bf16,
-                ),
-                q_norm: det_bf16_buf(&ctx, cfg.head_dim, 18, 0.01),
-                k_norm: det_bf16_buf(&ctx, cfg.head_dim, 19, 0.01),
-            }),
-            gate_proj: det_linear(
-                &ctx,
-                cfg.intermediate_size,
-                cfg.hidden_size,
-                20,
-                WeightPrecision::Bf16,
-            ),
-            up_proj: det_linear(
-                &ctx,
-                cfg.intermediate_size,
-                cfg.hidden_size,
-                21,
-                WeightPrecision::Bf16,
-            ),
-            down_proj: det_linear(
-                &ctx,
-                cfg.hidden_size,
-                cfg.intermediate_size,
-                22,
-                WeightPrecision::Bf16,
-            ),
-        };
-        TextEncoder::new(
-            Arc::clone(&ctx),
-            cfg.clone(),
-            det_bf16_buf(&ctx, cfg.vocab_size * cfg.hidden_size, 23, 0.05),
-            vec![gdn, attn],
-            det_bf16_buf(&ctx, cfg.hidden_size, 24, 0.01),
-        )
-        .expect("text enc")
-    }
-
-    fn mini_dit_cfg() -> DitTowerConfig {
-        DitTowerConfig {
-            hidden_size: 32,
-            intermediate_size: 64,
-            num_layers: 4,
-            full_attention_interval: 4,
-            latent_channels: 8, // matches mini SpecDecoder bottleneck in_channels = 8!
-            timestep_dim: 32,
-            num_q_heads: 1,
-            num_kv_heads: 1,
-            head_dim: 32,
-            rotary_dim: 16,
-            rope_theta: 10_000_000.0,
-            gdn_num_k_heads: 1,
-            gdn_num_v_heads: 1,
-            gdn_head_k_dim: 32,
-            gdn_head_v_dim: 32,
-            gdn_conv_kernel: 4,
-            refiner_slots: 4,
-            rms_norm_eps: 1e-6,
-        }
+        mk_te(ctx, 64)
     }
 
     fn build_mini_dit(ctx: Arc<MetalContext>, precision: WeightPrecision) -> DitModel {
-        let cfg = mini_dit_cfg();
-        let conv_dim = cfg.gdn_conv_dim();
-        let val_dim = cfg.gdn_num_v_heads * cfg.gdn_head_v_dim;
-        let q_tot = cfg.num_q_heads * cfg.head_dim;
-        let kv_tot = cfg.num_kv_heads * cfg.head_dim;
-
-        let mut layers = Vec::with_capacity(cfg.num_layers);
-        for i in 0..cfg.num_layers {
-            let refiner = if i >= 2 {
-                Some(AudioRefinerWeights {
-                    key: det_bf16_buf(&ctx, cfg.refiner_slots * cfg.hidden_size, i + 50, 0.03),
-                    value: det_bf16_buf(&ctx, cfg.refiner_slots * cfg.hidden_size, i + 60, 0.03),
-                    scale: 0.25,
-                })
-            } else {
-                None
-            };
-            if cfg.is_full_attention(i) {
-                layers.push(DitLayer::FullAttn(DitFullAttnLayer {
-                    input_layernorm: det_bf16_buf(&ctx, cfg.hidden_size, i + 1, 0.01),
-                    q_proj: det_linear(&ctx, 2 * q_tot, cfg.hidden_size, i + 2, precision),
-                    k_proj: det_linear(&ctx, kv_tot, cfg.hidden_size, i + 3, precision),
-                    v_proj: det_linear(&ctx, kv_tot, cfg.hidden_size, i + 4, precision),
-                    q_norm: det_bf16_buf(&ctx, cfg.head_dim, i + 5, 0.01),
-                    k_norm: det_bf16_buf(&ctx, cfg.head_dim, i + 6, 0.01),
-                    o_proj: det_linear(&ctx, cfg.hidden_size, q_tot, i + 7, precision),
-                    refiner,
-                    post_layernorm: det_bf16_buf(&ctx, cfg.hidden_size, i + 8, 0.01),
-                    mlp_gate_up: det_linear(
-                        &ctx,
-                        2 * cfg.intermediate_size,
-                        cfg.hidden_size,
-                        i + 9,
-                        precision,
-                    ),
-                    mlp_down: det_linear(
-                        &ctx,
-                        cfg.hidden_size,
-                        cfg.intermediate_size,
-                        i + 10,
-                        precision,
-                    ),
-                }));
-            } else {
-                layers.push(DitLayer::Gdn(DitGdnLayer {
-                    input_layernorm: det_bf16_buf(&ctx, cfg.hidden_size, i + 11, 0.01),
-                    in_proj_qkv: det_linear(&ctx, conv_dim, cfg.hidden_size, i + 12, precision),
-                    in_proj_z: det_linear(&ctx, val_dim, cfg.hidden_size, i + 13, precision),
-                    in_proj_b: det_linear(
-                        &ctx,
-                        cfg.gdn_num_v_heads,
-                        cfg.hidden_size,
-                        i + 14,
-                        WeightPrecision::Bf16,
-                    ),
-                    in_proj_a: det_linear(
-                        &ctx,
-                        cfg.gdn_num_v_heads,
-                        cfg.hidden_size,
-                        i + 15,
-                        WeightPrecision::Bf16,
-                    ),
-                    conv1d_weight: det_bf16_buf(&ctx, conv_dim * cfg.gdn_conv_kernel, i + 16, 0.04),
-                    a_log_f32: det_f32_buf(&ctx, cfg.gdn_num_v_heads, -1.0),
-                    dt_bias_f32: det_f32_buf(&ctx, cfg.gdn_num_v_heads, 0.2),
-                    norm_weight: ctx
-                        .buffer_from_slice(&vec![bf16::ONE; cfg.gdn_head_v_dim])
-                        .expect("norm"),
-                    out_proj: det_linear(&ctx, cfg.hidden_size, val_dim, i + 17, precision),
-                    refiner,
-                    post_layernorm: det_bf16_buf(&ctx, cfg.hidden_size, i + 18, 0.01),
-                    mlp_gate_up: det_linear(
-                        &ctx,
-                        2 * cfg.intermediate_size,
-                        cfg.hidden_size,
-                        i + 19,
-                        precision,
-                    ),
-                    mlp_down: det_linear(
-                        &ctx,
-                        cfg.hidden_size,
-                        cfg.intermediate_size,
-                        i + 20,
-                        precision,
-                    ),
-                }));
-            }
-        }
-
-        let proj = DitProjections {
-            target_proj: det_linear(
-                &ctx,
-                cfg.hidden_size,
-                cfg.latent_channels,
-                70,
-                WeightPrecision::Bf16,
-            ),
-            src_proj: det_linear(
-                &ctx,
-                cfg.hidden_size,
-                cfg.latent_channels,
-                71,
-                WeightPrecision::Bf16,
-            ),
-            proj_in: det_linear(&ctx, cfg.hidden_size, 4 * cfg.hidden_size, 72, precision),
-            music_token_embed: det_bf16_buf(&ctx, 16 * 16, 73, 0.05),
-            music_vocab_size: 16,
-            music_embed_dim: 16,
-            music_token_proj: det_linear(&ctx, cfg.hidden_size, 16, 74, WeightPrecision::Bf16),
-            mask_embed: det_bf16_buf(&ctx, 2 * cfg.hidden_size, 75, 0.02),
-            time_embed: det_bf16_buf(&ctx, 16 * cfg.hidden_size, 76, 0.02),
-            time_embed_rows: 16,
-            silence_frame: vec![bf16::ZERO; cfg.latent_channels],
-            t_mlp_0: det_linear(
-                &ctx,
-                cfg.hidden_size,
-                cfg.timestep_dim,
-                77,
-                WeightPrecision::Bf16,
-            ),
-            t_mlp_2: det_linear(
-                &ctx,
-                cfg.hidden_size,
-                cfg.hidden_size,
-                78,
-                WeightPrecision::Bf16,
-            ),
-            null_vocal_token: vec![bf16::from_f32(0.1); cfg.hidden_size],
-            final_norm: det_bf16_buf(&ctx, cfg.hidden_size, 79, 0.01),
-            proj_out: det_linear(&ctx, cfg.hidden_size, cfg.hidden_size, 80, precision),
-            flow_head: det_linear(
-                &ctx,
-                cfg.latent_channels,
-                cfg.hidden_size,
-                81,
-                WeightPrecision::Bf16,
-            ),
-        };
-        DitModel::from_parts(ctx, cfg, proj, layers).expect("mini dit")
-    }
-
-    fn mini_dec_block(
-        ctx: &MetalContext,
-        spec: DecoderBlockSpec,
-        salt: usize,
-    ) -> DecoderBlockWeights {
-        DecoderBlockWeights {
-            spec,
-            act_alpha_f32: det_f32_buf(ctx, spec.in_freq, 1.0),
-            act_inv_beta_f32: det_f32_buf(ctx, spec.in_freq, 0.5),
-            conv1_weight_f16: det_f16_buf(ctx, spec.c_out * 9 * spec.c_in, salt + 1, 0.02),
-            conv1_bias_f32: det_f32_buf(ctx, spec.c_out, 0.0),
-            tconv_weight_f16: det_f16_buf(
-                ctx,
-                spec.c_out * spec.k_t * spec.k_f * spec.c_out,
-                salt + 2,
-                0.02,
-            ),
-            tconv_bias_f32: det_f32_buf(ctx, spec.c_out, 0.0),
-            proj_weight_f16: det_f16_buf(ctx, spec.c_out * spec.c_in, salt + 3, 0.02),
-            proj_bias_f32: det_f32_buf(ctx, spec.c_out, 0.0),
-        }
+        build_mini_dit_with(ctx, mini_dit_cfg(8), precision, 0.25, 16)
     }
 
     fn build_mini_decoder(
@@ -1810,81 +1215,7 @@ mod metal_e2e {
         chunk_frames: usize,
         chunk_overlap: usize,
     ) -> SpecDecoder {
-        let bn = Bottleneck1dWeights {
-            act1_alpha: det_f32_buf(&ctx, 8, 1.0),
-            act1_inv_beta: det_f32_buf(&ctx, 8, 0.5),
-            conv1_weight: det_f32_buf(&ctx, 32 * 8, 0.02),
-            conv1_bias: det_f32_buf(&ctx, 32, 0.0),
-            act2_alpha: det_f32_buf(&ctx, 32, 1.0),
-            act2_inv_beta: det_f32_buf(&ctx, 32, 0.5),
-            conv2_weight: det_f32_buf(&ctx, 32 * 32, 0.01),
-            conv2_bias: det_f32_buf(&ctx, 32, 0.0),
-            shortcut_weight: det_f32_buf(&ctx, 32 * 8, 0.02),
-            shortcut_bias: det_f32_buf(&ctx, 32, 0.0),
-            in_channels: 8,
-            out_channels: 32,
-        };
-        let pre = mini_dec_block(
-            &ctx,
-            DecoderBlockSpec {
-                c_in: 8,
-                c_out: 16,
-                in_freq: 4,
-                stride_t: 1,
-                stride_f: 1,
-                k_t: 3,
-                k_f: 3,
-                pad_t: 1,
-                pad_f: 1,
-            },
-            10,
-        );
-        let stream = vec![
-            mini_dec_block(
-                &ctx,
-                DecoderBlockSpec {
-                    c_in: 8,
-                    c_out: 8,
-                    in_freq: 4,
-                    stride_t: 2,
-                    stride_f: 2,
-                    k_t: 4,
-                    k_f: 4,
-                    pad_t: 1,
-                    pad_f: 1,
-                },
-                20,
-            ),
-            mini_dec_block(
-                &ctx,
-                DecoderBlockSpec {
-                    c_in: 8,
-                    c_out: 4,
-                    in_freq: 8,
-                    stride_t: 2,
-                    stride_f: 2,
-                    k_t: 4,
-                    k_f: 4,
-                    pad_t: 1,
-                    pad_f: 1,
-                },
-                30,
-            ),
-        ];
-        SpecDecoder::from_parts(
-            Arc::clone(&ctx),
-            bn,
-            pre,
-            stream,
-            det_f16_buf(&ctx, 2 * 9 * 4, 40, 0.05),
-            det_f32_buf(&ctx, 2, 0.0),
-            3,
-            32,
-            8,
-            chunk_frames,
-            chunk_overlap,
-        )
-        .expect("mini dec")
+        build_mini_dec(ctx, 8, 32, chunk_frames, chunk_overlap)
     }
 
     struct MiniNeuralStack {
@@ -1969,19 +1300,6 @@ mod metal_e2e {
     fn shared_stack() -> &'static MiniNeuralStack {
         static STACK: OnceLock<MiniNeuralStack> = OnceLock::new();
         STACK.get_or_init(|| MiniNeuralStack::new(shared_ctx(), LoopDepth::Two))
-    }
-
-    fn cosine_sim(a: &[f32], b: &[f32]) -> f64 {
-        let (mut dot, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
-        for (&x, &y) in a.iter().zip(b.iter()) {
-            if x.is_finite() && y.is_finite() {
-                let (xd, yd) = (f64::from(x), f64::from(y));
-                dot += xd * yd;
-                na += xd * xd;
-                nb += yd * yd;
-            }
-        }
-        dot / (na.sqrt() * nb.sqrt() + 1e-12)
     }
 
     #[test]
@@ -2401,17 +1719,10 @@ mod metal_e2e {
             let mut wavs = Vec::new();
             for _ in 0..2 {
                 let sid = handle.submit(req.clone()).await.expect("submit");
-                let (rep, mut rx) = handle.subscribe(&sid).expect("sub");
-                let mut done = rep
-                    .iter()
-                    .any(|e| matches!(e, SessionEvent::Completed { .. }));
-                while !done {
-                    if let Ok(Ok(SessionEvent::Completed { .. })) =
-                        tokio::time::timeout(Duration::from_secs(10), rx.recv()).await
-                    {
-                        done = true;
-                    }
-                }
+                wait_for_session_event(&handle, &sid, Duration::from_secs(10), |e| {
+                    matches!(e, SessionEvent::Completed { .. })
+                })
+                .await;
                 assert_eq!(
                     handle.snapshot(&sid).map(|s| s.status),
                     Some(SessionStatus::Completed)

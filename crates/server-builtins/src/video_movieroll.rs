@@ -639,54 +639,69 @@ pub(crate) async fn handle_stream_movieroll_video(
                 if finished {
                     return None;
                 }
+                enum Step {
+                    Chunk(Bytes),
+                    Err(std::io::Error),
+                    Done,
+                    Continue,
+                }
                 loop {
-                    let notified = live.notify.notified();
-                    match read_next_mp4_chunk(&live.path, offset).await {
-                        Ok(Some(chunk)) => {
-                            drop(notified);
+                    let step = {
+                        let notified = live.notify.notified();
+                        tokio::pin!(notified);
+                        notified.as_mut().enable();
+                        match read_next_mp4_chunk(&live.path, offset).await {
+                            Ok(Some(chunk)) => Step::Chunk(chunk),
+                            Ok(None) => {
+                                if live.done.load(Ordering::Acquire)
+                                    || live.failed.load(Ordering::Acquire)
+                                    || shutdown.is_triggered()
+                                {
+                                    if let Ok(Some(tail)) =
+                                        read_next_mp4_chunk(&live.path, offset).await
+                                    {
+                                        Step::Chunk(tail)
+                                    } else {
+                                        Step::Done
+                                    }
+                                } else {
+                                    tokio::select! {
+                                        () = notified => Step::Continue,
+                                        () = shutdown.wait() => Step::Done,
+                                        () = tokio::time::sleep(Duration::from_millis(250)) => Step::Continue,
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                if live.failed.load(Ordering::Acquire) {
+                                    Step::Done
+                                } else if err.kind() == std::io::ErrorKind::NotFound
+                                    && !live.done.load(Ordering::Acquire)
+                                {
+                                    tokio::select! {
+                                        () = notified => Step::Continue,
+                                        () = shutdown.wait() => Step::Done,
+                                        () = tokio::time::sleep(Duration::from_millis(100)) => Step::Continue,
+                                    }
+                                } else {
+                                    Step::Err(err)
+                                }
+                            }
+                        }
+                    };
+                    match step {
+                        Step::Chunk(chunk) => {
                             offset = offset.saturating_add(chunk.len() as u64);
                             return Some((
                                 Ok::<Bytes, std::io::Error>(chunk),
                                 (live, shutdown, offset, false),
                             ));
                         }
-                        Ok(None) => {
-                            if live.done.load(Ordering::Acquire)
-                                || live.failed.load(Ordering::Acquire)
-                                || shutdown.is_triggered()
-                            {
-                                drop(notified);
-                                if let Ok(Some(tail)) =
-                                    read_next_mp4_chunk(&live.path, offset).await
-                                {
-                                    offset = offset.saturating_add(tail.len() as u64);
-                                    return Some((Ok(tail), (live, shutdown, offset, false)));
-                                }
-                                return None;
-                            }
-                            tokio::select! {
-                                () = notified => {}
-                                () = shutdown.wait() => return None,
-                                () = tokio::time::sleep(Duration::from_millis(250)) => {}
-                            }
+                        Step::Err(err) => {
+                            return Some((Err(err), (live, shutdown, offset, true)));
                         }
-                        Err(err) => {
-                            if live.failed.load(Ordering::Acquire) {
-                                return None;
-                            }
-                            if err.kind() == std::io::ErrorKind::NotFound
-                                && !live.done.load(Ordering::Acquire)
-                            {
-                                tokio::select! {
-                                    () = notified => {}
-                                    () = shutdown.wait() => return None,
-                                    () = tokio::time::sleep(Duration::from_millis(100)) => {}
-                                }
-                            } else {
-                                drop(notified);
-                                return Some((Err(err), (live, shutdown, offset, true)));
-                            }
-                        }
+                        Step::Done => return None,
+                        Step::Continue => {}
                     }
                 }
             },
@@ -775,6 +790,10 @@ mod tests {
             tokio::io::AsyncWriteExt::write_all(&mut f, b"moofmdat_chunk1")
                 .await
                 .unwrap_or_else(|_| unreachable!());
+            tokio::io::AsyncWriteExt::flush(&mut f)
+                .await
+                .unwrap_or_else(|_| unreachable!());
+            drop(f);
             writer_handle.mark_done();
         });
 
@@ -782,6 +801,8 @@ mod tests {
         let mut received = Vec::new();
         loop {
             let notified = stream_handle.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             match read_next_mp4_chunk(&path, offset).await {
                 Ok(Some(chunk)) => {
                     offset += chunk.len() as u64;
@@ -789,7 +810,8 @@ mod tests {
                 }
                 Ok(None) | Err(_) => {
                     if stream_handle.done.load(Ordering::Acquire) {
-                        if let Ok(Some(tail)) = read_next_mp4_chunk(&path, offset).await {
+                        while let Ok(Some(tail)) = read_next_mp4_chunk(&path, offset).await {
+                            offset += tail.len() as u64;
                             received.extend_from_slice(&tail);
                         }
                         break;

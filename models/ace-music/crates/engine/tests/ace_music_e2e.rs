@@ -12,6 +12,8 @@
     clippy::expect_used
 )]
 
+mod common;
+
 use std::{
     fs,
     path::Path,
@@ -19,6 +21,7 @@ use std::{
     time::Duration,
 };
 
+use common::{create_mock_model_tree, small_vocab as sample_vocab};
 use tempfile::tempdir;
 use tensa_ace_music::{
     core::{
@@ -40,7 +43,7 @@ use tensa_ace_music::{
     },
     lm::{
         DeterministicRng, MAX_PLAN_RETRIES, MIN_AUTOMATIC_DURATION_SECS, PLAN_RETRY_SEED_STRIDE,
-        PlanOverrides, VocabLayout, apply_plan_overrides, apply_stage_vocab_mask,
+        PlanOverrides, apply_plan_overrides, apply_stage_vocab_mask,
         apply_window_repetition_penalty, build_chat_prompt, build_music_stage_prefix,
         build_plan_prefix, completed_abc_prefix, parse_plan_yaml, plan_retry_seed,
         sample_from_logits, truncated_distribution, verify_speculative_block,
@@ -52,49 +55,6 @@ use tensa_ace_music::{
     },
 };
 use validator::Validate as _;
-
-fn sample_vocab() -> VocabLayout {
-    VocabLayout {
-        vocab_size: 128,
-        text_limit: 80,
-        first_music_id: 90,
-        last_music_id: 121,
-        eos_token_id: 125,
-        im_end_token_id: 126,
-        think_end_token_id: 85,
-    }
-}
-
-fn create_mock_model_tree(root: &Path) {
-    fs::create_dir_all(root.join("lm/loop")).expect("mkdir lm/loop");
-    fs::create_dir_all(root.join("dit/tokenizer")).expect("mkdir dit/tokenizer");
-    fs::create_dir_all(root.join("decoder")).expect("mkdir decoder");
-
-    fs::write(
-        root.join("config.json"),
-        r#"{"model":"ace-music-v1-flash"}"#,
-    )
-    .expect("write config");
-    fs::write(root.join("lm/model.safetensors"), b"stub").expect("write lm");
-    fs::write(root.join("lm/loop/weights.safetensors"), b"stub").expect("write loop");
-    fs::write(
-        root.join("lm/loop/config.json"),
-        r#"{"injection":"orthoinj","ortho_eps":1e-6}"#,
-    )
-    .expect("write loop config");
-    fs::write(root.join("dit/weights.safetensors"), b"stub").expect("write dit");
-    fs::write(
-        root.join("dit/config.json"),
-        r#"{"patch_size":1,"sampler":{"num_steps":50,"cfg_scale":1.0,"shift":1.0}}"#,
-    )
-    .expect("write dit config");
-    fs::write(root.join("decoder/weights.safetensors"), b"stub").expect("write dec");
-    fs::write(
-        root.join("decoder/config.json"),
-        r#"{"width":128,"latent_channels":128,"fft_size":4096,"hop_size":480,"samples_per_latent":1920,"chunk_frames":128,"chunk_overlap":32}"#,
-    )
-    .expect("write dec config");
-}
 
 #[test]
 fn e2e_config_yaml_roundtrip_unknown_field_and_shared_swap_rejection() {
@@ -1108,31 +1068,7 @@ mod metal_parity {
         quantize_bf16_to_int4_g32, quantize_bf16_to_int8_g32,
     };
 
-    fn det_vec(seed: u64, len: usize, scale: f32) -> Vec<f32> {
-        let mut s = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        (0..len)
-            .map(|_| {
-                s = s.wrapping_add(0x9E37_79B9_7F4A_7C15);
-                let mut z = s;
-                z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-                z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-                z ^= z >> 31;
-                let u = ((z >> 11) as f64) / ((1u64 << 53) as f64);
-                ((u * 2.0 - 1.0) as f32) * scale
-            })
-            .collect()
-    }
-
-    fn cosine_sim(a: &[f32], b: &[f32]) -> f64 {
-        let (mut dot, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
-        for (&x, &y) in a.iter().zip(b.iter()) {
-            let (xd, yd) = (f64::from(x), f64::from(y));
-            dot += xd * yd;
-            na += xd * xd;
-            nb += yd * yd;
-        }
-        dot / (na.sqrt() * nb.sqrt() + 1e-12)
-    }
+    use super::common::{cosine_sim, det_f32 as det_vec};
 
     #[test]
     fn e2e_metal_bf16_int8_int4_linear_kernel_parity() {

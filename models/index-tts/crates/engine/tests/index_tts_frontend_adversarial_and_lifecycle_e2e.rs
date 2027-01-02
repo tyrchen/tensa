@@ -7,142 +7,38 @@
 #![warn(rust_2024_compatibility, missing_docs, missing_debug_implementations)]
 #![allow(clippy::disallowed_methods)]
 
+mod common;
+
 use std::{
     collections::HashMap,
-    f32::consts::PI,
     fs,
     num::NonZeroUsize,
     path::{Path, PathBuf},
-    sync::{Arc, OnceLock},
+    sync::Arc,
     thread,
 };
 
-use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
-use safetensors::{Dtype, tensor::TensorView};
+use common::{
+    SpeakerStSpec, TestResult, build_byte_level_vocab, f32_to_bytes, make_speaker_context, rms,
+    shared_frontend, synth_sine,
+};
+use safetensors::Dtype;
 use tensa_index_tts::core::{
-    config::{EmoAlpha, VoiceId, validate_safe_file_path},
+    config::{VoiceId, validate_safe_file_path},
     dsp::{
         campplus_fbank, kaldi_fbank, mel::MEL_REFLECT_PAD, mel_spectrogram, resample_sinc_hann,
         resample_sinc_hann_with_params, w2v_features,
     },
     error::IndexTtsError,
     frontend::{
-        Frontend, GlossaryEntry, TextNormalizer, TiktokenTokenizer,
-        apply_pronunciation_annotations, has_cjk_ideograph, is_kana, split_atomic_pieces,
+        Frontend, GlossaryEntry, TextNormalizer, apply_pronunciation_annotations,
+        has_cjk_ideograph, is_kana, split_atomic_pieces,
     },
     voice::{
         CONDS_DIM, CONDS_FRAMES, PROMPT_CONDITION_DIM, REF_MEL_BINS, STYLE_DIM, SpeakerContext,
         VoiceMetadata, VoiceStore,
     },
 };
-
-type TestResult = Result<(), Box<dyn std::error::Error>>;
-
-/// Builds a deterministic byte-level `.tiktoken` vocabulary covering all 256 single bytes
-/// (ranks `2..=257` so every normal token has ID `> 1` and is never stripped as START/STOP).
-fn build_byte_level_vocab_text() -> String {
-    let mut out = String::with_capacity(4096);
-    for b in 0_u8..=255 {
-        let encoded = BASE64.encode([b]);
-        let rank = u32::from(b) + 2;
-        out.push_str(&format!("{encoded} {rank}\n"));
-    }
-    out
-}
-
-fn shared_tokenizer() -> Result<&'static TiktokenTokenizer, Box<dyn std::error::Error>> {
-    static TOK: OnceLock<Result<TiktokenTokenizer, String>> = OnceLock::new();
-    let res = TOK.get_or_init(|| {
-        TiktokenTokenizer::from_vocab_str(&build_byte_level_vocab_text()).map_err(|e| e.to_string())
-    });
-    match res {
-        Ok(tok) => Ok(tok),
-        Err(msg) => Err(msg.clone().into()),
-    }
-}
-
-fn shared_frontend(
-    use_normalization: bool,
-    cap: usize,
-) -> Result<Frontend, Box<dyn std::error::Error>> {
-    let tok = shared_tokenizer()?.clone();
-    Ok(Frontend::new(
-        tok,
-        TextNormalizer::new(true),
-        cap,
-        use_normalization,
-    ))
-}
-
-fn synth_sine(sr: u32, freq_hz: f32, secs: f32, amp: f32) -> Vec<f32> {
-    #[allow(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        clippy::cast_precision_loss
-    )]
-    let n = (sr as f32 * secs).round() as usize;
-    #[allow(clippy::cast_precision_loss)]
-    (0..n)
-        .map(|i| (2.0 * PI * freq_hz * (i as f32) / (sr as f32)).sin() * amp)
-        .collect()
-}
-
-fn rms(samples: &[f32]) -> f32 {
-    if samples.is_empty() {
-        return 0.0;
-    }
-    let sum_sq: f64 = samples.iter().map(|&x| f64::from(x) * f64::from(x)).sum();
-    #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
-    let val = (sum_sq / (samples.len() as f64)).sqrt() as f32;
-    val
-}
-
-fn make_speaker_context(
-    frames: usize,
-    seed_val: f32,
-) -> Result<SpeakerContext, Box<dyn std::error::Error>> {
-    let p = NonZeroUsize::new(frames).ok_or("frames must be non-zero")?;
-    let conds: Vec<f32> = (0..CONDS_FRAMES * CONDS_DIM)
-        .map(|i| {
-            if i < CONDS_DIM {
-                #[allow(clippy::cast_precision_loss)]
-                {
-                    seed_val + (i as f32) * 1e-4
-                }
-            } else {
-                0.0
-            }
-        })
-        .collect();
-    #[allow(clippy::cast_precision_loss)]
-    let prompt_condition: Vec<f32> = (0..frames * PROMPT_CONDITION_DIM)
-        .map(|i| seed_val * 0.5 + ((i % 17) as f32) * 0.01)
-        .collect();
-    #[allow(clippy::cast_precision_loss)]
-    let ref_mel: Vec<f32> = (0..REF_MEL_BINS * frames)
-        .map(|i| -4.0 + ((i % 13) as f32) * 0.05)
-        .collect();
-    #[allow(clippy::cast_precision_loss)]
-    let style: Vec<f32> = (0..STYLE_DIM)
-        .map(|i| seed_val * 0.2 + ((i % 11) as f32) * 0.02)
-        .collect();
-    Ok(SpeakerContext::new(
-        conds,
-        prompt_condition,
-        ref_mel,
-        style,
-        p,
-        VoiceMetadata::new("a".repeat(64), EmoAlpha::new(0.8)?),
-    )?)
-}
-
-fn f32_le_bytes(vals: &[f32]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(vals.len() * 4);
-    for &v in vals {
-        out.extend_from_slice(&v.to_le_bytes());
-    }
-    out
-}
 
 // ============================================================================
 // Section A: Adversarial Multilingual Text Frontend Matrix (18 tests)
@@ -831,7 +727,7 @@ fn adv_glossary_disk_roundtrip_with_dotted_keys_via_frontend_from_model_dir() ->
     let dir = tempfile::tempdir()?;
     fs::write(
         dir.path().join("multilingual_zh_ja_yue_char_del.tiktoken"),
-        build_byte_level_vocab_text(),
+        build_byte_level_vocab(2, &[]),
     )?;
     fs::write(
         dir.path().join("glossary.yaml"),
@@ -1216,154 +1112,49 @@ fn adv_speaker_context_corrupt_truncated_and_garbage_safetensors() -> TestResult
 
 #[test]
 fn adv_speaker_context_tampered_tensor_shapes_and_zero_frames() -> TestResult {
-    let valid_conds = f32_le_bytes(&vec![0.0_f32; CONDS_FRAMES * CONDS_DIM]);
-    let valid_prompt = f32_le_bytes(&vec![0.0_f32; 4 * PROMPT_CONDITION_DIM]);
-    let valid_mel = f32_le_bytes(&vec![0.0_f32; REF_MEL_BINS * 4]);
-    let valid_style = f32_le_bytes(&vec![0.0_f32; STYLE_DIM]);
-
-    // 1. Wrong conds shape [1, 2, 1280]
-    let bad_conds = f32_le_bytes(&vec![0.0_f32; 2 * CONDS_DIM]);
-    let bytes = safetensors::serialize(
-        [
-            (
-                "conds",
-                TensorView::new(Dtype::F32, vec![1, 2, CONDS_DIM], &bad_conds)?,
-            ),
-            (
-                "prompt_condition",
-                TensorView::new(Dtype::F32, vec![1, 4, PROMPT_CONDITION_DIM], &valid_prompt)?,
-            ),
-            (
-                "ref_mel",
-                TensorView::new(Dtype::F32, vec![1, REF_MEL_BINS, 4], &valid_mel)?,
-            ),
-            (
-                "style",
-                TensorView::new(Dtype::F32, vec![1, STYLE_DIM], &valid_style)?,
-            ),
-        ],
-        None,
-    )?;
-    assert!(matches!(
-        SpeakerContext::from_safetensors_bytes(&bytes),
-        Err(IndexTtsError::WeightLoad { .. })
-    ));
-
-    // 2. Zero prompt frames [1, 0, 512]
-    let bytes_zero = safetensors::serialize(
-        [
-            (
-                "conds",
-                TensorView::new(Dtype::F32, vec![1, CONDS_FRAMES, CONDS_DIM], &valid_conds)?,
-            ),
-            (
-                "prompt_condition",
-                TensorView::new(Dtype::F32, vec![1, 0, PROMPT_CONDITION_DIM], &[])?,
-            ),
-            (
-                "ref_mel",
-                TensorView::new(Dtype::F32, vec![1, REF_MEL_BINS, 0], &[])?,
-            ),
-            (
-                "style",
-                TensorView::new(Dtype::F32, vec![1, STYLE_DIM], &valid_style)?,
-            ),
-        ],
-        None,
-    )?;
-    assert!(matches!(
-        SpeakerContext::from_safetensors_bytes(&bytes_zero),
-        Err(IndexTtsError::WeightLoad { .. })
-    ));
-
-    // 3. Mismatched ref_mel frame count [1, 80, 5] vs prompt_condition [1, 4, 512]
-    let bad_mel = f32_le_bytes(&vec![0.0_f32; REF_MEL_BINS * 5]);
-    let bytes_mismatch = safetensors::serialize(
-        [
-            (
-                "conds",
-                TensorView::new(Dtype::F32, vec![1, CONDS_FRAMES, CONDS_DIM], &valid_conds)?,
-            ),
-            (
-                "prompt_condition",
-                TensorView::new(Dtype::F32, vec![1, 4, PROMPT_CONDITION_DIM], &valid_prompt)?,
-            ),
-            (
-                "ref_mel",
-                TensorView::new(Dtype::F32, vec![1, REF_MEL_BINS, 5], &bad_mel)?,
-            ),
-            (
-                "style",
-                TensorView::new(Dtype::F32, vec![1, STYLE_DIM], &valid_style)?,
-            ),
-        ],
-        None,
-    )?;
-    assert!(matches!(
-        SpeakerContext::from_safetensors_bytes(&bytes_mismatch),
-        Err(IndexTtsError::WeightLoad { .. })
-    ));
-
-    // 4. Missing required `style` tensor
-    let bytes_missing = safetensors::serialize(
-        [
-            (
-                "conds",
-                TensorView::new(Dtype::F32, vec![1, CONDS_FRAMES, CONDS_DIM], &valid_conds)?,
-            ),
-            (
-                "prompt_condition",
-                TensorView::new(Dtype::F32, vec![1, 4, PROMPT_CONDITION_DIM], &valid_prompt)?,
-            ),
-            (
-                "ref_mel",
-                TensorView::new(Dtype::F32, vec![1, REF_MEL_BINS, 4], &valid_mel)?,
-            ),
-        ],
-        None,
-    )?;
-    assert!(matches!(
-        SpeakerContext::from_safetensors_bytes(&bytes_missing),
-        Err(IndexTtsError::WeightLoad { .. })
-    ));
+    let cases = [
+        SpeakerStSpec {
+            conds: (vec![1, 2, CONDS_DIM], vec![0; 2 * CONDS_DIM * 4]),
+            ..Default::default()
+        },
+        SpeakerStSpec {
+            prompt: (vec![1, 0, PROMPT_CONDITION_DIM], Vec::new()),
+            mel: (vec![1, REF_MEL_BINS, 0], Vec::new()),
+            ..Default::default()
+        },
+        SpeakerStSpec {
+            mel: (vec![1, REF_MEL_BINS, 5], vec![0; REF_MEL_BINS * 5 * 4]),
+            ..Default::default()
+        },
+        SpeakerStSpec {
+            style: None,
+            ..Default::default()
+        },
+    ];
+    for spec in cases {
+        let bytes = spec.serialize()?;
+        assert!(matches!(
+            SpeakerContext::from_safetensors_bytes(&bytes),
+            Err(IndexTtsError::WeightLoad { .. })
+        ));
+    }
     Ok(())
 }
 
 #[test]
 fn adv_speaker_context_tampered_dtypes_f16_bf16_i32_f64_u8() -> TestResult {
-    let valid_conds = f32_le_bytes(&vec![0.0_f32; CONDS_FRAMES * CONDS_DIM]);
-    let valid_prompt = f32_le_bytes(&vec![0.0_f32; 4 * PROMPT_CONDITION_DIM]);
-    let valid_mel = f32_le_bytes(&vec![0.0_f32; REF_MEL_BINS * 4]);
-
     for (dtype, elem_bytes) in [
-        (Dtype::F16, 2_usize),
+        (Dtype::F16, 2),
         (Dtype::BF16, 2),
         (Dtype::I32, 4),
         (Dtype::F64, 8),
         (Dtype::U8, 1),
     ] {
-        let bad_style = vec![0_u8; STYLE_DIM * elem_bytes];
-        let bytes = safetensors::serialize(
-            [
-                (
-                    "conds",
-                    TensorView::new(Dtype::F32, vec![1, CONDS_FRAMES, CONDS_DIM], &valid_conds)?,
-                ),
-                (
-                    "prompt_condition",
-                    TensorView::new(Dtype::F32, vec![1, 4, PROMPT_CONDITION_DIM], &valid_prompt)?,
-                ),
-                (
-                    "ref_mel",
-                    TensorView::new(Dtype::F32, vec![1, REF_MEL_BINS, 4], &valid_mel)?,
-                ),
-                (
-                    "style",
-                    TensorView::new(dtype, vec![1, STYLE_DIM], &bad_style)?,
-                ),
-            ],
-            None,
-        )?;
+        let bytes = SpeakerStSpec {
+            style: Some((dtype, vec![1, STYLE_DIM], vec![0; STYLE_DIM * elem_bytes])),
+            ..Default::default()
+        }
+        .serialize()?;
         assert!(
             matches!(
                 SpeakerContext::from_safetensors_bytes(&bytes),
@@ -1377,11 +1168,6 @@ fn adv_speaker_context_tampered_dtypes_f16_bf16_i32_f64_u8() -> TestResult {
 
 #[test]
 fn adv_speaker_context_tampered_metadata_version_and_alpha() -> TestResult {
-    let valid_conds = f32_le_bytes(&vec![0.0_f32; CONDS_FRAMES * CONDS_DIM]);
-    let valid_prompt = f32_le_bytes(&vec![0.0_f32; 4 * PROMPT_CONDITION_DIM]);
-    let valid_mel = f32_le_bytes(&vec![0.0_f32; REF_MEL_BINS * 4]);
-    let valid_style = f32_le_bytes(&vec![0.0_f32; STYLE_DIM]);
-
     for (key, val) in [
         ("format_version", "2"),
         ("format_version", "0"),
@@ -1392,31 +1178,13 @@ fn adv_speaker_context_tampered_metadata_version_and_alpha() -> TestResult {
         ("emo_alpha", "NaN"),
         ("emo_alpha", "inf"),
     ] {
-        let mut meta = HashMap::new();
-        meta.insert("format_version".to_owned(), "1".to_owned());
+        let mut meta = HashMap::from([("format_version".to_owned(), "1".to_owned())]);
         meta.insert(key.to_owned(), val.to_owned());
-
-        let bytes = safetensors::serialize(
-            [
-                (
-                    "conds",
-                    TensorView::new(Dtype::F32, vec![1, CONDS_FRAMES, CONDS_DIM], &valid_conds)?,
-                ),
-                (
-                    "prompt_condition",
-                    TensorView::new(Dtype::F32, vec![1, 4, PROMPT_CONDITION_DIM], &valid_prompt)?,
-                ),
-                (
-                    "ref_mel",
-                    TensorView::new(Dtype::F32, vec![1, REF_MEL_BINS, 4], &valid_mel)?,
-                ),
-                (
-                    "style",
-                    TensorView::new(Dtype::F32, vec![1, STYLE_DIM], &valid_style)?,
-                ),
-            ],
-            Some(meta),
-        )?;
+        let bytes = SpeakerStSpec {
+            meta: Some(meta),
+            ..Default::default()
+        }
+        .serialize()?;
         assert!(
             SpeakerContext::from_safetensors_bytes(&bytes).is_err(),
             "tampered metadata {key}={val:?} must be rejected"
@@ -1434,15 +1202,12 @@ fn adv_speaker_context_non_finite_values_in_each_tensor_slot() -> TestResult {
             let mut prompt = vec![0.0_f32; 4 * PROMPT_CONDITION_DIM];
             let mut mel = vec![0.0_f32; REF_MEL_BINS * 4];
             let mut style = vec![0.0_f32; STYLE_DIM];
-
             match slot {
                 0 => conds[17] = bad_val,
                 1 => prompt[17] = bad_val,
                 2 => mel[17] = bad_val,
                 _ => style[17] = bad_val,
             }
-
-            // 1. Direct constructor rejects.
             assert!(
                 matches!(
                     SpeakerContext::new(
@@ -1451,39 +1216,20 @@ fn adv_speaker_context_non_finite_values_in_each_tensor_slot() -> TestResult {
                         mel.clone(),
                         style.clone(),
                         p,
-                        VoiceMetadata::default(),
+                        VoiceMetadata::default()
                     ),
                     Err(IndexTtsError::Validation { .. })
                 ),
                 "constructor must reject {bad_val} in slot {slot}"
             );
-
-            // 2. Deserialization from tampered safetensors also rejects.
-            let cb = f32_le_bytes(&conds);
-            let pb = f32_le_bytes(&prompt);
-            let mb = f32_le_bytes(&mel);
-            let sb = f32_le_bytes(&style);
-            let bytes = safetensors::serialize(
-                [
-                    (
-                        "conds",
-                        TensorView::new(Dtype::F32, vec![1, CONDS_FRAMES, CONDS_DIM], &cb)?,
-                    ),
-                    (
-                        "prompt_condition",
-                        TensorView::new(Dtype::F32, vec![1, 4, PROMPT_CONDITION_DIM], &pb)?,
-                    ),
-                    (
-                        "ref_mel",
-                        TensorView::new(Dtype::F32, vec![1, REF_MEL_BINS, 4], &mb)?,
-                    ),
-                    (
-                        "style",
-                        TensorView::new(Dtype::F32, vec![1, STYLE_DIM], &sb)?,
-                    ),
-                ],
-                None,
-            )?;
+            let bytes = SpeakerStSpec {
+                conds: (vec![1, CONDS_FRAMES, CONDS_DIM], f32_to_bytes(&conds)),
+                prompt: (vec![1, 4, PROMPT_CONDITION_DIM], f32_to_bytes(&prompt)),
+                mel: (vec![1, REF_MEL_BINS, 4], f32_to_bytes(&mel)),
+                style: Some((Dtype::F32, vec![1, STYLE_DIM], f32_to_bytes(&style))),
+                meta: None,
+            }
+            .serialize()?;
             assert!(
                 matches!(
                     SpeakerContext::from_safetensors_bytes(&bytes),
