@@ -120,6 +120,7 @@ pub(crate) fn run_studio_local_track_job(
                 epochs: epochs.max(1),
                 max_grad_norm: 1.0,
                 init_adapter: None,
+                ..AutAsrTrainConfig::default()
             };
             let trainer = AutAsrTrainer::new(&dev, spec, train_cfg)
                 .map_err(|e| format!("AutAsrTrainer init failed: {e}"))?;

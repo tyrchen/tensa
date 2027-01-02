@@ -1518,6 +1518,133 @@ fn cli_deep_train_asr_invalid_mode_and_precision_rejected() {
 }
 
 #[test]
+fn cli_deep_train_asr_aut_plan_and_dry_run_with_qat_and_kd_flags() {
+    let tmp = TempDir::new().unwrap();
+    let data = tmp.path().join("asr.jsonl");
+    fs::write(
+        &data,
+        "{\"audio\":\"a.wav\",\"text\":\"hello \
+         world\"}\n{\"audio\":\"sil.wav\",\"text\":\"\",\"skip_kd\":true}\n",
+    )
+    .unwrap();
+    let model_dir = tmp.path().join("qwen3_asr_0_6b");
+    fs::create_dir_all(&model_dir).unwrap();
+    fs::write(
+        model_dir.join("config.json"),
+        r#"{"model_type":"qwen3_asr","thinker_config":{"audio_token_id":151676,"audio_config":{"num_mel_bins":128,"downsample_hidden_size":480,"d_model":896,"encoder_attention_heads":14,"encoder_ffn_dim":3584,"encoder_layers":18},"text_config":{"hidden_size":1024,"intermediate_size":3072,"num_hidden_layers":28,"num_attention_heads":16,"num_key_value_heads":8,"head_dim":128,"vocab_size":151936,"tie_word_embeddings":true}}}"#,
+    )
+    .unwrap();
+    let teacher_dir = tmp.path().join("qwen3_asr_1_7b");
+    let teacher_lora = tmp.path().join("teacher_lora.safetensors");
+    let out_dir = tmp.path().join("asr_qat_kd_out");
+
+    let plan_json = run_tensa(
+        tmp.path(),
+        &[
+            "train",
+            "asr",
+            "--arch",
+            "aut-asr",
+            "--model",
+            &model_dir.to_string_lossy(),
+            "--data",
+            &data.to_string_lossy(),
+            "--out",
+            &out_dir.to_string_lossy(),
+            "--encoder-policy",
+            "qat",
+            "--projector-policy",
+            "qat",
+            "--llm-policy",
+            "qat",
+            "--encoder-qat-bits",
+            "8",
+            "--embed-qat-bits",
+            "8",
+            "--llm-qat-bits",
+            "4",
+            "--qat-group-size",
+            "64",
+            "--qat-start-step",
+            "100",
+            "--teacher-model",
+            &teacher_dir.to_string_lossy(),
+            "--teacher-lora",
+            &teacher_lora.to_string_lossy(),
+            "--kd-kl-coef",
+            "0.5",
+            "--kd-topk",
+            "64",
+            "--kd-temp",
+            "2.0",
+            "--epochs",
+            "3",
+            "--plan-json",
+        ],
+    );
+    assert!(
+        plan_json.status.success(),
+        "plan-json failed: {}",
+        stderr_str(&plan_json)
+    );
+    let val: serde_json::Value = serde_json::from_str(&stdout_str(&plan_json)).expect("valid json");
+    assert_eq!(val["arch"], "aut-asr");
+    assert_eq!(val["encoderQatBits"], 8);
+    assert_eq!(val["embedQatBits"], 8);
+    assert_eq!(val["llmQatBits"], 4);
+    assert_eq!(val["qatGroupSize"], 64);
+    assert_eq!(val["qatStartStep"], 100);
+    assert!((val["kdKlCoef"].as_f64().unwrap() - 0.5).abs() < 1e-6);
+    assert_eq!(val["kdTopk"], 64);
+    assert!((val["kdTemp"].as_f64().unwrap() - 2.0).abs() < 1e-6);
+    assert!(val["llmTotalParams"].as_u64().unwrap() > 400_000_000);
+
+    let dry_run = run_tensa(
+        tmp.path(),
+        &[
+            "train",
+            "asr",
+            "--arch",
+            "aut-asr",
+            "--model",
+            &model_dir.to_string_lossy(),
+            "--data",
+            &data.to_string_lossy(),
+            "--out",
+            &out_dir.to_string_lossy(),
+            "--encoder-policy",
+            "qat",
+            "--projector-policy",
+            "qat",
+            "--llm-policy",
+            "qat",
+            "--encoder-qat-bits",
+            "8",
+            "--embed-qat-bits",
+            "8",
+            "--llm-qat-bits",
+            "4",
+            "--qat-start-step",
+            "100",
+            "--teacher-model",
+            &teacher_dir.to_string_lossy(),
+            "--kd-kl-coef",
+            "0.5",
+            "--dry-run",
+        ],
+    );
+    assert!(
+        dry_run.status.success(),
+        "dry-run failed: {}",
+        stderr_str(&dry_run)
+    );
+    let table = stdout_str(&dry_run);
+    assert!(table.contains("a8e8d4"));
+    assert!(table.contains("start_step=100"));
+    assert!(table.contains("Teacher KD"));
+}
+
+#[test]
 fn cli_deep_train_decider_lora_head_rl_arg_validation() {
     let tmp = TempDir::new().unwrap();
     let data = tmp.path().join("d.jsonl");

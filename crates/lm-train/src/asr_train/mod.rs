@@ -1,20 +1,28 @@
-//! Multimodal `AuT` (`Qwen3-ASR` style) Audio-Encoder + Projector + LLM Fine-Tuning Pipeline
+//! Multimodal `AuT` (`Qwen3-ASR` style) Audio-Encoder + Projector + Full-Depth Causal Qwen3
+//! Decoder Fine-Tuning, Mixed-Precision Delayed STE-QAT, and Cross-Model KD Pipeline
 //! (`clade:DES-545` §4.4).
 //!
 //! Wires [`crate::multimodal::AuTAudioTower`], [`crate::multimodal::MultimodalProjector`],
-//! [`crate::multimodal::MultimodalWrapper`], and a policy-controlled LLM projection head into a
-//! complete, generic ASR fine-tuning engine supporting:
+//! [`crate::multimodal::MultimodalWrapper`], [`AutAsrTextDecoder`], and [`AutAsrTeacher`] into a
+//! complete, generic ASR training engine supporting:
 //! - Automatic architecture detection (`auto`, `cohere`, `aut-asr`) from `config.json` /
 //!   `voice_config.json`
-//! - Independent per-submodule policies (`freeze | lora | dora | qat | full`) and per-submodule LR
-//!   scaling across `(encoder, projector, llm)`
-//! - Warm-starting from an existing adapter (`init_adapter`) and KL-to-base regularization
-//!   (`kl_coef`)
-//! - Pure-Rust RIFF/WAVE PCM decoding + 16 kHz log-Mel spectrogram extraction via `tensa-autograd`
-//! - Zero-GPU static planning (`--plan` / `--dry-run`) and standard Safetensors export/reload.
+//! - Full N-layer causal Qwen3 decoder (GQA, RoPE, QK-Norm, SwiGLU MLP, RMSNorm, tied
+//!   `embed_tokens`/`lm_head`) with differentiable `<|audio_pad|>` feature injection and strict
+//!   assistant-response-only shifted causal CE masking
+//! - Independent per-submodule policies (`freeze | lora | dora | qat | full`), per-submodule LR
+//!   scaling, and mixed-precision delayed STE-QAT (`encoder_qat_bits`, `embed_qat_bits`,
+//!   `llm_qat_bits`, `qat_group_size`, `qat_start_step`)
+//! - Cross-model Teacher→Student online Top-K logit KL distillation with FP32 LoRA folding and
+//!   per-example `skip_kd` silence masking
+//! - Real HuggingFace `thinker.*` Safetensors weight loading and clean unwrapped FP16/BF16 or
+//!   `tensa-qwen3-asr` LoRA export/reload.
 #![forbid(unsafe_code)]
 
 mod audio;
+mod decoder;
+mod distill;
+mod io;
 mod plan;
 mod spec;
 #[cfg(test)]
@@ -23,17 +31,27 @@ mod tests;
 mod trainer;
 
 pub use audio::{
-    AsrPairExample, AutAsrSample, encode_asr_target_tokens, extract_asr_mel_tensor,
+    AsrPairExample, AutAsrSample, MultimodalSequence, build_multimodal_sequence,
+    encode_asr_target_tokens, extract_asr_mel_tensor, find_assistant_response_start,
     load_asr_pairs_jsonl, load_asr_samples_for_model_dir, parse_wav_bytes_mono_16k,
     read_wav_mono_16k,
 };
-pub use plan::{
-    AutAsrEpochMetrics, AutAsrExportReport, AutAsrTrainConfig, AutAsrTrainPlan,
-    estimate_aut_asr_plan,
+pub use decoder::AutAsrTextDecoder;
+pub use distill::{AutAsrTeacher, compute_response_topk_kl};
+pub(crate) use io::decode_safetensor_to_f32;
+pub use io::{
+    LoraFoldReport, fold_lora_into_parameters, internal_to_adapter_key, internal_to_hf_full_key,
 };
-pub use spec::{AsrArchKind, AutAsrModelSpec, detect_asr_arch, parse_submodule_policy};
+pub use plan::{
+    AutAsrEpochMetrics, AutAsrExportDtype, AutAsrExportReport, AutAsrTrainConfig, AutAsrTrainPlan,
+    estimate_aut_asr_plan, format_asr_colt_metric_line,
+};
+pub use spec::{
+    AsrArchKind, AutAsrModelSpec, DEFAULT_AUDIO_END_TOKEN_ID, DEFAULT_AUDIO_START_TOKEN_ID,
+    DEFAULT_AUDIO_TOKEN_ID, DEFAULT_IM_END_TOKEN_ID, DEFAULT_IM_START_TOKEN_ID, detect_asr_arch,
+    parse_submodule_policy,
+};
 pub use trainer::AutAsrTrainer;
-pub(crate) use trainer::decode_safetensor_to_f32;
 
 use crate::error::LmTrainError;
 

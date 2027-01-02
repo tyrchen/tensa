@@ -14,14 +14,14 @@ use anyhow::{Context, Result, bail};
 use tensa::tensor::Device;
 use tensa_core::Backend;
 use tensa_lm_train::{
-    AsrArchKind, AutAsrModelSpec, AutAsrTrainConfig, AutAsrTrainer, BaseQuantMode as LmQuantMode,
-    BidirectionalRerankerModel, CausalLmConfig, CausalLmFamily, MultimodalWrapperConfig,
-    RerankerConfig, RerankerTrainConfig, RerankerTrainer, TeacherScoreConfig, TrainPlanMode,
-    TrainPlanRequest, count_jsonl_examples, detect_asr_arch, estimate_aut_asr_plan,
-    estimate_training_plan, format_colt_metric_line, load_asr_pairs_jsonl,
-    load_asr_samples_for_model_dir, load_reranker_jsonl_with_model_dir,
-    load_reranker_records_jsonl, parse_submodule_policy, save_reranker_records_jsonl,
-    score_reranker_records_with_teacher,
+    AsrArchKind, AutAsrExportDtype, AutAsrModelSpec, AutAsrTrainConfig, AutAsrTrainer,
+    BaseQuantMode as LmQuantMode, BidirectionalRerankerModel, CausalLmConfig, CausalLmFamily,
+    MultimodalWrapperConfig, RerankerConfig, RerankerTrainConfig, RerankerTrainer,
+    TeacherScoreConfig, TrainPlanMode, TrainPlanRequest, count_jsonl_examples, detect_asr_arch,
+    estimate_aut_asr_plan, estimate_training_plan, format_asr_colt_metric_line,
+    format_colt_metric_line, load_asr_pairs_jsonl, load_asr_samples_for_model_dir,
+    load_reranker_jsonl_with_model_dir, load_reranker_records_jsonl, parse_submodule_policy,
+    save_reranker_records_jsonl, score_reranker_records_with_teacher,
 };
 
 use super::{TrainAsrArgs, TrainRerankerArgs, parse_lm_quant, resolve_causal_lm_dir};
@@ -47,6 +47,12 @@ fn run_train_aut_asr(args: TrainAsrArgs) -> Result<()> {
     let enc_pol = parse_submodule_policy(&args.encoder_policy)?;
     let proj_pol = parse_submodule_policy(&args.projector_policy)?;
     let llm_pol = parse_submodule_policy(&args.llm_policy)?;
+    let export_dtype = match args.export_dtype.trim().to_ascii_lowercase().as_str() {
+        "f16" | "fp16" => AutAsrExportDtype::F16,
+        "bf16" => AutAsrExportDtype::Bf16,
+        "f32" | "fp32" => AutAsrExportDtype::F32,
+        other => bail!("invalid --export-dtype `{other}` (expected `f16`, `bf16`, or `f32`)"),
+    };
     let spec = AutAsrModelSpec::from_model_spec(&args.model)?;
     let rank = args.rank.max(1);
     let alpha = args.alpha.unwrap_or((rank * 2) as f32);
@@ -54,16 +60,29 @@ fn run_train_aut_asr(args: TrainAsrArgs) -> Result<()> {
         encoder_policy: enc_pol,
         projector_policy: proj_pol,
         llm_policy: llm_pol,
+        encoder_lr_scale: args.encoder_lr_scale,
+        projector_lr_scale: args.projector_lr_scale,
+        llm_lr_scale: args.llm_lr_scale,
         adapter_rank: rank,
         adapter_alpha: alpha,
-        qat_bits: 4,
-        qat_group_size: 64,
-        ..MultimodalWrapperConfig::default()
+        qat_bits: args.qat_bits,
+        encoder_qat_bits: args.encoder_qat_bits,
+        embed_qat_bits: args.embed_qat_bits,
+        llm_qat_bits: args.llm_qat_bits,
+        qat_group_size: args.qat_group_size,
+        qat_start_step: args.qat_start_step,
     };
 
     let num_examples = count_jsonl_examples(&args.data).unwrap_or(1).max(1);
     if args.plan || args.plan_json || args.dry_run {
-        let plan = estimate_aut_asr_plan(&spec, &wrapper_cfg, num_examples, args.epochs, 1);
+        let plan = estimate_aut_asr_plan(&spec, &wrapper_cfg, num_examples, args.epochs, 1)
+            .with_kd_plan(
+                args.teacher_model.as_ref().map(|p| p.display().to_string()),
+                args.teacher_lora.as_ref().map(|p| p.display().to_string()),
+                args.kd_kl_coef,
+                args.kd_topk,
+                args.kd_temp,
+            );
         let mut out = io::stdout().lock();
         if args.plan_json {
             writeln!(out, "{}", serde_json::to_string_pretty(&plan)?)?;
@@ -89,6 +108,16 @@ fn run_train_aut_asr(args: TrainAsrArgs) -> Result<()> {
                     "encoderPolicy": args.encoder_policy,
                     "projectorPolicy": args.projector_policy,
                     "llmPolicy": args.llm_policy,
+                    "encoderQatBits": wrapper_cfg.effective_encoder_qat_bits(),
+                    "embedQatBits": wrapper_cfg.effective_embed_qat_bits(),
+                    "llmQatBits": wrapper_cfg.effective_llm_qat_bits(),
+                    "qatGroupSize": wrapper_cfg.qat_group_size,
+                    "qatStartStep": wrapper_cfg.qat_start_step,
+                    "teacherModel": args.teacher_model,
+                    "teacherLora": args.teacher_lora,
+                    "kdKlCoef": args.kd_kl_coef,
+                    "kdTopk": args.kd_topk,
+                    "kdTemp": args.kd_temp,
                     "klCoef": args.kl_coef,
                     "epochs": args.epochs,
                 }),
@@ -115,8 +144,14 @@ fn run_train_aut_asr(args: TrainAsrArgs) -> Result<()> {
         weight_decay: args.weight_decay,
         kl_coef: args.kl_coef,
         epochs: args.epochs,
-        max_grad_norm: 1.0,
+        max_grad_norm: args.grad_clip,
         init_adapter: args.init_adapter.clone(),
+        teacher_model: args.teacher_model.clone(),
+        teacher_lora: args.teacher_lora.clone(),
+        kd_kl_coef: args.kd_kl_coef,
+        kd_topk: args.kd_topk,
+        kd_temp: args.kd_temp,
+        export_dtype,
     };
     let trainer = AutAsrTrainer::new(&dev, spec, train_cfg)?;
     if model_dir.is_dir() {
@@ -129,13 +164,14 @@ fn run_train_aut_asr(args: TrainAsrArgs) -> Result<()> {
         let _ = writeln!(
             out,
             "{}",
-            format_colt_metric_line(
+            format_asr_colt_metric_line(
                 "asr_train",
-                m.epoch,
-                m.total_epochs,
-                Some(m.total_loss),
-                Some(m.lr),
-                None,
+                m.step,
+                m.total_steps,
+                m.total_loss,
+                m.ce_loss,
+                m.kl_loss,
+                m.lr,
             )
         );
         let _ = out.flush();
@@ -720,13 +756,29 @@ mod tests {
             encoder_policy: "lora".to_owned(),
             projector_policy: "full".to_owned(),
             llm_policy: "dora".to_owned(),
+            qat_bits: 4,
+            encoder_qat_bits: Some(8),
+            embed_qat_bits: Some(8),
+            llm_qat_bits: Some(4),
+            qat_group_size: 64,
+            qat_start_step: 2,
+            encoder_lr_scale: 1.0,
+            projector_lr_scale: 2.0,
+            llm_lr_scale: 1.0,
+            teacher_model: None,
+            teacher_lora: None,
+            kd_kl_coef: 0.0,
+            kd_topk: 64,
+            kd_temp: 2.0,
             init_adapter: None,
             rank: 4,
             alpha: Some(8.0),
             kl_coef: 0.1,
+            export_dtype: "f16".to_owned(),
             epochs: 2,
             lr: 1e-3,
             weight_decay: 0.01,
+            grad_clip: 1.0,
             seed: 42,
             plan: false,
             plan_json: true,

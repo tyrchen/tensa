@@ -475,7 +475,7 @@ fn run_phase4_suite<B: PrimBackend + TrainBackend>(backend: &Arc<B>) -> TestResu
         SubmodulePolicy::Dora,
         SubmodulePolicy::Qat,
     ] {
-        let wcfg = MultimodalWrapperConfig {
+        let mut wcfg = MultimodalWrapperConfig {
             encoder_policy: policy,
             projector_policy: SubmodulePolicy::Full,
             llm_policy: policy,
@@ -485,10 +485,9 @@ fn run_phase4_suite<B: PrimBackend + TrainBackend>(backend: &Arc<B>) -> TestResu
             adapter_rank: 4,
             adapter_alpha: 8.0,
             qat_bits: 4,
-            qat_group_size: 16,
+            qat_group_size: 32,
+            ..MultimodalWrapperConfig::default()
         };
-        // Note: QAT group_size must be 32/64/128; use 32 for Qat policy
-        let mut wcfg = wcfg;
         wcfg.qat_group_size = 32;
         let tower_cfg = AuTAudioTowerConfig {
             num_mel_bins: 16,

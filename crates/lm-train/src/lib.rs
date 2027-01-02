@@ -96,11 +96,14 @@ pub use artifact::{
     seal_artifact_dir, sha256_hex_bytes, sha256_hex_file, verify_artifact_dir,
 };
 pub use asr_train::{
-    AsrArchKind, AsrPairExample, AutAsrEpochMetrics, AutAsrExportReport, AutAsrModelSpec,
-    AutAsrSample, AutAsrTrainConfig, AutAsrTrainPlan, AutAsrTrainer, detect_asr_arch,
-    encode_asr_target_tokens, estimate_aut_asr_plan, extract_asr_mel_tensor, load_asr_pairs_jsonl,
-    load_asr_samples_for_model_dir, parse_submodule_policy, parse_wav_bytes_mono_16k,
-    read_wav_mono_16k,
+    AsrArchKind, AsrPairExample, AutAsrEpochMetrics, AutAsrExportDtype, AutAsrExportReport,
+    AutAsrModelSpec, AutAsrSample, AutAsrTeacher, AutAsrTextDecoder, AutAsrTrainConfig,
+    AutAsrTrainPlan, AutAsrTrainer, LoraFoldReport, MultimodalSequence, build_multimodal_sequence,
+    compute_response_topk_kl, detect_asr_arch, encode_asr_target_tokens, estimate_aut_asr_plan,
+    extract_asr_mel_tensor, find_assistant_response_start, fold_lora_into_parameters,
+    format_asr_colt_metric_line, internal_to_adapter_key, internal_to_hf_full_key,
+    load_asr_pairs_jsonl, load_asr_samples_for_model_dir, parse_submodule_policy,
+    parse_wav_bytes_mono_16k, read_wav_mono_16k,
 };
 pub use backbone_dispatch::{
     DetectedBackboneSpec, MoeTrainBackbone, UnifiedBackboneTrainConfig, UnifiedBackboneTrainReport,

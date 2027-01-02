@@ -434,6 +434,54 @@ pub(in crate::train) fn run_train_from_config(args: TrainRunConfigArgs) -> Resul
                     _ => None,
                 })
                 .unwrap_or(0.1);
+            let (kd_kl_coef, kd_topk, kd_temp) = recipe
+                .losses
+                .iter()
+                .find_map(|l| match l {
+                    LossTermSpecV2::ChunkedTopkKd {
+                        weight,
+                        temperature,
+                        top_k,
+                    } => Some((*weight, *top_k, *temperature)),
+                    _ => None,
+                })
+                .unwrap_or_else(|| {
+                    recipe
+                        .teacher
+                        .as_ref()
+                        .map_or((0.0, 64, 2.0), |t| (0.5, t.top_k, t.temperature))
+                });
+            let (qat_bits, qat_group_size, qat_start_step, enc_qb, emb_qb, llm_qb) = recipe
+                .precision
+                .qat
+                .as_ref()
+                .map_or((4, 64, 0, None, None, None), |q| {
+                    let (b, gs) = q
+                        .default_scheme
+                        .as_ref()
+                        .map_or((4, 64), |s| (s.bits, s.group_size));
+                    let step = q.warmup_steps;
+                    let enc_b = q
+                        .resolve_for_param(
+                            "audio_tower.layers.0.self_attn.q_proj.weight",
+                            2,
+                            1024,
+                            step,
+                        )
+                        .map(|s| s.bits);
+                    let emb_b = q
+                        .resolve_for_param("model.embed_tokens.weight", 2, 1024, step)
+                        .map(|s| s.bits);
+                    let llm_b = q
+                        .resolve_for_param("model.layers.0.self_attn.q_proj.weight", 2, 1024, step)
+                        .map(|s| s.bits);
+                    (b, gs, step, enc_b, emb_b, llm_b)
+                });
+            let teacher_model = recipe
+                .teacher
+                .as_ref()
+                .filter(|t| !t.offline_cache)
+                .map(|t| PathBuf::from(&t.source));
             run_train_asr(TrainAsrArgs {
                 model: chosen_model.clone(),
                 arch: recipe.model.family,
@@ -445,13 +493,29 @@ pub(in crate::train) fn run_train_from_config(args: TrainRunConfigArgs) -> Resul
                 encoder_policy: policy_str(mm_cfg.encoder_policy).to_owned(),
                 projector_policy: policy_str(mm_cfg.projector_policy).to_owned(),
                 llm_policy: policy_str(mm_cfg.llm_policy).to_owned(),
+                qat_bits,
+                encoder_qat_bits: enc_qb,
+                embed_qat_bits: emb_qb,
+                llm_qat_bits: llm_qb,
+                qat_group_size,
+                qat_start_step,
+                encoder_lr_scale: mm_cfg.encoder_lr_scale,
+                projector_lr_scale: mm_cfg.projector_lr_scale,
+                llm_lr_scale: mm_cfg.llm_lr_scale,
+                teacher_model,
+                teacher_lora: None,
+                kd_kl_coef,
+                kd_topk,
+                kd_temp,
                 init_adapter: recipe.model.init_adapter,
                 rank: recipe.model.rank,
                 alpha: recipe.model.alpha,
                 kl_coef,
+                export_dtype: "f16".to_owned(),
                 epochs: recipe.train.epochs,
                 lr: recipe.optimizer.lr,
                 weight_decay: recipe.optimizer.weight_decay,
+                grad_clip: recipe.optimizer.grad_clip_norm,
                 seed: recipe.train.seed,
                 plan: args.dry_run,
                 plan_json: false,
