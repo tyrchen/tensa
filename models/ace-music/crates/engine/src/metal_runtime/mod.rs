@@ -32,8 +32,6 @@ pub const ACEMUSIC_CUDA_BUNDLE: tensa_core::CudaSourceBundle = tensa_core::CudaS
     prelude_name: "common.cuh",
     prelude: tensa_ops::TENSA_CUDA_PRELUDE,
     sources: &[
-        ("dense_ops.cu", include_str!("../../cuda/dense_ops.cu")),
-        ("dit_ops.cu", include_str!("../../cuda/dit_ops.cu")),
         (
             "gdn_attn_ops.cu",
             include_str!("../../cuda/gdn_attn_ops.cu"),

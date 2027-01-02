@@ -1091,3 +1091,319 @@ kernel void sdpa_gqa_gated_nax_d256_bf16(
     sdpa_gqa_gated_nax_impl<256u>(q, k, v, gate, out, l_q, l_k, num_q_heads, num_kv_heads, scale, is_causal, q_offset, has_gate, tgid, sg, lane, sS, sP, sAlpha, sInvSum);
 }
 #endif
+
+// ============================================================================
+// ACE-Music Unique Dense, Norm, Looped Injection & DiT Kernels (`clade:DES-438`)
+// ============================================================================
+
+/// Qwen3.5 zero-centered RMSNorm (`(1.0 + weight) * x / sqrt(mean(x^2) + eps)`), FP32 reduction.
+kernel void rmsnorm_offset_bf16(
+    device const bfloat* x [[buffer(0)]],
+    device const bfloat* weight [[buffer(1)]],
+    device bfloat* y [[buffer(2)]],
+    constant uint& num_rows [[buffer(3)]],
+    constant uint& dim [[buffer(4)]],
+    constant float& eps [[buffer(5)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint tg_size [[threads_per_threadgroup]]
+) {
+    if (tgid >= num_rows) return;
+    threadgroup float shared_sum[8];
+    ulong base = (ulong)tgid * (ulong)dim;
+    float partial = 0.0f;
+    for (uint d = tid; d < dim; d += tg_size) {
+        float v = float(x[base + d]);
+        partial = fma(v, v, partial);
+    }
+    uint simd_id = tid >> 5;
+    uint lane = tid & 31u;
+    float sg = simd_sum(partial);
+    if (lane == 0u) shared_sum[simd_id] = sg;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint num_sg = (tg_size + 31u) >> 5;
+    if (simd_id == 0u) {
+        float total = simd_sum((lane < num_sg) ? shared_sum[lane] : 0.0f);
+        if (lane == 0u) shared_sum[0] = 1.0f / sqrt(total / float(dim) + eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv_rms = shared_sum[0];
+    for (uint d = tid; d < dim; d += tg_size) {
+        y[base + d] = bfloat(float(x[base + d]) * inv_rms * (1.0f + float(weight[d])));
+    }
+}
+
+/// Fused residual add + Qwen3.5 zero-centered RMSNorm (`res_out = a + b`). Safe when `res_out == a`.
+kernel void add_rmsnorm_offset_bf16(
+    device const bfloat* a [[buffer(0)]],
+    device const bfloat* b [[buffer(1)]],
+    device const bfloat* weight [[buffer(2)]],
+    device bfloat* res_out [[buffer(3)]],
+    device bfloat* norm_out [[buffer(4)]],
+    constant uint& num_rows [[buffer(5)]],
+    constant uint& dim [[buffer(6)]],
+    constant float& eps [[buffer(7)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint tg_size [[threads_per_threadgroup]]
+) {
+    if (tgid >= num_rows) return;
+    threadgroup float shared_sum[8];
+    ulong base = (ulong)tgid * (ulong)dim;
+    float partial = 0.0f;
+    if ((dim & 3u) == 0u) {
+        uint d4 = dim >> 2;
+        for (uint i = tid; i < d4; i += tg_size) {
+            uint off = i << 2;
+            float4 av = float4(*reinterpret_cast<device const bfloat4*>(a + base + off));
+            float4 bv = float4(*reinterpret_cast<device const bfloat4*>(b + base + off));
+            bfloat4 rv_bf = bfloat4(av + bv);
+            *reinterpret_cast<device bfloat4*>(res_out + base + off) = rv_bf;
+            float4 rv = float4(rv_bf);
+            partial += dot(rv, rv);
+        }
+    } else {
+        for (uint d = tid; d < dim; d += tg_size) {
+            bfloat rv_bf = bfloat(float(a[base + d]) + float(b[base + d]));
+            res_out[base + d] = rv_bf;
+            float rv = float(rv_bf);
+            partial = fma(rv, rv, partial);
+        }
+    }
+    uint simd_id = tid >> 5;
+    uint lane = tid & 31u;
+    float sg = simd_sum(partial);
+    if (lane == 0u) shared_sum[simd_id] = sg;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint num_sg = (tg_size + 31u) >> 5;
+    if (simd_id == 0u) {
+        float total = simd_sum((lane < num_sg) ? shared_sum[lane] : 0.0f);
+        if (lane == 0u) shared_sum[0] = 1.0f / sqrt(total / float(dim) + eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv_rms = shared_sum[0];
+    if ((dim & 3u) == 0u) {
+        uint d4 = dim >> 2;
+        for (uint i = tid; i < d4; i += tg_size) {
+            uint off = i << 2;
+            float4 rv = float4(*reinterpret_cast<device const bfloat4*>(res_out + base + off));
+            float4 wv = float4(1.0f) + float4(*reinterpret_cast<device const bfloat4*>(weight + off));
+            *reinterpret_cast<device bfloat4*>(norm_out + base + off) = bfloat4(rv * inv_rms * wv);
+        }
+    } else {
+        for (uint d = tid; d < dim; d += tg_size) {
+            norm_out[base + d] = bfloat(float(res_out[base + d]) * inv_rms * (1.0f + float(weight[d])));
+        }
+    }
+}
+
+/// GDN gated output RMSNorm (plain `weight`, NO `+1`, multiplied by FP32 `SiLU(z)`).
+kernel void rmsnorm_gated_bf16(
+    device const float* x_f32 [[buffer(0)]],
+    device const bfloat* z_bf16 [[buffer(1)]],
+    device const bfloat* weight [[buffer(2)]],
+    device bfloat* y [[buffer(3)]],
+    constant uint& num_rows [[buffer(4)]],
+    constant uint& head_dim [[buffer(5)]],
+    constant float& eps [[buffer(6)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint tg_size [[threads_per_threadgroup]]
+) {
+    if (tgid >= num_rows) return;
+    threadgroup float shared_sum[4];
+    ulong base = (ulong)tgid * (ulong)head_dim;
+    float partial = 0.0f;
+    for (uint d = tid; d < head_dim; d += tg_size) {
+        float v = x_f32[base + d];
+        partial = fma(v, v, partial);
+    }
+    uint simd_id = tid >> 5;
+    uint lane = tid & 31u;
+    float sg = simd_sum(partial);
+    if (lane == 0u) shared_sum[simd_id] = sg;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint num_sg = (tg_size + 31u) >> 5;
+    if (simd_id == 0u) {
+        float total = simd_sum((lane < num_sg) ? shared_sum[lane] : 0.0f);
+        if (lane == 0u) shared_sum[0] = 1.0f / sqrt(total / float(head_dim) + eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv_rms = shared_sum[0];
+    for (uint d = tid; d < head_dim; d += tg_size) {
+        float normed = x_f32[base + d] * inv_rms * float(weight[d]);
+        y[base + d] = bfloat(normed * safe_silu_gdn(float(z_bf16[base + d])));
+    }
+}
+
+/// Per-column FP32 scaling of BF16 rows: `out[r, d] = bfloat(float(x[r, d]) * scale[d])`.
+kernel void scale_rows_bf16_by_f32(
+    device const bfloat* x [[buffer(0)]],
+    device const float* scale [[buffer(1)]],
+    device bfloat* out [[buffer(2)]],
+    constant uint& num_rows [[buffer(3)]],
+    constant uint& dim [[buffer(4)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= dim || gid.y >= num_rows) return;
+    ulong idx = (ulong)gid.y * (ulong)dim + (ulong)gid.x;
+    out[idx] = bfloat(float(x[idx]) * scale[gid.x]);
+}
+
+/// Scatters `src[num_rows, dim]` into `dst[num_rows, num_taps * dim]` at column `tap_slot * dim`.
+kernel void scatter_tap_bf16(
+    device const bfloat* src [[buffer(0)]],
+    device bfloat* dst [[buffer(1)]],
+    constant uint& num_rows [[buffer(2)]],
+    constant uint& dim [[buffer(3)]],
+    constant uint& tap_slot [[buffer(4)]],
+    constant uint& num_taps [[buffer(5)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= dim || gid.y >= num_rows) return;
+    ulong dst_stride = (ulong)num_taps * (ulong)dim;
+    dst[(ulong)gid.y * dst_stride + (ulong)tap_slot * (ulong)dim + (ulong)gid.x] =
+        src[(ulong)gid.y * (ulong)dim + (ulong)gid.x];
+}
+
+static inline void loop_ortho_inject_bf16_core(
+    device const bfloat* state_table,
+    device const bfloat* write_buf,
+    device const float* decay,
+    device bfloat* out,
+    uint pos_off,
+    uint num_rows,
+    uint dim,
+    float ortho_eps,
+    uint use_ortho,
+    uint tgid,
+    uint tid,
+    uint tg_size,
+    threadgroup float* sh_rw,
+    threadgroup float* sh_ww
+) {
+    if (tgid >= num_rows) return;
+    ulong st_base = (ulong)(pos_off + tgid) * (ulong)dim;
+    ulong base = (ulong)tgid * (ulong)dim;
+    float alpha = 0.0f;
+    if (use_ortho != 0u) {
+        float partial_rw = 0.0f, partial_ww = 0.0f;
+        for (uint d = tid; d < dim; d += tg_size) {
+            float r = float(state_table[st_base + d]) * decay[d];
+            float w = float(write_buf[base + d]);
+            partial_rw = fma(r, w, partial_rw);
+            partial_ww = fma(w, w, partial_ww);
+        }
+        uint simd_id = tid >> 5;
+        uint lane = tid & 31u;
+        float sg_rw = simd_sum(partial_rw);
+        float sg_ww = simd_sum(partial_ww);
+        if (lane == 0u) { sh_rw[simd_id] = sg_rw; sh_ww[simd_id] = sg_ww; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint num_sg = (tg_size + 31u) >> 5;
+        if (simd_id == 0u) {
+            float tot_rw = simd_sum((lane < num_sg) ? sh_rw[lane] : 0.0f);
+            float tot_ww = simd_sum((lane < num_sg) ? sh_ww[lane] : 0.0f);
+            if (lane == 0u) sh_rw[0] = tot_rw / (tot_ww + ortho_eps);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        alpha = sh_rw[0];
+    }
+    for (uint d = tid; d < dim; d += tg_size) {
+        float r = float(state_table[st_base + d]) * decay[d];
+        float w = float(write_buf[base + d]);
+        out[base + d] = bfloat(((use_ortho != 0u) ? (r - alpha * w) : r) + w);
+    }
+}
+
+kernel void loop_ortho_inject_bf16(
+    device const bfloat* state [[buffer(0)]],
+    device const bfloat* write_buf [[buffer(1)]],
+    device const float* decay [[buffer(2)]],
+    device bfloat* out [[buffer(3)]],
+    constant uint& num_rows [[buffer(4)]],
+    constant uint& dim [[buffer(5)]],
+    constant float& ortho_eps [[buffer(6)]],
+    constant uint& use_ortho [[buffer(7)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint tg_size [[threads_per_threadgroup]]
+) {
+    threadgroup float sh_rw[8], sh_ww[8];
+    loop_ortho_inject_bf16_core(state, write_buf, decay, out, 0u, num_rows, dim, ortho_eps, use_ortho, tgid, tid, tg_size, sh_rw, sh_ww);
+}
+
+kernel void loop_ortho_inject_devpos_bf16(
+    device const bfloat* state_table [[buffer(0)]],
+    device const bfloat* write_buf [[buffer(1)]],
+    device const float* decay [[buffer(2)]],
+    device bfloat* out [[buffer(3)]],
+    device const uint* pos_dev [[buffer(4)]],
+    constant uint& num_rows [[buffer(5)]],
+    constant uint& dim [[buffer(6)]],
+    constant float& ortho_eps [[buffer(7)]],
+    constant uint& use_ortho [[buffer(8)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint tg_size [[threads_per_threadgroup]]
+) {
+    threadgroup float sh_rw[8], sh_ww[8];
+    loop_ortho_inject_bf16_core(state_table, write_buf, decay, out, pos_dev[0], num_rows, dim, ortho_eps, use_ortho, tgid, tid, tg_size, sh_rw, sh_ww);
+}
+
+template <typename T>
+static inline void dit_reverse_rows_impl(
+    device const T* src, device T* dst, uint seq_len, uint dim, uint2 gid
+) {
+    if (gid.x >= dim || gid.y >= seq_len) return;
+    uint rev_t = seq_len - 1u - gid.y;
+    dst[(ulong)gid.y * (ulong)dim + (ulong)gid.x] = src[(ulong)rev_t * (ulong)dim + (ulong)gid.x];
+}
+
+kernel void dit_reverse_rows_bf16(
+    device const bfloat* src [[buffer(0)]], device bfloat* dst [[buffer(1)]],
+    constant uint& seq_len [[buffer(2)]], constant uint& dim [[buffer(3)]],
+    uint2 gid [[thread_position_in_grid]]
+) { dit_reverse_rows_impl(src, dst, seq_len, dim, gid); }
+
+kernel void dit_reverse_rows_f32(
+    device const float* src [[buffer(0)]], device float* dst [[buffer(1)]],
+    constant uint& seq_len [[buffer(2)]], constant uint& dim [[buffer(3)]],
+    uint2 gid [[thread_position_in_grid]]
+) { dit_reverse_rows_impl(src, dst, seq_len, dim, gid); }
+
+kernel void dit_extract_gdn_audio_q_bf16(
+    device const bfloat* mixed [[buffer(0)]],
+    device bfloat* audio_q [[buffer(1)]],
+    constant uint& seq_len [[buffer(2)]],
+    constant uint& conv_dim [[buffer(3)]],
+    constant uint& q_dim [[buffer(4)]],
+    constant uint& audio_start [[buffer(5)]],
+    constant uint& audio_frames [[buffer(6)]],
+    constant uint& reverse [[buffer(7)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= q_dim || gid.y >= audio_frames) return;
+    uint forward_row = audio_start + gid.y;
+    uint scan_row = (reverse != 0u) ? (seq_len - 1u - forward_row) : forward_row;
+    audio_q[(ulong)gid.y * (ulong)q_dim + (ulong)gid.x] = mixed[(ulong)scan_row * (ulong)conv_dim + (ulong)gid.x];
+}
+
+kernel void dit_concat4_bf16(
+    device const bfloat* a [[buffer(0)]],
+    device const bfloat* b [[buffer(1)]],
+    device const bfloat* c [[buffer(2)]],
+    device const bfloat* d_in [[buffer(3)]],
+    device bfloat* out [[buffer(4)]],
+    constant uint& frames [[buffer(5)]],
+    constant uint& hidden [[buffer(6)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= hidden || gid.y >= frames) return;
+    ulong src_idx = (ulong)gid.y * (ulong)hidden + (ulong)gid.x;
+    ulong dst_base = (ulong)gid.y * (ulong)(4u * hidden);
+    out[dst_base + gid.x] = a[src_idx];
+    out[dst_base + hidden + gid.x] = b[src_idx];
+    out[dst_base + 2u * hidden + gid.x] = c[src_idx];
+    out[dst_base + 3u * hidden + gid.x] = d_in[src_idx];
+}

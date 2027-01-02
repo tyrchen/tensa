@@ -943,3 +943,295 @@ TENSA_KERNEL_BOUNDS(128, 1) sdpa_gqa_gated_fa2_bf16(
     }
 #endif
 }
+
+// ============================================================================
+// ACE-Music Unique Dense, Norm, Looped Injection & DiT CUDA Kernels
+// ============================================================================
+
+TENSA_KERNEL rmsnorm_offset_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* x,
+    const bf16_t* weight,
+    bf16_t* y,
+    uint num_rows,
+    uint dim,
+    float eps
+) {
+    const uint tgid = threadgroup_position_in_grid().x;
+    const uint tid = thread_index_in_threadgroup();
+    const uint tg_size = threads_per_threadgroup().x;
+    if (tgid >= num_rows) return;
+    __shared__ float shared_sum[8];
+    const ulong base = static_cast<ulong>(tgid) * static_cast<ulong>(dim);
+    float partial = 0.0f;
+    for (uint d = tid; d < dim; d += tg_size) {
+        float v = bf16_to_f32(x[base + d]);
+        partial = fmaf(v, v, partial);
+    }
+    const uint simd_id = tid >> 5;
+    const uint lane = tid & 31u;
+    const float sg = simd_sum(partial);
+    if (lane == 0u) shared_sum[simd_id] = sg;
+    __syncthreads();
+    const uint num_sg = (tg_size + 31u) >> 5;
+    if (simd_id == 0u) {
+        float total = simd_sum((lane < num_sg) ? shared_sum[lane] : 0.0f);
+        if (lane == 0u) shared_sum[0] = 1.0f / sqrtf(total / static_cast<float>(dim) + eps);
+    }
+    __syncthreads();
+    const float inv_rms = shared_sum[0];
+    for (uint d = tid; d < dim; d += tg_size) {
+        y[base + d] = f32_to_bf16(bf16_to_f32(x[base + d]) * inv_rms * (1.0f + bf16_to_f32(weight[d])));
+    }
+}
+
+TENSA_KERNEL add_rmsnorm_offset_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* a,
+    const bf16_t* b,
+    const bf16_t* weight,
+    bf16_t* res_out,
+    bf16_t* norm_out,
+    uint num_rows,
+    uint dim,
+    float eps
+) {
+    const uint tgid = threadgroup_position_in_grid().x;
+    const uint tid = thread_index_in_threadgroup();
+    const uint tg_size = threads_per_threadgroup().x;
+    if (tgid >= num_rows) return;
+    __shared__ float shared_sum[8];
+    const ulong base = static_cast<ulong>(tgid) * static_cast<ulong>(dim);
+    float partial = 0.0f;
+    for (uint d = tid; d < dim; d += tg_size) {
+        const bf16_t rv_bf = f32_to_bf16(bf16_to_f32(a[base + d]) + bf16_to_f32(b[base + d]));
+        res_out[base + d] = rv_bf;
+        const float rv = bf16_to_f32(rv_bf);
+        partial = fmaf(rv, rv, partial);
+    }
+    const uint simd_id = tid >> 5;
+    const uint lane = tid & 31u;
+    const float sg = simd_sum(partial);
+    if (lane == 0u) shared_sum[simd_id] = sg;
+    __syncthreads();
+    const uint num_sg = (tg_size + 31u) >> 5;
+    if (simd_id == 0u) {
+        const float total = simd_sum((lane < num_sg) ? shared_sum[lane] : 0.0f);
+        if (lane == 0u) shared_sum[0] = 1.0f / sqrtf(total / static_cast<float>(dim) + eps);
+    }
+    __syncthreads();
+    const float inv_rms = shared_sum[0];
+    for (uint d = tid; d < dim; d += tg_size) {
+        norm_out[base + d] = f32_to_bf16(bf16_to_f32(res_out[base + d]) * inv_rms * (1.0f + bf16_to_f32(weight[d])));
+    }
+}
+
+TENSA_KERNEL rmsnorm_gated_bf16(
+    TENSA_GRID_PARAM,
+    const float* x_f32,
+    const bf16_t* z_bf16,
+    const bf16_t* weight,
+    bf16_t* y,
+    uint num_rows,
+    uint head_dim,
+    float eps
+) {
+    const uint tgid = threadgroup_position_in_grid().x;
+    const uint tid = thread_index_in_threadgroup();
+    const uint tg_size = threads_per_threadgroup().x;
+    if (tgid >= num_rows) return;
+    __shared__ float shared_sum[4];
+    const ulong base = static_cast<ulong>(tgid) * static_cast<ulong>(head_dim);
+    float partial = 0.0f;
+    for (uint d = tid; d < head_dim; d += tg_size) {
+        float v = x_f32[base + d];
+        partial = fmaf(v, v, partial);
+    }
+    const uint simd_id = tid >> 5;
+    const uint lane = tid & 31u;
+    const float sg = simd_sum(partial);
+    if (lane == 0u) shared_sum[simd_id] = sg;
+    __syncthreads();
+    const uint num_sg = (tg_size + 31u) >> 5;
+    if (simd_id == 0u) {
+        float total = simd_sum((lane < num_sg) ? shared_sum[lane] : 0.0f);
+        if (lane == 0u) shared_sum[0] = 1.0f / sqrtf(total / static_cast<float>(head_dim) + eps);
+    }
+    __syncthreads();
+    const float inv_rms = shared_sum[0];
+    for (uint d = tid; d < head_dim; d += tg_size) {
+        float normed = x_f32[base + d] * inv_rms * bf16_to_f32(weight[d]);
+        y[base + d] = f32_to_bf16(normed * ace_gdn_detail::safe_silu_gdn(bf16_to_f32(z_bf16[base + d])));
+    }
+}
+
+TENSA_KERNEL scale_rows_bf16_by_f32(
+    TENSA_GRID_PARAM,
+    const bf16_t* x,
+    const float* scale,
+    bf16_t* out,
+    uint num_rows,
+    uint dim
+) {
+    const uint3 gid = thread_position_in_grid();
+    if (gid.x >= dim || gid.y >= num_rows) return;
+    const ulong idx = static_cast<ulong>(gid.y) * static_cast<ulong>(dim) + static_cast<ulong>(gid.x);
+    out[idx] = f32_to_bf16(bf16_to_f32(x[idx]) * scale[gid.x]);
+}
+
+TENSA_KERNEL scatter_tap_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* src,
+    bf16_t* dst,
+    uint num_rows,
+    uint dim,
+    uint tap_slot,
+    uint num_taps
+) {
+    const uint3 gid = thread_position_in_grid();
+    if (gid.x >= dim || gid.y >= num_rows) return;
+    const ulong dst_stride = static_cast<ulong>(num_taps) * static_cast<ulong>(dim);
+    dst[static_cast<ulong>(gid.y) * dst_stride + static_cast<ulong>(tap_slot) * dim + gid.x] =
+        src[static_cast<ulong>(gid.y) * dim + gid.x];
+}
+
+static __device__ __forceinline__ void loop_ortho_inject_bf16_core(
+    const bf16_t* state_table,
+    const bf16_t* write_buf,
+    const float* decay,
+    bf16_t* out,
+    uint pos_off,
+    uint num_rows,
+    uint dim,
+    float ortho_eps,
+    uint use_ortho,
+    uint tgid,
+    uint tid,
+    uint tg_size
+) {
+    if (tgid >= num_rows) return;
+    __shared__ float sh_rw[8], sh_ww[8];
+    const ulong st_base = static_cast<ulong>(pos_off + tgid) * static_cast<ulong>(dim);
+    const ulong base = static_cast<ulong>(tgid) * static_cast<ulong>(dim);
+    float alpha = 0.0f;
+    if (use_ortho != 0u) {
+        float partial_rw = 0.0f, partial_ww = 0.0f;
+        for (uint d = tid; d < dim; d += tg_size) {
+            float r = bf16_to_f32(state_table[st_base + d]) * decay[d];
+            float w = bf16_to_f32(write_buf[base + d]);
+            partial_rw = fmaf(r, w, partial_rw);
+            partial_ww = fmaf(w, w, partial_ww);
+        }
+        const uint simd_id = tid >> 5;
+        const uint lane = tid & 31u;
+        const float sg_rw = simd_sum(partial_rw);
+        const float sg_ww = simd_sum(partial_ww);
+        if (lane == 0u) { sh_rw[simd_id] = sg_rw; sh_ww[simd_id] = sg_ww; }
+        __syncthreads();
+        const uint num_sg = (tg_size + 31u) >> 5;
+        if (simd_id == 0u) {
+            float tot_rw = simd_sum((lane < num_sg) ? sh_rw[lane] : 0.0f);
+            float tot_ww = simd_sum((lane < num_sg) ? sh_ww[lane] : 0.0f);
+            if (lane == 0u) sh_rw[0] = tot_rw / (tot_ww + ortho_eps);
+        }
+        __syncthreads();
+        alpha = sh_rw[0];
+    }
+    for (uint d = tid; d < dim; d += tg_size) {
+        float r = bf16_to_f32(state_table[st_base + d]) * decay[d];
+        float w = bf16_to_f32(write_buf[base + d]);
+        out[base + d] = f32_to_bf16(((use_ortho != 0u) ? (r - alpha * w) : r) + w);
+    }
+}
+
+TENSA_KERNEL loop_ortho_inject_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* state,
+    const bf16_t* write_buf,
+    const float* decay,
+    bf16_t* out,
+    uint num_rows,
+    uint dim,
+    float ortho_eps,
+    uint use_ortho
+) {
+    loop_ortho_inject_bf16_core(
+        state, write_buf, decay, out, 0u, num_rows, dim, ortho_eps, use_ortho,
+        threadgroup_position_in_grid().x, thread_index_in_threadgroup(), threads_per_threadgroup().x
+    );
+}
+
+TENSA_KERNEL loop_ortho_inject_devpos_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* state_table,
+    const bf16_t* write_buf,
+    const float* decay,
+    bf16_t* out,
+    const uint* pos_dev,
+    uint num_rows,
+    uint dim,
+    float ortho_eps,
+    uint use_ortho
+) {
+    loop_ortho_inject_bf16_core(
+        state_table, write_buf, decay, out, pos_dev[0], num_rows, dim, ortho_eps, use_ortho,
+        threadgroup_position_in_grid().x, thread_index_in_threadgroup(), threads_per_threadgroup().x
+    );
+}
+
+template <typename T>
+static __device__ __forceinline__ void dit_reverse_rows_impl(
+    const T* src, T* dst, uint seq_len, uint dim, uint3 gid
+) {
+    if (gid.x >= dim || gid.y >= seq_len) return;
+    const uint rev_t = seq_len - 1u - gid.y;
+    dst[static_cast<ulong>(gid.y) * static_cast<ulong>(dim) + static_cast<ulong>(gid.x)] =
+        src[static_cast<ulong>(rev_t) * static_cast<ulong>(dim) + static_cast<ulong>(gid.x)];
+}
+
+TENSA_KERNEL dit_reverse_rows_bf16(
+    TENSA_GRID_PARAM, const bf16_t* src, bf16_t* dst, uint seq_len, uint dim
+) { dit_reverse_rows_impl(src, dst, seq_len, dim, thread_position_in_grid()); }
+
+TENSA_KERNEL dit_reverse_rows_f32(
+    TENSA_GRID_PARAM, const float* src, float* dst, uint seq_len, uint dim
+) { dit_reverse_rows_impl(src, dst, seq_len, dim, thread_position_in_grid()); }
+
+TENSA_KERNEL dit_extract_gdn_audio_q_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* mixed,
+    bf16_t* audio_q,
+    uint seq_len,
+    uint conv_dim,
+    uint q_dim,
+    uint audio_start,
+    uint audio_frames,
+    uint reverse
+) {
+    const uint3 gid = thread_position_in_grid();
+    if (gid.x >= q_dim || gid.y >= audio_frames) return;
+    const uint forward_row = audio_start + gid.y;
+    const uint scan_row = (reverse != 0u) ? (seq_len - 1u - forward_row) : forward_row;
+    audio_q[static_cast<ulong>(gid.y) * static_cast<ulong>(q_dim) + static_cast<ulong>(gid.x)] =
+        mixed[static_cast<ulong>(scan_row) * static_cast<ulong>(conv_dim) + static_cast<ulong>(gid.x)];
+}
+
+TENSA_KERNEL dit_concat4_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* a,
+    const bf16_t* b,
+    const bf16_t* c,
+    const bf16_t* d_in,
+    bf16_t* out,
+    uint frames,
+    uint hidden
+) {
+    const uint3 gid = thread_position_in_grid();
+    if (gid.x >= hidden || gid.y >= frames) return;
+    const ulong src_idx = static_cast<ulong>(gid.y) * static_cast<ulong>(hidden) + static_cast<ulong>(gid.x);
+    const ulong dst_base = static_cast<ulong>(gid.y) * static_cast<ulong>(4u * hidden);
+    out[dst_base + gid.x] = a[src_idx];
+    out[dst_base + hidden + gid.x] = b[src_idx];
+    out[dst_base + 2u * hidden + gid.x] = c[src_idx];
+    out[dst_base + 3u * hidden + gid.x] = d_in[src_idx];
+}
