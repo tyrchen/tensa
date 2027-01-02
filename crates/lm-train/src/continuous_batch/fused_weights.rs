@@ -8,7 +8,7 @@
 //! GEMM launches per decode step on 28-layer models).
 #![forbid(unsafe_code)]
 
-use tensa_core::{Backend, CommandList, DeviceBuffer, DeviceKind, Placement};
+use tensa_core::{Backend, CommandList, DeviceBuffer, DeviceKind, MemoryPolicy, Placement};
 use tensa_ops::SharedPagedInferOps;
 
 use crate::{
@@ -95,7 +95,8 @@ impl<B: Backend> FusedModelWeights<B> {
         }
 
         // Preserve generous KV-cache headroom: only materialize fused copies when they fit within
-        // 1/3 of the remaining usable GPU VRAM budget after base weights.
+        // 1/3 of the remaining usable GPU VRAM budget (clamped against live `MemoryPolicy` safe
+        // available bytes so high `gpu_memory_utilization` never crowds out `BatchWorkspace`).
         let ws_bytes = dev.recommended_max_working_set_bytes();
         #[allow(
             clippy::cast_precision_loss,
@@ -103,8 +104,20 @@ impl<B: Backend> FusedModelWeights<B> {
             clippy::cast_sign_loss
         )]
         let usable_budget = (ws_bytes as f64 * f64::from(gpu_memory_utilization)) as u64;
-        let remaining = usable_budget.saturating_sub(model.memory_bytes() as u64);
-        if ws_bytes > 0 && (planned_bytes as u64) > remaining / 3 {
+        let util_remaining = usable_budget.saturating_sub(model.memory_bytes() as u64);
+        let remaining = if let Some(tel) = dev.memory_telemetry() {
+            let live_safe = MemoryPolicy::default().safe_available_bytes(&tel, 0);
+            if ws_bytes > 0 {
+                util_remaining.min(live_safe)
+            } else {
+                live_safe
+            }
+        } else {
+            util_remaining
+        };
+        if (ws_bytes > 0 || dev.memory_telemetry().is_some())
+            && (planned_bytes as u64) > remaining / 3
+        {
             return Ok(Self::empty());
         }
 

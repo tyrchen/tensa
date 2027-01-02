@@ -722,7 +722,7 @@ fn encode_bf16_attention<B: Backend>(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::cast_possible_truncation)]
 fn encode_fp8_attention<B: Backend>(
     ops: &SharedTrainOps<B>,
     paged_ops: &SharedPagedInferOps<B>,
@@ -743,46 +743,77 @@ fn encode_fp8_attention<B: Backend>(
     if let Some(res) = encode_cold_fa2_attention(ops, ws, cfg, batch, attn_mode) {
         return res;
     }
-    let num_splits = if matches!(attn_mode, LayerAttentionMode::PagedDecode)
-        && s <= ws.splitkv_max_queries
-        && paged_ops.has_splitkv_fp8()
-    {
-        recommended_splitkv_splits(s, cfg.num_attention_heads)
-    } else {
-        1
-    };
-    if num_splits > 1 {
-        paged_ops.paged_gqa_decode_splitkv_fp8(
-            batch,
-            ws.q_rot.view(),
-            kv_cache.k_pool(layer_idx).view(),
-            kv_cache.v_pool(layer_idx).view(),
-            k_scales.view(),
-            v_scales.view(),
-            block_tables,
-            query_seq_idx,
-            query_kv_len,
-            ws.splitkv_m.view(),
-            ws.splitkv_l.view(),
-            ws.splitkv_o.view(),
-            ws.attn_out.view(),
-            attn_p,
-            num_splits,
-        )
-    } else {
-        paged_ops.paged_gqa_decode_fp8(
-            batch,
-            ws.q_rot.view(),
-            kv_cache.k_pool(layer_idx).view(),
-            kv_cache.v_pool(layer_idx).view(),
-            k_scales.view(),
-            v_scales.view(),
-            block_tables,
-            query_seq_idx,
-            query_kv_len,
-            ws.attn_out.view(),
-            attn_p,
-        )
+    match attn_mode {
+        LayerAttentionMode::ColdFa2Single { .. } | LayerAttentionMode::ColdFa2Varlen { .. } => {
+            Ok(())
+        }
+        LayerAttentionMode::WarmPagedFa2 { spans } => {
+            for sp in spans {
+                paged_ops.paged_gqa_prefill_fa2_fp8(
+                    batch,
+                    ws.q_rot.view(),
+                    kv_cache.k_pool(layer_idx).view(),
+                    kv_cache.v_pool(layer_idx).view(),
+                    k_scales.view(),
+                    v_scales.view(),
+                    B::reborrow(block_tables),
+                    ws.attn_out.view(),
+                    PagedGqaPrefillParams {
+                        q_offset: sp.q_offset,
+                        q_len: sp.q_len,
+                        kv_len: sp.kv_len,
+                        n_heads: cfg.num_attention_heads as u32,
+                        n_kv_heads: cfg.num_key_value_heads as u32,
+                        head_dim: cfg.head_dim as u32,
+                        seq_idx: sp.seq_idx,
+                        max_blocks_per_seq: ws.max_blocks_per_seq as u32,
+                        block_size: PAGED_KV_BLOCK_SIZE as u32,
+                        scale: cfg.attn_scale(),
+                    },
+                )?;
+            }
+            Ok(())
+        }
+        LayerAttentionMode::PagedDecode => {
+            let num_splits = if s <= ws.splitkv_max_queries && paged_ops.has_splitkv_fp8() {
+                recommended_splitkv_splits(s, cfg.num_attention_heads)
+            } else {
+                1
+            };
+            if num_splits > 1 {
+                paged_ops.paged_gqa_decode_splitkv_fp8(
+                    batch,
+                    ws.q_rot.view(),
+                    kv_cache.k_pool(layer_idx).view(),
+                    kv_cache.v_pool(layer_idx).view(),
+                    k_scales.view(),
+                    v_scales.view(),
+                    block_tables,
+                    query_seq_idx,
+                    query_kv_len,
+                    ws.splitkv_m.view(),
+                    ws.splitkv_l.view(),
+                    ws.splitkv_o.view(),
+                    ws.attn_out.view(),
+                    attn_p,
+                    num_splits,
+                )
+            } else {
+                paged_ops.paged_gqa_decode_fp8(
+                    batch,
+                    ws.q_rot.view(),
+                    kv_cache.k_pool(layer_idx).view(),
+                    kv_cache.v_pool(layer_idx).view(),
+                    k_scales.view(),
+                    v_scales.view(),
+                    block_tables,
+                    query_seq_idx,
+                    query_kv_len,
+                    ws.attn_out.view(),
+                    attn_p,
+                )
+            }
+        }
     }
 }
 

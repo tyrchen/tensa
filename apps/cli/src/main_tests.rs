@@ -379,6 +379,78 @@ async fn test_should_parse_all_documented_tensa_cli_commands() {
     );
 }
 
+#[test]
+fn test_should_parse_bench_serve_and_bench_batch_subcommands() {
+    let serve = Cli::try_parse_from([
+        "tensa",
+        "bench",
+        "serve",
+        "--url",
+        "http://127.0.0.1:8420",
+        "--model",
+        "qwen3-1.7b",
+        "--batches",
+        "1,4,8,16,32",
+        "--max-tokens",
+        "128",
+        "--mode",
+        "distinct",
+        "--json-out",
+        "/tmp/tensa-bench.json",
+        "--baseline",
+        "/tmp/vllm-baseline.json",
+    ])
+    .expect("tensa bench serve parses");
+    assert_eq!(serve.url, "http://127.0.0.1:8420");
+    match serve.command {
+        Command::Bench(args) => match args.command {
+            bench::BenchCommand::Serve(s) => {
+                assert_eq!(s.model, "qwen3-1.7b");
+                assert_eq!(s.batches, "1,4,8,16,32");
+                assert_eq!(s.max_tokens, 128);
+                assert_eq!(s.mode, bench::BenchMode::Distinct);
+                assert_eq!(s.json_out, Some(PathBuf::from("/tmp/tensa-bench.json")));
+                assert_eq!(s.baseline, Some(PathBuf::from("/tmp/vllm-baseline.json")));
+            }
+            other => panic!("expected BenchCommand::Serve, got {other:?}"),
+        },
+        other => panic!("expected Command::Bench, got {other:?}"),
+    }
+
+    let batch = Cli::try_parse_from([
+        "tensa",
+        "bench",
+        "batch",
+        "--model",
+        "/models/qwen3-1.7b",
+        "--num-prompts",
+        "128",
+        "--max-tokens",
+        "128",
+        "--dtype",
+        "bf16",
+        "--kv-dtype",
+        "fp8",
+        "--json-out",
+        "/tmp/batch-bench.json",
+    ])
+    .expect("tensa bench batch parses");
+    match batch.command {
+        Command::Bench(args) => match args.command {
+            bench::BenchCommand::Batch(b) => {
+                assert_eq!(b.model, "/models/qwen3-1.7b");
+                assert_eq!(b.num_prompts, 128);
+                assert_eq!(b.max_tokens, 128);
+                assert_eq!(b.dtype, "bf16");
+                assert_eq!(b.kv_dtype, "fp8");
+                assert_eq!(b.json_out, Some(PathBuf::from("/tmp/batch-bench.json")));
+            }
+            other => panic!("expected BenchCommand::Batch, got {other:?}"),
+        },
+        other => panic!("expected Command::Bench, got {other:?}"),
+    }
+}
+
 #[tokio::test]
 async fn test_should_keep_docs_free_of_stale_ports_targets_and_routes() {
     let root = workspace_root();

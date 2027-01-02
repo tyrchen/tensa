@@ -34,7 +34,7 @@ use half::bf16;
 use layer::encode_paged_decoder_layer;
 use staging::{
     HostStaging, PendingEntry, PrefillSeqSpan, SequenceState, classify_sampling_fast_path,
-    model_radix_fingerprint, publish_completed_prompt_blocks, read_u32_slice,
+    model_radix_fingerprint, publish_completed_prompt_blocks,
 };
 use tensa_core::{Backend, CommandList, DeviceBuffer, DeviceKind};
 use tensa_ops::{GatherRowsParams, PAGED_KV_BLOCK_SIZE, PagedInferBackend, SharedPagedInferOps};
@@ -545,7 +545,7 @@ impl<B: PagedInferBackend> ContinuousBatchEngine<B> {
             max_seqlen,
         );
         self.staging
-            .upload_prefill(&mut self.ws, attn_mode, num_done)?;
+            .upload_prefill(self.model.dev.as_ref(), &mut self.ws, attn_mode, num_done)?;
 
         let done_refs: Vec<&SequenceState> = self
             .staging
@@ -720,7 +720,7 @@ impl<B: PagedInferBackend> ContinuousBatchEngine<B> {
                 if let Some(slot) = decode_slot {
                     self.read_decode_out_ids(slot, m)
                 } else {
-                    read_u32_slice::<B>(&self.ws.prefill_out_ids, m)
+                    self.read_prefill_out_ids(m)
                 }
             }
             SamplingFastPath::HostGeneral => {

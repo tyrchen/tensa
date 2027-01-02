@@ -88,6 +88,32 @@ impl<B: Backend> ContinuousBatchEngine<B> {
             read_u32_slice::<B>(&self.ws.decode_out_ids[slot], count)
         }
     }
+
+    /// Reads `count` sampled `u32` token IDs from `ws.prefill_out_ids` (uses pinned D2H on CUDA
+    /// where `prefill_out_ids` is `Placement::Device`, or zero-copy host slice on Metal/CPU).
+    pub(super) fn read_prefill_out_ids(&mut self, count: usize) -> Result<Vec<u32>> {
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        if let Some(ref mut pinned) = self.ws.decode_out_pinned {
+            let byte_len = count.saturating_mul(4);
+            self.model.dev.read_device_bytes_pinned_async(
+                &self.ws.prefill_out_ids,
+                0,
+                pinned,
+                byte_len,
+            )?;
+            let src = &pinned.as_bytes()[..byte_len];
+            Ok(src
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&b| u32::from_le_bytes(b))
+                .collect())
+        } else {
+            read_u32_slice::<B>(&self.ws.prefill_out_ids, count)
+        }
+    }
 }
 
 impl<B: PagedInferBackend> ContinuousBatchEngine<B> {
