@@ -69,7 +69,8 @@ impl TrainPrecision {
     ) -> Result<Self> {
         if !matches!(group_size, 32 | 64 | 128) {
             return Err(LmTrainError::Config(format!(
-                "quantization group_size must be 32, 64, or 128, got {group_size}"
+                "invalid `--group-size` quantization group_size: must be 32, 64, or 128, got \
+                 {group_size}"
             )));
         }
         match raw.trim().to_ascii_lowercase().as_str() {
@@ -89,8 +90,8 @@ impl TrainPrecision {
             "q4" => Ok(Self::Q4 { group_size }),
             "dynamic_q4" | "dq4" => Ok(Self::DynamicQ4 { group_size }),
             other => Err(LmTrainError::Config(format!(
-                "unsupported training precision `{other}` (expected `bf16`, `fp8`, `q8`, `q4`, or \
-                 `dynamic_q4`)"
+                "unsupported `--precision`/`--quant` training precision `{other}` (expected \
+                 `bf16`, `fp8`, `q8`, `q4`, or `dynamic_q4`)"
             ))),
         }
     }
