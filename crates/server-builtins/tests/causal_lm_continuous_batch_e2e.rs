@@ -15,39 +15,15 @@ use axum::{
 };
 use futures_util::StreamExt;
 use serde_json::{Value, json};
-use tensa_core::Backend as _;
+use tensa_core::{Backend as _, BackendError};
 use tensa_lm_train::BaseQuantMode;
-use tensa_runtime::{ArtifactStore, JobManager, MemoryDriver, ModelManager, RuntimeConfig};
+use tensa_runtime::{ArtifactStore, JobManager, ModelManager, RuntimeConfig};
 use tensa_server::TensaServerState;
 use tensa_server_builtins::{
     TensaServerStateExt as _,
     causal_lm::{CausalLmService, CausalLmServiceConfig, build_causal_lm_v1_router},
 };
 use tower::ServiceExt;
-
-#[derive(Debug)]
-struct DummyDriver;
-
-impl MemoryDriver for DummyDriver {
-    fn device_name(&self) -> String {
-        "TestBackend".to_owned()
-    }
-    fn device_kind(&self) -> tensa_core::DeviceKind {
-        tensa_core::DeviceKind::Cpu
-    }
-    fn metal_tier(&self) -> Option<tensa_core::MetalTier> {
-        None
-    }
-    fn current_allocated_bytes(&self) -> u64 {
-        0
-    }
-    fn recommended_max_working_set_bytes(&self) -> u64 {
-        8 * 1024 * 1024 * 1024
-    }
-    fn reclaim(&self, f: Box<dyn FnOnce() + Send>) {
-        f();
-    }
-}
 
 fn parse_sse_text_and_usage(body: &str) -> (String, Option<Value>, bool) {
     let mut text = String::new();
@@ -80,7 +56,12 @@ async fn test_should_serve_concurrent_b16_b32_sse_with_exact_parity_and_early_di
     tokio::fs::create_dir_all(&model_dir).await?;
     common::fixtures::write_synthetic_qwen3_checkpoint(&model_dir, 4242);
 
-    let backend = Arc::new(tensa::DefaultBackend::open()?);
+    let backend = match tensa::DefaultBackend::open() {
+        Ok(dev) => Arc::new(dev),
+        // CUDA builds also run on GPU-less Linux CI runners; skip cleanly only on `NoDevice`.
+        Err(BackendError::NoDevice) => return Ok(()),
+        Err(err) => return Err(err.into()),
+    };
     let svc = CausalLmService::spawn(
         backend,
         CausalLmServiceConfig {
@@ -95,7 +76,7 @@ async fn test_should_serve_concurrent_b16_b32_sse_with_exact_parity_and_early_di
     )
     .map_err(anyhow::Error::msg)?;
 
-    let models = ModelManager::new(Arc::new(DummyDriver), RuntimeConfig::default());
+    let models = ModelManager::new(Arc::new(common::TestDriver), RuntimeConfig::default());
     let state = TensaServerState::new(
         models,
         JobManager::new(),
