@@ -140,21 +140,9 @@ impl<B: Gemma4Backend> Gemma4Kernels<B> {
         batch.dispatch_threads((count as usize, 1, 1), (256, 1, 1))
     }
 
-    /// Encodes GPU-side zeroing of `count` 32-bit words (`count * 4` bytes).
+    /// Encodes GPU-side zeroing of `count` 32-bit words (`count * 4` bytes) via `tensa-ops`.
     pub fn zero_u32(&self, batch: &mut B::Batch, buf: B::View<'_>, count: u32) -> CoreResult<()> {
-        if count == 0 {
-            return Ok(());
-        }
-        let params = ElemParams {
-            count,
-            scalar: 0.0,
-            _pad0: 0,
-            _pad1: 0,
-        };
-        batch.set_kernel(&self.zero_u32)?;
-        batch.set_buffer(0, buf)?;
-        batch.set_bytes(1, &params)?;
-        batch.dispatch_threads((count as usize, 1, 1), (256, 1, 1))
+        self.train_ops.zero_u32(batch, buf, count as usize)
     }
 
     /// Encodes `dst[row, col] = (row == target_row) ? src_row[col] : 0`.

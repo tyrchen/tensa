@@ -14,7 +14,7 @@ mod training;
 mod vision;
 
 use tensa_core::{Backend, DeviceBuffer, KernelLibrary, Placement, Result as CoreResult};
-use tensa_ops::{SharedPagedInferOps, SharedQuantOps, SharedTrainOps};
+use tensa_ops::{SharedDenseBf16Ops, SharedPagedInferOps, SharedQuantOps, SharedTrainOps};
 
 /// Maximum splits used by 2-pass Split-KV FlashDecoding (`causal_ring_sdpa_split_bf16`).
 pub const MAX_SDPA_SPLITS: u32 = 64;
@@ -109,22 +109,11 @@ mod cuda_impl {
 /// GPU histogram sampling, and training helpers).
 pub struct Gemma4Kernels<B: Backend> {
     is_cuda: bool,
-    // Shared `tensa-ops` forward quantized/fused kernels (QMV/QMM/NAX/GeGLU/LM-head argmax)
+    // Shared `tensa-ops` forward quantized/fused & dense BF16 GEMV/GEMM kernels
+    // (Metal 4 NAX & CUDA SM80+ Tensor Cores), plus Metal M5 NR=2 `M == 1` GEMV fast path
     quant_ops: SharedQuantOps<B>,
-    // Shared `tensa-ops` dense BF16 GEMV/GEMM pipelines (Metal 4 NAX & CUDA SM80+ Tensor Cores)
-    bf16_gemv: B::Kernel,
+    dense_ops: SharedDenseBf16Ops<B>,
     bf16_gemv_nr2: Option<B::Kernel>,
-    bf16_gemv_smallm: B::Kernel,
-    bf16_gemm: B::Kernel,
-    bf16_gemm_bm32_bn64: Option<B::Kernel>,
-    bf16_gemm_bm64: Option<B::Kernel>,
-    bf16_gemm_nax: Option<B::Kernel>,
-    bf16_gemm_nax_bm64: Option<B::Kernel>,
-    bf16_gemm_nax_bm32_bn32: Option<B::Kernel>,
-    bf16_gemm_nax_splitk_bm32: Option<B::Kernel>,
-    bf16_gemm_nax_bm16: Option<B::Kernel>,
-    bf16_gemm_nax_splitk_bm16: Option<B::Kernel>,
-    bf16_gemm_nax_splitk_bm8: Option<B::Kernel>,
     // Gemma 4 model-specific fused kernels
     rmsnorm_bf16: B::Kernel,
     rmsnorm_clamped_bf16: B::Kernel,
@@ -134,19 +123,16 @@ pub struct Gemma4Kernels<B: Backend> {
     embed_gather_scaled_bf16: B::Kernel,
     ple_combine_bf16: B::Kernel,
     ple_proj_only_bf16: B::Kernel,
-    rope_half_bf16: B::Kernel,
     q_norm_rope_bf16: B::Kernel,
     q_norm_rope_batched_bf16: Option<B::Kernel>,
     qkv_norm_rope_split_bf16: B::Kernel,
     qkv_norm_rope_write_kv_bf16: B::Kernel,
     qkv_norm_rope_write_kv_batched_bf16: Option<B::Kernel>,
-    geglu_mul_bf16: B::Kernel,
     geglu_split_bf16: B::Kernel,
     clamp_bf16: B::Kernel,
     residual_add_scaled_bf16: B::Kernel,
     scale_inplace_bf16: B::Kernel,
     gather_rows_bf16: B::Kernel,
-    scatter_rows_bf16: B::Kernel,
     prefix_bidir_sdpa_bf16: B::Kernel,
     bidir_window_sdpa_bf16: B::Kernel,
     prefix_bidir_sdpa_nax_bf16: Option<B::Kernel>,
@@ -165,7 +151,6 @@ pub struct Gemma4Kernels<B: Backend> {
     causal_ring_sdpa_split_batched_bf16: Option<B::Kernel>,
     causal_ring_sdpa_split_reduce_batched_bf16: Option<B::Kernel>,
     gemma_mask_logits: B::Kernel,
-    gemma_hist_clear: B::Kernel,
     gemma_hist_max: B::Kernel,
     gemma_hist_count: B::Kernel,
     gemma_hist_sample: B::Kernel,
@@ -185,7 +170,6 @@ pub struct Gemma4Kernels<B: Backend> {
     extract_cols_bf16: B::Kernel,
     qkv_norm_rope_split_bwd_bf16: B::Kernel,
     ple_gate_bwd_bf16: B::Kernel,
-    zero_u32: B::Kernel,
     scatter_single_row_zero_bf16: B::Kernel,
     dummy_buf: B::Buffer,
 }
@@ -194,7 +178,7 @@ impl<B: Backend> std::fmt::Debug for Gemma4Kernels<B> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Gemma4Kernels")
             .field("is_cuda", &self.is_cuda)
-            .field("has_nax_or_tc", &self.bf16_gemm_nax.is_some())
+            .field("has_nax_or_tc", &self.dense_ops.supports_nax())
             .finish_non_exhaustive()
     }
 }
@@ -208,36 +192,14 @@ impl<B: Gemma4Backend> Gemma4Kernels<B> {
     pub fn load(dev: &B) -> CoreResult<Self> {
         let ops = dev.load_tensa_ops_library()?;
         let lib = dev.load_gemma4_library()?;
+        let is_cuda = dev.is_cuda_backend();
         let has_matrix_units = dev.caps().has_matrix_units;
         Ok(Self {
-            is_cuda: dev.is_cuda_backend(),
+            is_cuda,
             quant_ops: SharedQuantOps::from_library(dev, &ops)?,
-            bf16_gemv: ops.kernel("bf16_gemv")?,
-            bf16_gemv_nr2: lib.kernel("bf16_gemv_nr2").ok(),
-            bf16_gemv_smallm: ops.kernel("bf16_gemv_smallm")?,
-            bf16_gemm: ops.kernel("bf16_gemm")?,
-            bf16_gemm_bm32_bn64: ops.kernel("bf16_gemm_bm32_bn64").ok(),
-            bf16_gemm_bm64: ops.kernel("bf16_gemm_bm64").ok(),
-            bf16_gemm_nax: has_matrix_units
-                .then(|| ops.kernel("bf16_gemm_nax").ok())
-                .flatten(),
-            bf16_gemm_nax_bm64: has_matrix_units
-                .then(|| ops.kernel("bf16_gemm_nax_bm64").ok())
-                .flatten(),
-            bf16_gemm_nax_bm32_bn32: has_matrix_units
-                .then(|| ops.kernel("bf16_gemm_nax_bm32_bn32").ok())
-                .flatten(),
-            bf16_gemm_nax_splitk_bm32: has_matrix_units
-                .then(|| ops.kernel("bf16_gemm_nax_splitk_bm32").ok())
-                .flatten(),
-            bf16_gemm_nax_bm16: has_matrix_units
-                .then(|| ops.kernel("bf16_gemm_nax_bm16").ok())
-                .flatten(),
-            bf16_gemm_nax_splitk_bm16: has_matrix_units
-                .then(|| ops.kernel("bf16_gemm_nax_splitk_bm16").ok())
-                .flatten(),
-            bf16_gemm_nax_splitk_bm8: has_matrix_units
-                .then(|| ops.kernel("bf16_gemm_nax_splitk_bm8").ok())
+            dense_ops: SharedDenseBf16Ops::from_library(dev, &ops)?,
+            bf16_gemv_nr2: (!is_cuda)
+                .then(|| lib.kernel("bf16_gemv_nr2").ok())
                 .flatten(),
             rmsnorm_bf16: lib.kernel("rmsnorm_bf16")?,
             rmsnorm_clamped_bf16: lib.kernel("rmsnorm_clamped_bf16")?,
@@ -247,7 +209,6 @@ impl<B: Gemma4Backend> Gemma4Kernels<B> {
             embed_gather_scaled_bf16: lib.kernel("embed_gather_scaled_bf16")?,
             ple_combine_bf16: lib.kernel("ple_combine_bf16")?,
             ple_proj_only_bf16: lib.kernel("ple_proj_only_bf16")?,
-            rope_half_bf16: lib.kernel("rope_half_bf16")?,
             q_norm_rope_bf16: lib.kernel("q_norm_rope_bf16")?,
             q_norm_rope_batched_bf16: lib.kernel("q_norm_rope_batched_bf16").ok(),
             qkv_norm_rope_split_bf16: lib.kernel("qkv_norm_rope_split_bf16")?,
@@ -255,13 +216,11 @@ impl<B: Gemma4Backend> Gemma4Kernels<B> {
             qkv_norm_rope_write_kv_batched_bf16: lib
                 .kernel("qkv_norm_rope_write_kv_batched_bf16")
                 .ok(),
-            geglu_mul_bf16: lib.kernel("geglu_mul_bf16")?,
             geglu_split_bf16: lib.kernel("geglu_split_bf16")?,
             clamp_bf16: lib.kernel("clamp_bf16")?,
             residual_add_scaled_bf16: lib.kernel("residual_add_scaled_bf16")?,
             scale_inplace_bf16: lib.kernel("scale_inplace_bf16")?,
             gather_rows_bf16: lib.kernel("gather_rows_bf16")?,
-            scatter_rows_bf16: lib.kernel("scatter_rows_bf16")?,
             prefix_bidir_sdpa_bf16: lib.kernel("prefix_bidir_sdpa_bf16")?,
             bidir_window_sdpa_bf16: lib.kernel("bidir_window_sdpa_bf16")?,
             prefix_bidir_sdpa_nax_bf16: has_matrix_units
@@ -299,7 +258,6 @@ impl<B: Gemma4Backend> Gemma4Kernels<B> {
                 .kernel("causal_ring_sdpa_split_reduce_batched_bf16")
                 .ok(),
             gemma_mask_logits: lib.kernel("gemma_mask_logits")?,
-            gemma_hist_clear: lib.kernel("gemma_hist_clear")?,
             gemma_hist_max: lib.kernel("gemma_hist_max")?,
             gemma_hist_count: lib.kernel("gemma_hist_count")?,
             gemma_hist_sample: lib.kernel("gemma_hist_sample")?,
@@ -320,7 +278,6 @@ impl<B: Gemma4Backend> Gemma4Kernels<B> {
             extract_cols_bf16: lib.kernel("extract_cols_bf16")?,
             qkv_norm_rope_split_bwd_bf16: lib.kernel("qkv_norm_rope_split_bwd_bf16")?,
             ple_gate_bwd_bf16: lib.kernel("ple_gate_bwd_bf16")?,
-            zero_u32: lib.kernel("zero_u32")?,
             scatter_single_row_zero_bf16: lib.kernel("scatter_single_row_zero_bf16")?,
             dummy_buf: dev.alloc_zeroed_buffer(64, Placement::Device)?,
         })

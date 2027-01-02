@@ -9,9 +9,8 @@ use tensa_core::{
 };
 
 use crate::kernel_params::{
-    InkElemParams, InkMtpBidirAttnParams, InkMtpBidirSplitParams, InkMtpCtxAppendParams,
-    InkMtpMarkovParams, InkMtpMixParams, InkMtpRopeParams, InkRmsNormParams, InkSconvRestoreParams,
-    InkVisionRowParams,
+    InkMtpBidirAttnParams, InkMtpBidirSplitParams, InkMtpCtxAppendParams, InkMtpMarkovParams,
+    InkMtpMixParams, InkMtpRopeParams, InkRmsNormParams, InkSconvRestoreParams, InkVisionRowParams,
 };
 
 /// Number of Stage-1 threadgroups for fused Markov-head argmax (`<= 256` for single-TG Stage 2).
@@ -46,8 +45,9 @@ impl<B: Backend> fmt::Debug for Inkling2MtpKernels<B> {
 }
 
 impl<B: Backend> Inkling2MtpKernels<B> {
-    /// Looks up all official MTP DFlare + Markov-RNN kernels from `lib`.
-    pub fn from_library(dev: &B, lib: &B::Library) -> CoreResult<Self> {
+    /// Looks up all official MTP DFlare + Markov-RNN kernels from `lib` and shared `swiglu_bf16`
+    /// from `shared_lib`.
+    pub fn from_libraries(dev: &B, shared_lib: &B::Library, lib: &B::Library) -> CoreResult<Self> {
         Ok(Self {
             dflare_mix_norm_bf16: lib.kernel("inkling2_mtp_dflare_mix_norm_bf16")?,
             head_norm_rope_bf16: lib.kernel("inkling2_mtp_head_norm_rope_bf16")?,
@@ -56,7 +56,7 @@ impl<B: Backend> Inkling2MtpKernels<B> {
             bidir_gqa3_split_bf16: lib.kernel("inkling2_mtp_bidir_gqa3_split_bf16")?,
             bidir_gqa_reduce_bf16: lib.kernel("inkling2_mtp_bidir_gqa_reduce_bf16")?,
             add_norm_bf16: lib.kernel("inkling2_mtp_add_norm_bf16")?,
-            swiglu_bf16: lib.kernel("inkling2_mtp_swiglu_bf16")?,
+            swiglu_bf16: shared_lib.kernel("swiglu_bf16")?,
             concat_ctx_bf16: lib.kernel("inkling2_mtp_concat_ctx_bf16")?,
             add_bias_f32: lib.kernel("inkling2_mtp_add_bias_f32")?,
             rnn_step_bf16: lib.kernel("inkling2_mtp_rnn_step_bf16")?,
@@ -260,18 +260,16 @@ impl<B: Backend> Inkling2MtpKernels<B> {
         out: B::View<'_>,
         count: usize,
     ) -> CoreResult<()> {
-        let params = InkElemParams {
-            count: count as u32,
-            pad0: 0,
-            pad1: 0,
-            pad2: 0,
-        };
+        if count == 0 {
+            return Ok(());
+        }
+        let n_u = count as u32;
         enc.set_kernel(&self.swiglu_bf16)?;
         enc.set_buffer(0, gate)?;
         enc.set_buffer(1, up)?;
         enc.set_buffer(2, out)?;
-        enc.set_bytes(3, &params)?;
-        enc.dispatch_threadgroups((count.div_ceil(256), 1, 1), (256, 1, 1))
+        enc.set_bytes(3, &n_u)?;
+        enc.dispatch_threads((count, 1, 1), (256.min(count), 1, 1))
     }
 
     pub(crate) fn concat_ctx_bf16(

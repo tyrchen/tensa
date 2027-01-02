@@ -37,9 +37,7 @@ impl<B: Gemma4Backend> Gemma4Kernels<B> {
     /// Zeroes the 65,536-bin histogram + max-key slot so callers in a concurrent batch can overlap
     /// clearing with LM-head matvec before calling [`Self::sample_histogram_precleared`].
     pub fn clear_histogram(&self, batch: &mut B::Batch, hist: B::View<'_>) -> CoreResult<()> {
-        batch.set_kernel(&self.gemma_hist_clear)?;
-        batch.set_buffer(0, hist)?;
-        batch.dispatch_threads((65_537, 1, 1), (256, 1, 1))
+        self.train_ops.zero_u32(batch, hist, 65_537)
     }
 
     /// Encodes Wave 1 of GPU histogram sampling (`gemma_hist_max`: find max BF16 logit key).

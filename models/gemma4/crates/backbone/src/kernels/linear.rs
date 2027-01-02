@@ -26,7 +26,6 @@ impl<B: Gemma4Backend> Gemma4Kernels<B> {
         let m_s = m as usize;
         let n_s = n as usize;
         let k_s = k as usize;
-        let has_bias = 0_u32;
 
         if self.is_cuda {
             // Unified zero-cold-start CUDA BF16 Tensor Core / GEMV schedule from `tensa-ops`
@@ -38,113 +37,20 @@ impl<B: Gemma4Backend> Gemma4Kernels<B> {
             return Ok(());
         }
 
-        if m_s == 1 {
-            if let Some(nr2) = &self.bf16_gemv_nr2 {
-                batch.set_kernel(nr2)?;
-                batch.set_buffer(0, x)?;
-                batch.set_buffer(1, w)?;
-                batch.set_buffer(2, out)?;
-                batch.set_bytes(3, &k)?;
-                batch.set_bytes(4, &n)?;
-                return batch.dispatch_threadgroups((n_s.div_ceil(8), 1, 1), (128, 1, 1));
-            }
-            batch.set_kernel(&self.bf16_gemv)?;
+        if m_s == 1
+            && let Some(nr2) = &self.bf16_gemv_nr2
+        {
+            batch.set_kernel(nr2)?;
             batch.set_buffer(0, x)?;
             batch.set_buffer(1, w)?;
-            batch.set_buffer(2, self.dummy_buf.view())?;
-            batch.set_buffer(3, out)?;
-            batch.set_bytes(4, &k)?;
-            batch.set_bytes(5, &n)?;
-            batch.set_bytes(6, &has_bias)?;
-            return batch.dispatch_threadgroups((n_s.div_ceil(4), 1, 1), (128, 1, 1));
-        }
-        if (2..=4).contains(&m_s) {
-            batch.set_kernel(&self.bf16_gemv_smallm)?;
-            batch.set_buffer(0, x)?;
-            batch.set_buffer(1, w)?;
-            batch.set_buffer(2, self.dummy_buf.view())?;
-            batch.set_buffer(3, out)?;
-            batch.set_bytes(4, &m)?;
-            batch.set_bytes(5, &k)?;
-            batch.set_bytes(6, &n)?;
-            batch.set_bytes(7, &has_bias)?;
+            batch.set_buffer(2, out)?;
+            batch.set_bytes(3, &k)?;
+            batch.set_bytes(4, &n)?;
             return batch.dispatch_threadgroups((n_s.div_ceil(8), 1, 1), (128, 1, 1));
         }
 
-        // Apple Silicon Metal 4 NAX multi-tile + Split-K selection (matching `tensa-ops::metal`)
-        if let Some(nax_32) = &self.bf16_gemm_nax {
-            let (pso, grid) = if m_s <= 8
-                && k_s >= 256
-                && let Some(p) = &self.bf16_gemm_nax_splitk_bm8
-            {
-                (p, (n_s.div_ceil(16), m_s.div_ceil(8), 1))
-            } else if m_s <= 16
-                && n_s <= 1024
-                && k_s >= 512
-                && let Some(p) = &self.bf16_gemm_nax_splitk_bm16
-            {
-                (p, (n_s.div_ceil(16), m_s.div_ceil(16), 1))
-            } else if m_s <= 16
-                && let Some(p) = &self.bf16_gemm_nax_bm16
-            {
-                (p, (n_s.div_ceil(64), m_s.div_ceil(16), 1))
-            } else if m_s <= 32
-                && n_s <= 1024
-                && k_s >= 512
-                && let Some(p) = &self.bf16_gemm_nax_splitk_bm32
-            {
-                (p, (n_s.div_ceil(16), m_s.div_ceil(32), 1))
-            } else if m_s <= 32
-                && n_s <= 4096
-                && let Some(p) = &self.bf16_gemm_nax_bm32_bn32
-            {
-                (p, (n_s.div_ceil(32), m_s.div_ceil(32), 1))
-            } else if m_s >= 64
-                && n_s >= 64
-                && let Some(p) = &self.bf16_gemm_nax_bm64
-            {
-                (p, (n_s.div_ceil(64), m_s.div_ceil(64), 1))
-            } else {
-                (nax_32, (n_s.div_ceil(64), m_s.div_ceil(32), 1))
-            };
-            batch.set_kernel(pso)?;
-            batch.set_buffer(0, x)?;
-            batch.set_buffer(1, w)?;
-            batch.set_buffer(2, self.dummy_buf.view())?;
-            batch.set_buffer(3, out)?;
-            batch.set_bytes(4, &m)?;
-            batch.set_bytes(5, &k)?;
-            batch.set_bytes(6, &n)?;
-            batch.set_bytes(7, &has_bias)?;
-            return batch.dispatch_threadgroups(grid, (128, 1, 1));
-        }
-
-        // Metal 2.4 / Metal 3 (`simdgroup_bfloat8x8` on Metal 3.1+, `simdgroup_float8x8` on Metal
-        // 2.4)
-        let (pso, grid) = if m_s >= 64
-            && n_s >= 64
-            && (m_s.is_multiple_of(64) || m_s % 64 > 32)
-            && let Some(p) = &self.bf16_gemm_bm64
-        {
-            (p, (n_s.div_ceil(64), m_s.div_ceil(64), 1))
-        } else if m_s >= 17
-            && n_s >= 64
-            && let Some(p) = &self.bf16_gemm_bm32_bn64
-        {
-            (p, (n_s.div_ceil(64), m_s.div_ceil(32), 1))
-        } else {
-            (&self.bf16_gemm, (n_s.div_ceil(32), m_s.div_ceil(32), 1))
-        };
-        batch.set_kernel(pso)?;
-        batch.set_buffer(0, x)?;
-        batch.set_buffer(1, w)?;
-        batch.set_buffer(2, self.dummy_buf.view())?;
-        batch.set_buffer(3, out)?;
-        batch.set_bytes(4, &m)?;
-        batch.set_bytes(5, &k)?;
-        batch.set_bytes(6, &n)?;
-        batch.set_bytes(7, &has_bias)?;
-        batch.dispatch_threadgroups(grid, (128, 1, 1))
+        self.dense_ops
+            .linear_bf16(batch, x, w, None, out, m_s, k_s, n_s, true)
     }
 
     /// Encodes forward linear projection `out[m, n] = x[m, k] @ W[n, k]^T` for either a BF16
