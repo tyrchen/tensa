@@ -621,12 +621,7 @@ fn run_vlm_sft_on_backend<B: tensa::tensor::PrimBackend + tensa_ops::TrainBacken
         metrics,
     };
     trainer
-        .export_artifact(
-            out_dir,
-            Some(&chat_tpl),
-            tok_path_opt.as_deref(),
-            Some(eval_summary),
-        )
+        .export_artifact(out_dir, Some(&chat_tpl), tok_path_opt, Some(eval_summary))
         .map_err(|e| format!("VLM artifact export failed: {e}"))?;
 
     Ok(report.final_loss)
