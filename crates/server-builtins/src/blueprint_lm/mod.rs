@@ -3,6 +3,8 @@
 //! [`tensa_model_kit::BlueprintDecoderModel`] and [`crate::chat_runtime`].
 #![forbid(unsafe_code)]
 
+pub mod batch_runner;
+pub mod batch_service;
 pub mod engine;
 pub mod kv_mode;
 pub mod vlm_adapter;
@@ -19,6 +21,13 @@ use tensa_runtime::{
 };
 
 pub use self::{
+    batch_runner::{
+        BlueprintBatchRunner, BlueprintVlmBatchRunner, DEFAULT_BLUEPRINT_MAX_BATCH_SEQS,
+    },
+    batch_service::{
+        ContinuousBlueprintLmModelLoader, DirectBlueprintLmExecutor,
+        LoadedContinuousBlueprintLmModel, OnDemandContinuousBlueprintLmExecutor,
+    },
     engine::{
         BlueprintLmDelta, BlueprintLmEngine, BlueprintLmGenerationOptions,
         BlueprintLmGenerationResult, BlueprintLmMessage, BlueprintLmRole, BlueprintPromptEncoder,
@@ -44,8 +53,8 @@ pub use crate::chat_runtime::token_lm::TokenLmExecutor as BlueprintLmExecutor;
 use crate::chat_runtime::{
     ChatApiError, ChatBoxFuture,
     token_lm::{
-        DirectTokenLmExecutor, LoadedTokenLmModel, TokenLmAppState, TokenLmChatInput,
-        TokenLmCompletionInput, TokenLmFamily, TokenLmStreamEvent, record_token_lm_generation,
+        LoadedTokenLmModel, TokenLmAppState, TokenLmChatInput, TokenLmCompletionInput,
+        TokenLmFamily, TokenLmStreamEvent, record_token_lm_generation,
     },
 };
 
@@ -87,10 +96,6 @@ impl BlueprintLmMetrics {
 
 /// GPU-resident Blueprint LM chat model managed by [`tensa_runtime::ModelManager`].
 pub type LoadedBlueprintLmModel = LoadedTokenLmModel<BlueprintLmFamily>;
-
-/// Direct backend-generic [`BlueprintLmExecutor`] wrapping a resident [`BlueprintLmEngine<B>`].
-pub type DirectBlueprintLmExecutor<B> =
-    DirectTokenLmExecutor<BlueprintLmEngine<B>, BlueprintLmFamily>;
 
 /// Shared application state attached to `tensa-server` for Blueprint LM chat endpoints.
 pub type BlueprintLmAppState = TokenLmAppState<BlueprintLmFamily>;

@@ -12,12 +12,13 @@ use tensa_ops::{
 };
 
 use super::{
-    BlueprintInput, BlueprintOutput, BlueprintReadout,
+    BlueprintInput, BlueprintOutput, BlueprintReadout, VisualSplice,
     cpu_exec::host_softmax_topk,
     gpu_ops::{BlueprintGpuOps, read_blueprint_output},
     kv_exec::{
         encode_qkv_and_rope_gpu, encode_quant_kv_and_attn_gpu, finish_attn_o_proj_and_pre_ffn_gpu,
-        host_assisted_quant_kv_and_attn_gpu, supports_single_batch_quant_kv,
+        host_assisted_quant_kv_and_attn_gpu, layer_supports_single_batch_kv,
+        supports_single_batch_quant_kv,
     },
     lora::{BlueprintLoraOverlay, LayerLoraOverlay},
     scratch::BlueprintScratch,
@@ -74,6 +75,7 @@ pub(crate) fn forward_gpu<B: Backend>(
     step_graph: &mut DecodeStepGraph<B>,
     scratch: &mut BlueprintScratch<B>,
     input: BlueprintInput<'_>,
+    visual_splice: Option<VisualSplice<'_, B>>,
     start_pos: usize,
     rope_pos_offset: i32,
     mrope: Option<(&[i32], MRoPeSectionSpec)>,
@@ -82,20 +84,22 @@ pub(crate) fn forward_gpu<B: Backend>(
 ) -> Result<BlueprintOutput> {
     let m = input.len();
     let is_tokens = matches!(input, BlueprintInput::Tokens(_));
-    let kv_dtype = kv_cache.config().dtype;
+    let has_fp8 = kv_cache.has_dtype(KvDType::Fp8E4m3);
+    let has_rotq4 = kv_cache.has_dtype(KvDType::RotQ4);
     let single_batch_kv = supports_single_batch_quant_kv(ops, kv_cache, bidirectional);
     let mut reallocated = scratch.ensure_batch_cap(dev, bp, m)?;
     let needs_deq_buf = !single_batch_kv
-        || (kv_dtype == KvDType::RotQ4
-            && bp
-                .layers
-                .iter()
-                .any(|l| l.token_mixer.window_size().is_some()));
+        || bp.layers.iter().enumerate().any(|(l_idx, l)| {
+            l.token_mixer.window_size().is_some()
+                && kv_cache.layer_dtype(l_idx).ok() == Some(KvDType::RotQ4)
+        });
     reallocated |= scratch.ensure_quant_kv_scratch(
         dev,
         bp,
-        kv_dtype,
+        has_fp8,
+        has_rotq4,
         m,
+        start_pos + m,
         kv_cache.max_seq_len(),
         needs_deq_buf,
     )?;
@@ -188,28 +192,37 @@ pub(crate) fn forward_gpu<B: Backend>(
     }) && ops.moe_router_softmax.is_none();
 
     let mrope_spec = mrope.map(|(_, s)| s);
+    let all_graph_safe_kv = kv_cache
+        .layer_dtypes()
+        .iter()
+        .all(|&dt| matches!(dt, KvDType::Bf16 | KvDType::Fp8E4m3));
     let can_graph_capture = m == 1
         && is_tokens
+        && visual_splice.is_none()
         && mrope_spec.is_none()
         && !needs_host_moe_router
         && single_batch_kv
         && !bidirectional
         && readout == BlueprintReadout::LastLogits
-        && matches!(kv_dtype, KvDType::Bf16 | KvDType::Fp8E4m3);
+        && all_graph_safe_kv;
 
     if can_graph_capture {
-        let gkey = if kv_dtype == KvDType::Bf16 && can_use_constant_decode_graph(bp, ops) {
-            decode_graph_key(&[0, 1])
-        } else if kv_dtype == KvDType::Fp8E4m3 {
-            decode_graph_key(&[0xF8E4, 1])
+        let all_bf16_layers_constant = bp.layers.iter().enumerate().all(|(i, l)| {
+            kv_cache.layer_dtype(i).ok() != Some(KvDType::Bf16) || supports_fused_qk_rope_scatter(l)
+        });
+        let kv_sig = if has_fp8 { 0xF8E4_u64 } else { 0_u64 };
+        let gkey = if all_bf16_layers_constant && can_use_constant_decode_graph(bp, ops) {
+            decode_graph_key(&[kv_sig, 1])
+        } else if all_bf16_layers_constant && has_fp8 {
+            decode_graph_key(&[kv_sig, 2])
         } else {
             let slot0 = kv_cache.slot_for_pos(0, start_pos)?;
-            decode_graph_key(&[slot0 as u64, 1])
+            decode_graph_key(&[kv_sig ^ (slot0 as u64), 3])
         };
         step_graph.run_or_capture_sync(gkey, || {
             encode_and_submit_single_batch(
                 dev, ops, bp, weights, lora, kv_cache, scratch, m, start_pos, mrope_spec, readout,
-                false, true,
+                false, true, None,
             )
         })?;
     } else if !needs_host_moe_router && single_batch_kv {
@@ -227,6 +240,7 @@ pub(crate) fn forward_gpu<B: Backend>(
             readout,
             bidirectional,
             is_tokens,
+            visual_splice,
         )?;
     } else {
         run_with_host_step_fallback(
@@ -244,6 +258,7 @@ pub(crate) fn forward_gpu<B: Backend>(
             bidirectional,
             is_tokens,
             single_batch_kv,
+            visual_splice,
         )?;
     }
 
@@ -265,10 +280,14 @@ fn encode_and_submit_single_batch<B: Backend>(
     readout: BlueprintReadout,
     bidirectional: bool,
     run_embed: bool,
+    visual_splice: Option<VisualSplice<'_, B>>,
 ) -> Result<()> {
     let mut batch = dev.begin(BatchOptions::default())?;
     if run_embed {
         ops.encode_embed(&mut batch, bp, weights, scratch, m)?;
+    }
+    if let Some((vis_buf, spans)) = visual_splice {
+        ops.encode_visual_splices(&mut batch, bp, scratch, vis_buf, spans)?;
     }
 
     for (l_idx, (layer_bp, lw)) in bp.layers.iter().zip(&weights.layers).enumerate() {
@@ -340,7 +359,7 @@ fn encode_attn_and_pre_ffn_gpu<B: Backend>(
         eps,
     )?;
 
-    let kv_dtype = kv_cache.config().dtype;
+    let kv_dtype = kv_cache.layer_dtype(l_idx)?;
     let fused_decode_kv = m == 1
         && mrope_spec.is_none()
         && kv_dtype == KvDType::Bf16
@@ -413,6 +432,7 @@ fn encode_attn_and_pre_ffn_gpu<B: Backend>(
             batch, ops, bp, layer_bp, lw, layer_lora, scratch, m, mrope_spec,
         )?;
         if kv_dtype != KvDType::Bf16 {
+            batch.barrier()?;
             encode_quant_kv_and_attn_gpu(
                 batch, ops, layer_bp, kv_cache, scratch, l_idx, m, start_pos,
             )?;
@@ -481,7 +501,7 @@ fn encode_attn_and_pre_ffn_gpu<B: Backend>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn encode_moe_experts_and_residual<B: Backend>(
+pub(crate) fn encode_moe_experts_and_residual<B: Backend>(
     batch: &mut B::Batch,
     ops: &BlueprintGpuOps<B>,
     bp: &DecoderBlueprint,
@@ -605,7 +625,7 @@ fn finish_ffn_residual_gpu<B: Backend>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn encode_channel_and_residual_gpu<B: Backend>(
+pub(crate) fn encode_channel_and_residual_gpu<B: Backend>(
     batch: &mut B::Batch,
     ops: &BlueprintGpuOps<B>,
     bp: &DecoderBlueprint,
@@ -829,6 +849,7 @@ fn run_with_host_step_fallback<B: Backend>(
     bidirectional: bool,
     run_embed: bool,
     single_batch_kv: bool,
+    visual_splice: Option<VisualSplice<'_, B>>,
 ) -> Result<()> {
     let d = bp.hidden_size;
     let h_bytes = m.saturating_mul(d).saturating_mul(2);
@@ -837,10 +858,15 @@ fn run_with_host_step_fallback<B: Backend>(
     if run_embed {
         ops.encode_embed(&mut batch, bp, weights, scratch, m)?;
     }
+    if let Some((vis_buf, spans)) = visual_splice {
+        ops.encode_visual_splices(&mut batch, bp, scratch, vis_buf, spans)?;
+    }
 
     for (l_idx, (layer_bp, lw)) in bp.layers.iter().zip(&weights.layers).enumerate() {
         let layer_lora = lora.and_then(|lo| lo.layer(l_idx));
-        if single_batch_kv {
+        let layer_single_batch = single_batch_kv
+            || layer_supports_single_batch_kv(ops, kv_cache.layer_dtype(l_idx)?, bidirectional);
+        if layer_single_batch {
             encode_attn_and_pre_ffn_gpu(
                 &mut batch,
                 ops,

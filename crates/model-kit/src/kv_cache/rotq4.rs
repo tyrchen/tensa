@@ -33,10 +33,10 @@ impl<B: Backend> UnifiedKvCache<B> {
         start_pos: u32,
         num_tokens: u32,
     ) -> Result<()> {
-        if self.config.dtype != KvDType::RotQ4 {
+        let ldtype = self.layer_dtype(layer)?;
+        if ldtype != KvDType::RotQ4 {
             return Err(ModelKitError::InvalidConfig(format!(
-                "encode_rotq4_append requires KvDType::RotQ4, got {:?}",
-                self.config.dtype
+                "encode_rotq4_append requires KvDType::RotQ4 on layer {layer}, got {ldtype:?}"
             )));
         }
         let cap = self.layer_capacity(layer)?;
@@ -97,10 +97,11 @@ impl<B: Backend> UnifiedKvCache<B> {
         n_heads: u32,
         scale: f32,
     ) -> Result<()> {
-        if self.config.dtype != KvDType::RotQ4 {
+        let ldtype = self.layer_dtype(layer)?;
+        if ldtype != KvDType::RotQ4 {
             return Err(ModelKitError::InvalidConfig(format!(
-                "encode_rotq4_append_and_attend requires KvDType::RotQ4, got {:?}",
-                self.config.dtype
+                "encode_rotq4_append_and_attend requires KvDType::RotQ4 on layer {layer}, got \
+                 {ldtype:?}"
             )));
         }
         let layout = self.config.layer_layouts.get(layer).ok_or_else(|| {
@@ -224,10 +225,11 @@ impl<B: Backend> UnifiedKvCache<B> {
         num_splits: u32,
         scale: f32,
     ) -> Result<()> {
-        if self.config.dtype != KvDType::RotQ4 {
+        let ldtype = self.layer_dtype(layer)?;
+        if ldtype != KvDType::RotQ4 {
             return Err(ModelKitError::InvalidConfig(format!(
-                "encode_rotq4_decode_splitkv requires KvDType::RotQ4, got {:?}",
-                self.config.dtype
+                "encode_rotq4_decode_splitkv requires KvDType::RotQ4 on layer {layer}, got \
+                 {ldtype:?}"
             )));
         }
         let layout = self.config.layer_layouts.get(layer).ok_or_else(|| {
@@ -326,10 +328,11 @@ impl<B: Backend> UnifiedKvCache<B> {
         v_out_bf16: B::View<'_>,
         unrotate: bool,
     ) -> Result<()> {
-        if self.config.dtype != KvDType::RotQ4 {
+        let ldtype = self.layer_dtype(layer)?;
+        if ldtype != KvDType::RotQ4 {
             return Err(ModelKitError::InvalidConfig(format!(
-                "encode_rotq4_dequant_rows requires KvDType::RotQ4, got {:?}",
-                self.config.dtype
+                "encode_rotq4_dequant_rows requires KvDType::RotQ4 on layer {layer}, got \
+                 {ldtype:?}"
             )));
         }
         let k_packed = self.layer_k(layer)?;

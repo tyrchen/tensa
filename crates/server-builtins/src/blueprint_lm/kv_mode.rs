@@ -23,8 +23,9 @@ use tensa_server::{
 };
 
 use super::{
-    BlueprintLmAppState, BlueprintLmMetrics, BlueprintLmModelLoader,
+    BlueprintLmAppState, BlueprintLmMetrics, ContinuousBlueprintLmModelLoader,
     DEFAULT_BLUEPRINT_MAX_BODY_BYTES, DEFAULT_BLUEPRINT_MAX_CONTEXT,
+    OnDemandContinuousBlueprintLmExecutor,
 };
 use crate::{
     BLUEPRINT_LM_CAPABILITY_GROUP,
@@ -242,14 +243,14 @@ impl BlueprintLmWithKv {
             DecoderBlueprint::from_dir(&self.source.dir).map_err(|err| self.source.invalid(err))?;
         let effective_ctx = self.max_context.min(bp.max_position_embeddings).max(1);
         let metrics = Arc::new(BlueprintLmMetrics::new());
-        let loader = BlueprintLmModelLoader::new(
+        let loader = ContinuousBlueprintLmModelLoader::new(
             ctx.backend.device(),
             self.source.dir.clone(),
             effective_ctx,
             self.default_quant,
+            self.kv_mode,
             Arc::clone(&metrics),
-        )
-        .with_kv_mode(self.kv_mode);
+        );
         let mut reg = self.source.register(
             ctx,
             "blueprint-lm",
@@ -257,9 +258,13 @@ impl BlueprintLmWithKv {
             estimate_decoder_bytes(&bp, effective_ctx, self.kv_mode),
             loader,
         )?;
-        let app = Arc::new(BlueprintLmAppState::on_demand(
+        let executor = Arc::new(OnDemandContinuousBlueprintLmExecutor::new(
             ctx.models.clone(),
             self.source.id.clone(),
+        ));
+        let app = Arc::new(BlueprintLmAppState::with_executor(
+            self.source.id.clone(),
+            executor,
             Arc::clone(&metrics),
             DEFAULT_BLUEPRINT_MAX_BODY_BYTES,
             ctx.shutdown.clone(),

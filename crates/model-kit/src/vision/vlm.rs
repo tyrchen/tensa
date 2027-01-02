@@ -651,6 +651,46 @@ impl<B: Backend> BlueprintVlmModel<B> {
         })
     }
 
+    /// Prepares a zero-host-bounce [`crate::blueprint::BlueprintBatchPrompt<B>`] for submission
+    /// into [`crate::blueprint::BlueprintContinuousBatchEngine<B>`].
+    ///
+    /// # Errors
+    ///
+    /// Propagates image validation, vision tower encoding, or span alignment errors.
+    pub fn prepare_batch_prompt(
+        &self,
+        prompt_tokens: &[u32],
+        images: &[RawImage<'_>],
+    ) -> Result<crate::blueprint::BlueprintBatchPrompt<B>> {
+        if images.is_empty() {
+            return Ok(crate::blueprint::BlueprintBatchPrompt::Tokens(
+                prompt_tokens.to_vec(),
+            ));
+        }
+        let prepared = self.prepare_multimodal_inputs(prompt_tokens, images)?;
+        let mut span_tuples = Vec::with_capacity(prepared.spans.len());
+        let mut vis_cursor = 0_usize;
+        for sp in &prepared.spans {
+            let n_tok = sp.num_tokens().ok_or_else(|| {
+                ModelKitError::InvalidInput("visual span token count overflow".to_owned())
+            })?;
+            span_tuples.push((sp.token_start, vis_cursor, n_tok));
+            vis_cursor += n_tok;
+        }
+        let (mrope_positions, mrope_spec) = if self.use_3d_mrope {
+            (Some(prepared.mrope_positions), Some(prepared.mrope_spec))
+        } else {
+            (None, None)
+        };
+        Ok(crate::blueprint::BlueprintBatchPrompt::VisualSpans {
+            prompt_tokens: prompt_tokens.to_vec(),
+            visual_buf: Arc::new(prepared.visual_embeddings.hidden_states),
+            spans: span_tuples,
+            mrope_positions,
+            mrope_spec,
+        })
+    }
+
     /// Runs end-to-end multimodal prefill (or text-only prefill with prefix reuse when `images` is
     /// empty) into `session`, returning `(last_token_logits, cached_prompt_tokens)`.
     ///
@@ -667,17 +707,24 @@ impl<B: Backend> BlueprintVlmModel<B> {
             return session.prefill_with_prefix_reuse_logits(prompt_tokens);
         }
         let prepared = self.prepare_multimodal_inputs(prompt_tokens, images)?;
-        let text_embeds = self.decoder.embed_tokens_bf16(prompt_tokens)?;
-        let merged =
-            prepared.merge_into_text_embeddings_bf16(self.decoder.dev().as_ref(), &text_embeds)?;
         let (mrope_pos, mrope_spec) = if self.use_3d_mrope {
             (Some(&prepared.mrope_positions), Some(prepared.mrope_spec))
         } else {
             (None, None)
         };
-        let logits = session.prefill_embeds_bf16_with_mrope_logits(
-            &merged,
+        let mut span_tuples = Vec::with_capacity(prepared.spans.len());
+        let mut vis_cursor = 0_usize;
+        for sp in &prepared.spans {
+            let n_tok = sp.num_tokens().ok_or_else(|| {
+                ModelKitError::InvalidInput("visual span token count overflow".to_owned())
+            })?;
+            span_tuples.push((sp.token_start, vis_cursor, n_tok));
+            vis_cursor += n_tok;
+        }
+        let logits = session.prefill_tokens_with_visual_spans_logits(
             prompt_tokens,
+            &prepared.visual_embeddings.hidden_states,
+            &span_tuples,
             mrope_pos,
             mrope_spec,
         )?;

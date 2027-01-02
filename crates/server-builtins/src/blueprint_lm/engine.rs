@@ -266,6 +266,12 @@ impl<B: Backend> BlueprintLmEngine<B> {
         self.encoder.clone()
     }
 
+    /// Borrows the resident [`BlueprintDecoderModel<B>`].
+    #[must_use]
+    pub const fn model(&self) -> &Arc<BlueprintDecoderModel<B>> {
+        &self.model
+    }
+
     /// Underlying validated [`DecoderBlueprint`].
     #[must_use]
     pub fn blueprint(&self) -> &DecoderBlueprint {

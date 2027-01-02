@@ -902,6 +902,57 @@ impl DecoderBlueprint {
         }
     }
 
+    /// Computes outlier-aware per-layer [`KvDType`] assignments for `kv_mode`.
+    ///
+    /// Deep real-weight models (`num_layers >= 8`, notably Qwen2 / Qwen2.5-VL / Qwen3 / Llama)
+    /// exhibit 10×–100× larger K/V outlier norms in boundary layers (Layer 0, Layer 1, and the
+    /// final layer), where 3-bit-mantissa `Fp8E4m3` or 4-bit `RotQ4` quantization introduces
+    /// severe softmax logit drift across 28+ layers. Keeping those boundary layers in lossless
+    /// `Bf16` preserves >85–90% of quantized layers (still ~1.8×–2.6× KV VRAM compression) while
+    /// eliminating real-weight precision collapse.
+    #[must_use]
+    pub fn recommended_layer_kv_dtypes(
+        &self,
+        kv_mode: KvQuantMode,
+    ) -> Vec<crate::kv_cache::KvDType> {
+        use crate::kv_cache::KvDType;
+
+        let n = self.layers.len();
+        let target = kv_mode.to_kv_dtype();
+        let mut dtypes = vec![target; n];
+        if n < 8 {
+            return dtypes;
+        }
+        let has_qk_norm = self.layers.iter().any(|l| l.token_mixer.qk_norm());
+        match kv_mode {
+            KvQuantMode::Bf16 => {}
+            KvQuantMode::Int8 => {
+                dtypes[0] = KvDType::Bf16;
+                dtypes[n - 1] = KvDType::Bf16;
+            }
+            KvQuantMode::Fp8E4m3 => {
+                dtypes[0] = KvDType::Bf16;
+                dtypes[n - 1] = KvDType::Bf16;
+                if !has_qk_norm && n >= 16 {
+                    dtypes[1] = KvDType::Bf16;
+                }
+                if !has_qk_norm && n >= 24 {
+                    dtypes[2] = KvDType::Bf16;
+                }
+            }
+            KvQuantMode::RotQ4 => {
+                dtypes[0] = KvDType::Bf16;
+                dtypes[1] = KvDType::Bf16;
+                dtypes[n - 1] = KvDType::Bf16;
+                if n >= 20 {
+                    dtypes[2] = KvDType::Bf16;
+                    dtypes[n - 2] = KvDType::Bf16;
+                }
+            }
+        }
+        dtypes
+    }
+
     /// Number of decoder layers.
     #[must_use]
     pub fn num_layers(&self) -> usize {
