@@ -133,8 +133,9 @@ fn conv_nd_impl<B: PrimBackend>(
     groups: usize,
 ) -> Result<Variable<B>> {
     if let Some(target) = crate::amp::autocast_compute_dtype()
-        && x.dtype() == DType::F32
-        && weight.dtype() == DType::F32
+        && (x.dtype() == DType::F32
+            || weight.dtype() == DType::F32
+            || bias.is_some_and(|b| b.dtype() == DType::F32))
     {
         let xc = crate::amp::autocast_var(x, target)?;
         let wc = crate::amp::autocast_var(weight, target)?;
@@ -608,8 +609,9 @@ fn conv_transpose_nd_impl<B: PrimBackend>(
     groups: usize,
 ) -> Result<Variable<B>> {
     if let Some(target) = crate::amp::autocast_compute_dtype()
-        && x.dtype() == DType::F32
-        && weight.dtype() == DType::F32
+        && (x.dtype() == DType::F32
+            || weight.dtype() == DType::F32
+            || bias.is_some_and(|b| b.dtype() == DType::F32))
     {
         let xc = crate::amp::autocast_var(x, target)?;
         let wc = crate::amp::autocast_var(weight, target)?;

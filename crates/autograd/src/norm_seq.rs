@@ -95,6 +95,14 @@ pub fn batch_norm<B: PrimBackend>(
         .reshape(orig_dims)
 }
 
+fn ensure_f32_var<B: PrimBackend>(v: &Variable<B>) -> Result<Variable<B>> {
+    if v.dtype() == DType::F32 {
+        Ok(v.clone())
+    } else {
+        v.to_dtype(DType::F32)
+    }
+}
+
 /// Differentiable LayerNorm over the last axis (fused single-pass kernel on 1st-order training,
 /// automatic higher-order differentiable fallback when `create_graph = true`).
 ///
@@ -106,15 +114,20 @@ pub fn layer_norm<B: PrimBackend>(
     bias: Option<&Variable<B>>,
     eps: f32,
 ) -> Result<Variable<B>> {
-    if x.dtype() != DType::F32 {
-        // Compute LayerNorm in F32 via the fused single-pass path (stable under autocast BF16/F16)
-        // and cast back to the input compute dtype.
+    if x.dtype() != DType::F32
+        || weight.is_some_and(|w| w.dtype() != DType::F32)
+        || bias.is_some_and(|b| b.dtype() != DType::F32)
+    {
         let orig_dtype = x.dtype();
-        let x32 = x.to_dtype(DType::F32)?;
-        let w32 = weight.map(|w| w.to_dtype(DType::F32)).transpose()?;
-        let b32 = bias.map(|b| b.to_dtype(DType::F32)).transpose()?;
+        let x32 = ensure_f32_var(x)?;
+        let w32 = weight.map(ensure_f32_var).transpose()?;
+        let b32 = bias.map(ensure_f32_var).transpose()?;
         let y32 = layer_norm(&x32, w32.as_ref(), b32.as_ref(), eps)?;
-        return y32.to_dtype(orig_dtype);
+        return if orig_dtype == DType::F32 {
+            Ok(y32)
+        } else {
+            y32.to_dtype(orig_dtype)
+        };
     }
     let w_data = weight.map(Variable::data);
     let b_data = bias.map(Variable::data);
@@ -252,14 +265,16 @@ pub fn rms_norm<B: PrimBackend>(
     weight: Option<&Variable<B>>,
     eps: f32,
 ) -> Result<Variable<B>> {
-    if x.dtype() != DType::F32 {
-        // Compute RMSNorm in F32 via the fused single-pass kernel (matching `layer_norm` for
-        // numerical stability under BF16/F16 autocast and F32 master norm weights) and cast back.
+    if x.dtype() != DType::F32 || weight.is_some_and(|w| w.dtype() != DType::F32) {
         let orig_dtype = x.dtype();
-        let x32 = x.to_dtype(DType::F32)?;
-        let w32 = weight.map(|w| w.to_dtype(DType::F32)).transpose()?;
+        let x32 = ensure_f32_var(x)?;
+        let w32 = weight.map(ensure_f32_var).transpose()?;
         let y32 = rms_norm(&x32, w32.as_ref(), eps)?;
-        return y32.to_dtype(orig_dtype);
+        return if orig_dtype == DType::F32 {
+            Ok(y32)
+        } else {
+            y32.to_dtype(orig_dtype)
+        };
     }
     let w_data = weight.map(Variable::data);
     let (y, rstd) = x.data().rms_norm_fwd(w_data, eps)?;

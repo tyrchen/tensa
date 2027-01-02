@@ -11,17 +11,19 @@ use std::{
 };
 
 use tensa_autograd::{
-    FusedGroupQatSteFn, Variable, pool_grid::embedding, rms_norm, rope_1d, sdpa_general, swiglu,
+    FusedGroupQatSteFn, Variable, is_grad_enabled, pool_grid::embedding, rms_norm,
+    rope_half_split_bshd, sdpa_general, swiglu,
 };
 use tensa_core::{DType, DeviceKind};
+use tensa_graph::checkpoint;
 use tensa_nn::Parameter;
 use tensa_ops::{QatScheme, SharedQatOps, TrainBackend};
 use tensa_tensor::{Device, PrimBackend, Tensor};
 
-use super::{map_ag, map_t, spec::AutAsrModelSpec};
+use super::{audio::MultimodalSequence, map_ag, map_t, spec::AutAsrModelSpec};
 use crate::{
     error::{LmTrainError, Result},
-    multimodal::{MultimodalWrapperConfig, NamedOptimParam, PolicyLinear},
+    multimodal::{MultimodalWrapperConfig, NamedOptimParam, PolicyLinear, PolicyLinearSpec},
     recipe_v2::SubmodulePolicy,
 };
 
@@ -59,12 +61,11 @@ pub struct AutAsrTextDecoder<B: PrimBackend + TrainBackend> {
     qat_group_size: u32,
     embed_qat_ops: Option<Arc<SharedQatOps<B>>>,
     qat_active: Arc<AtomicBool>,
+    grad_checkpoint: Arc<AtomicBool>,
     layers: Vec<AutAsrDecoderLayer<B>>,
     final_norm: Parameter<B>,
     rope_cos_f32: Tensor<B>,
     rope_sin_f32: Tensor<B>,
-    rope_cos_bf16: Option<Tensor<B>>,
-    rope_sin_bf16: Option<Tensor<B>>,
 }
 
 impl<B: PrimBackend + TrainBackend> AutAsrTextDecoder<B> {
@@ -169,15 +170,6 @@ impl<B: PrimBackend + TrainBackend> AutAsrTextDecoder<B> {
         let init_rope_len = spec.llm_max_position_embeddings.clamp(64, 4096);
         let (rope_cos_f32, rope_sin_f32) =
             build_rope_cos_sin(dev, init_rope_len, spec.llm_head_dim, spec.llm_rope_theta)?;
-        let use_bf16 = dev.backend().caps().kind != DeviceKind::Cpu;
-        let (rope_cos_bf16, rope_sin_bf16) = if use_bf16 {
-            (
-                Some(rope_cos_f32.to_dtype(DType::BF16).map_err(map_t)?),
-                Some(rope_sin_f32.to_dtype(DType::BF16).map_err(map_t)?),
-            )
-        } else {
-            (None, None)
-        };
 
         Ok(Self {
             spec,
@@ -189,13 +181,23 @@ impl<B: PrimBackend + TrainBackend> AutAsrTextDecoder<B> {
             qat_group_size,
             embed_qat_ops,
             qat_active: Arc::new(AtomicBool::new(true)),
+            grad_checkpoint: Arc::new(AtomicBool::new(false)),
             layers,
             final_norm,
             rope_cos_f32,
             rope_sin_f32,
-            rope_cos_bf16,
-            rope_sin_bf16,
         })
+    }
+
+    /// Enables or disables per-layer activation gradient checkpointing across all decoder blocks.
+    pub fn set_grad_checkpoint(&self, enabled: bool) {
+        self.grad_checkpoint.store(enabled, Ordering::Relaxed);
+    }
+
+    /// Returns whether per-layer activation gradient checkpointing is enabled.
+    #[must_use]
+    pub fn is_grad_checkpoint(&self) -> bool {
+        self.grad_checkpoint.load(Ordering::Relaxed)
     }
 
     /// Toggles delayed STE QAT activation across tied embeddings and all decoder projections.
@@ -272,61 +274,188 @@ impl<B: PrimBackend + TrainBackend> AutAsrTextDecoder<B> {
         }
     }
 
-    fn rope_slice(
-        &self,
-        dev: &Device<B>,
-        seq_len: usize,
-        use_bf16: bool,
-    ) -> Result<(Tensor<B>, Tensor<B>)> {
-        let cached_len = self.rope_cos_f32.dims()[2];
+    fn rope_slice(&self, dev: &Device<B>, seq_len: usize) -> Result<(Tensor<B>, Tensor<B>)> {
+        let cached_len = self.rope_cos_f32.dims()[0];
         if seq_len <= cached_len {
-            if use_bf16 && let (Some(cb), Some(sb)) = (&self.rope_cos_bf16, &self.rope_sin_bf16) {
-                return Ok((
-                    cb.narrow(2, 0, seq_len).map_err(map_t)?,
-                    sb.narrow(2, 0, seq_len).map_err(map_t)?,
-                ));
-            }
             return Ok((
-                self.rope_cos_f32.narrow(2, 0, seq_len).map_err(map_t)?,
-                self.rope_sin_f32.narrow(2, 0, seq_len).map_err(map_t)?,
+                self.rope_cos_f32.narrow(0, 0, seq_len).map_err(map_t)?,
+                self.rope_sin_f32.narrow(0, 0, seq_len).map_err(map_t)?,
             ));
         }
-        let (c, s) = build_rope_cos_sin(
+        build_rope_cos_sin(
             dev,
             seq_len,
             self.spec.llm_head_dim,
             self.spec.llm_rope_theta,
-        )?;
-        if use_bf16 {
-            Ok((
-                c.to_dtype(DType::BF16).map_err(map_t)?,
-                s.to_dtype(DType::BF16).map_err(map_t)?,
-            ))
-        } else {
-            Ok((c, s))
-        }
+        )
     }
 
-    /// Runs the full multimodal causal Qwen3 decoder:
-    /// 1. Embeds `input_ids` through `embed_tokens` (applying `embed_qat_bits` STE when active).
-    /// 2. Splices `audio_embeds` (`[1, T_audio, H]`) differentiably into every `audio_token_id`
-    ///    (`<|audio_pad|>`) position in `input_ids`.
-    /// 3. Executes all `llm_num_layers` causal GQA + QK-Norm + RoPE + SwiGLU decoder blocks.
-    /// 4. Projects final RMS-normed hidden states through tied `embed_tokens` (or untied
-    ///    `lm_head`), returning `[S, V]` logits.
-    ///
-    /// # Errors
-    /// Returns [`LmTrainError::InvalidInput`] if `input_ids` is empty or the count of
-    /// `audio_token_id` placeholders does not equal `audio_embeds.dims()[1]`.
-    pub fn forward_with_audio(
+    fn run_decoder_layer(
+        &self,
+        blk: &AutAsrDecoderLayer<B>,
+        h: &Variable<B>,
+        cos: &Tensor<B>,
+        sin: &Tensor<B>,
+    ) -> Result<Variable<B>> {
+        let hq = self.spec.llm_num_attention_heads;
+        let hkv = self.spec.llm_num_key_value_heads;
+        let hd = self.spec.llm_head_dim;
+        let eps = self.spec.llm_rms_norm_eps;
+
+        if self.is_grad_checkpoint() && is_grad_enabled() {
+            let mut vars: Vec<Variable<B>> = Vec::with_capacity(32);
+            vars.push(h.clone());
+            vars.push(blk.input_layernorm.var());
+            let q_spec: PolicyLinearSpec<B> = blk.q_proj.push_checkpoint_vars(&mut vars);
+            let k_spec: PolicyLinearSpec<B> = blk.k_proj.push_checkpoint_vars(&mut vars);
+            let v_spec: PolicyLinearSpec<B> = blk.v_proj.push_checkpoint_vars(&mut vars);
+            let has_qn = if let Some(ref qn) = blk.q_norm {
+                vars.push(qn.var());
+                true
+            } else {
+                false
+            };
+            let has_kn = if let Some(ref kn) = blk.k_norm {
+                vars.push(kn.var());
+                true
+            } else {
+                false
+            };
+            let o_spec: PolicyLinearSpec<B> = blk.o_proj.push_checkpoint_vars(&mut vars);
+            vars.push(blk.post_attention_layernorm.var());
+            let gate_spec: PolicyLinearSpec<B> = blk.gate_proj.push_checkpoint_vars(&mut vars);
+            let up_spec: PolicyLinearSpec<B> = blk.up_proj.push_checkpoint_vars(&mut vars);
+            let down_spec: PolicyLinearSpec<B> = blk.down_proj.push_checkpoint_vars(&mut vars);
+
+            let cos_c = cos.clone();
+            let sin_c = sin.clone();
+            let refs: Vec<&Variable<B>> = vars.iter().collect();
+
+            return checkpoint(&refs, move |ins| {
+                let x = &ins[0];
+                let (b, s) = (x.dims()[0], x.dims()[1]);
+                let norm1 = rms_norm(x, Some(&ins[1]), eps)?;
+                let mut cur = 2_usize;
+                let mut q = q_spec
+                    .forward_from_slice(&norm1, ins, &mut cur)?
+                    .reshape([b, s, hq, hd])?;
+                let mut k_raw = k_spec
+                    .forward_from_slice(&norm1, ins, &mut cur)?
+                    .reshape([b, s, hkv, hd])?;
+                let v_raw = v_spec
+                    .forward_from_slice(&norm1, ins, &mut cur)?
+                    .reshape([b, s, hkv, hd])?;
+                if has_qn {
+                    q = rms_norm(&q, Some(&ins[cur]), eps)?;
+                    cur += 1;
+                }
+                if has_kn {
+                    k_raw = rms_norm(&k_raw, Some(&ins[cur]), eps)?;
+                    cur += 1;
+                }
+                let q_bhsd = rope_half_split_bshd(&q, &cos_c, &sin_c)?.permute(&[0, 2, 1, 3])?;
+                let k_bhsd =
+                    rope_half_split_bshd(&k_raw, &cos_c, &sin_c)?.permute(&[0, 2, 1, 3])?;
+                let v_bhsd = v_raw.permute(&[0, 2, 1, 3])?;
+                let ctx = sdpa_general(&q_bhsd, &k_bhsd, &v_bhsd, None, true, None)?
+                    .permute(&[0, 2, 1, 3])?
+                    .reshape([b, s, hq * hd])?;
+                let attn_out = o_spec.forward_from_slice(&ctx, ins, &mut cur)?;
+                let h_mid = x.add(&attn_out)?;
+
+                let norm2 = rms_norm(&h_mid, Some(&ins[cur]), eps)?;
+                cur += 1;
+                let gate = gate_spec.forward_from_slice(&norm2, ins, &mut cur)?;
+                let up = up_spec.forward_from_slice(&norm2, ins, &mut cur)?;
+                let mlp = down_spec.forward_from_slice(&swiglu(&gate, &up)?, ins, &mut cur)?;
+                h_mid.add(&mlp)
+            })
+            .map_err(|e| LmTrainError::Config(e.to_string()));
+        }
+
+        let (b, s) = (h.dims()[0], h.dims()[1]);
+        let norm1 = rms_norm(h, Some(&blk.input_layernorm.var()), eps).map_err(map_ag)?;
+        let q = blk
+            .q_proj
+            .forward(&norm1)?
+            .reshape([b, s, hq, hd])
+            .map_err(map_ag)?;
+        let k_raw = blk
+            .k_proj
+            .forward(&norm1)?
+            .reshape([b, s, hkv, hd])
+            .map_err(map_ag)?;
+        let v_raw = blk
+            .v_proj
+            .forward(&norm1)?
+            .reshape([b, s, hkv, hd])
+            .map_err(map_ag)?;
+
+        let q = if let Some(ref qn) = blk.q_norm {
+            rms_norm(&q, Some(&qn.var()), eps).map_err(map_ag)?
+        } else {
+            q
+        };
+        let k_raw = if let Some(ref kn) = blk.k_norm {
+            rms_norm(&k_raw, Some(&kn.var()), eps).map_err(map_ag)?
+        } else {
+            k_raw
+        };
+
+        let q_bhsd = rope_half_split_bshd(&q, cos, sin)
+            .map_err(map_ag)?
+            .permute(&[0, 2, 1, 3])
+            .map_err(map_ag)?;
+        let k_bhsd = rope_half_split_bshd(&k_raw, cos, sin)
+            .map_err(map_ag)?
+            .permute(&[0, 2, 1, 3])
+            .map_err(map_ag)?;
+        let v_bhsd = v_raw.permute(&[0, 2, 1, 3]).map_err(map_ag)?;
+
+        let ctx = sdpa_general(&q_bhsd, &k_bhsd, &v_bhsd, None, true, None)
+            .map_err(map_ag)?
+            .permute(&[0, 2, 1, 3])
+            .map_err(map_ag)?
+            .reshape([b, s, hq * hd])
+            .map_err(map_ag)?;
+        let attn_out = blk.o_proj.forward(&ctx)?;
+        let h_mid = h.add(&attn_out).map_err(map_ag)?;
+
+        let norm2 =
+            rms_norm(&h_mid, Some(&blk.post_attention_layernorm.var()), eps).map_err(map_ag)?;
+        let gate = blk.gate_proj.forward(&norm2)?;
+        let up = blk.up_proj.forward(&norm2)?;
+        let mlp = blk
+            .down_proj
+            .forward(&swiglu(&gate, &up).map_err(map_ag)?)?;
+        h_mid.add(&mlp).map_err(map_ag)
+    }
+
+    fn run_layers_and_final_norm(&self, mut h: Variable<B>) -> Result<Variable<B>> {
+        let dev = self.embed_tokens.data().device().clone();
+        let use_bf16 = dev.backend().caps().kind != DeviceKind::Cpu;
+        if use_bf16 && h.dtype() != DType::BF16 {
+            h = h.to_dtype(DType::BF16).map_err(map_ag)?;
+        }
+        let s = h.dims()[1];
+        let (cos, sin) = self.rope_slice(&dev, s)?;
+        for blk in &self.layers {
+            h = self.run_decoder_layer(blk, &h, &cos, &sin)?;
+        }
+        rms_norm(&h, Some(&self.final_norm.var()), self.spec.llm_rms_norm_eps).map_err(map_ag)
+    }
+
+    fn forward_hidden_with_audio_inner(
         &self,
         input_ids: &[u32],
         audio_embeds: &Variable<B>,
         audio_token_id: u32,
+        w_embed_eff: &Variable<B>,
     ) -> Result<Variable<B>> {
         if input_ids.is_empty() {
             return Err(LmTrainError::InvalidInput(
-                "AutAsrTextDecoder::forward_with_audio requires non-empty input_ids".to_owned(),
+                "AutAsrTextDecoder::forward_hidden_with_audio requires non-empty input_ids"
+                    .to_owned(),
             ));
         }
         let a_dims = audio_embeds.dims();
@@ -351,92 +480,255 @@ impl<B: PrimBackend + TrainBackend> AutAsrTextDecoder<B> {
         let ids_i32: Vec<i32> = input_ids.iter().map(|&id| id.min(max_id) as i32).collect();
         let ids_t = Tensor::from_slice_i32(&dev, &ids_i32, [1, s]).map_err(map_t)?;
 
-        let w_embed_eff = self.effective_embed_weight()?;
-        let text_emb = embedding(&ids_t, &w_embed_eff).map_err(map_ag)?; // [1, S, H]
+        let text_emb = embedding(&ids_t, w_embed_eff).map_err(map_ag)?; // [1, S, H]
         let audio_matched = if audio_embeds.dtype() != text_emb.dtype() {
             audio_embeds.to_dtype(text_emb.dtype()).map_err(map_ag)?
         } else {
             audio_embeds.clone()
         };
+        let h = splice_audio_into_text(&text_emb, &audio_matched, input_ids, audio_token_id)?;
+        self.run_layers_and_final_norm(h)
+    }
 
-        // Differentiable contiguous-segment splice of `<|audio_pad|>` slots.
-        let mut h = splice_audio_into_text(&text_emb, &audio_matched, input_ids, audio_token_id)?;
-
-        let use_bf16 = dev.backend().caps().kind != DeviceKind::Cpu;
-        if use_bf16 && h.dtype() != DType::BF16 {
-            h = h.to_dtype(DType::BF16).map_err(map_ag)?;
-        }
-        let (cos, sin) = self.rope_slice(&dev, s, use_bf16 && h.dtype() == DType::BF16)?;
-        let hq = self.spec.llm_num_attention_heads;
-        let hkv = self.spec.llm_num_key_value_heads;
-        let hd = self.spec.llm_head_dim;
-        let eps = self.spec.llm_rms_norm_eps;
-
-        for blk in &self.layers {
-            let norm1 = rms_norm(&h, Some(&blk.input_layernorm.var()), eps).map_err(map_ag)?;
-            let q = blk
-                .q_proj
-                .forward(&norm1)?
-                .reshape([1, s, hq, hd])
-                .map_err(map_ag)?;
-            let k_raw = blk
-                .k_proj
-                .forward(&norm1)?
-                .reshape([1, s, hkv, hd])
-                .map_err(map_ag)?;
-            let v_raw = blk
-                .v_proj
-                .forward(&norm1)?
-                .reshape([1, s, hkv, hd])
-                .map_err(map_ag)?;
-
-            let q = if let Some(ref qn) = blk.q_norm {
-                rms_norm(&q, Some(&qn.var()), eps).map_err(map_ag)?
-            } else {
-                q
-            };
-            let k_raw = if let Some(ref kn) = blk.k_norm {
-                rms_norm(&k_raw, Some(&kn.var()), eps).map_err(map_ag)?
-            } else {
-                k_raw
-            };
-
-            let q_bhsd =
-                rope_1d(&q.permute(&[0, 2, 1, 3]).map_err(map_ag)?, &cos, &sin).map_err(map_ag)?;
-            let k_bhsd = rope_1d(&k_raw.permute(&[0, 2, 1, 3]).map_err(map_ag)?, &cos, &sin)
-                .map_err(map_ag)?;
-            let v_bhsd = v_raw.permute(&[0, 2, 1, 3]).map_err(map_ag)?;
-
-            // Full causal GQA SDPA (`is_causal = true`).
-            let ctx = sdpa_general(&q_bhsd, &k_bhsd, &v_bhsd, None, true, None)
-                .map_err(map_ag)?
-                .permute(&[0, 2, 1, 3])
-                .map_err(map_ag)?
-                .reshape([1, s, hq * hd])
-                .map_err(map_ag)?;
-            let attn_out = blk.o_proj.forward(&ctx)?;
-            h = h.add(&attn_out).map_err(map_ag)?;
-
-            let norm2 =
-                rms_norm(&h, Some(&blk.post_attention_layernorm.var()), eps).map_err(map_ag)?;
-            let gate = blk.gate_proj.forward(&norm2)?;
-            let up = blk.up_proj.forward(&norm2)?;
-            let mlp = blk
-                .down_proj
-                .forward(&swiglu(&gate, &up).map_err(map_ag)?)?;
-            h = h.add(&mlp).map_err(map_ag)?;
-        }
-
-        let final_h = rms_norm(&h, Some(&self.final_norm.var()), eps).map_err(map_ag)?;
-        let logits_3d = if let Some(ref head) = self.lm_head_untied {
-            head.forward(&final_h)?
+    fn project_lm_head_with_embed(
+        &self,
+        hidden: &Variable<B>,
+        w_embed_eff: &Variable<B>,
+    ) -> Result<Variable<B>> {
+        if let Some(ref head) = self.lm_head_untied {
+            head.forward(hidden)
         } else {
-            // Tied `embed_tokens` + `lm_head`: reuse the exact same `w_embed_eff` variable!
-            final_h.linear(&w_embed_eff, None).map_err(map_ag)?
-        };
-        logits_3d
-            .reshape([s, self.spec.llm_vocab_size])
-            .map_err(map_ag)
+            hidden.linear(w_embed_eff, None).map_err(map_ag)
+        }
+    }
+
+    /// Runs the full multimodal causal Qwen3 decoder and returns final RMS-normed hidden states
+    /// `[1, S, H]` **without** running the `lm_head` vocabulary projection.
+    ///
+    /// # Errors
+    /// Returns [`LmTrainError::InvalidInput`] if `input_ids` is empty or `<|audio_pad|>` count
+    /// mismatches `audio_embeds.dims()[1]`.
+    pub fn forward_hidden_with_audio(
+        &self,
+        input_ids: &[u32],
+        audio_embeds: &Variable<B>,
+        audio_token_id: u32,
+    ) -> Result<Variable<B>> {
+        let w_embed_eff = self.effective_embed_weight()?;
+        self.forward_hidden_with_audio_inner(input_ids, audio_embeds, audio_token_id, &w_embed_eff)
+    }
+
+    /// Projects pre-normed hidden states (`[N, H]` or `[B, N, H]`) through tied `embed_tokens`
+    /// (applying `embed_qat_bits` STE when active) or untied `lm_head`, returning `[..., V]`.
+    ///
+    /// # Errors
+    /// Propagates autograd or shape errors.
+    pub fn project_lm_head(&self, hidden: &Variable<B>) -> Result<Variable<B>> {
+        let w_embed_eff = self.effective_embed_weight()?;
+        self.project_lm_head_with_embed(hidden, &w_embed_eff)
+    }
+
+    /// Runs the multimodal causal Qwen3 decoder and projects **ONLY** the supervised response
+    /// slice `[pred_start .. pred_start + resp_len]` through `lm_head`, eliminating ~85% of
+    /// `lm_head` FLOPs and avoiding materializing full `[S, V]` logits.
+    ///
+    /// # Errors
+    /// Returns [`LmTrainError::InvalidInput`] on invalid sequence or response slice bounds.
+    pub fn forward_response_logits_with_audio(
+        &self,
+        input_ids: &[u32],
+        audio_embeds: &Variable<B>,
+        audio_token_id: u32,
+        pred_start: usize,
+        resp_len: usize,
+    ) -> Result<Variable<B>> {
+        let s = input_ids.len();
+        if resp_len == 0 || pred_start.saturating_add(resp_len) > s {
+            return Err(LmTrainError::InvalidInput(format!(
+                "invalid response slice pred_start={pred_start}, resp_len={resp_len} for \
+                 seq_len={s}"
+            )));
+        }
+        let w_embed_eff = self.effective_embed_weight()?;
+        let final_h = self.forward_hidden_with_audio_inner(
+            input_ids,
+            audio_embeds,
+            audio_token_id,
+            &w_embed_eff,
+        )?;
+        let resp_h = final_h
+            .narrow(1, pred_start, resp_len)
+            .map_err(map_ag)?
+            .reshape([resp_len, self.spec.llm_hidden_size])
+            .map_err(map_ag)?;
+        self.project_lm_head_with_embed(&resp_h, &w_embed_eff)
+    }
+
+    /// Runs the full multimodal causal Qwen3 decoder over a right-padded batch of `B` multimodal
+    /// sequences in ONE batched `[B, S_max, H]` pass across all `llm_num_layers` blocks, gathers
+    /// **ONLY** the valid supervised response hidden states `[N_resp_total, H]`, and executes
+    /// `lm_head` ONCE returning `[N_resp_total, V]` logits.
+    ///
+    /// Because attention is strictly causal (`is_causal = true`), right-padded tokens at `j >= S_b`
+    /// are never attended to by valid positions `i < S_b` and are discarded before `lm_head`, so
+    /// forward logits and backward gradients are mathematically identical to `batch_size = 1`
+    /// without needing an additive attention mask.
+    ///
+    /// # Errors
+    /// Returns [`LmTrainError::InvalidInput`] on empty inputs, mismatched batch counts, or invalid
+    /// `<|audio_pad|>` counts.
+    pub fn forward_batch_response_logits(
+        &self,
+        seqs: &[&MultimodalSequence],
+        audio_embeds: &[Variable<B>],
+    ) -> Result<Variable<B>> {
+        if seqs.is_empty() || seqs.len() != audio_embeds.len() {
+            return Err(LmTrainError::InvalidInput(format!(
+                "forward_batch_response_logits requires matching non-empty seqs ({}) and \
+                 audio_embeds ({})",
+                seqs.len(),
+                audio_embeds.len()
+            )));
+        }
+        if seqs.len() == 1 {
+            let seq = seqs[0];
+            return self.forward_response_logits_with_audio(
+                &seq.input_ids,
+                &audio_embeds[0],
+                seq.audio_token_id,
+                seq.pred_start,
+                seq.response_targets.len(),
+            );
+        }
+
+        let batch = seqs.len();
+        let h_dim = self.spec.llm_hidden_size;
+        let max_id = (self.spec.llm_vocab_size - 1) as u32;
+        let mut s_max = 0_usize;
+        let mut total_resp = 0_usize;
+        for (b, (seq, a_emb)) in seqs.iter().zip(audio_embeds).enumerate() {
+            if seq.input_ids.is_empty() || seq.response_targets.is_empty() {
+                return Err(LmTrainError::InvalidInput(format!(
+                    "batch item {b} has empty input_ids or response_targets"
+                )));
+            }
+            let a_dims = a_emb.dims();
+            if a_dims.len() != 3 || a_dims[0] != 1 || a_dims[2] != h_dim {
+                return Err(LmTrainError::InvalidInput(format!(
+                    "batch item {b} audio_embeds shape mismatch: got {a_dims:?}, expected [1, \
+                     T_audio, {h_dim}]"
+                )));
+            }
+            let pad_count = seq
+                .input_ids
+                .iter()
+                .filter(|&&id| id == seq.audio_token_id)
+                .count();
+            if pad_count != a_dims[1] {
+                return Err(LmTrainError::InvalidInput(format!(
+                    "batch item {b} <|audio_pad|> count ({pad_count}) != projected audio frames \
+                     ({})",
+                    a_dims[1]
+                )));
+            }
+            if seq.pred_start.saturating_add(seq.response_targets.len()) > seq.input_ids.len() {
+                return Err(LmTrainError::InvalidInput(format!(
+                    "batch item {b} response slice out of bounds"
+                )));
+            }
+            s_max = s_max.max(seq.input_ids.len());
+            total_resp += seq.response_targets.len();
+        }
+
+        let dev = self.embed_tokens.data().device().clone();
+        let mut ids_i32 = vec![0_i32; batch * s_max];
+        let mut resp_flat_indices = Vec::with_capacity(total_resp);
+        for (b, seq) in seqs.iter().enumerate() {
+            let row_off = b * s_max;
+            for (t, &id) in seq.input_ids.iter().enumerate() {
+                ids_i32[row_off + t] = id.min(max_id) as i32;
+            }
+            for k in 0..seq.response_targets.len() {
+                resp_flat_indices.push((row_off + seq.pred_start + k) as i32);
+            }
+        }
+
+        let w_embed_eff = self.effective_embed_weight()?;
+        let ids_t = Tensor::from_slice_i32(&dev, &ids_i32, [batch, s_max]).map_err(map_t)?;
+        let text_emb = embedding(&ids_t, &w_embed_eff).map_err(map_ag)?; // [B, S_max, H]
+        let emb_dtype = text_emb.dtype();
+
+        let mut rows: Vec<Variable<B>> = Vec::with_capacity(batch);
+        for (b, (seq, a_emb)) in seqs.iter().zip(audio_embeds).enumerate() {
+            let s_b = seq.input_ids.len();
+            let text_row = text_emb
+                .narrow(0, b, 1)
+                .map_err(map_ag)?
+                .narrow(1, 0, s_b)
+                .map_err(map_ag)?;
+            let audio_matched = if a_emb.dtype() != emb_dtype {
+                a_emb.to_dtype(emb_dtype).map_err(map_ag)?
+            } else {
+                a_emb.clone()
+            };
+            let spliced = splice_audio_into_text(
+                &text_row,
+                &audio_matched,
+                &seq.input_ids,
+                seq.audio_token_id,
+            )?;
+            if s_b < s_max {
+                let pad_zeros = Variable::constant(
+                    Tensor::zeros(&dev, [1, s_max - s_b, h_dim], emb_dtype).map_err(map_t)?,
+                );
+                rows.push(Variable::cat(&[&spliced, &pad_zeros], 1).map_err(map_ag)?);
+            } else {
+                rows.push(spliced);
+            }
+        }
+        let row_refs: Vec<&Variable<B>> = rows.iter().collect();
+        let h_batched = Variable::cat(&row_refs, 0).map_err(map_ag)?; // [B, S_max, H]
+        let final_h = self.run_layers_and_final_norm(h_batched)?;
+
+        let idx_t =
+            Tensor::from_slice_i32(&dev, &resp_flat_indices, [total_resp]).map_err(map_t)?;
+        let resp_h = final_h
+            .reshape([batch * s_max, h_dim])
+            .map_err(map_ag)?
+            .index_select(0, &idx_t)
+            .map_err(map_ag)?;
+        self.project_lm_head_with_embed(&resp_h, &w_embed_eff)
+    }
+
+    /// Runs the full multimodal causal Qwen3 decoder:
+    /// 1. Embeds `input_ids` through `embed_tokens` (applying `embed_qat_bits` STE when active).
+    /// 2. Splices `audio_embeds` (`[1, T_audio, H]`) differentiably into every `audio_token_id`
+    ///    (`<|audio_pad|>`) position in `input_ids`.
+    /// 3. Executes all `llm_num_layers` causal GQA + QK-Norm + RoPE + SwiGLU decoder blocks.
+    /// 4. Projects final RMS-normed hidden states through tied `embed_tokens` (or untied
+    ///    `lm_head`), returning `[S, V]` logits.
+    ///
+    /// # Errors
+    /// Returns [`LmTrainError::InvalidInput`] if `input_ids` is empty or the count of
+    /// `audio_token_id` placeholders does not equal `audio_embeds.dims()[1]`.
+    pub fn forward_with_audio(
+        &self,
+        input_ids: &[u32],
+        audio_embeds: &Variable<B>,
+        audio_token_id: u32,
+    ) -> Result<Variable<B>> {
+        let s = input_ids.len();
+        let w_embed_eff = self.effective_embed_weight()?;
+        let final_h = self.forward_hidden_with_audio_inner(
+            input_ids,
+            audio_embeds,
+            audio_token_id,
+            &w_embed_eff,
+        )?;
+        let flat_h = final_h
+            .reshape([s, self.spec.llm_hidden_size])
+            .map_err(map_ag)?;
+        self.project_lm_head_with_embed(&flat_h, &w_embed_eff)
     }
 
     /// Collects all trainable optimizer parameters (including tied `embed_tokens` once).
@@ -597,7 +889,7 @@ fn build_rope_cos_sin<B: PrimBackend>(
             sin_v.push(angle.sin() as f32);
         }
     }
-    let cos = Tensor::from_slice_f32(dev, &cos_v, [1, 1, seq_len, half]).map_err(map_t)?;
-    let sin = Tensor::from_slice_f32(dev, &sin_v, [1, 1, seq_len, half]).map_err(map_t)?;
+    let cos = Tensor::from_slice_f32(dev, &cos_v, [seq_len, half]).map_err(map_t)?;
+    let sin = Tensor::from_slice_f32(dev, &sin_v, [seq_len, half]).map_err(map_t)?;
     Ok((cos, sin))
 }

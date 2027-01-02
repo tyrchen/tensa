@@ -60,6 +60,18 @@ pub struct AutAsrTrainPlan {
     pub num_examples: usize,
     /// Number of epochs.
     pub epochs: usize,
+    /// Micro-batch size (utterances processed jointly per forward/backward pass).
+    #[serde(default = "default_batch_size")]
+    pub batch_size: usize,
+    /// Gradient accumulation micro-steps per optimizer step.
+    #[serde(default = "default_grad_accum")]
+    pub grad_accum: usize,
+    /// Whether activation gradient checkpointing is enabled across AudioTower & Decoder layers.
+    #[serde(default = "default_grad_checkpoint")]
+    pub grad_checkpoint: bool,
+    /// Total frozen teacher parameters when online KD is enabled (`0` otherwise).
+    #[serde(default)]
+    pub teacher_total_params: usize,
     /// Estimated total optimizer steps.
     pub total_steps: usize,
     /// Estimated peak memory in bytes.
@@ -82,6 +94,62 @@ pub struct AutAsrTrainPlan {
 }
 
 impl AutAsrTrainPlan {
+    /// Configures micro-batch size, gradient accumulation, and activation gradient checkpointing,
+    /// updating total optimizer steps and peak memory estimate accurately.
+    #[must_use]
+    pub fn with_batch_and_checkpoint(
+        mut self,
+        spec: &AutAsrModelSpec,
+        batch_size: usize,
+        grad_accum: usize,
+        grad_checkpoint: bool,
+    ) -> Self {
+        self.batch_size = batch_size.max(1);
+        self.grad_accum = grad_accum.max(1);
+        self.grad_checkpoint = grad_checkpoint;
+        let micro_per_epoch = self.num_examples.max(1).div_ceil(self.batch_size);
+        let steps_per_epoch = micro_per_epoch.div_ceil(self.grad_accum);
+        self.total_steps = steps_per_epoch.saturating_mul(self.epochs.max(1));
+        self.estimated_peak_bytes = estimate_peak_vram_bytes(
+            spec,
+            self.encoder_total_params + self.projector_total_params + self.llm_total_params,
+            self.total_trainable_params,
+            self.teacher_total_params,
+            self.batch_size,
+            self.grad_checkpoint,
+        );
+        self
+    }
+
+    /// Records the resolved frozen BF16 teacher parameter count from `teacher_spec` (if known)
+    /// and updates the peak memory estimate accordingly.
+    #[must_use]
+    pub fn with_teacher_spec(
+        mut self,
+        student_spec: &AutAsrModelSpec,
+        teacher_spec: Option<&AutAsrModelSpec>,
+    ) -> Self {
+        self.teacher_total_params = teacher_spec.map_or_else(
+            || {
+                if self.teacher_model.is_some() && self.kd_kl_coef > 0.0 {
+                    self.encoder_total_params + self.projector_total_params + self.llm_total_params
+                } else {
+                    0
+                }
+            },
+            total_spec_params,
+        );
+        self.estimated_peak_bytes = estimate_peak_vram_bytes(
+            student_spec,
+            self.encoder_total_params + self.projector_total_params + self.llm_total_params,
+            self.total_trainable_params,
+            self.teacher_total_params,
+            self.batch_size,
+            self.grad_checkpoint,
+        );
+        self
+    }
+
     /// Optional cap on total optimizer steps (`--max-steps`).
     pub fn with_max_steps(mut self, max_steps: Option<usize>) -> Self {
         if let Some(m) = max_steps
@@ -144,15 +212,19 @@ impl AutAsrTrainPlan {
         };
         format!(
             "tensa train asr plan | arch={} | model_type={}\n  Policies         : encoder={:?}, \
-             projector={:?}, llm={:?}\n{qat_line}{kd_line}  Encoder params   : {:.2} M trainable \
-             / {:.2} M total\n  Projector params : {:.2} M trainable / {:.2} M total\n  LLM \
-             params       : {:.2} M trainable / {:.2} M total\n  Total trainable  : {:.2} M | \
-             examples={} | epochs={} | steps={}\n  Est. peak memory : {:.1} MiB\n",
+             projector={:?}, llm={:?}\n{qat_line}{kd_line}  Execution        : batch_size={}, \
+             grad_accum={}, grad_checkpoint={}\n  Encoder params   : {:.2} M trainable / {:.2} M \
+             total\n  Projector params : {:.2} M trainable / {:.2} M total\n  LLM params       : \
+             {:.2} M trainable / {:.2} M total\n  Total trainable  : {:.2} M | examples={} | \
+             epochs={} | steps={}\n  Est. peak memory : {:.1} MiB\n",
             self.arch,
             self.model_type,
             self.encoder_policy,
             self.projector_policy,
             self.llm_policy,
+            self.batch_size,
+            self.grad_accum,
+            self.grad_checkpoint,
             self.encoder_trainable_params as f64 / 1e6,
             self.encoder_total_params as f64 / 1e6,
             self.projector_trainable_params as f64 / 1e6,
@@ -176,6 +248,103 @@ fn linear_policy_trainable(in_d: usize, out_d: usize, pol: SubmodulePolicy, rank
         SubmodulePolicy::Dora => r * in_d + out_d * r + out_d,
         SubmodulePolicy::Full | SubmodulePolicy::Qat => in_d.saturating_mul(out_d),
     }
+}
+
+fn total_spec_params(spec: &AutAsrModelSpec) -> usize {
+    let a = &spec.audio;
+    let f_out = a.num_mel_bins.div_ceil(2).div_ceil(2).div_ceil(2);
+    let cnn_params = a.cnn_channels * 9
+        + 2 * a.cnn_channels * a.cnn_channels * 9
+        + a.cnn_channels * f_out * a.d_model;
+    let enc_layer = 4 * a.d_model * a.d_model + 2 * a.d_model * a.ffn_dim;
+    let encoder_total = cnn_params + enc_layer.saturating_mul(a.num_layers);
+    let proj_total = a.d_model * a.d_model + a.d_model * spec.llm_hidden_size;
+    let d = spec.llm_hidden_size;
+    let q_dim = spec.llm_num_attention_heads * spec.llm_head_dim;
+    let kv_dim = spec.llm_num_key_value_heads * spec.llm_head_dim;
+    let inter = spec.llm_intermediate_size;
+    let emb = spec.llm_vocab_size.saturating_mul(d);
+    let head = if spec.tie_word_embeddings { 0 } else { emb };
+    let dec_layer = d * q_dim + 2 * d * kv_dim + q_dim * d + 3 * d * inter;
+    encoder_total + proj_total + emb + head + dec_layer.saturating_mul(spec.llm_num_layers)
+}
+
+fn estimate_peak_vram_bytes(
+    spec: &AutAsrModelSpec,
+    student_total_params: usize,
+    total_trainable_params: usize,
+    teacher_total_params: usize,
+    batch_size: usize,
+    grad_checkpoint: bool,
+) -> usize {
+    let b = batch_size.max(1);
+    // Student master weights in FP32 (4 B/param) + step-scoped BF16 autocast weight cache
+    // (2 B/param) + FP32 gradients & AdamW m/v moments (12 B/trainable param).
+    let student_weights = student_total_params.saturating_mul(4);
+    let bf16_cache = student_total_params.saturating_mul(2);
+    let grad_and_optim = total_trainable_params.saturating_mul(12);
+    // Frozen BF16 teacher weights (2 B/param on GPU).
+    let teacher_weights = teacher_total_params.saturating_mul(2);
+
+    // Representative ASR sequence length `S = 768` (~500 audio + prompt + response tokens) and
+    // response-only `lm_head` width `L_resp = 96` (85% smaller than full `[S, V]`).
+    let rep_seq = 768_usize.min(spec.llm_max_position_embeddings.max(64));
+    let rep_resp = 96_usize.min(rep_seq);
+    let rep_audio_t = 384_usize;
+    let d = spec.llm_hidden_size;
+    let inter = spec.llm_intermediate_size;
+    let hq = spec.llm_num_attention_heads;
+    let ad = spec.audio.d_model;
+    let affn = spec.audio.ffn_dim;
+
+    // Autograd retains BF16 projection/MLP activations + FP32 norm inputs + FP32 SDPA probs.
+    let per_dec_layer_full = rep_seq
+        .saturating_mul(10 * d + 4 * inter)
+        .saturating_mul(2)
+        .saturating_add(
+            hq.saturating_mul(rep_seq)
+                .saturating_mul(rep_seq)
+                .saturating_mul(4),
+        );
+    let per_aud_layer_full = rep_audio_t
+        .saturating_mul(10 * ad + 3 * affn)
+        .saturating_mul(2);
+
+    let act_per_sample = if grad_checkpoint {
+        // Checkpointing stores only layer-boundary BF16 tensors plus 1 active recomputed block.
+        let dec_boundaries = spec
+            .llm_num_layers
+            .saturating_mul(rep_seq)
+            .saturating_mul(d)
+            .saturating_mul(2);
+        let aud_boundaries = spec
+            .audio
+            .num_layers
+            .saturating_mul(rep_audio_t)
+            .saturating_mul(ad)
+            .saturating_mul(2);
+        dec_boundaries
+            .saturating_add(aud_boundaries)
+            .saturating_add(per_dec_layer_full.max(per_aud_layer_full))
+    } else {
+        spec.llm_num_layers
+            .saturating_mul(per_dec_layer_full)
+            .saturating_add(spec.audio.num_layers.saturating_mul(per_aud_layer_full))
+    };
+
+    // Response-only `lm_head` logits + backward `d_logits` (FP32).
+    let resp_logits_bytes = b
+        .saturating_mul(rep_resp)
+        .saturating_mul(spec.llm_vocab_size)
+        .saturating_mul(8);
+
+    student_weights
+        .saturating_add(bf16_cache)
+        .saturating_add(grad_and_optim)
+        .saturating_add(teacher_weights)
+        .saturating_add(act_per_sample.saturating_mul(b))
+        .saturating_add(resp_logits_bytes)
+        .saturating_add(64 * 1024 * 1024)
 }
 
 /// Computes a zero-GPU static plan for [`super::AutAsrTrainer`].
@@ -251,14 +420,18 @@ pub fn estimate_aut_asr_plan(
     let total_trainable_params =
         encoder_trainable_params + projector_trainable_params + llm_trainable_params;
 
-    let steps_per_epoch = num_examples.max(1).div_ceil(batch_size.max(1));
+    let eff_batch = batch_size.max(1);
+    let steps_per_epoch = num_examples.max(1).div_ceil(eff_batch);
     let total_steps = steps_per_epoch.saturating_mul(epochs.max(1));
-    let base_bytes =
-        (encoder_total_params + projector_total_params + llm_total_params).saturating_mul(2);
-    let train_bytes = total_trainable_params.saturating_mul(16);
-    let estimated_peak_bytes = base_bytes
-        .saturating_add(train_bytes)
-        .saturating_add(64 * 1024 * 1024);
+    let student_total = encoder_total_params + projector_total_params + llm_total_params;
+    let estimated_peak_bytes = estimate_peak_vram_bytes(
+        spec,
+        student_total,
+        total_trainable_params,
+        0,
+        eff_batch,
+        default_grad_checkpoint(),
+    );
 
     AutAsrTrainPlan {
         arch: "aut-asr".to_owned(),
@@ -280,6 +453,10 @@ pub fn estimate_aut_asr_plan(
         total_trainable_params,
         num_examples,
         epochs,
+        batch_size: eff_batch,
+        grad_accum: 1,
+        grad_checkpoint: default_grad_checkpoint(),
+        teacher_total_params: 0,
         total_steps,
         estimated_peak_bytes,
         teacher_model: None,
@@ -304,9 +481,19 @@ pub struct AutAsrTrainConfig {
     pub kl_coef: f32,
     /// Training epochs.
     pub epochs: usize,
+    /// Micro-batch size (utterances processed jointly per forward/backward pass; default `1`).
+    #[serde(default = "default_batch_size")]
+    pub batch_size: usize,
     /// Gradient accumulation micro-steps per optimizer step (default `1`).
     #[serde(default = "default_grad_accum")]
     pub grad_accum: usize,
+    /// Enable activation gradient checkpointing across AudioTower and Decoder layers (default
+    /// `true`).
+    #[serde(default = "default_grad_checkpoint")]
+    pub grad_checkpoint: bool,
+    /// Deterministic PRNG seed used for length-bucketed batch shuffling (default `42`).
+    #[serde(default = "default_seed")]
+    pub seed: u64,
     /// Optional hard cap on total optimizer steps across all epochs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_steps: Option<usize>,
@@ -342,8 +529,20 @@ pub struct AutAsrTrainConfig {
     pub export_dtype: AutAsrExportDtype,
 }
 
+const fn default_batch_size() -> usize {
+    1
+}
+
 const fn default_grad_accum() -> usize {
     1
+}
+
+const fn default_grad_checkpoint() -> bool {
+    true
+}
+
+const fn default_seed() -> u64 {
+    42
 }
 
 const fn default_log_every() -> usize {
@@ -366,7 +565,10 @@ impl Default for AutAsrTrainConfig {
             weight_decay: 0.01,
             kl_coef: 0.1,
             epochs: 5,
+            batch_size: default_batch_size(),
             grad_accum: default_grad_accum(),
+            grad_checkpoint: default_grad_checkpoint(),
+            seed: default_seed(),
             max_steps: None,
             warmup_steps: 0,
             log_every: default_log_every(),

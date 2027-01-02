@@ -1650,6 +1650,105 @@ fn cli_deep_train_asr_aut_plan_and_dry_run_with_qat_and_kd_flags() {
     assert!(table.contains("a8e8d4"));
     assert!(table.contains("start_step=100"));
     assert!(table.contains("Teacher KD"));
+    assert!(table.contains("batch_size=1"));
+    assert!(table.contains("grad_checkpoint=true"));
+
+    // Verify `--batch-size`, `--grad-checkpoint`, and `--no-grad-checkpoint` plan & VRAM scaling.
+    fs::create_dir_all(&teacher_dir).unwrap();
+    fs::write(
+        teacher_dir.join("config.json"),
+        r#"{"model_type":"qwen3_asr","thinker_config":{"audio_token_id":151676,"audio_config":{"num_mel_bins":128,"downsample_hidden_size":480,"d_model":1024,"encoder_attention_heads":16,"encoder_ffn_dim":4096,"encoder_layers":24},"text_config":{"hidden_size":2048,"intermediate_size":6144,"num_hidden_layers":28,"num_attention_heads":16,"num_key_value_heads":8,"head_dim":128,"vocab_size":151936,"tie_word_embeddings":true}}}"#,
+    )
+    .unwrap();
+
+    let plan_b4_ckpt = run_tensa(
+        tmp.path(),
+        &[
+            "train",
+            "asr",
+            "--arch",
+            "aut-asr",
+            "--model",
+            &model_dir.to_string_lossy(),
+            "--data",
+            &data.to_string_lossy(),
+            "--out",
+            &out_dir.to_string_lossy(),
+            "--encoder-policy",
+            "qat",
+            "--projector-policy",
+            "qat",
+            "--llm-policy",
+            "qat",
+            "--teacher-model",
+            &teacher_dir.to_string_lossy(),
+            "--kd-kl-coef",
+            "0.5",
+            "--batch-size",
+            "4",
+            "--grad-accum",
+            "2",
+            "--grad-checkpoint",
+            "--plan-json",
+        ],
+    );
+    assert!(
+        plan_b4_ckpt.status.success(),
+        "plan b4 ckpt failed: {}",
+        stderr_str(&plan_b4_ckpt)
+    );
+    let v_ckpt: serde_json::Value =
+        serde_json::from_str(&stdout_str(&plan_b4_ckpt)).expect("valid json ckpt");
+    assert_eq!(v_ckpt["batchSize"], 4);
+    assert_eq!(v_ckpt["gradAccum"], 2);
+    assert_eq!(v_ckpt["gradCheckpoint"], true);
+    assert!(v_ckpt["teacherTotalParams"].as_u64().unwrap() > 1_500_000_000);
+
+    let plan_b4_nockpt = run_tensa(
+        tmp.path(),
+        &[
+            "train",
+            "asr",
+            "--arch",
+            "aut-asr",
+            "--model",
+            &model_dir.to_string_lossy(),
+            "--data",
+            &data.to_string_lossy(),
+            "--out",
+            &out_dir.to_string_lossy(),
+            "--encoder-policy",
+            "qat",
+            "--projector-policy",
+            "qat",
+            "--llm-policy",
+            "qat",
+            "--teacher-model",
+            &teacher_dir.to_string_lossy(),
+            "--kd-kl-coef",
+            "0.5",
+            "--batch-size",
+            "4",
+            "--grad-accum",
+            "2",
+            "--no-grad-checkpoint",
+            "--plan-json",
+        ],
+    );
+    assert!(
+        plan_b4_nockpt.status.success(),
+        "plan b4 nockpt failed: {}",
+        stderr_str(&plan_b4_nockpt)
+    );
+    let v_nockpt: serde_json::Value =
+        serde_json::from_str(&stdout_str(&plan_b4_nockpt)).expect("valid json nockpt");
+    assert_eq!(v_nockpt["batchSize"], 4);
+    assert_eq!(v_nockpt["gradCheckpoint"], false);
+    assert!(
+        v_nockpt["estimatedPeakBytes"].as_u64().unwrap()
+            > v_ckpt["estimatedPeakBytes"].as_u64().unwrap(),
+        "disabling grad-checkpoint must increase estimated peak VRAM"
+    );
 }
 
 #[test]

@@ -15,9 +15,9 @@ use tensa_optim::{AdamW, Optimizer, ParamGroup, clip_grad_norm};
 use tensa_tensor::{Device, PrimBackend, Tensor};
 
 use super::{
-    audio::{AutAsrSample, MultimodalSequence, build_multimodal_sequence},
+    audio::{AutAsrAudioSource, AutAsrSample, MultimodalSequence, build_multimodal_sequence},
     decoder::AutAsrTextDecoder,
-    distill::{AutAsrTeacher, compute_response_topk_kl},
+    distill::{AutAsrTeacher, compute_response_topk_kl, compute_weighted_response_topk_kl},
     io::{export_aut_asr_safetensors, load_aut_asr_safetensors_dir},
     map_ag, map_opt, map_t,
     plan::{AutAsrEpochMetrics, AutAsrExportReport, AutAsrStepMetrics, AutAsrTrainConfig},
@@ -112,6 +112,7 @@ impl<B: PrimBackend + TrainBackend> AutAsrTrainer<B> {
         };
 
         let init_qat_active = config.wrapper.qat_start_step == 0;
+        let grad_ckpt = config.grad_checkpoint;
         let trainer = Self {
             dev: dev.clone(),
             spec,
@@ -123,6 +124,7 @@ impl<B: PrimBackend + TrainBackend> AutAsrTrainer<B> {
             global_step: AtomicU64::new(0),
         };
         trainer.set_qat_active(init_qat_active);
+        trainer.set_grad_checkpoint(grad_ckpt);
         if let Some(ref init_dir) = trainer.config.init_adapter {
             trainer.load_safetensors_dir(init_dir, true)?;
         }
@@ -180,6 +182,19 @@ impl<B: PrimBackend + TrainBackend> AutAsrTrainer<B> {
         self.qat_active.store(active, Ordering::Relaxed);
         self.wrapper.set_qat_active(active);
         self.decoder.set_qat_active(active);
+    }
+
+    /// Enables or disables per-layer activation gradient checkpointing across AudioTower and
+    /// Decoder layers.
+    pub fn set_grad_checkpoint(&self, enabled: bool) {
+        self.wrapper.set_grad_checkpoint(enabled);
+        self.decoder.set_grad_checkpoint(enabled);
+    }
+
+    /// Returns whether per-layer activation gradient checkpointing is enabled.
+    #[must_use]
+    pub fn is_grad_checkpoint(&self) -> bool {
+        self.decoder.is_grad_checkpoint()
     }
 
     /// Returns whether delayed STE QAT is currently active.
@@ -258,6 +273,64 @@ impl<B: PrimBackend + TrainBackend> AutAsrTrainer<B> {
         Ok((logits, seq))
     }
 
+    /// Runs the multimodal forward pass projecting **ONLY** the supervised response positions
+    /// through `lm_head`, returning `(resp_logits [L_resp, V], MultimodalSequence)`.
+    ///
+    /// # Errors
+    /// Propagates autograd, sequence framing, or shape errors.
+    pub fn forward_multimodal_response_with_mel(
+        &self,
+        sample: &AutAsrSample<B>,
+        mel: &Tensor<B>,
+    ) -> Result<(Variable<B>, MultimodalSequence)> {
+        let audio_embeds = self
+            .wrapper
+            .encode_and_project(&Variable::constant(mel.clone()))?;
+        let audio_len = audio_embeds.dims()[1];
+        let seq = build_multimodal_sequence(&self.spec, sample, audio_len)?;
+        let resp_logits = self.decoder.forward_response_logits_with_audio(
+            &seq.input_ids,
+            &audio_embeds,
+            seq.audio_token_id,
+            seq.pred_start,
+            seq.response_targets.len(),
+        )?;
+        Ok((resp_logits, seq))
+    }
+
+    /// Runs the batched multimodal forward pass over `samples` and their materialized `mels`:
+    /// zero-pad chunk-batched `AudioTower` -> packed `Projector` -> batched causal decoder ->
+    /// gathered response-only `lm_head`, returning `(resp_logits [N_resp_total, V], seqs)`.
+    ///
+    /// # Errors
+    /// Propagates autograd, sequence framing, or shape errors.
+    pub fn forward_batch_response_with_mels(
+        &self,
+        samples: &[&AutAsrSample<B>],
+        mels: &[Tensor<B>],
+    ) -> Result<(Variable<B>, Vec<MultimodalSequence>)> {
+        if samples.len() == 1 {
+            let (logits, seq) = self.forward_multimodal_response_with_mel(samples[0], &mels[0])?;
+            return Ok((logits, vec![seq]));
+        }
+        let mel_vars: Vec<Variable<B>> =
+            mels.iter().map(|m| Variable::constant(m.clone())).collect();
+        let audio_embeds = self.wrapper.encode_and_project_batch(&mel_vars)?;
+        let mut seqs = Vec::with_capacity(samples.len());
+        for (sample, a_emb) in samples.iter().zip(&audio_embeds) {
+            seqs.push(build_multimodal_sequence(
+                &self.spec,
+                sample,
+                a_emb.dims()[1],
+            )?);
+        }
+        let seq_refs: Vec<&MultimodalSequence> = seqs.iter().collect();
+        let resp_logits = self
+            .decoder
+            .forward_batch_response_logits(&seq_refs, &audio_embeds)?;
+        Ok((resp_logits, seqs))
+    }
+
     /// Convenience helper running `mel -> AudioTower -> Projector -> Decoder` over a single audio
     /// sequence with default placeholder framing, returning `[S, V]` logits.
     ///
@@ -320,6 +393,7 @@ impl<B: PrimBackend + TrainBackend> AutAsrTrainer<B> {
         }
 
         let use_teacher_kd = self.teacher.is_some() && self.config.kd_kl_coef > 0.0;
+        let use_bf16 = self.dev.backend().caps().kind != DeviceKind::Cpu;
         let ref_probs: Vec<Option<Tensor<B>>> = if !use_teacher_kd && self.config.kl_coef > 0.0 {
             let mut refs = Vec::with_capacity(samples.len());
             for s in samples {
@@ -327,10 +401,10 @@ impl<B: PrimBackend + TrainBackend> AutAsrTrainer<B> {
                     None
                 } else {
                     Some(no_grad(|| -> Result<Tensor<B>> {
-                        let (logits, seq) = self.forward_multimodal(s)?;
-                        let resp = logits
-                            .narrow(0, seq.pred_start, seq.response_targets.len())
-                            .map_err(map_ag)?;
+                        let _amp_guard =
+                            use_bf16.then(|| AutocastGuard::enter(AutocastPolicy::Bf16));
+                        let mel = s.materialize_mel(&self.dev)?;
+                        let (resp, _) = self.forward_multimodal_response_with_mel(s, &mel)?;
                         let resp_f32 = if resp.dtype() != DType::F32 {
                             resp.to_dtype(DType::F32).map_err(map_ag)?
                         } else {
@@ -369,8 +443,10 @@ impl<B: PrimBackend + TrainBackend> AutAsrTrainer<B> {
 
         let mut opt = AdamW::new(param_groups);
         let epochs = self.config.epochs.max(1);
+        let batch_size = self.config.batch_size.max(1);
         let grad_accum = self.config.grad_accum.max(1);
-        let steps_per_epoch = samples.len().div_ceil(grad_accum);
+        let micro_per_epoch = samples.len().div_ceil(batch_size);
+        let steps_per_epoch = micro_per_epoch.div_ceil(grad_accum);
         let raw_total_steps = epochs.saturating_mul(steps_per_epoch);
         let total_steps = self
             .config
@@ -378,9 +454,15 @@ impl<B: PrimBackend + TrainBackend> AutAsrTrainer<B> {
             .filter(|&m| m > 0)
             .map_or(raw_total_steps, |m| m.min(raw_total_steps));
         let log_every = self.config.log_every.max(1);
-        let use_bf16 = self.dev.backend().caps().kind != DeviceKind::Cpu;
         let mut history = Vec::with_capacity(epochs);
         let mut fit_step = 0_usize;
+
+        // Precompute lightweight length estimates once for deterministic length-bucketed batching.
+        let sample_est_lens: Vec<usize> = if batch_size > 1 {
+            samples.iter().map(estimate_sample_length_key).collect()
+        } else {
+            Vec::new()
+        };
 
         struct DetachedMicroMetrics<B: PrimBackend> {
             total: Tensor<B>,
@@ -388,6 +470,7 @@ impl<B: PrimBackend + TrainBackend> AutAsrTrainer<B> {
             kl: Option<Tensor<B>>,
             pred_ids: Tensor<B>,
             tgt_i32: Vec<i32>,
+            sample_count: usize,
         }
 
         for ep in 0..epochs {
@@ -402,9 +485,15 @@ impl<B: PrimBackend + TrainBackend> AutAsrTrainer<B> {
             let mut ep_samples = 0_usize;
             let mut last_lr = self.config.lr;
 
-            for (sample_chunk, ref_chunk) in
-                samples.chunks(grad_accum).zip(ref_probs.chunks(grad_accum))
-            {
+            let micro_batches = build_epoch_micro_batches(
+                samples.len(),
+                batch_size,
+                &sample_est_lens,
+                self.config.seed,
+                ep,
+            );
+
+            for window in micro_batches.chunks(grad_accum) {
                 if fit_step >= total_steps {
                     break;
                 }
@@ -422,106 +511,43 @@ impl<B: PrimBackend + TrainBackend> AutAsrTrainer<B> {
                 last_lr = lr_now;
                 opt.zero_grad();
 
-                let micro_count = sample_chunk.len();
-                let inv_micro = 1.0_f32 / (micro_count as f32);
+                let window_samples: usize = window.iter().map(Vec::len).sum();
                 let mut window_metrics: Vec<DetachedMicroMetrics<B>> =
-                    Vec::with_capacity(micro_count);
+                    Vec::with_capacity(window.len());
 
-                for (sample, ref_p_opt) in sample_chunk.iter().zip(ref_chunk) {
-                    // Lazy CPU->GPU Mel upload strictly scoped to this micro-step so large
-                    // datasets consume ~0 persistent GPU VRAM.
-                    let mel_gpu = sample.materialize_mel(&self.dev)?;
+                // Hold one `AutocastGuard` across the ENTIRE `grad_accum` window so the step-scoped
+                // BF16 student weight-cast cache is reused across all micro-batches AND checkpoint
+                // recomputations, clearing once right before `opt.step()` +
+                // `bump_autocast_epoch()`.
+                {
+                    let _amp_guard = use_bf16.then(|| AutocastGuard::enter(AutocastPolicy::Bf16));
+                    for batch_indices in window {
+                        let b_count = batch_indices.len();
+                        let batch_samples: Vec<&AutAsrSample<B>> =
+                            batch_indices.iter().map(|&idx| &samples[idx]).collect();
+                        let mels_gpu: Vec<Tensor<B>> = batch_samples
+                            .iter()
+                            .map(|s| s.materialize_mel(&self.dev))
+                            .collect::<Result<Vec<_>>>()?;
 
-                    let teacher_topk = if use_teacher_kd && !sample.skip_kd {
-                        if let Some(ref teacher) = self.teacher {
-                            Some(teacher.forward_response_topk_with_mel(
-                                sample,
-                                &mel_gpu,
-                                self.config.kd_temp,
-                                self.config.kd_topk,
-                            )?)
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    };
-
-                    let (resp_logits, ce, kl_opt, loss, tgt_i32) = {
-                        let _amp_guard =
-                            use_bf16.then(|| AutocastGuard::enter(AutocastPolicy::Bf16));
-                        let (full_logits, seq) =
-                            self.forward_multimodal_with_mel(sample, &mel_gpu)?;
-                        let full_f32 = if full_logits.dtype() != DType::F32 {
-                            full_logits.to_dtype(DType::F32).map_err(map_ag)?
-                        } else {
-                            full_logits
-                        };
-                        let resp_len = seq.response_targets.len();
-                        let resp_logits = full_f32
-                            .narrow(0, seq.pred_start, resp_len)
-                            .map_err(map_ag)?;
-                        let tgt_i32: Vec<i32> =
-                            seq.response_targets.iter().map(|&id| id as i32).collect();
-                        let tgt_t = Tensor::from_slice_i32(&self.dev, &tgt_i32, [resp_len])
-                            .map_err(map_t)?;
-                        let ce = resp_logits.cross_entropy_logits(&tgt_t).map_err(map_ag)?;
-
-                        let (loss, kl_opt) = if let Some((ref tids, ref tprobs)) = teacher_topk {
-                            let kl = compute_response_topk_kl(
-                                &resp_logits,
-                                tids,
-                                tprobs,
-                                self.config.kd_temp,
-                            )?;
-                            let alpha = self.config.kd_kl_coef;
-                            let ce_part = ce.mul_scalar(1.0 - alpha).map_err(map_ag)?;
-                            let kl_part = kl.mul_scalar(alpha).map_err(map_ag)?;
-                            let total = ce_part.add(&kl_part).map_err(map_ag)?;
-                            (total, Some(kl.data().clone()))
-                        } else if let Some(ref_p) = ref_p_opt
-                            && self.config.kl_coef > 0.0
-                            && !sample.skip_kd
-                        {
-                            let log_p = resp_logits.log_softmax(-1).map_err(map_ag)?;
-                            let ref_v = Variable::constant(ref_p.clone());
-                            let ref_log = ref_v
-                                .clamp(1e-7, 1.0)
-                                .map_err(map_ag)?
-                                .log()
-                                .map_err(map_ag)?;
-                            let kl = ref_v
-                                .mul(&ref_log.sub(&log_p).map_err(map_ag)?)
-                                .map_err(map_ag)?
-                                .sum_dim(-1, false)
-                                .map_err(map_ag)?
-                                .mean_all()
-                                .map_err(map_ag)?;
-                            let total = ce
-                                .add(&kl.mul_scalar(self.config.kl_coef).map_err(map_ag)?)
-                                .map_err(map_ag)?;
-                            (total, Some(kl.data().clone()))
-                        } else {
-                            (ce.clone(), None)
-                        };
-
-                        let scaled_loss = if micro_count > 1 {
-                            loss.mul_scalar(inv_micro).map_err(map_ag)?
-                        } else {
-                            loss.clone()
-                        };
-                        scaled_loss.backward().map_err(map_ag)?;
-                        (resp_logits, ce, kl_opt, loss, tgt_i32)
-                    };
-
-                    let pred_ids = resp_logits.data().argmax(-1, false).map_err(map_t)?;
-                    window_metrics.push(DetachedMicroMetrics {
-                        total: loss.data().clone(),
-                        ce: ce.data().clone(),
-                        kl: kl_opt,
-                        pred_ids,
-                        tgt_i32,
-                    });
+                        let micro_scale = (b_count as f32) / (window_samples.max(1) as f32);
+                        let detached = self.run_micro_batch(
+                            &batch_samples,
+                            batch_indices,
+                            &mels_gpu,
+                            &ref_probs,
+                            use_teacher_kd,
+                            micro_scale,
+                        )?;
+                        window_metrics.push(DetachedMicroMetrics {
+                            total: detached.0,
+                            ce: detached.1,
+                            kl: detached.2,
+                            pred_ids: detached.3,
+                            tgt_i32: detached.4,
+                            sample_count: b_count,
+                        });
+                    }
                 }
 
                 if self.config.max_grad_norm > 0.0 {
@@ -540,7 +566,9 @@ impl<B: PrimBackend + TrainBackend> AutAsrTrainer<B> {
                 let mut win_kl = 0.0_f64;
                 let mut win_correct = 0_usize;
                 let mut win_tokens = 0_usize;
+                let mut win_samples = 0_usize;
                 for m in window_metrics {
+                    let w = m.sample_count as f64;
                     let total_val = m.total.to_vec_f32().map_err(map_t)?[0];
                     let ce_val = m.ce.to_vec_f32().map_err(map_t)?[0];
                     let kl_val = match m.kl {
@@ -554,9 +582,10 @@ impl<B: PrimBackend + TrainBackend> AutAsrTrainer<B> {
                         }
                         win_tokens += 1;
                     }
-                    win_total += f64::from(total_val);
-                    win_ce += f64::from(ce_val);
-                    win_kl += f64::from(kl_val);
+                    win_total += f64::from(total_val) * w;
+                    win_ce += f64::from(ce_val) * w;
+                    win_kl += f64::from(kl_val) * w;
+                    win_samples += m.sample_count;
                 }
 
                 ep_total += win_total;
@@ -564,10 +593,10 @@ impl<B: PrimBackend + TrainBackend> AutAsrTrainer<B> {
                 ep_kl += win_kl;
                 ep_correct += win_correct;
                 ep_tokens += win_tokens;
-                ep_samples += micro_count;
+                ep_samples += win_samples;
 
                 if fit_step == 1 || fit_step == total_steps || fit_step.is_multiple_of(log_every) {
-                    let w_denom = micro_count as f64;
+                    let w_denom = win_samples.max(1) as f64;
                     let step_metrics = AutAsrStepMetrics {
                         epoch: ep + 1,
                         total_epochs: epochs,
@@ -605,6 +634,219 @@ impl<B: PrimBackend + TrainBackend> AutAsrTrainer<B> {
         }
 
         Ok(history)
+    }
+
+    /// Executes one forward + backward micro-batch (batch size `>= 1`), returning strictly
+    /// detached scalar metrics `(total_loss, ce_loss, kl_loss_opt, pred_ids, target_ids)` so no
+    /// intermediate logits or autograd graphs are retained across micro-steps.
+    #[allow(clippy::cast_precision_loss, clippy::type_complexity)]
+    fn run_micro_batch(
+        &self,
+        batch_samples: &[&AutAsrSample<B>],
+        batch_indices: &[usize],
+        mels_gpu: &[Tensor<B>],
+        ref_probs: &[Option<Tensor<B>>],
+        use_teacher_kd: bool,
+        micro_scale: f32,
+    ) -> Result<(Tensor<B>, Tensor<B>, Option<Tensor<B>>, Tensor<B>, Vec<i32>)> {
+        let b_count = batch_samples.len();
+        let inv_b = 1.0_f32 / (b_count as f32);
+
+        // Run batched BF16 Teacher strictly over non-`skip_kd` rows (0 FLOPs if all silence!).
+        let kd_positions: Vec<usize> = if use_teacher_kd {
+            batch_samples
+                .iter()
+                .enumerate()
+                .filter_map(|(pos, s)| (!s.skip_kd).then_some(pos))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let teacher_topk = if !kd_positions.is_empty()
+            && let Some(ref teacher) = self.teacher
+        {
+            let kd_samples: Vec<&AutAsrSample<B>> =
+                kd_positions.iter().map(|&p| batch_samples[p]).collect();
+            let kd_mels: Vec<Tensor<B>> =
+                kd_positions.iter().map(|&p| mels_gpu[p].clone()).collect();
+            Some(teacher.forward_batch_response_topk_with_mels(
+                &kd_samples,
+                &kd_mels,
+                self.config.kd_temp,
+                self.config.kd_topk,
+            )?)
+        } else {
+            None
+        };
+
+        let (resp_raw, seqs) = self.forward_batch_response_with_mels(batch_samples, mels_gpu)?;
+        let resp_f32 = if resp_raw.dtype() != DType::F32 {
+            resp_raw.to_dtype(DType::F32).map_err(map_ag)?
+        } else {
+            resp_raw
+        };
+
+        let mut all_tgt_i32 = Vec::new();
+        let mut slice_ranges: Vec<(usize, usize)> = Vec::with_capacity(b_count);
+        let mut off = 0_usize;
+        for seq in &seqs {
+            let rlen = seq.response_targets.len();
+            slice_ranges.push((off, rlen));
+            off += rlen;
+            all_tgt_i32.extend(seq.response_targets.iter().map(|&id| id as i32));
+        }
+
+        // Exact sample-mean CE and per-sample `skip_kd` weighting matching `batch_size = 1`
+        // + `grad_accum = B` algebraically even for unequal response lengths.
+        let alpha = self.config.kd_kl_coef;
+        let mut ce_sum: Option<Variable<B>> = None;
+        let mut weighted_ce_sum: Option<Variable<B>> = None;
+        let mut self_kl_sum: Option<Variable<B>> = None;
+
+        for (b_pos, (&(start, rlen), &orig_idx)) in
+            slice_ranges.iter().zip(batch_indices).enumerate()
+        {
+            let slice_logits = if b_count == 1 {
+                resp_f32.clone()
+            } else {
+                resp_f32.narrow(0, start, rlen).map_err(map_ag)?
+            };
+            let tgt_slice = &all_tgt_i32[start..start + rlen];
+            let tgt_t = Tensor::from_slice_i32(&self.dev, tgt_slice, [rlen]).map_err(map_t)?;
+            let ce_b = slice_logits.cross_entropy_logits(&tgt_t).map_err(map_ag)?;
+            ce_sum = Some(match ce_sum {
+                Some(acc) => acc.add(&ce_b).map_err(map_ag)?,
+                None => ce_b.clone(),
+            });
+            let ce_w = if use_teacher_kd && !batch_samples[b_pos].skip_kd {
+                1.0 - alpha
+            } else {
+                1.0
+            };
+            let ce_weighted = if (ce_w - 1.0).abs() > f32::EPSILON {
+                ce_b.mul_scalar(ce_w).map_err(map_ag)?
+            } else {
+                ce_b
+            };
+            weighted_ce_sum = Some(match weighted_ce_sum {
+                Some(acc) => acc.add(&ce_weighted).map_err(map_ag)?,
+                None => ce_weighted,
+            });
+
+            if !use_teacher_kd
+                && self.config.kl_coef > 0.0
+                && !batch_samples[b_pos].skip_kd
+                && let Some(ref ref_p) = ref_probs[orig_idx]
+            {
+                let log_p = slice_logits.log_softmax(-1).map_err(map_ag)?;
+                let ref_v = Variable::constant(ref_p.clone());
+                let ref_log = ref_v
+                    .clamp(1e-7, 1.0)
+                    .map_err(map_ag)?
+                    .log()
+                    .map_err(map_ag)?;
+                let kl_b = ref_v
+                    .mul(&ref_log.sub(&log_p).map_err(map_ag)?)
+                    .map_err(map_ag)?
+                    .sum_dim(-1, false)
+                    .map_err(map_ag)?
+                    .mean_all()
+                    .map_err(map_ag)?;
+                self_kl_sum = Some(match self_kl_sum {
+                    Some(acc) => acc.add(&kl_b).map_err(map_ag)?,
+                    None => kl_b,
+                });
+            }
+        }
+
+        let ce_mean = ce_sum
+            .ok_or_else(|| LmTrainError::InvalidInput("empty micro-batch".to_owned()))?
+            .mul_scalar(inv_b)
+            .map_err(map_ag)?;
+        let weighted_ce_mean = weighted_ce_sum
+            .ok_or_else(|| LmTrainError::InvalidInput("empty micro-batch".to_owned()))?
+            .mul_scalar(inv_b)
+            .map_err(map_ag)?;
+
+        let (total_loss, kl_opt) = if let Some((ref tids, ref tprobs)) = teacher_topk {
+            let m_kd = kd_positions.len();
+            let (kd_logits, kl_var) = if m_kd == b_count && b_count == 1 {
+                let kl = compute_response_topk_kl(&resp_f32, tids, tprobs, self.config.kd_temp)?;
+                (resp_f32.clone(), kl)
+            } else {
+                let kd_logits = if m_kd == b_count {
+                    resp_f32.clone()
+                } else {
+                    let slices: Vec<Variable<B>> = kd_positions
+                        .iter()
+                        .map(|&p| {
+                            let (st, rl) = slice_ranges[p];
+                            resp_f32.narrow(0, st, rl).map_err(map_ag)
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    if slices.len() == 1 {
+                        slices.into_iter().next().ok_or_else(|| {
+                            LmTrainError::InvalidInput("empty KD slices".to_owned())
+                        })?
+                    } else {
+                        let refs: Vec<&Variable<B>> = slices.iter().collect();
+                        Variable::cat(&refs, 0).map_err(map_ag)?
+                    }
+                };
+                // Weight each token in KD sample `p` by `1 / L_p` so `ChunkedTopkKdLoss` computes
+                // exact sample-mean `(1 / m_kd) * sum_{p in KD} kl_p` in ONE vectorized pass!
+                let mut sw_vals = Vec::with_capacity(kd_logits.dims()[0]);
+                for &p in &kd_positions {
+                    let rlen = slice_ranges[p].1;
+                    sw_vals.extend(std::iter::repeat_n(1.0_f32 / (rlen as f32), rlen));
+                }
+                let sw_t =
+                    Tensor::from_slice_f32(&self.dev, &sw_vals, [sw_vals.len()]).map_err(map_t)?;
+                let kl = compute_weighted_response_topk_kl(
+                    &kd_logits,
+                    tids,
+                    tprobs,
+                    self.config.kd_temp,
+                    Some(&sw_t),
+                )?;
+                (kd_logits, kl)
+            };
+            let _ = kd_logits;
+            let kd_frac = (m_kd as f32) * inv_b;
+            let kl_for_log = if m_kd == b_count {
+                kl_var.clone()
+            } else {
+                kl_var.mul_scalar(kd_frac).map_err(map_ag)?
+            };
+            let total = weighted_ce_mean
+                .add(&kl_var.mul_scalar(alpha * kd_frac).map_err(map_ag)?)
+                .map_err(map_ag)?;
+            (total, Some(kl_for_log.data().clone()))
+        } else if let Some(skl) = self_kl_sum {
+            let kl_mean = skl.mul_scalar(inv_b).map_err(map_ag)?;
+            let total = weighted_ce_mean
+                .add(&kl_mean.mul_scalar(self.config.kl_coef).map_err(map_ag)?)
+                .map_err(map_ag)?;
+            (total, Some(kl_mean.data().clone()))
+        } else {
+            (weighted_ce_mean, None)
+        };
+
+        let scaled_loss = if (micro_scale - 1.0).abs() > f32::EPSILON {
+            total_loss.mul_scalar(micro_scale).map_err(map_ag)?
+        } else {
+            total_loss.clone()
+        };
+        scaled_loss.backward().map_err(map_ag)?;
+
+        let pred_ids = resp_f32.data().argmax(-1, false).map_err(map_t)?;
+        Ok((
+            total_loss.data().clone(),
+            ce_mean.data().clone(),
+            kl_opt,
+            pred_ids,
+            all_tgt_i32,
+        ))
     }
 
     /// Exports trained weights to `out_dir` as clean unwrapped FP16/BF16 `model.safetensors`
@@ -649,4 +891,51 @@ pub fn step_warmup_cosine_lr(
     let progress = (((step_idx - wu) as f32) / ((decay_steps - 1) as f32)).clamp(0.0, 1.0);
     let min_lr = peak_lr * 0.1;
     min_lr + 0.5 * (peak_lr - min_lr) * (1.0 + (std::f32::consts::PI * progress).cos())
+}
+
+#[allow(clippy::disallowed_methods)]
+fn estimate_sample_length_key<B: PrimBackend>(sample: &AutAsrSample<B>) -> usize {
+    let audio_frames = match &sample.audio {
+        AutAsrAudioSource::Tensor(t) => t.dims().get(3).copied().unwrap_or(0),
+        AutAsrAudioSource::CpuMel { num_frames, .. } => *num_frames,
+        AutAsrAudioSource::WavPath { path, .. } => std::fs::metadata(path)
+            .map(|m| (m.len().saturating_sub(44) / 320) as usize)
+            .unwrap_or(0),
+    };
+    audio_frames.saturating_add(sample.target_ids.len().saturating_mul(8))
+}
+
+fn splitmix64_next(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+/// Builds per-epoch micro-batch index lists. For `batch_size == 1`, preserves exact dataset order;
+/// for `batch_size > 1`, sorts samples by estimated length into compact buckets so padding is
+/// minimal, then shuffles bucket order deterministically via `seed ^ epoch`.
+fn build_epoch_micro_batches(
+    num_samples: usize,
+    batch_size: usize,
+    est_lens: &[usize],
+    seed: u64,
+    epoch: usize,
+) -> Vec<Vec<usize>> {
+    let b = batch_size.max(1);
+    if b == 1 {
+        return (0..num_samples).map(|i| vec![i]).collect();
+    }
+    let mut order: Vec<usize> = (0..num_samples).collect();
+    order.sort_by_key(|&i| (est_lens.get(i).copied().unwrap_or(0), i));
+    let mut buckets: Vec<Vec<usize>> = order.chunks(b).map(<[usize]>::to_vec).collect();
+    if buckets.len() > 1 {
+        let mut rng = seed ^ ((epoch as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        for i in (1..buckets.len()).rev() {
+            let j = (splitmix64_next(&mut rng) as usize) % (i + 1);
+            buckets.swap(i, j);
+        }
+    }
+    buckets
 }

@@ -149,9 +149,27 @@ pub struct TrainAsrArgs {
     /// Training epochs.
     #[arg(long, default_value_t = 30)]
     pub epochs: usize,
-    /// Gradient accumulation micro-steps per optimizer step (`1` = update every sample).
+    /// Micro-batch size (utterances processed jointly per forward/backward pass with
+    /// length-bucketed batching; default `1`).
+    #[arg(long, default_value_t = 1)]
+    pub batch_size: usize,
+    /// Gradient accumulation micro-steps per optimizer step (`1` = update every micro-batch).
     #[arg(long, default_value_t = 1)]
     pub grad_accum: usize,
+    /// Enable per-layer activation gradient checkpointing across AudioTower and Decoder layers
+    /// (default `true`; pass `--no-grad-checkpoint` or `--grad-checkpoint=false` to disable).
+    #[arg(
+        long,
+        default_value_t = true,
+        action = clap::ArgAction::Set,
+        num_args = 0..=1,
+        default_missing_value = "true",
+        overrides_with = "no_grad_checkpoint"
+    )]
+    pub grad_checkpoint: bool,
+    /// Disable per-layer activation gradient checkpointing.
+    #[arg(long, default_value_t = false)]
+    pub no_grad_checkpoint: bool,
     /// Optional maximum optimizer steps cap across all epochs.
     #[arg(long)]
     pub max_steps: Option<usize>,

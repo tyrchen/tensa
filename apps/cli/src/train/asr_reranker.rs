@@ -74,18 +74,26 @@ fn run_train_aut_asr(args: TrainAsrArgs) -> Result<()> {
     };
 
     let num_examples = count_jsonl_examples(&args.data).unwrap_or(1).max(1);
+    let batch_size = args.batch_size.max(1);
     let grad_accum = args.grad_accum.max(1);
+    let grad_checkpoint = args.grad_checkpoint && !args.no_grad_checkpoint;
     if args.plan || args.plan_json || args.dry_run {
+        let teacher_spec = args
+            .teacher_model
+            .as_ref()
+            .and_then(|p| AutAsrModelSpec::from_model_spec(&p.to_string_lossy()).ok());
         let plan =
-            estimate_aut_asr_plan(&spec, &wrapper_cfg, num_examples, args.epochs, grad_accum)
-                .with_max_steps(args.max_steps)
+            estimate_aut_asr_plan(&spec, &wrapper_cfg, num_examples, args.epochs, batch_size)
                 .with_kd_plan(
                     args.teacher_model.as_ref().map(|p| p.display().to_string()),
                     args.teacher_lora.as_ref().map(|p| p.display().to_string()),
                     args.kd_kl_coef,
                     args.kd_topk,
                     args.kd_temp,
-                );
+                )
+                .with_teacher_spec(&spec, teacher_spec.as_ref())
+                .with_batch_and_checkpoint(&spec, batch_size, grad_accum, grad_checkpoint)
+                .with_max_steps(args.max_steps);
         let mut out = io::stdout().lock();
         if args.plan_json {
             writeln!(out, "{}", serde_json::to_string_pretty(&plan)?)?;
@@ -123,7 +131,9 @@ fn run_train_aut_asr(args: TrainAsrArgs) -> Result<()> {
                     "kdTemp": args.kd_temp,
                     "klCoef": args.kl_coef,
                     "epochs": args.epochs,
+                    "batchSize": batch_size,
                     "gradAccum": grad_accum,
+                    "gradCheckpoint": grad_checkpoint,
                     "maxSteps": args.max_steps,
                     "warmupSteps": args.warmup_steps,
                     "logEvery": args.log_every,
@@ -151,7 +161,10 @@ fn run_train_aut_asr(args: TrainAsrArgs) -> Result<()> {
         weight_decay: args.weight_decay,
         kl_coef: args.kl_coef,
         epochs: args.epochs,
+        batch_size,
         grad_accum,
+        grad_checkpoint,
+        seed: args.seed,
         max_steps: args.max_steps,
         warmup_steps: args.warmup_steps,
         log_every: args.log_every.max(1),
@@ -804,7 +817,10 @@ mod tests {
             kl_coef: 0.1,
             export_dtype: "f16".to_owned(),
             epochs: 2,
+            batch_size: 2,
             grad_accum: 1,
+            grad_checkpoint: true,
+            no_grad_checkpoint: false,
             max_steps: None,
             warmup_steps: 0,
             log_every: 10,
