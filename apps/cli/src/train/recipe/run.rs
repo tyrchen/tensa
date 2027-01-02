@@ -534,6 +534,8 @@ pub(in crate::train) fn run_train_from_config(args: TrainRunConfigArgs) -> Resul
                 grad_accum,
                 grad_checkpoint: recipe.graph.grad_checkpoint,
                 no_grad_checkpoint: !recipe.graph.grad_checkpoint,
+                adamw_8bit: recipe.optimizer.kind.eq_ignore_ascii_case("adamw_8bit"),
+                no_adamw_8bit: !recipe.optimizer.kind.eq_ignore_ascii_case("adamw_8bit"),
                 max_steps: None,
                 warmup_steps: recipe.optimizer.warmup_steps,
                 log_every: 10,

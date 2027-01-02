@@ -446,26 +446,56 @@ impl<B: PrimBackend> LossTerm<B> for ChunkedTopkKdLoss {
         let student_logp = scaled.log_softmax(-1).map_err(map_ag)?;
         let gathered_student_lp = student_logp.gather(-1, tids).map_err(map_ag)?;
 
-        // Gather valid-token / subspace weights for arbitrary rank `[..., K]` (zeros `-1`/OOB
-        // unmapped slots cleanly in BOTH `subspace_weights.is_some()` and `None` modes!)
+        // Build O(N * K) valid-token / subspace weight masks directly on device without ever
+        // materializing a `[..., vocab]` broadcast tensor (`-1`/OOB indices always map to 0.0).
         let pt_var = Variable::constant(tprobs.clone());
-        let tids_rank = tids.rank();
-        let mut init_shape = vec![1_usize; tids_rank];
-        init_shape[tids_rank - 1] = vocab;
-        let mut bcast_shape = tids.dims().to_vec();
-        bcast_shape[tids_rank - 1] = vocab;
-        let w_vec = match &self.subspace_weights {
-            Some(tbl) => tbl.materialize_weights(vocab)?,
-            None => vec![1.0_f32; vocab],
-        };
-        let w_t = Tensor::from_slice_f32(dev, &w_vec, init_shape.clone())
-            .map_err(|e| LmTrainError::Config(e.to_string()))?
-            .broadcast_to(&bcast_shape)
+        let tids_flat = tids
+            .reshape([tids.numel()])
             .map_err(|e| LmTrainError::Config(e.to_string()))?;
-        let gathered_w = Variable::constant(
-            w_t.gather(-1, tids)
-                .map_err(|e| LmTrainError::Config(e.to_string()))?,
-        );
+        let make_valid_mask = || -> Result<Variable<B>> {
+            if vocab < (1_usize << 24) {
+                let tids_f32 = tids
+                    .to_dtype(DType::F32)
+                    .map_err(|e| LmTrainError::Config(e.to_string()))?;
+                let zero_t = Tensor::from_slice_f32(dev, &[0.0_f32], [1])
+                    .map_err(|e| LmTrainError::Config(e.to_string()))?;
+                let vocab_t = Tensor::from_slice_f32(dev, &[vocab as f32], [1])
+                    .map_err(|e| LmTrainError::Config(e.to_string()))?;
+                let in_bounds = tids_f32
+                    .ge(&zero_t)
+                    .map_err(|e| LmTrainError::Config(e.to_string()))?
+                    .mul(
+                        &tids_f32
+                            .lt(&vocab_t)
+                            .map_err(|e| LmTrainError::Config(e.to_string()))?,
+                    )
+                    .map_err(|e| LmTrainError::Config(e.to_string()))?;
+                Ok(Variable::constant(in_bounds))
+            } else {
+                let ones_1d = Tensor::ones(dev, [vocab], DType::F32)
+                    .map_err(|e| LmTrainError::Config(e.to_string()))?;
+                let mask = ones_1d
+                    .index_select(0, &tids_flat)
+                    .map_err(|e| LmTrainError::Config(e.to_string()))?
+                    .reshape(tids.dims())
+                    .map_err(|e| LmTrainError::Config(e.to_string()))?;
+                Ok(Variable::constant(mask))
+            }
+        };
+        let gathered_w = match &self.subspace_weights {
+            Some(tbl) => {
+                let w_vec = tbl.materialize_weights(vocab)?;
+                let w_1d = Tensor::from_slice_f32(dev, &w_vec, [vocab])
+                    .map_err(|e| LmTrainError::Config(e.to_string()))?;
+                let gathered = w_1d
+                    .index_select(0, &tids_flat)
+                    .map_err(|e| LmTrainError::Config(e.to_string()))?
+                    .reshape(tids.dims())
+                    .map_err(|e| LmTrainError::Config(e.to_string()))?;
+                Variable::constant(gathered)
+            }
+            None => make_valid_mask()?,
+        };
         let weighted_pt = pt_var.mul(&gathered_w).map_err(map_ag)?;
 
         let log_pt = Variable::constant(
@@ -487,15 +517,7 @@ impl<B: PrimBackend> LossTerm<B> for ChunkedTopkKdLoss {
             // Uses a pure validity mask (1 for in-vocab IDs, 0 for `-1`/OOB) so residual mass
             // reflects true probability mass even when `subspace_weights` rescales top-K tokens.
             let valid_mask = if self.subspace_weights.is_some() {
-                let ones_t = Tensor::ones(dev, init_shape.as_slice(), DType::F32)
-                    .map_err(|e| LmTrainError::Config(e.to_string()))?
-                    .broadcast_to(&bcast_shape)
-                    .map_err(|e| LmTrainError::Config(e.to_string()))?;
-                Variable::constant(
-                    ones_t
-                        .gather(-1, tids)
-                        .map_err(|e| LmTrainError::Config(e.to_string()))?,
-                )
+                make_valid_mask()?
             } else {
                 gathered_w
             };
@@ -855,10 +877,11 @@ mod tests {
             "normalized top-K must match: with={v_with}, without={v_without}"
         );
 
-        // 4. `-1` padded slot must not leak into residual mass or produce NaN
-        let tids_pad = Tensor::from_slice_i32(&dev, &[0, -1], [1, 2])
+        // 4. `-1` and OOB (`>= vocab`) slots must mask to 0 without allocating `[N, vocab]`, in
+        //    BOTH `subspace_weights: None` and `Some(...)` modes.
+        let tids_pad = Tensor::from_slice_i32(&dev, &[0, -1, 5, 999], [1, 4])
             .map_err(|e| LmTrainError::Config(e.to_string()))?;
-        let tprobs_pad = Tensor::from_slice_f32(&dev, &[0.4, 0.0], [1, 2])
+        let tprobs_pad = Tensor::from_slice_f32(&dev, &[0.4, 0.2, 0.2, 0.2], [1, 4])
             .map_err(|e| LmTrainError::Config(e.to_string()))?;
         let v_pad = loss_rest
             .compute(&LossContext {
@@ -876,7 +899,36 @@ mod tests {
             0.4 * (0.4_f32.ln() - ps[0].ln()) + 0.6 * (0.6_f32.ln() - ps_rest_pad.ln());
         assert!(
             v_pad.is_finite() && (v_pad - expected_pad).abs() < 1e-5,
-            "padded slot mismatch: got {v_pad}, expected {expected_pad}"
+            "padded/OOB slot mismatch: got {v_pad}, expected {expected_pad}"
+        );
+
+        let loss_subspace = ChunkedTopkKdLoss {
+            subspace_weights: Some(SubspaceWeightTable {
+                default_weight: 1.0,
+                groups: vec![crate::composable::SubspaceWeightGroup {
+                    name: "g0".to_owned(),
+                    token_ids: vec![0],
+                    weight: 2.0,
+                }],
+            }),
+            ..loss_rest
+        };
+        let v_sub = loss_subspace
+            .compute(&LossContext {
+                logits: Some(&logits_n),
+                teacher_topk_ids: Some(&tids_pad),
+                teacher_topk_probs: Some(&tprobs_pad),
+                ..LossContext::default()
+            })?
+            .raw_loss
+            .data()
+            .to_vec_f32()
+            .map_err(|e| LmTrainError::Config(e.to_string()))?[0];
+        let expected_sub =
+            2.0 * 0.4 * (0.4_f32.ln() - ps[0].ln()) + 0.6 * (0.6_f32.ln() - ps_rest_pad.ln());
+        assert!(
+            v_sub.is_finite() && (v_sub - expected_sub).abs() < 1e-5,
+            "subspace padded/OOB slot mismatch: got {v_sub}, expected {expected_sub}"
         );
         Ok(())
     }

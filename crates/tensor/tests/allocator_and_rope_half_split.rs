@@ -190,3 +190,251 @@ fn test_should_use_4gib_default_and_dynamic_cap_on_metal() -> Result<()> {
     let dev = Device::new(Arc::new(tensa_metal::MetalContext::new()?))?;
     check_allocator_cap_backend(&dev, DeviceKind::Metal)
 }
+
+#[test]
+fn test_should_invoke_oom_flush_hook_and_propagate_retry_error() {
+    use std::{
+        marker::PhantomData,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+
+    use tensa_core::{
+        Backend, BackendError, BatchOptions, CommandList, DeviceBuffer, DeviceCaps, DeviceView,
+        KernelEncoder, KernelLibrary, PendingWork, PodElement, ResidencySet,
+    };
+    use tensa_tensor::CachingAllocator;
+
+    #[derive(Debug)]
+    struct MockOomBackend {
+        calls: AtomicUsize,
+        succeed_on_retry: bool,
+    }
+    #[derive(Debug)]
+    struct MockBuf(usize, Placement);
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct MockView<'a>(usize, PhantomData<&'a ()>);
+    #[derive(Debug)]
+    struct MockBatch;
+    #[derive(Debug)]
+    struct MockPending;
+    #[derive(Debug)]
+    struct MockKernel;
+    #[derive(Debug)]
+    struct MockLib;
+    #[derive(Debug)]
+    struct MockRes;
+
+    impl DeviceView for MockView<'_> {
+        fn len_bytes(&self) -> usize {
+            self.0
+        }
+        fn subslice(&self, _rel_offset: usize, len_bytes: usize) -> tensa_core::Result<Self> {
+            Ok(Self(len_bytes, PhantomData))
+        }
+    }
+    impl PendingWork for MockPending {
+        fn wait(self) -> tensa_core::Result<()> {
+            Ok(())
+        }
+    }
+    impl CommandList for MockBatch {
+        type Pending = MockPending;
+        fn barrier(&mut self) -> tensa_core::Result<()> {
+            Ok(())
+        }
+        fn dispatch_count(&self) -> usize {
+            0
+        }
+        fn commit_async(self) -> Self::Pending {
+            MockPending
+        }
+        fn commit_and_wait(self) -> tensa_core::Result<()> {
+            Ok(())
+        }
+    }
+    impl KernelEncoder<MockOomBackend> for MockBatch {
+        fn set_kernel(&mut self, _kernel: &MockKernel) -> tensa_core::Result<()> {
+            Ok(())
+        }
+        fn set_buffer(&mut self, _index: usize, _view: MockView<'_>) -> tensa_core::Result<()> {
+            Ok(())
+        }
+        fn set_bytes<T: Copy>(&mut self, _index: usize, _value: &T) -> tensa_core::Result<()> {
+            Ok(())
+        }
+        fn dispatch_threads(
+            &mut self,
+            _grid: (usize, usize, usize),
+            _threadgroup: (usize, usize, usize),
+        ) -> tensa_core::Result<()> {
+            Ok(())
+        }
+        fn dispatch_threadgroups(
+            &mut self,
+            _threadgroups: (usize, usize, usize),
+            _threadgroup: (usize, usize, usize),
+        ) -> tensa_core::Result<()> {
+            Ok(())
+        }
+    }
+    impl KernelLibrary<MockOomBackend> for MockLib {
+        fn kernel(&self, _name: &str) -> tensa_core::Result<MockKernel> {
+            Ok(MockKernel)
+        }
+        fn library_bytes(&self) -> usize {
+            0
+        }
+    }
+    impl ResidencySet for MockRes {
+        fn allocated_bytes(&self) -> u64 {
+            0
+        }
+        fn buffer_count(&self) -> usize {
+            0
+        }
+    }
+    impl DeviceBuffer<MockOomBackend> for MockBuf {
+        fn len_bytes(&self) -> usize {
+            self.0
+        }
+        fn placement(&self) -> Placement {
+            self.1
+        }
+        fn view(&self) -> MockView<'_> {
+            MockView(self.0, PhantomData)
+        }
+        fn slice(&self, _offset: usize, len_bytes: usize) -> tensa_core::Result<MockView<'_>> {
+            Ok(MockView(len_bytes, PhantomData))
+        }
+        fn slice_owned(&self, _offset: usize, len_bytes: usize) -> tensa_core::Result<Self> {
+            Ok(Self(len_bytes, self.1))
+        }
+        fn as_bytes(&self) -> tensa_core::Result<&[u8]> {
+            Ok(&[])
+        }
+        fn as_mut_bytes(&mut self) -> tensa_core::Result<&mut [u8]> {
+            Ok(&mut [])
+        }
+        fn to_vec<T: Copy + Default>(&self) -> tensa_core::Result<Vec<T>> {
+            Ok(Vec::new())
+        }
+        fn write_slice<T: Copy>(&mut self, _data: &[T]) -> tensa_core::Result<()> {
+            Ok(())
+        }
+        fn read_scalar<T: Copy + Default>(&self, _index: usize) -> tensa_core::Result<T> {
+            Ok(T::default())
+        }
+        fn as_typed_slice<T: PodElement>(&self, _count: usize) -> tensa_core::Result<&[T]> {
+            Ok(&[])
+        }
+        fn read_into<T: Copy>(&self, _dst: &mut [T]) -> tensa_core::Result<()> {
+            Ok(())
+        }
+    }
+    impl Backend for MockOomBackend {
+        type Buffer = MockBuf;
+        type View<'a> = MockView<'a>;
+        type Batch = MockBatch;
+        type Kernel = MockKernel;
+        type Library = MockLib;
+        type Residency = MockRes;
+
+        const NAME: &'static str = "MockOom";
+
+        fn open() -> tensa_core::Result<Self> {
+            Ok(Self {
+                calls: AtomicUsize::new(0),
+                succeed_on_retry: false,
+            })
+        }
+        fn device_name(&self) -> &str {
+            "mock-oom"
+        }
+        fn caps(&self) -> DeviceCaps {
+            DeviceCaps {
+                kind: DeviceKind::Cuda,
+                metal_tier: None,
+                has_matrix_units: false,
+                has_native_bf16: false,
+                is_wide_gpu: false,
+                compute_units: 1,
+                compute_capability: None,
+            }
+        }
+        fn current_allocated_bytes(&self) -> usize {
+            0
+        }
+        fn recommended_max_working_set_bytes(&self) -> u64 {
+            0
+        }
+        fn alloc_buffer(
+            &self,
+            len_bytes: usize,
+            placement: Placement,
+        ) -> tensa_core::Result<Self::Buffer> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                return Err(BackendError::Allocation("pre-trim stale OOM".to_owned()));
+            }
+            if self.succeed_on_retry {
+                Ok(MockBuf(len_bytes, placement))
+            } else {
+                Err(BackendError::Allocation("post-trim retry OOM".to_owned()))
+            }
+        }
+        fn alloc_zeroed_buffer(
+            &self,
+            len_bytes: usize,
+            placement: Placement,
+        ) -> tensa_core::Result<Self::Buffer> {
+            self.alloc_buffer(len_bytes, placement)
+        }
+        fn buffer_from_slice<T: Copy>(&self, data: &[T]) -> tensa_core::Result<Self::Buffer> {
+            self.alloc_buffer(std::mem::size_of_val(data), Placement::Host)
+        }
+        fn begin(&self, _opts: BatchOptions) -> tensa_core::Result<Self::Batch> {
+            Ok(MockBatch)
+        }
+        fn wire_buffers(&self, _buffers: &[&Self::Buffer]) -> tensa_core::Result<Self::Residency> {
+            Ok(MockRes)
+        }
+        fn reborrow<'short, 'long: 'short>(view: Self::View<'long>) -> Self::View<'short> {
+            MockView(view.0, PhantomData)
+        }
+    }
+
+    // Case 1: retry fails -> flush hook runs AND retry error (not stale first_err) is returned.
+    let flushes = Arc::new(AtomicUsize::new(0));
+    let flushes_c = Arc::clone(&flushes);
+    let alloc = CachingAllocator::new(Arc::new(MockOomBackend {
+        calls: AtomicUsize::new(0),
+        succeed_on_retry: false,
+    }));
+    alloc.set_oom_flush_hook(Arc::new(move || {
+        flushes_c.fetch_add(1, Ordering::SeqCst);
+    }));
+    let err = alloc
+        .alloc(1024, Placement::Device)
+        .expect_err("expected retry OOM error");
+    assert_eq!(flushes.load(Ordering::SeqCst), 1);
+    assert!(
+        err.to_string().contains("post-trim retry OOM"),
+        "must propagate post-trim retry error, got: {err}"
+    );
+
+    // Case 2: retry succeeds after flush hook runs.
+    let flushes2 = Arc::new(AtomicUsize::new(0));
+    let flushes2_c = Arc::clone(&flushes2);
+    let alloc2 = CachingAllocator::new(Arc::new(MockOomBackend {
+        calls: AtomicUsize::new(0),
+        succeed_on_retry: true,
+    }));
+    alloc2.set_oom_flush_hook(Arc::new(move || {
+        flushes2_c.fetch_add(1, Ordering::SeqCst);
+    }));
+    let pb = alloc2
+        .alloc(1024, Placement::Device)
+        .expect("retry after flush should succeed");
+    assert_eq!(flushes2.load(Ordering::SeqCst), 1);
+    drop(pb);
+}

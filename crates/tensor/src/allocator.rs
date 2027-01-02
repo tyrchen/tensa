@@ -111,6 +111,9 @@ struct PoolInner<B: Backend> {
     /// Backing buffers dropped while `capture_pin_depth > 0`, handed to the captured bucket on
     /// `end_capture_pin()` so they stay pinned for the exact lifetime of the executable graph.
     capture_pinned: Vec<B::Buffer>,
+    /// Optional device-queue flush callback invoked during OOM recovery so pending queued ops
+    /// release references to temporary buffers before `trim()` retries driver allocation.
+    oom_flush: Option<Arc<dyn Fn() + Send + Sync>>,
     stats: AllocatorStats,
     max_cached_bytes: usize,
     max_live_bytes: usize,
@@ -178,6 +181,7 @@ impl<B: Backend> CachingAllocator<B> {
                 deferred: Vec::new(),
                 capture_pin_depth: 0,
                 capture_pinned: Vec::new(),
+                oom_flush: None,
                 stats: AllocatorStats::default(),
                 max_cached_bytes,
                 max_live_bytes: 0,
@@ -192,6 +196,17 @@ impl<B: Backend> CachingAllocator<B> {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .max_cached_bytes
+    }
+
+    /// Registers an optional flush hook invoked during OOM recovery before reclaiming deferred
+    /// and idle cached buffers (used by [`crate::Device`] to drain pending lazy GPU command
+    /// queues holding temporary buffer references).
+    pub fn set_oom_flush_hook(&self, hook: Arc<dyn Fn() + Send + Sync>) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.oom_flush = Some(hook);
     }
 
     /// Updates the idle free-list cache cap in bytes.
@@ -454,9 +469,20 @@ impl<B: Backend> CachingAllocator<B> {
             None => {
                 let fresh = match self.backend.alloc_buffer(bucket, placement) {
                     Ok(b) => b,
-                    Err(first_err) => {
-                        // OOM recovery path: synchronize all deferred buffers and release idle
+                    Err(_first_err) => {
+                        // OOM recovery path: flush any pending device queue holding temporary
+                        // buffer references, synchronize all deferred buffers, and release idle
                         // free-list memory back to the driver before retrying once.
+                        let flush_hook = {
+                            self.inner
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .oom_flush
+                                .clone()
+                        };
+                        if let Some(flush) = flush_hook {
+                            flush();
+                        }
                         let _ = self.sync_and_reclaim();
                         let reused = {
                             let mut guard = self
@@ -475,9 +501,7 @@ impl<B: Backend> CachingAllocator<B> {
                             });
                         }
                         self.trim();
-                        self.backend
-                            .alloc_buffer(bucket, placement)
-                            .map_err(|_| first_err)?
+                        self.backend.alloc_buffer(bucket, placement)?
                     }
                 };
                 let mut guard = self

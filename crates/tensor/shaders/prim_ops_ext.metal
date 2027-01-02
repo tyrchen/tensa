@@ -235,6 +235,16 @@ kernel void prim_cast_f32_to_i32(
     dst[gid] = int(src[gid]);
 }
 
+kernel void prim_cast_i32_to_f32(
+    device const int* src [[buffer(0)]],
+    device float* dst [[buffer(1)]],
+    constant uint& count [[buffer(2)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= count) return;
+    dst[gid] = float(src[gid]);
+}
+
 kernel void prim_cumsum_f32(
     device const float* src [[buffer(0)]],
     device float* dst [[buffer(1)]],
@@ -309,6 +319,198 @@ kernel void prim_topk_f32(
         prev_key = best_key;
         prev_idx = best_idx;
         has_prev = true;
+    }
+}
+
+static inline uint topk_sort_key_f32(float v, uint largest) {
+    uint bits = as_type<uint>(v);
+    uint ordered = (bits & 0x80000000u) ? ~bits : (bits ^ 0x80000000u);
+    return (largest != 0u) ? ~ordered : ordered;
+}
+
+static inline bool topk_pair_less(uint key_a, uint idx_a, uint key_b, uint idx_b) {
+    return (key_a < key_b) || (key_a == key_b && idx_a < idx_b);
+}
+
+kernel void prim_topk_row_f32(
+    device const float* src [[buffer(0)]],
+    device float* out_vals [[buffer(1)]],
+    device int* out_idxs [[buffer(2)]],
+    constant ExtTopkParams& p [[buffer(3)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    if (row >= p.outer || p.k == 0u || p.k > 256u) return;
+
+    uint lane = tid & 31u;
+    uint warp = tid >> 5;
+    ulong src_base = ulong(row) * p.len;
+    ulong dst_base = ulong(row) * p.k;
+    device const float* src_row = src + src_base;
+
+    threadgroup atomic_uint hist[2048];
+    threadgroup uint warp_totals[8];
+    threadgroup uint s_keys[256];
+    threadgroup uint s_idxs[256];
+    threadgroup uint s_chosen_bin;
+    threadgroup uint s_chosen_before;
+    threadgroup atomic_uint s_less_pos;
+    threadgroup uint s_tie_collected;
+
+    uint prefix_val = 0u;
+    uint prefix_mask = 0u;
+    uint rem_k = p.k;
+
+    const uint shifts[3] = {21u, 10u, 0u};
+    const uint bin_counts[3] = {2048u, 2048u, 1024u};
+
+    for (uint pass = 0u; pass < 3u; ++pass) {
+        uint shift = shifts[pass];
+        uint bins = bin_counts[pass];
+        uint digit_mask = bins - 1u;
+        uint chunk = bins >> 8;
+
+        for (uint b = tid; b < bins; b += 256u) {
+            atomic_store_explicit(&hist[b], 0u, memory_order_relaxed);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint r = tid; r < p.len; r += 256u) {
+            uint sk = topk_sort_key_f32(src_row[r], p.largest);
+            if ((sk & prefix_mask) == prefix_val) {
+                atomic_fetch_add_explicit(&hist[(sk >> shift) & digit_mask], 1u, memory_order_relaxed);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        uint local_sum = 0u;
+        uint b_start = tid * chunk;
+        for (uint j = 0u; j < chunk; ++j) {
+            local_sum += atomic_load_explicit(&hist[b_start + j], memory_order_relaxed);
+        }
+        uint val = simd_prefix_inclusive_sum(local_sum);
+        if (lane == 31u) {
+            warp_totals[warp] = val;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (warp == 0u) {
+            uint wt = (lane < 8u) ? warp_totals[lane] : 0u;
+            uint pref = simd_prefix_inclusive_sum(wt);
+            if (lane < 8u) {
+                warp_totals[lane] = pref;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        uint warp_base = (warp > 0u) ? warp_totals[warp - 1u] : 0u;
+        uint chunk_end = val + warp_base;
+        uint chunk_start = chunk_end - local_sum;
+
+        if (chunk_start < rem_k && rem_k <= chunk_end) {
+            uint acc = chunk_start;
+            for (uint j = 0u; j < chunk; ++j) {
+                uint b = b_start + j;
+                uint c = atomic_load_explicit(&hist[b], memory_order_relaxed);
+                if (acc + c >= rem_k) {
+                    s_chosen_bin = b;
+                    s_chosen_before = acc;
+                    break;
+                }
+                acc += c;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        rem_k -= s_chosen_before;
+        prefix_val |= (s_chosen_bin << shift);
+        prefix_mask |= (digit_mask << shift);
+    }
+
+    uint threshold_key = prefix_val;
+    uint n_lt = p.k - rem_k;
+
+    s_keys[tid] = 0xFFFFFFFFu;
+    s_idxs[tid] = 0xFFFFFFFFu;
+    if (tid == 0u) {
+        atomic_store_explicit(&s_less_pos, 0u, memory_order_relaxed);
+        s_tie_collected = 0u;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint base = 0u; base < p.len; base += 256u) {
+        uint r = base + tid;
+        uint is_tie = 0u;
+        if (r < p.len) {
+            uint sk = topk_sort_key_f32(src_row[r], p.largest);
+            if (sk < threshold_key) {
+                uint slot = atomic_fetch_add_explicit(&s_less_pos, 1u, memory_order_relaxed);
+                if (slot < n_lt) {
+                    s_keys[slot] = sk;
+                    s_idxs[slot] = r;
+                }
+            } else if (sk == threshold_key && s_tie_collected < rem_k) {
+                is_tie = 1u;
+            }
+        }
+        uint warp_ties = simd_sum(is_tie);
+        if (lane == 0u) {
+            warp_totals[warp] = warp_ties;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (warp == 0u) {
+            uint wt = (lane < 8u) ? warp_totals[lane] : 0u;
+            uint pref = simd_prefix_inclusive_sum(wt);
+            if (lane < 8u) {
+                warp_totals[lane] = pref;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (warp_totals[7] != 0u) {
+            uint in_warp = simd_prefix_exclusive_sum(is_tie);
+            uint warp_base = (warp > 0u) ? warp_totals[warp - 1u] : 0u;
+            uint cur_collected = s_tie_collected;
+            if (is_tie != 0u) {
+                uint tie_rank = cur_collected + warp_base + in_warp;
+                if (tie_rank < rem_k) {
+                    s_keys[n_lt + tie_rank] = threshold_key;
+                    s_idxs[n_lt + tie_rank] = r;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tid == 0u) {
+                s_tie_collected = cur_collected + warp_totals[7];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint size = 2u; size <= 256u; size <<= 1) {
+        for (uint stride = size >> 1; stride > 0u; stride >>= 1) {
+            uint partner = tid ^ stride;
+            if (partner > tid) {
+                bool ascending = ((tid & size) == 0u);
+                uint ka = s_keys[tid];
+                uint ia = s_idxs[tid];
+                uint kb = s_keys[partner];
+                uint ib = s_idxs[partner];
+                bool a_lt_b = topk_pair_less(ka, ia, kb, ib);
+                if (ascending ? !a_lt_b : a_lt_b) {
+                    s_keys[tid] = kb;
+                    s_idxs[tid] = ib;
+                    s_keys[partner] = ka;
+                    s_idxs[partner] = ia;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    if (tid < p.k) {
+        uint win_idx = s_idxs[tid];
+        out_vals[dst_base + tid] = src_row[win_idx];
+        out_idxs[dst_base + tid] = int(win_idx);
     }
 }
 

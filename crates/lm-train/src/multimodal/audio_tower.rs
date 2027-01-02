@@ -346,6 +346,53 @@ impl<B: PrimBackend + TrainBackend> AuTAudioTower<B> {
             dilation: (1, 1),
             groups: 1,
         };
+        let w3_expected = aut_conv3_out_len(inp.dims()[3]);
+
+        if self.is_grad_checkpoint() && is_grad_enabled() {
+            // Recompute the 3-layer Conv2d stem + `conv_out` on backward instead of retaining
+            // multi-hundred-MiB `im2col_2d` `col_t` matrices across the full LLM forward/backward.
+            let mut vars: Vec<Variable<B>> = Vec::with_capacity(14);
+            vars.push(inp);
+            vars.push(self.conv1_w.var());
+            vars.push(self.conv1_b.var());
+            vars.push(self.conv2_w.var());
+            vars.push(self.conv2_b.var());
+            vars.push(self.conv3_w.var());
+            vars.push(self.conv3_b.var());
+            let conv_out_spec: PolicyLinearSpec<B> = self.conv_out.push_checkpoint_vars(&mut vars);
+            let pos_f32 = self.pos_emb_slice(w3_expected, DType::F32)?;
+            let pos_bf16 = self.pos_emb_bf16.as_ref().and_then(|pb| {
+                (w3_expected <= pb.dims()[1])
+                    .then(|| pb.narrow(1, 0, w3_expected).ok())
+                    .flatten()
+            });
+            let refs: Vec<&Variable<B>> = vars.iter().collect();
+
+            return checkpoint(&refs, move |ins| {
+                let h1 = conv2d(&ins[0], &ins[1], Some(&ins[2]), c2_cfg)?.gelu()?;
+                let h2 = conv2d(&h1, &ins[3], Some(&ins[4]), c2_cfg)?.gelu()?;
+                let h3 = conv2d(&h2, &ins[5], Some(&ins[6]), c2_cfg)?.gelu()?;
+                let h3_dims = h3.dims();
+                let (bc, c_out, f_out, w3) = (h3_dims[0], h3_dims[1], h3_dims[2], h3_dims[3]);
+                let flat = h3
+                    .permute(&[0, 3, 1, 2])?
+                    .reshape([bc, w3, c_out * f_out])?;
+                let mut cur = 7_usize;
+                let proj = conv_out_spec.forward_from_slice(&flat, ins, &mut cur)?;
+                let pos_slice = if proj.dtype() == DType::BF16
+                    && let Some(ref pb) = pos_bf16
+                {
+                    pb.clone()
+                } else if proj.dtype() == DType::F32 {
+                    pos_f32.clone()
+                } else {
+                    pos_f32.to_dtype(proj.dtype())?
+                };
+                proj.add(&Variable::constant(pos_slice))
+            })
+            .map_err(|e| LmTrainError::Config(e.to_string()));
+        }
+
         let h1 = conv2d(&inp, &self.conv1_w.var(), Some(&self.conv1_b.var()), c2_cfg)
             .map_err(map_ag)?
             .gelu()

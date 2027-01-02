@@ -219,6 +219,17 @@ TENSA_KERNEL prim_cast_f32_to_i32(
     dst[gid] = static_cast<int>(__ldg(src + gid));
 }
 
+TENSA_KERNEL prim_cast_i32_to_f32(
+    TENSA_GRID_PARAM,
+    const int* src,
+    float* dst,
+    const uint count
+) {
+    const uint gid = thread_position_in_grid().x;
+    if (gid >= count) return;
+    dst[gid] = static_cast<float>(__ldg(src + gid));
+}
+
 TENSA_KERNEL prim_cumsum_f32(
     TENSA_GRID_PARAM,
     const float* src,
@@ -295,6 +306,223 @@ TENSA_KERNEL prim_topk_f32(
         prev_key = best_key;
         prev_idx = best_idx;
         has_prev = true;
+    }
+}
+
+static __device__ __forceinline__ uint topk_sort_key_f32(float v, uint largest) {
+    const uint bits = __float_as_uint(v);
+    const uint ordered = (bits & 0x80000000u) ? ~bits : (bits ^ 0x80000000u);
+    return (largest != 0u) ? ~ordered : ordered;
+}
+
+static __device__ __forceinline__ bool topk_pair_less(
+    uint key_a,
+    uint idx_a,
+    uint key_b,
+    uint idx_b
+) {
+    return (key_a < key_b) || (key_a == key_b && idx_a < idx_b);
+}
+
+// Block-parallel exact Top-K for contiguous inner-most rows (`p.inner == 1 && p.k <= 256`).
+// 1 block of 256 threads per row: 3-pass (11+11+10 bit) MSB radix selection locates the exact
+// k-th ordered float key, Pass 4 collects strictly-better elements + smallest-index ties in
+// coalesced 256-element chunks, followed by a 256-element shared-memory bitonic sort.
+TENSA_KERNEL_BOUNDS(256, 2) prim_topk_row_f32(
+    TENSA_GRID_PARAM,
+    const float* __restrict__ src,
+    float* __restrict__ out_vals,
+    int* __restrict__ out_idxs,
+    const ExtTopkParams p
+) {
+    const uint row = threadgroup_position_in_grid().x;
+    if (row >= p.outer || p.k == 0u || p.k > 256u) return;
+
+    const uint tid = thread_index_in_threadgroup();
+    const uint lane = tid & 31u;
+    const uint warp = tid >> 5;
+    const ulong src_base = static_cast<ulong>(row) * p.len;
+    const ulong dst_base = static_cast<ulong>(row) * p.k;
+    const float* src_row = src + src_base;
+
+    __shared__ uint hist[2048];
+    __shared__ uint warp_totals[8];
+    __shared__ uint s_keys[256];
+    __shared__ uint s_idxs[256];
+    __shared__ uint s_chosen_bin;
+    __shared__ uint s_chosen_before;
+    __shared__ uint s_less_pos;
+    __shared__ uint s_tie_collected;
+
+    uint prefix_val = 0u;
+    uint prefix_mask = 0u;
+    uint rem_k = p.k;
+
+    const uint shifts[3] = {21u, 10u, 0u};
+    const uint bin_counts[3] = {2048u, 2048u, 1024u};
+
+    for (uint pass = 0u; pass < 3u; ++pass) {
+        const uint shift = shifts[pass];
+        const uint bins = bin_counts[pass];
+        const uint digit_mask = bins - 1u;
+        const uint chunk = bins >> 8;
+
+        for (uint b = tid; b < bins; b += 256u) {
+            hist[b] = 0u;
+        }
+        __syncthreads();
+
+        for (uint r = tid; r < p.len; r += 256u) {
+            const uint sk = topk_sort_key_f32(__ldg(src_row + r), p.largest);
+            if ((sk & prefix_mask) == prefix_val) {
+                atomicAdd(&hist[(sk >> shift) & digit_mask], 1u);
+            }
+        }
+        __syncthreads();
+
+        uint local_sum = 0u;
+        const uint b_start = tid * chunk;
+        for (uint j = 0u; j < chunk; ++j) {
+            local_sum += hist[b_start + j];
+        }
+        uint val = local_sum;
+        #pragma unroll
+        for (uint off = 1u; off < 32u; off <<= 1) {
+            const uint n = __shfl_up_sync(0xFFFFFFFFu, val, off);
+            if (lane >= off) val += n;
+        }
+        if (lane == 31u) {
+            warp_totals[warp] = val;
+        }
+        __syncthreads();
+
+        if (warp == 0u) {
+            uint wt = (lane < 8u) ? warp_totals[lane] : 0u;
+            #pragma unroll
+            for (uint off = 1u; off < 8u; off <<= 1) {
+                const uint n = __shfl_up_sync(0xFFFFFFFFu, wt, off);
+                if (lane >= off) wt += n;
+            }
+            if (lane < 8u) {
+                warp_totals[lane] = wt;
+            }
+        }
+        __syncthreads();
+
+        const uint warp_base = (warp > 0u) ? warp_totals[warp - 1u] : 0u;
+        const uint chunk_end = val + warp_base;
+        const uint chunk_start = chunk_end - local_sum;
+
+        if (chunk_start < rem_k && rem_k <= chunk_end) {
+            uint acc = chunk_start;
+            for (uint j = 0u; j < chunk; ++j) {
+                const uint b = b_start + j;
+                const uint c = hist[b];
+                if (acc + c >= rem_k) {
+                    s_chosen_bin = b;
+                    s_chosen_before = acc;
+                    break;
+                }
+                acc += c;
+            }
+        }
+        __syncthreads();
+
+        rem_k -= s_chosen_before;
+        prefix_val |= (s_chosen_bin << shift);
+        prefix_mask |= (digit_mask << shift);
+    }
+
+    const uint threshold_key = prefix_val;
+    const uint n_lt = p.k - rem_k;
+
+    s_keys[tid] = 0xFFFFFFFFu;
+    s_idxs[tid] = 0xFFFFFFFFu;
+    if (tid == 0u) {
+        s_less_pos = 0u;
+        s_tie_collected = 0u;
+    }
+    __syncthreads();
+
+    for (uint base = 0u; base < p.len; base += 256u) {
+        const uint r = base + tid;
+        uint is_tie = 0u;
+        if (r < p.len) {
+            const uint sk = topk_sort_key_f32(__ldg(src_row + r), p.largest);
+            if (sk < threshold_key) {
+                const uint slot = atomicAdd(&s_less_pos, 1u);
+                if (slot < n_lt) {
+                    s_keys[slot] = sk;
+                    s_idxs[slot] = r;
+                }
+            } else if (sk == threshold_key && s_tie_collected < rem_k) {
+                is_tie = 1u;
+            }
+        }
+        const uint any_tie = __syncthreads_or(is_tie != 0u);
+        if (any_tie != 0u) {
+            const uint mask = __ballot_sync(0xFFFFFFFFu, is_tie != 0u);
+            const uint lane_mask = (1u << lane) - 1u;
+            const uint in_warp = __popc(mask & lane_mask);
+            if (lane == 0u) {
+                warp_totals[warp] = __popc(mask);
+            }
+            __syncthreads();
+            if (warp == 0u) {
+                uint wt = (lane < 8u) ? warp_totals[lane] : 0u;
+                #pragma unroll
+                for (uint off = 1u; off < 8u; off <<= 1) {
+                    const uint n = __shfl_up_sync(0xFFFFFFFFu, wt, off);
+                    if (lane >= off) wt += n;
+                }
+                if (lane < 8u) {
+                    warp_totals[lane] = wt;
+                }
+            }
+            __syncthreads();
+            const uint warp_base = (warp > 0u) ? warp_totals[warp - 1u] : 0u;
+            const uint cur_collected = s_tie_collected;
+            if (is_tie != 0u) {
+                const uint tie_rank = cur_collected + warp_base + in_warp;
+                if (tie_rank < rem_k) {
+                    s_keys[n_lt + tie_rank] = threshold_key;
+                    s_idxs[n_lt + tie_rank] = r;
+                }
+            }
+            __syncthreads();
+            if (tid == 0u) {
+                s_tie_collected = cur_collected + warp_totals[7];
+            }
+            __syncthreads();
+        }
+    }
+    __syncthreads();
+
+    for (uint size = 2u; size <= 256u; size <<= 1) {
+        for (uint stride = size >> 1; stride > 0u; stride >>= 1) {
+            const uint partner = tid ^ stride;
+            if (partner > tid) {
+                const bool ascending = ((tid & size) == 0u);
+                const uint ka = s_keys[tid];
+                const uint ia = s_idxs[tid];
+                const uint kb = s_keys[partner];
+                const uint ib = s_idxs[partner];
+                const bool a_lt_b = topk_pair_less(ka, ia, kb, ib);
+                if (ascending ? !a_lt_b : a_lt_b) {
+                    s_keys[tid] = kb;
+                    s_idxs[tid] = ib;
+                    s_keys[partner] = ka;
+                    s_idxs[partner] = ia;
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    if (tid < p.k) {
+        const uint win_idx = s_idxs[tid];
+        out_vals[dst_base + tid] = __ldg(src_row + win_idx);
+        out_idxs[dst_base + tid] = static_cast<int>(win_idx);
     }
 }
 

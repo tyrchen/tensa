@@ -45,6 +45,11 @@ pub(crate) enum ExtQueuedPrim<B: Backend> {
         dst: Arc<PooledBuffer<B>>,
         count: usize,
     },
+    CastI32ToF32 {
+        src: Arc<PooledBuffer<B>>,
+        dst: Arc<PooledBuffer<B>>,
+        count: usize,
+    },
     Cumsum {
         src: Arc<PooledBuffer<B>>,
         dst: Arc<PooledBuffer<B>>,
@@ -175,6 +180,9 @@ impl<B: Backend> ExtQueuedPrim<B> {
             }
             Self::CastF32ToI32 { src, dst, count } => {
                 ext.encode_cast_f32_to_i32(cmd, src.view()?, dst.view()?, *count)
+            }
+            Self::CastI32ToF32 { src, dst, count } => {
+                ext.encode_cast_i32_to_f32(cmd, src.view()?, dst.view()?, *count)
             }
             Self::Cumsum { src, dst, params } => {
                 ext.encode_cumsum_f32(cmd, src.view()?, dst.view()?, *params)
@@ -322,6 +330,7 @@ impl<B: Backend> ExtQueuedPrim<B> {
             | Self::StridedCopyI32 { src, dst, .. }
             | Self::TriangularMask { src, dst, .. }
             | Self::CastF32ToI32 { src, dst, .. }
+            | Self::CastI32ToF32 { src, dst, .. }
             | Self::Cumsum { src, dst, .. }
             | Self::AvgPool2dFwd { src, dst, .. }
             | Self::Rfft1d { src, dst, .. }
@@ -448,6 +457,7 @@ impl<B: Backend> ExtQueuedPrim<B> {
             | Self::CatSliceU16 { src, dst, .. }
             | Self::TriangularMask { src, dst, .. }
             | Self::CastF32ToI32 { src, dst, .. }
+            | Self::CastI32ToF32 { src, dst, .. }
             | Self::Cumsum { src, dst, .. }
             | Self::AvgPool2dFwd { src, dst, .. }
             | Self::Rfft1d { src, dst, .. }
@@ -513,8 +523,10 @@ pub(crate) struct ExtPrimOps<B: Backend> {
     cat_slice_u16: B::Kernel,
     triangular_mask_f32: B::Kernel,
     cast_f32_to_i32: B::Kernel,
+    cast_i32_to_f32: B::Kernel,
     cumsum_f32: B::Kernel,
     topk_f32: B::Kernel,
+    topk_row_f32: Option<B::Kernel>,
     scatter_add_nd_f32: B::Kernel,
     max_pool2d_fwd_f32: B::Kernel,
     max_pool2d_bwd_f32: B::Kernel,
@@ -547,8 +559,10 @@ impl<B: Backend> ExtPrimOps<B> {
             cat_slice_u16: lib.kernel("prim_cat_slice_u16")?,
             triangular_mask_f32: lib.kernel("prim_triangular_mask_f32")?,
             cast_f32_to_i32: lib.kernel("prim_cast_f32_to_i32")?,
+            cast_i32_to_f32: lib.kernel("prim_cast_i32_to_f32")?,
             cumsum_f32: lib.kernel("prim_cumsum_f32")?,
             topk_f32: lib.kernel("prim_topk_f32")?,
+            topk_row_f32: lib.kernel("prim_topk_row_f32").ok(),
             scatter_add_nd_f32: lib.kernel("prim_scatter_add_nd_f32")?,
             max_pool2d_fwd_f32: lib.kernel("prim_max_pool2d_fwd_f32")?,
             max_pool2d_bwd_f32: lib.kernel("prim_max_pool2d_bwd_f32")?,
@@ -691,6 +705,24 @@ impl<B: Backend> ExtPrimOps<B> {
         dispatch_1d::<B>(cmd, count)
     }
 
+    pub(crate) fn encode_cast_i32_to_f32(
+        &self,
+        cmd: &mut B::Batch,
+        src: B::View<'_>,
+        dst: B::View<'_>,
+        count: usize,
+    ) -> Result<()> {
+        if count == 0 {
+            return Ok(());
+        }
+        let c = to_u32(count, "cast_i32_to_f32 count")?;
+        cmd.set_kernel(&self.cast_i32_to_f32)?;
+        cmd.set_buffer(0, src)?;
+        cmd.set_buffer(1, dst)?;
+        cmd.set_bytes(2, &c)?;
+        dispatch_1d::<B>(cmd, count)
+    }
+
     pub(crate) fn encode_cumsum_f32(
         &self,
         cmd: &mut B::Batch,
@@ -719,6 +751,19 @@ impl<B: Backend> ExtPrimOps<B> {
     ) -> Result<()> {
         let lanes = (p.outer as usize) * (p.inner as usize);
         if lanes == 0 || p.k == 0 {
+            return Ok(());
+        }
+        if p.inner == 1
+            && p.len >= 256
+            && p.k <= 256
+            && let Some(ref k_row) = self.topk_row_f32
+        {
+            cmd.set_kernel(k_row)?;
+            cmd.set_buffer(0, src)?;
+            cmd.set_buffer(1, out_vals)?;
+            cmd.set_buffer(2, out_idxs)?;
+            cmd.set_bytes(3, &p)?;
+            cmd.dispatch_threadgroups((p.outer as usize, 1, 1), (256, 1, 1))?;
             return Ok(());
         }
         cmd.set_kernel(&self.topk_f32)?;

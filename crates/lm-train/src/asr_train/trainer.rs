@@ -236,7 +236,10 @@ impl<B: PrimBackend + TrainBackend> AutAsrTrainer<B> {
     /// tensors are missing.
     pub fn load_safetensors_dir(&self, dir: &Path, strict: bool) -> Result<usize> {
         let params = self.all_parameters();
-        load_aut_asr_safetensors_dir(&params, dir, strict)
+        let loaded = load_aut_asr_safetensors_dir(&params, dir, strict)?;
+        // Evict replaced random-init buffers so idle load scratch does not consume VRAM headroom.
+        self.dev.trim_cache();
+        Ok(loaded)
     }
 
     /// Runs the full multimodal autoregressive forward pass:
@@ -441,7 +444,7 @@ impl<B: PrimBackend + TrainBackend> AutAsrTrainer<B> {
         let all_trainable_params: Vec<Parameter<B>> =
             optim_entries.iter().map(|e| e.param.clone()).collect();
 
-        let mut opt = AdamW::new(param_groups);
+        let mut opt = AdamW::new(param_groups).with_8bit_state(self.config.adamw_8bit);
         let epochs = self.config.epochs.max(1);
         let batch_size = self.config.batch_size.max(1);
         let grad_accum = self.config.grad_accum.max(1);
@@ -596,6 +599,25 @@ impl<B: PrimBackend + TrainBackend> AutAsrTrainer<B> {
                 ep_samples += win_samples;
 
                 if fit_step == 1 || fit_step == total_steps || fit_step.is_multiple_of(log_every) {
+                    if fit_step == 1 {
+                        let a = self.dev.allocator_stats();
+                        let tel = self.dev.backend().memory_telemetry();
+                        tracing::info!(
+                            step = fit_step,
+                            adamw_8bit = self.config.adamw_8bit,
+                            grad_checkpoint = self.config.grad_checkpoint,
+                            alloc_live_mib = (a.live_bytes as f64) / (1024.0 * 1024.0),
+                            alloc_peak_mib = (a.peak_live_bytes as f64) / (1024.0 * 1024.0),
+                            alloc_cached_mib = (a.cached_bytes as f64) / (1024.0 * 1024.0),
+                            device_free_mib = tel
+                                .map(|t| (t.available_bytes as f64) / (1024.0 * 1024.0))
+                                .unwrap_or(0.0),
+                            device_total_mib = tel
+                                .map(|t| (t.total_bytes as f64) / (1024.0 * 1024.0))
+                                .unwrap_or(0.0),
+                            "aut-asr step 1 VRAM snapshot"
+                        );
+                    }
                     let w_denom = win_samples.max(1) as f64;
                     let step_metrics = AutAsrStepMetrics {
                         epoch: ep + 1,
