@@ -1,16 +1,23 @@
 //! Cross-model multimodal Teacher → Student online Top-K logit KL distillation for `AuT` ASR.
 #![forbid(unsafe_code)]
 
-use std::{collections::BTreeMap, path::Path};
+use std::{
+    collections::BTreeMap,
+    path::Path,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 use tensa_autograd::{Variable, no_grad};
-use tensa_core::DType;
+use tensa_core::{
+    DType, DeviceKind,
+    amp::{AutocastGuard, AutocastPolicy},
+};
 use tensa_nn::Parameter;
 use tensa_ops::TrainBackend;
 use tensa_tensor::{Device, PrimBackend, Tensor};
 
 use super::{
-    audio::{AutAsrSample, build_multimodal_sequence},
+    audio::{AutAsrSample, MultimodalSequence, build_multimodal_sequence},
     decoder::AutAsrTextDecoder,
     io::{LoraFoldReport, fold_lora_into_parameters, load_aut_asr_safetensors_dir},
     map_ag, map_t,
@@ -35,6 +42,7 @@ pub struct AutAsrTeacher<B: PrimBackend + TrainBackend> {
     wrapper: MultimodalWrapper<B, AuTAudioTower<B>>,
     decoder: AutAsrTextDecoder<B>,
     lora_fold_report: Option<LoraFoldReport>,
+    bf16_weights: AtomicBool,
 }
 
 impl<B: PrimBackend + TrainBackend> AutAsrTeacher<B> {
@@ -62,15 +70,18 @@ impl<B: PrimBackend + TrainBackend> AutAsrTeacher<B> {
             wrapper,
             decoder,
             lora_fold_report: None,
+            bf16_weights: AtomicBool::new(false),
         })
     }
 
     /// Loads a frozen multimodal `AuT` teacher from `teacher_dir` (`config.json` +
-    /// `*.safetensors`) and optionally folds a LoRA adapter (`teacher_lora`) into base weights in
-    /// FP32 (asserting 100% matched target modules).
+    /// `*.safetensors`), optionally folds a LoRA adapter (`teacher_lora`) into base weights in
+    /// FP32 (asserting 100% matched target modules), and on GPU backends casts all frozen teacher
+    /// parameters in-place to `DType::BF16` (cutting teacher VRAM in half and eliminating per-step
+    /// FP32->BF16 casts).
     ///
     /// # Errors
-    /// Propagates config parsing, weight loading, or LoRA fold mismatch errors.
+    /// Propagates config parsing, weight loading, LoRA fold mismatch, or BF16 cast errors.
     pub fn from_dir(
         dev: &Device<B>,
         teacher_dir: &Path,
@@ -82,7 +93,36 @@ impl<B: PrimBackend + TrainBackend> AutAsrTeacher<B> {
         if let Some(lora_path) = teacher_lora {
             let _ = teacher.fold_lora(lora_path)?;
         }
+        if dev.backend().caps().kind != DeviceKind::Cpu {
+            let _ = teacher.cast_weights_bf16()?;
+        }
         Ok(teacher)
+    }
+
+    /// Casts all frozen teacher parameters in-place to `DType::BF16` (halving teacher VRAM and
+    /// avoiding per-step FP32->BF16 casts during online distillation).
+    ///
+    /// # Errors
+    /// Propagates tensor dtype conversion errors.
+    pub fn cast_weights_bf16(&self) -> Result<usize> {
+        let params = self.all_parameters();
+        let mut converted = 0_usize;
+        for param in params.values() {
+            let data = param.data();
+            if data.dtype() != DType::BF16 {
+                let bf16 = data.to_dtype(DType::BF16).map_err(map_t)?;
+                param.set_data(bf16);
+                converted += 1;
+            }
+        }
+        self.bf16_weights.store(true, Ordering::Relaxed);
+        Ok(converted)
+    }
+
+    /// Returns whether this teacher's frozen weights have been converted to `DType::BF16`.
+    #[must_use]
+    pub fn is_bf16_weights(&self) -> bool {
+        self.bf16_weights.load(Ordering::Relaxed)
     }
 
     /// Returns the teacher's [`AutAsrModelSpec`].
@@ -142,8 +182,10 @@ impl<B: PrimBackend + TrainBackend> AutAsrTeacher<B> {
         self.forward_response_topk_with_mel(sample, &mel, temperature, top_k)
     }
 
-    /// Evaluates the frozen teacher strictly under `no_grad` using an already-materialized device
-    /// `mel` tensor (`[1, 1, F_mel, T_mel]`), avoiding redundant WAV/Mel decoding during training.
+    /// Evaluates the frozen teacher strictly under `no_grad` (with `AutocastPolicy::Bf16` on GPU
+    /// or when BF16 weights are active) using an already-materialized device `mel` tensor
+    /// (`[1, 1, F_mel, T_mel]`), projecting ONLY supervised assistant response positions through
+    /// `lm_head`.
     ///
     /// # Errors
     /// Propagates forward pass or validation errors.
@@ -160,20 +202,86 @@ impl<B: PrimBackend + TrainBackend> AutAsrTeacher<B> {
             )));
         }
         let k_eff = top_k.max(1).min(self.spec.llm_vocab_size);
+        let use_bf16 = self.dev.backend().caps().kind != DeviceKind::Cpu || self.is_bf16_weights();
         no_grad(|| {
+            let _amp_guard = use_bf16.then(|| AutocastGuard::enter(AutocastPolicy::Bf16));
             let audio_embeds = self
                 .wrapper
                 .encode_and_project(&Variable::constant(mel.clone()))?;
             let audio_len = audio_embeds.dims()[1];
             let seq = build_multimodal_sequence(&self.spec, sample, audio_len)?;
-            let full_logits = self.decoder.forward_with_audio(
+            let resp_logits = self.decoder.forward_response_logits_with_audio(
                 &seq.input_ids,
                 &audio_embeds,
                 seq.audio_token_id,
+                seq.pred_start,
+                seq.response_targets.len(),
             )?;
-            let resp_logits = full_logits
-                .narrow(0, seq.pred_start, seq.response_targets.len())
-                .map_err(map_ag)?;
+            let resp_f32 = if resp_logits.dtype() != DType::F32 {
+                resp_logits.to_dtype(DType::F32).map_err(map_ag)?
+            } else {
+                resp_logits
+            };
+            let probs = resp_f32
+                .data()
+                .mul_scalar(1.0 / temperature)
+                .map_err(map_t)?
+                .softmax(-1)
+                .map_err(map_t)?;
+            let (topk_probs, topk_ids) = probs.topk(k_eff, -1, true).map_err(map_t)?;
+            Ok((topk_ids, topk_probs))
+        })
+    }
+
+    /// Evaluates the frozen teacher strictly under `no_grad` + BF16 autocast over a batch of
+    /// `(samples, mels)`, using zero-pad chunk-batched `AudioTower`, batched causal decoder, and
+    /// response-only `lm_head`, returning concatenated `(topk_ids: I32 [N_resp_total, K],
+    /// topk_probs: F32 [N_resp_total, K])`.
+    ///
+    /// # Errors
+    /// Propagates forward pass or validation errors.
+    pub fn forward_batch_response_topk_with_mels(
+        &self,
+        samples: &[&AutAsrSample<B>],
+        mels: &[Tensor<B>],
+        temperature: f32,
+        top_k: usize,
+    ) -> Result<(Tensor<B>, Tensor<B>)> {
+        if samples.is_empty() || samples.len() != mels.len() {
+            return Err(LmTrainError::InvalidInput(format!(
+                "forward_batch_response_topk_with_mels requires matching non-empty samples ({}) \
+                 and mels ({})",
+                samples.len(),
+                mels.len()
+            )));
+        }
+        if samples.len() == 1 {
+            return self.forward_response_topk_with_mel(samples[0], &mels[0], temperature, top_k);
+        }
+        if !temperature.is_finite() || temperature <= 0.0 {
+            return Err(LmTrainError::Config(format!(
+                "KD temperature must be positive finite, got {temperature}"
+            )));
+        }
+        let k_eff = top_k.max(1).min(self.spec.llm_vocab_size);
+        let use_bf16 = self.dev.backend().caps().kind != DeviceKind::Cpu || self.is_bf16_weights();
+        no_grad(|| {
+            let _amp_guard = use_bf16.then(|| AutocastGuard::enter(AutocastPolicy::Bf16));
+            let mel_vars: Vec<Variable<B>> =
+                mels.iter().map(|m| Variable::constant(m.clone())).collect();
+            let audio_embeds = self.wrapper.encode_and_project_batch(&mel_vars)?;
+            let mut seqs: Vec<MultimodalSequence> = Vec::with_capacity(samples.len());
+            for (sample, a_emb) in samples.iter().zip(&audio_embeds) {
+                seqs.push(build_multimodal_sequence(
+                    &self.spec,
+                    sample,
+                    a_emb.dims()[1],
+                )?);
+            }
+            let seq_refs: Vec<&MultimodalSequence> = seqs.iter().collect();
+            let resp_logits = self
+                .decoder
+                .forward_batch_response_logits(&seq_refs, &audio_embeds)?;
             let resp_f32 = if resp_logits.dtype() != DType::F32 {
                 resp_logits.to_dtype(DType::F32).map_err(map_ag)?
             } else {
@@ -202,6 +310,28 @@ pub fn compute_response_topk_kl<B: PrimBackend>(
     teacher_topk_probs: &Tensor<B>,
     temperature: f32,
 ) -> Result<Variable<B>> {
+    compute_weighted_response_topk_kl(
+        student_resp_logits,
+        teacher_topk_ids,
+        teacher_topk_probs,
+        temperature,
+        None,
+    )
+}
+
+/// Computes sample-weighted `T^2 * KL_topK(p_teacher || p_student)` over concatenated supervised
+/// response logits across a micro-batch using [`ChunkedTopkKdLoss`] with exact `(K+1)`-bucket
+/// residual probability mass.
+///
+/// # Errors
+/// Propagates autograd or shape errors.
+pub fn compute_weighted_response_topk_kl<B: PrimBackend>(
+    student_resp_logits: &Variable<B>,
+    teacher_topk_ids: &Tensor<B>,
+    teacher_topk_probs: &Tensor<B>,
+    temperature: f32,
+    sample_weights: Option<&Tensor<B>>,
+) -> Result<Variable<B>> {
     let loss_fn = ChunkedTopkKdLoss {
         weight: 1.0,
         temperature,
@@ -214,6 +344,7 @@ pub fn compute_response_topk_kl<B: PrimBackend>(
         logits: Some(student_resp_logits),
         teacher_topk_ids: Some(teacher_topk_ids),
         teacher_topk_probs: Some(teacher_topk_probs),
+        sample_weights,
         ..LossContext::default()
     };
     let out = loss_fn.compute(&ctx)?;

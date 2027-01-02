@@ -482,6 +482,8 @@ pub(in crate::train) fn run_train_from_config(args: TrainRunConfigArgs) -> Resul
                 .as_ref()
                 .filter(|t| !t.offline_cache)
                 .map(|t| PathBuf::from(&t.source));
+            let micro_batch = recipe.train.micro_batch.max(1);
+            let grad_accum = recipe.train.batch.max(1).div_ceil(micro_batch);
             run_train_asr(TrainAsrArgs {
                 model: chosen_model.clone(),
                 arch: recipe.model.family,
@@ -513,9 +515,12 @@ pub(in crate::train) fn run_train_from_config(args: TrainRunConfigArgs) -> Resul
                 kl_coef,
                 export_dtype: "f16".to_owned(),
                 epochs: recipe.train.epochs,
-                grad_accum: 1,
+                batch_size: micro_batch,
+                grad_accum,
+                grad_checkpoint: recipe.graph.grad_checkpoint,
+                no_grad_checkpoint: !recipe.graph.grad_checkpoint,
                 max_steps: None,
-                warmup_steps: 0,
+                warmup_steps: recipe.optimizer.warmup_steps,
                 log_every: 10,
                 lr: recipe.optimizer.lr,
                 weight_decay: recipe.optimizer.weight_decay,

@@ -174,6 +174,139 @@ pub struct NamedOptimParam<B: PrimBackend> {
     pub apply_weight_decay: bool,
 }
 
+/// Checkpoint-safe metadata handle describing a [`PolicyLinear`] layer's variables inside a
+/// `tensa_graph::checkpoint` input slice (holds zero [`Variable`]s so checkpoint rematerialization
+/// always differentiates through explicit checkpoint leaf inputs).
+#[derive(Debug, Clone)]
+pub struct PolicyLinearSpec<B: PrimBackend> {
+    policy: SubmodulePolicy,
+    has_bias: bool,
+    has_lora: bool,
+    has_dora: bool,
+    lora_scale: f32,
+    qat_bits: u32,
+    qat_group_size: u32,
+    qat_ops: Option<Arc<SharedQatOps<B>>>,
+    qat_active: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn policy_linear_apply<B: PrimBackend>(
+    x: &Variable<B>,
+    w: &Variable<B>,
+    b: Option<&Variable<B>>,
+    lora_a: Option<&Variable<B>>,
+    lora_b: Option<&Variable<B>>,
+    dora_mag: Option<&Variable<B>>,
+    policy: SubmodulePolicy,
+    lora_scale: f32,
+    qat_bits: u32,
+    qat_group_size: u32,
+    qat_ops: Option<&Arc<SharedQatOps<B>>>,
+    qat_active: bool,
+) -> tensa_autograd::Result<Variable<B>> {
+    match policy {
+        SubmodulePolicy::Freeze | SubmodulePolicy::Full => x.linear(w, b),
+        SubmodulePolicy::Qat => {
+            let last_dim = w.dims().last().copied().unwrap_or(0);
+            let apply_qat = qat_active
+                && qat_bits > 0
+                && last_dim > 0
+                && last_dim.is_multiple_of(qat_group_size as usize);
+            if apply_qat {
+                let ops = qat_ops.ok_or_else(|| {
+                    tensa_autograd::AutogradError::InvalidGrad(
+                        "PolicyLinear QAT ops not initialized".to_owned(),
+                    )
+                })?;
+                let w_eff = FusedGroupQatSteFn::apply(
+                    Arc::clone(ops),
+                    w,
+                    qat_bits,
+                    qat_group_size,
+                    QatScheme::MlxAffine,
+                    true,
+                )?;
+                x.linear(&w_eff, b)
+            } else {
+                x.linear(w, b)
+            }
+        }
+        SubmodulePolicy::Lora => {
+            let base = x.linear(w, b)?;
+            if let (Some(a), Some(b_mat)) = (lora_a, lora_b) {
+                let delta = x
+                    .linear(a, None)?
+                    .linear(b_mat, None)?
+                    .mul_scalar(lora_scale)?;
+                base.add(&delta)
+            } else {
+                Ok(base)
+            }
+        }
+        SubmodulePolicy::Dora => {
+            if let (Some(a), Some(b_mat), Some(m)) = (lora_a, lora_b, dora_mag) {
+                dora_linear(x, w, a, b_mat, m, lora_scale, b, 1e-6)
+            } else {
+                x.linear(w, b)
+            }
+        }
+    }
+}
+
+impl<B: PrimBackend> PolicyLinearSpec<B> {
+    /// Executes this linear projection inside a `tensa_graph::checkpoint` closure, consuming its
+    /// variables from `vars` starting at `*cursor` and advancing `*cursor`.
+    ///
+    /// # Errors
+    /// Propagates autograd errors.
+    pub fn forward_from_slice(
+        &self,
+        x: &Variable<B>,
+        vars: &[Variable<B>],
+        cursor: &mut usize,
+    ) -> tensa_autograd::Result<Variable<B>> {
+        let w = &vars[*cursor];
+        *cursor += 1;
+        let b = if self.has_bias {
+            let v = &vars[*cursor];
+            *cursor += 1;
+            Some(v)
+        } else {
+            None
+        };
+        let (lora_a, lora_b) = if self.has_lora {
+            let a = &vars[*cursor];
+            let bm = &vars[*cursor + 1];
+            *cursor += 2;
+            (Some(a), Some(bm))
+        } else {
+            (None, None)
+        };
+        let dora_mag = if self.has_dora {
+            let m = &vars[*cursor];
+            *cursor += 1;
+            Some(m)
+        } else {
+            None
+        };
+        policy_linear_apply(
+            x,
+            w,
+            b,
+            lora_a,
+            lora_b,
+            dora_mag,
+            self.policy,
+            self.lora_scale,
+            self.qat_bits,
+            self.qat_group_size,
+            self.qat_ops.as_ref(),
+            self.qat_active,
+        )
+    }
+}
+
 /// Policy-controlled linear layer supporting `Freeze | Lora | Dora | Qat | Full` in one unified
 /// differentiable abstraction (`clade:DES-545` §4.4).
 #[derive(Debug, Clone)]
@@ -311,6 +444,42 @@ impl<B: PrimBackend + TrainBackend> PolicyLinear<B> {
         self.qat_active.load(Ordering::Relaxed)
     }
 
+    /// Appends this layer's parameter [`Variable`]s into `out` and returns a checkpoint-safe
+    /// [`PolicyLinearSpec`] to replay the exact projection inside `tensa_graph::checkpoint`.
+    pub fn push_checkpoint_vars(&self, out: &mut Vec<Variable<B>>) -> PolicyLinearSpec<B> {
+        out.push(self.weight.var());
+        let has_bias = if let Some(ref b) = self.bias {
+            out.push(b.var());
+            true
+        } else {
+            false
+        };
+        let has_lora = if let (Some(a), Some(bm)) = (&self.lora_a, &self.lora_b) {
+            out.push(a.var());
+            out.push(bm.var());
+            true
+        } else {
+            false
+        };
+        let has_dora = if let Some(ref m) = self.dora_mag {
+            out.push(m.var());
+            true
+        } else {
+            false
+        };
+        PolicyLinearSpec {
+            policy: self.policy,
+            has_bias,
+            has_lora,
+            has_dora,
+            lora_scale: self.lora_scale,
+            qat_bits: self.qat_bits,
+            qat_group_size: self.qat_group_size,
+            qat_ops: self.qat_ops.clone(),
+            qat_active: self.is_qat_active(),
+        }
+    }
+
     /// Forward pass honoring `Freeze | Lora | Dora | Qat | Full` with zero host sync.
     ///
     /// # Errors
@@ -318,69 +487,24 @@ impl<B: PrimBackend + TrainBackend> PolicyLinear<B> {
     pub fn forward(&self, x: &Variable<B>) -> Result<Variable<B>> {
         let w = self.weight.var();
         let b = self.bias.as_ref().map(Parameter::var);
-        match self.policy {
-            SubmodulePolicy::Freeze | SubmodulePolicy::Full => {
-                x.linear(&w, b.as_ref()).map_err(map_ag)
-            }
-            SubmodulePolicy::Qat => {
-                let last_dim = w.dims().last().copied().unwrap_or(0);
-                let apply_qat = self.is_qat_active()
-                    && self.qat_bits > 0
-                    && last_dim > 0
-                    && last_dim.is_multiple_of(self.qat_group_size as usize);
-                if apply_qat {
-                    let qat_ops = self.qat_ops.as_ref().ok_or_else(|| {
-                        LmTrainError::Config("PolicyLinear QAT ops not initialized".to_owned())
-                    })?;
-                    let w_eff = FusedGroupQatSteFn::apply(
-                        Arc::clone(qat_ops),
-                        &w,
-                        self.qat_bits,
-                        self.qat_group_size,
-                        QatScheme::MlxAffine,
-                        true,
-                    )
-                    .map_err(map_ag)?;
-                    x.linear(&w_eff, b.as_ref()).map_err(map_ag)
-                } else {
-                    x.linear(&w, b.as_ref()).map_err(map_ag)
-                }
-            }
-            SubmodulePolicy::Lora => {
-                let base = x.linear(&w, b.as_ref()).map_err(map_ag)?;
-                if let (Some(a), Some(b_mat)) = (&self.lora_a, &self.lora_b) {
-                    let delta = x
-                        .linear(&a.var(), None)
-                        .map_err(map_ag)?
-                        .linear(&b_mat.var(), None)
-                        .map_err(map_ag)?
-                        .mul_scalar(self.lora_scale)
-                        .map_err(map_ag)?;
-                    base.add(&delta).map_err(map_ag)
-                } else {
-                    Ok(base)
-                }
-            }
-            SubmodulePolicy::Dora => {
-                if let (Some(a), Some(b_mat), Some(m)) =
-                    (&self.lora_a, &self.lora_b, &self.dora_mag)
-                {
-                    dora_linear(
-                        x,
-                        &w,
-                        &a.var(),
-                        &b_mat.var(),
-                        &m.var(),
-                        self.lora_scale,
-                        b.as_ref(),
-                        1e-6,
-                    )
-                    .map_err(map_ag)
-                } else {
-                    x.linear(&w, b.as_ref()).map_err(map_ag)
-                }
-            }
-        }
+        let la = self.lora_a.as_ref().map(Parameter::var);
+        let lb = self.lora_b.as_ref().map(Parameter::var);
+        let dm = self.dora_mag.as_ref().map(Parameter::var);
+        policy_linear_apply(
+            x,
+            &w,
+            b.as_ref(),
+            la.as_ref(),
+            lb.as_ref(),
+            dm.as_ref(),
+            self.policy,
+            self.lora_scale,
+            self.qat_bits,
+            self.qat_group_size,
+            self.qat_ops.as_ref(),
+            self.is_qat_active(),
+        )
+        .map_err(map_ag)
     }
 
     /// Appends all trainable leaf variables of this layer to `out`.
@@ -471,6 +595,16 @@ pub trait ModalityEncoder<B: PrimBackend>: Send + Sync + fmt::Debug {
     /// Propagates shape or execution errors.
     fn encode(&self, raw_input: &Variable<B>) -> Result<Variable<B>>;
 
+    /// Encodes a batch of variable-length raw modality tensors into per-example
+    /// `[1, N_mod_i, encoder_dim]` sequence embeddings. Implementations may batch the CNN stem and
+    /// Transformer stack jointly for hardware saturation.
+    ///
+    /// # Errors
+    /// Propagates shape or execution errors.
+    fn encode_batch(&self, raw_inputs: &[Variable<B>]) -> Result<Vec<Variable<B>>> {
+        raw_inputs.iter().map(|x| self.encode(x)).collect()
+    }
+
     /// Collects all trainable leaf parameters with their assigned `lr_scale`.
     fn collect_trainable_params(&self, lr_scale: f32, out: &mut Vec<NamedTrainableParam<B>>);
 
@@ -482,6 +616,9 @@ pub trait ModalityEncoder<B: PrimBackend>: Send + Sync + fmt::Debug {
 
     /// Toggles delayed STE QAT activation across encoder linear layers.
     fn set_qat_active(&self, _active: bool) {}
+
+    /// Toggles activation gradient checkpointing across encoder Transformer layers.
+    fn set_grad_checkpoint(&self, _enabled: bool) {}
 }
 
 /// 2-layer GELU MLP multimodal projector (`encoder_dim -> llm_hidden_dim`) matching Qwen3-ASR /
@@ -606,6 +743,41 @@ impl<B: PrimBackend + TrainBackend, E: ModalityEncoder<B>> MultimodalWrapper<B, 
     pub fn encode_and_project(&self, raw_modality: &Variable<B>) -> Result<Variable<B>> {
         let enc = self.encoder.encode(raw_modality)?;
         self.projector.forward(&enc)
+    }
+
+    /// Runs zero-pad batched `Encoder -> Projector` over `raw_modalities` (each `[1, ...]`),
+    /// executing the projector in one packed Tensor Core GEMM across all utterances and splitting
+    /// back into per-example `[1, N_mod_i, llm_hidden_dim]` embeddings.
+    ///
+    /// # Errors
+    /// Propagates encoder or projector errors.
+    pub fn encode_and_project_batch(
+        &self,
+        raw_modalities: &[Variable<B>],
+    ) -> Result<Vec<Variable<B>>> {
+        if raw_modalities.is_empty() {
+            return Ok(Vec::new());
+        }
+        if raw_modalities.len() == 1 {
+            return Ok(vec![self.encode_and_project(&raw_modalities[0])?]);
+        }
+        let enc_list = self.encoder.encode_batch(raw_modalities)?;
+        let lens: Vec<usize> = enc_list.iter().map(|e| e.dims()[1]).collect();
+        let refs: Vec<&Variable<B>> = enc_list.iter().collect();
+        let packed = Variable::cat(&refs, 1).map_err(map_ag)?;
+        let projected = self.projector.forward(&packed)?;
+        let mut out = Vec::with_capacity(lens.len());
+        let mut offset = 0_usize;
+        for len in lens {
+            out.push(projected.narrow(1, offset, len).map_err(map_ag)?);
+            offset += len;
+        }
+        Ok(out)
+    }
+
+    /// Toggles activation gradient checkpointing across encoder Transformer layers.
+    pub fn set_grad_checkpoint(&self, enabled: bool) {
+        self.encoder.set_grad_checkpoint(enabled);
     }
 
     /// Collects all trainable encoder + projector parameters with their respective `lr_scale`s.

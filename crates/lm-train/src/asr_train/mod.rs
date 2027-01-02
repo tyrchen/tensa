@@ -30,6 +30,9 @@ mod parity_ref_tests;
 #[cfg(test)]
 #[allow(clippy::disallowed_methods, clippy::unwrap_used, clippy::expect_used)]
 mod parity_tests;
+#[cfg(test)]
+#[allow(clippy::disallowed_methods, clippy::unwrap_used, clippy::expect_used)]
+mod perf_tests;
 mod plan;
 mod spec;
 #[cfg(test)]
@@ -45,7 +48,7 @@ pub use audio::{
     read_wav_mono_16k,
 };
 pub use decoder::AutAsrTextDecoder;
-pub use distill::{AutAsrTeacher, compute_response_topk_kl};
+pub use distill::{AutAsrTeacher, compute_response_topk_kl, compute_weighted_response_topk_kl};
 pub(crate) use io::decode_safetensor_to_f32;
 pub use io::{
     LoraFoldReport, fold_lora_into_parameters, internal_to_adapter_key, internal_to_hf_full_key,

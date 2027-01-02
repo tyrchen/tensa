@@ -411,6 +411,14 @@ pub struct GraphSpecV2 {
     pub cpu_offload: bool,
     /// Enable transparent JIT region fusion.
     pub jit_fusion: bool,
+    /// Enable per-layer activation gradient checkpointing (default `true` for memory-bounded
+    /// training).
+    #[serde(default = "default_true_flag")]
+    pub grad_checkpoint: bool,
+}
+
+const fn default_true_flag() -> bool {
+    true
 }
 
 impl Default for GraphSpecV2 {
@@ -420,6 +428,7 @@ impl Default for GraphSpecV2 {
             remat_budget_gib: None,
             cpu_offload: false,
             jit_fusion: false,
+            grad_checkpoint: true,
         }
     }
 }
