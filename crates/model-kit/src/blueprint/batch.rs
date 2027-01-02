@@ -59,6 +59,7 @@ pub struct BlueprintContinuousBatchEngine<B: Backend> {
     model: Arc<BlueprintDecoderModel<B>>,
     config: BlueprintBatchConfig,
     has_sliding: bool,
+    layer_dtypes: Vec<KvDType>,
     lora_overlay: Option<Arc<BlueprintLoraOverlay<B>>>,
     slots: Vec<BatchSlot<B>>,
     scratch: Option<BlueprintScratch<B>>,
@@ -114,21 +115,22 @@ impl<B: Backend> BlueprintContinuousBatchEngine<B> {
             .blueprint
             .recommended_layer_kv_dtypes(effective_cfg.kv_mode);
 
+        // Allocate only 1 initial KV slot up front so single-user / idle resident VRAM matches
+        // single-session footprint (e.g. saving >10 GiB on 7B+ VLM checkpoints), then lazily grow
+        // additional KV slots on demand up to `effective_cfg.max_num_seqs` under concurrent load.
         let mut slots = Vec::with_capacity(effective_cfg.max_num_seqs);
-        for _ in 0..effective_cfg.max_num_seqs {
-            let kv_cfg = model
-                .blueprint
-                .kv_cache_config_with_mode(effective_seq, effective_cfg.kv_mode);
-            let kv_cache = UnifiedKvCache::new_with_layer_dtypes(
-                model.dev.as_ref(),
-                kv_cfg,
-                layer_dtypes.clone(),
-            )?;
-            slots.push(BatchSlot {
-                kv: SlotKvState::new(kv_cache),
-                active: None,
-            });
-        }
+        let kv_cfg = model
+            .blueprint
+            .kv_cache_config_with_mode(effective_seq, effective_cfg.kv_mode);
+        let kv_cache = UnifiedKvCache::new_with_layer_dtypes(
+            model.dev.as_ref(),
+            kv_cfg,
+            layer_dtypes.clone(),
+        )?;
+        slots.push(BatchSlot {
+            kv: SlotKvState::new(kv_cache),
+            active: None,
+        });
 
         let (scratch, batch_scratch) = match &model.exec {
             BlueprintExecMode::Gpu(_) => {
@@ -169,6 +171,7 @@ impl<B: Backend> BlueprintContinuousBatchEngine<B> {
             model,
             config: effective_cfg.clone(),
             has_sliding,
+            layer_dtypes,
             lora_overlay: None,
             slots,
             scratch,
@@ -343,7 +346,30 @@ impl<B: Backend> BlueprintContinuousBatchEngine<B> {
         let mut finished = Vec::new();
 
         while !self.waiting.is_empty() {
-            let Some(slot_idx) = self.slots.iter().position(|s| s.active.is_none()) else {
+            let slot_idx = if let Some(idx) = self.slots.iter().position(|s| s.active.is_none()) {
+                idx
+            } else if self.slots.len() < self.config.max_num_seqs {
+                let kv_cfg = self
+                    .model
+                    .blueprint
+                    .kv_cache_config_with_mode(self.config.max_seq_len, self.config.kv_mode);
+                match UnifiedKvCache::new_with_layer_dtypes(
+                    self.model.dev.as_ref(),
+                    kv_cfg,
+                    self.layer_dtypes.clone(),
+                ) {
+                    Ok(kv_cache) => {
+                        let idx = self.slots.len();
+                        self.slots.push(BatchSlot {
+                            kv: SlotKvState::new(kv_cache),
+                            active: None,
+                        });
+                        idx
+                    }
+                    // Graceful VRAM backpressure: wait for an active slot to finish & free.
+                    Err(_) => break,
+                }
+            } else {
                 break;
             };
             let Some(queued) = self.waiting.pop_front() else {
