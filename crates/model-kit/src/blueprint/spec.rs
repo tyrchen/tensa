@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     error::{ModelKitError, Result},
-    kv_cache::{KvCacheConfig, KvDType, KvLayerLayout},
+    kv_cache::{KvCacheConfig, KvLayerLayout, KvQuantMode},
     transformer::NormPlacement,
 };
 
@@ -54,18 +54,21 @@ impl DecoderFamily {
     pub fn from_model_type(model_type: &str) -> Result<Self> {
         match model_type.trim().to_ascii_lowercase().as_str() {
             "llama" | "llama4" | "llama4_text" | "smollm" | "smollm3" => Ok(Self::Llama),
-            "mistral" | "mistral3" => Ok(Self::Mistral),
-            "qwen2" => Ok(Self::Qwen2),
-            "qwen3" => Ok(Self::Qwen3),
-            "qwen3_moe" | "qwen2_moe" => Ok(Self::Qwen3Moe),
+            "mistral" | "mistral3" | "pixtral" => Ok(Self::Mistral),
+            "qwen2" | "qwen2_vl" | "qwen2_vl_text" | "qwen2_5_vl" | "qwen2_5_vl_text" => {
+                Ok(Self::Qwen2)
+            }
+            "qwen3" | "qwen3_vl" | "qwen3_vl_text" => Ok(Self::Qwen3),
+            "qwen3_moe" | "qwen2_moe" | "qwen3_vl_moe" | "qwen3_vl_moe_text" => Ok(Self::Qwen3Moe),
             "mixtral" => Ok(Self::Mixtral),
             "glm4" | "glm" | "chatglm" => Ok(Self::Glm4),
-            "gemma2" => Ok(Self::Gemma2),
+            "gemma" | "gemma2" | "paligemma" => Ok(Self::Gemma2),
             "gemma3" | "gemma3_text" => Ok(Self::Gemma3),
             "gemma4" | "gemma4_text" => Ok(Self::Gemma4),
             other => Err(ModelKitError::InvalidConfig(format!(
                 "unsupported decoder model_type `{other}` (supported: llama, mistral, qwen2, \
-                 qwen3, qwen3_moe, mixtral, glm4, chatglm, gemma2, gemma3, gemma4)"
+                 qwen3, qwen3_moe, mixtral, glm4, chatglm, gemma2, gemma3, gemma4, qwen2_5_vl, \
+                 qwen3_vl, pixtral)"
             ))),
         }
     }
@@ -867,9 +870,20 @@ impl DecoderBlueprint {
     }
 
     /// Builds a matching [`KvCacheConfig`] for [`crate::kv_cache::UnifiedKvCache`] capped at
-    /// `max_seq_len`.
+    /// `max_seq_len` using lossless [`KvDType::Bf16`].
     #[must_use]
     pub fn kv_cache_config(&self, max_seq_len: usize) -> KvCacheConfig {
+        self.kv_cache_config_with_mode(max_seq_len, KvQuantMode::Bf16)
+    }
+
+    /// Builds a matching [`KvCacheConfig`] for [`crate::kv_cache::UnifiedKvCache`] capped at
+    /// `max_seq_len` with the requested runtime [`KvQuantMode`].
+    #[must_use]
+    pub fn kv_cache_config_with_mode(
+        &self,
+        max_seq_len: usize,
+        kv_mode: KvQuantMode,
+    ) -> KvCacheConfig {
         let layer_layouts = self
             .layers
             .iter()
@@ -884,7 +898,7 @@ impl DecoderBlueprint {
             head_dim,
             max_seq_len: max_seq_len.min(self.max_position_embeddings).max(1),
             max_batch: 1,
-            dtype: KvDType::Bf16,
+            dtype: kv_mode.to_kv_dtype(),
         }
     }
 

@@ -2,25 +2,29 @@
 //! [`super::BlueprintDecoderModel`].
 #![forbid(unsafe_code)]
 
-use std::fmt;
+use std::{fmt, path::Path, sync::Arc};
 
 use tensa_core::{
     Backend, DeviceBuffer, DeviceKind, DeviceView, KernelEncoder, KernelLibrary, Placement,
 };
 use tensa_ops::{
-    ActivationDType, InferArgmaxParams, InferEmbedParams, RuntimeLoraOverlay, SharedDenseBf16Ops,
-    SharedDiffusionOps, SharedGgufOps, SharedInferOps, SharedLinearWeight, SharedMoeRouterOps,
-    SharedNvfpOps, SharedQuantOps, SharedSwiGluMoeOps, SoftcapParams, UnifiedLinearOps,
+    ActivationDType, InferArgmaxParams, InferEmbedParams, LoadTimeQuantBits, RuntimeLoraOverlay,
+    SharedDenseBf16Ops, SharedDiffusionOps, SharedGgufOps, SharedInferOps, SharedKvRotOps,
+    SharedLinearWeight, SharedMRoPeOps, SharedMoeRouterOps, SharedNopeAttnOps, SharedNvfpOps,
+    SharedPagedInferOps, SharedQuantOps, SharedSwiGluMoeOps, SoftcapParams, UnifiedLinearOps,
 };
 
 use super::{
-    BlueprintOutput, BlueprintReadout,
+    BlueprintDecoderModel, BlueprintOutput, BlueprintReadout,
     lora::LayerLoraOverlay,
     scratch::BlueprintScratch,
     spec::{ChannelMixerSpec, DecoderBlueprint, MoeRouterSpec},
     weights::{BlueprintEmbedWeights, BlueprintWeights, DenseFfnWeights, ProjWeight},
 };
-use crate::error::{ModelKitError, Result};
+use crate::{
+    error::{ModelKitError, Result},
+    weight_loader::ModelWeightLoader,
+};
 
 /// Pre-compiled `tensa-ops` compute pipelines for [`super::BlueprintDecoderModel`].
 pub(crate) struct BlueprintGpuOps<B: Backend> {
@@ -29,6 +33,10 @@ pub(crate) struct BlueprintGpuOps<B: Backend> {
     pub(crate) quant: SharedQuantOps<B>,
     pub(crate) infer: SharedInferOps<B>,
     pub(crate) diffusion: SharedDiffusionOps<B>,
+    pub(crate) mrope: Option<SharedMRoPeOps<B>>,
+    pub(crate) paged_infer: Option<SharedPagedInferOps<B>>,
+    pub(crate) kv_rot: Option<SharedKvRotOps<B>>,
+    pub(crate) nope_attn: Option<SharedNopeAttnOps<B>>,
     pub(crate) gguf: Option<SharedGgufOps<B>>,
     pub(crate) nvfp: Option<SharedNvfpOps<B>>,
     pub(crate) geglu_bf16: B::Kernel,
@@ -43,6 +51,10 @@ impl<B: Backend> fmt::Debug for BlueprintGpuOps<B> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("BlueprintGpuOps")
             .field("is_cuda", &self.is_cuda)
+            .field("has_mrope", &self.mrope.is_some())
+            .field("has_paged_infer", &self.paged_infer.is_some())
+            .field("has_kv_rot", &self.kv_rot.is_some())
+            .field("has_nope_attn", &self.nope_attn.is_some())
             .field("has_gguf", &self.gguf.is_some())
             .field("has_nvfp", &self.nvfp.is_some())
             .field("has_moe_swiglu", &self.moe_swiglu.is_some())
@@ -70,6 +82,10 @@ impl<B: Backend> BlueprintGpuOps<B> {
             quant: SharedQuantOps::from_library(dev, lib)?,
             infer: SharedInferOps::from_library(lib, ActivationDType::Bf16)?,
             diffusion: SharedDiffusionOps::from_library(lib)?,
+            mrope: SharedMRoPeOps::from_library(lib).ok(),
+            paged_infer: SharedPagedInferOps::from_library(lib).ok(),
+            kv_rot: SharedKvRotOps::from_library(dev, lib).ok(),
+            nope_attn: SharedNopeAttnOps::from_library(lib).ok(),
             gguf: SharedGgufOps::from_library(lib).ok(),
             nvfp: SharedNvfpOps::from_library(dev, lib).ok(),
             geglu_bf16: lib.kernel("geglu_bf16")?,
@@ -515,5 +531,99 @@ pub(crate) fn read_blueprint_output<B: Backend>(
                     .collect(),
             ))
         }
+    }
+}
+
+/// Backend extension resolving the shared `tensa-ops` kernel library for
+/// [`BlueprintDecoderModel::load_from_dir`] and [`BlueprintDecoderModel::load_with_spec`].
+pub trait BlueprintOpsBackend: Backend {
+    /// Loads a [`BlueprintDecoderModel<Self>`] from `dir`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates library loading, config parsing, or weight loading errors.
+    fn load_blueprint_decoder(
+        dev: Arc<Self>,
+        dir: &Path,
+        default_quant: LoadTimeQuantBits,
+    ) -> Result<BlueprintDecoderModel<Self>>;
+
+    /// Loads a [`BlueprintDecoderModel<Self>`] from an explicit [`DecoderBlueprint`] and
+    /// [`ModelWeightLoader<Self>`].
+    ///
+    /// # Errors
+    ///
+    /// Propagates library loading, blueprint validation, or weight loading errors.
+    fn load_blueprint_decoder_with_spec(
+        dev: Arc<Self>,
+        blueprint: DecoderBlueprint,
+        loader: ModelWeightLoader<Self>,
+        default_quant: LoadTimeQuantBits,
+    ) -> Result<BlueprintDecoderModel<Self>>;
+}
+
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+impl BlueprintOpsBackend for tensa_metal::MetalContext {
+    fn load_blueprint_decoder(
+        dev: Arc<Self>,
+        dir: &Path,
+        default_quant: LoadTimeQuantBits,
+    ) -> Result<BlueprintDecoderModel<Self>> {
+        let lib = tensa_ops::metal::SharedOpsLibrary::load(Arc::clone(&dev))?;
+        BlueprintDecoderModel::load_from_dir_with_library(
+            dev,
+            Some(lib.library()),
+            dir,
+            default_quant,
+        )
+    }
+
+    fn load_blueprint_decoder_with_spec(
+        dev: Arc<Self>,
+        blueprint: DecoderBlueprint,
+        loader: ModelWeightLoader<Self>,
+        default_quant: LoadTimeQuantBits,
+    ) -> Result<BlueprintDecoderModel<Self>> {
+        let lib = tensa_ops::metal::SharedOpsLibrary::load(Arc::clone(&dev))?;
+        BlueprintDecoderModel::from_blueprint_and_loader(
+            dev,
+            Some(lib.library()),
+            blueprint,
+            loader,
+            default_quant,
+        )
+    }
+}
+
+#[cfg(feature = "cuda")]
+impl BlueprintOpsBackend for tensa_cuda::CudaContext {
+    fn load_blueprint_decoder(
+        dev: Arc<Self>,
+        dir: &Path,
+        default_quant: LoadTimeQuantBits,
+    ) -> Result<BlueprintDecoderModel<Self>> {
+        let lib = tensa_ops::cuda::SharedOpsLibrary::load(Arc::clone(&dev))?;
+        BlueprintDecoderModel::load_from_dir_with_library(
+            dev,
+            Some(lib.library()),
+            dir,
+            default_quant,
+        )
+    }
+
+    fn load_blueprint_decoder_with_spec(
+        dev: Arc<Self>,
+        blueprint: DecoderBlueprint,
+        loader: ModelWeightLoader<Self>,
+        default_quant: LoadTimeQuantBits,
+    ) -> Result<BlueprintDecoderModel<Self>> {
+        let lib = tensa_ops::cuda::SharedOpsLibrary::load(Arc::clone(&dev))?;
+        BlueprintDecoderModel::from_blueprint_and_loader(
+            dev,
+            Some(lib.library()),
+            blueprint,
+            loader,
+            default_quant,
+        )
     }
 }

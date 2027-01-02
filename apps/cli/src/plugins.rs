@@ -14,7 +14,7 @@ use tensa_server_builtins::{self as host, serve};
 use crate::hub::{HubOptions, resolve_or_download_model};
 use crate::{
     ServeArgs,
-    serve_args::{derive_model_ids, parse_model_arg, resolve_generic_model},
+    serve_args::{derive_model_ids, parse_kv_cache_arg, parse_model_arg, resolve_generic_model},
 };
 
 macro_rules! push_preloads {
@@ -91,6 +91,9 @@ pub fn resolve_serve_preload(args: &ServeArgs) -> Preload {
 /// Resolve startup flags and offline cache candidates before opening the runtime.
 pub async fn resolve_serve_models(args: &ServeArgs) -> Result<Vec<ModelSpec>> {
     let (llm, media, extra) = (&args.llm, &args.media, &args.extra);
+    let kv_mode = parse_kv_cache_arg(&llm.kv_cache)?;
+    #[cfg(feature = "mla")]
+    host::blueprint_lm::set_default_kv_quant_mode(host::blueprint_lm::to_kv_quant_mode(kv_mode));
 
     #[cfg(feature = "decide")]
     let adapters = extra
@@ -105,7 +108,7 @@ pub async fn resolve_serve_models(args: &ServeArgs) -> Result<Vec<ModelSpec>> {
     let mut explicit_ids: HashSet<String> = HashSet::new();
     let mut explicit_groups: HashSet<CapabilityGroup> = HashSet::new();
     if !args.models.is_empty() {
-        let registry = host::builtin_registry();
+        let registry = host::builtin_registry_with_kv_mode(kv_mode);
         for raw in &args.models {
             let spec = resolve_generic_model(raw, &registry)?;
             if let Some(id) = spec.id() {

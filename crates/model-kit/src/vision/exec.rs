@@ -16,8 +16,8 @@ use tensa_core::{
 };
 use tensa_ops::{
     ActivationDType, InferPagedAttnParams, MRoPeSectionSpec, SharedDenseBf16Ops,
-    SharedDiffusionOps, SharedInferOps, SharedLinearWeight, SharedMRoPeOps, SharedQuantOps,
-    build_vit_2d_positions,
+    SharedDiffusionOps, SharedGgufOps, SharedInferOps, SharedLinearWeight, SharedMRoPeOps,
+    SharedNvfpOps, SharedQuantOps, UnifiedLinearOps, build_vit_2d_positions,
 };
 
 use super::{
@@ -39,12 +39,17 @@ pub(crate) struct VisionGpuOps<B: Backend> {
     pub(crate) infer: SharedInferOps<B>,
     pub(crate) diffusion: SharedDiffusionOps<B>,
     pub(crate) mrope: SharedMRoPeOps<B>,
+    pub(crate) gguf: Option<SharedGgufOps<B>>,
+    pub(crate) nvfp: Option<SharedNvfpOps<B>>,
     pub(crate) geglu_bf16: B::Kernel,
 }
 
 impl<B: Backend> fmt::Debug for VisionGpuOps<B> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("VisionGpuOps").finish_non_exhaustive()
+        f.debug_struct("VisionGpuOps")
+            .field("has_gguf", &self.gguf.is_some())
+            .field("has_nvfp", &self.nvfp.is_some())
+            .finish_non_exhaustive()
     }
 }
 
@@ -56,8 +61,22 @@ impl<B: Backend> VisionGpuOps<B> {
             infer: SharedInferOps::from_library(lib, ActivationDType::Bf16)?,
             diffusion: SharedDiffusionOps::from_library(lib)?,
             mrope: SharedMRoPeOps::from_library(lib)?,
+            gguf: SharedGgufOps::from_library(lib).ok(),
+            nvfp: SharedNvfpOps::from_library(dev, lib).ok(),
             geglu_bf16: lib.kernel("geglu_bf16")?,
         })
+    }
+
+    #[inline]
+    pub(crate) fn unified_linear_ops(&self) -> UnifiedLinearOps<'_, B> {
+        let mut uops = UnifiedLinearOps::new(&self.dense, &self.quant).with_infer(&self.infer);
+        if let Some(ref g) = self.gguf {
+            uops = uops.with_gguf(g);
+        }
+        if let Some(ref n) = self.nvfp {
+            uops = uops.with_nvfp(n);
+        }
+        uops
     }
 
     pub(crate) fn linear_with_bias(
@@ -70,50 +89,35 @@ impl<B: Backend> VisionGpuOps<B> {
         m: usize,
     ) -> Result<()> {
         let (out_dim, in_dim) = proj.weight.dims();
-        match &proj.weight {
-            SharedLinearWeight::Bf16 { buf, .. } => {
-                self.dense.linear_bf16(
-                    batch,
-                    x,
-                    buf.view(),
-                    proj.bias.as_ref().map(DeviceBuffer::view),
-                    y,
-                    m,
-                    in_dim,
-                    out_dim,
-                    true,
-                )?;
-            }
-            SharedLinearWeight::Quant(_)
-            | SharedLinearWeight::Marlin(_)
-            | SharedLinearWeight::BlockFp8 { .. }
-            | SharedLinearWeight::NvFp4 { .. }
-            | SharedLinearWeight::Gguf { .. } => {
-                proj.weight.linear_bf16_with(
-                    batch,
-                    &self.quant,
-                    x,
-                    y,
-                    m,
-                    |enc, xv, wv, yv, mm, kk, nn| {
-                        self.dense
-                            .linear_bf16(enc, xv, wv, None, yv, mm, kk, nn, true)
-                    },
-                )?;
-                if let Some(ref b) = proj.bias {
-                    let ones_bytes = m.saturating_mul(out_dim).saturating_mul(2);
-                    self.diffusion.gated_residual_add_bf16(
-                        batch,
-                        y,
-                        ones.subslice(0, ones_bytes)?,
-                        b.view(),
-                        y,
-                        m,
-                        out_dim,
-                        true,
-                    )?;
-                }
-            }
+        if let (SharedLinearWeight::Bf16 { buf, .. }, Some(bias)) = (&proj.weight, &proj.bias) {
+            self.dense.linear_bf16(
+                batch,
+                x,
+                buf.view(),
+                Some(bias.view()),
+                y,
+                m,
+                in_dim,
+                out_dim,
+                true,
+            )?;
+            return Ok(());
+        }
+        let uops = self.unified_linear_ops();
+        proj.weight
+            .encode_forward_bf16(batch, &uops, x, B::reborrow(y), m)?;
+        if let Some(ref b) = proj.bias {
+            let ones_bytes = m.saturating_mul(out_dim).saturating_mul(2);
+            self.diffusion.gated_residual_add_bf16(
+                batch,
+                B::reborrow(y),
+                ones.subslice(0, ones_bytes)?,
+                b.view(),
+                y,
+                m,
+                out_dim,
+                true,
+            )?;
         }
         Ok(())
     }

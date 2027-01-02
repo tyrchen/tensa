@@ -7,14 +7,18 @@
 use half::bf16;
 use tensa_core::{Backend, BatchOptions, CommandList, DeviceBuffer, KernelEncoder};
 use tensa_ops::{
-    DecodeStepGraph, InferPagedAttnParams, InferQkRopeParams, MoeRouterTrainParams,
-    MoeSigmoidRouterParams, SwiGluMoeParams, decode_graph_key,
+    DecodeStepGraph, InferPagedAttnParams, InferQkRopeParams, MRoPeSectionSpec,
+    MoeRouterTrainParams, MoeSigmoidRouterParams, SwiGluMoeParams, decode_graph_key,
 };
 
 use super::{
     BlueprintInput, BlueprintOutput, BlueprintReadout,
     cpu_exec::host_softmax_topk,
     gpu_ops::{BlueprintGpuOps, read_blueprint_output},
+    kv_exec::{
+        encode_qkv_and_rope_gpu, encode_quant_kv_and_attn_gpu, finish_attn_o_proj_and_pre_ffn_gpu,
+        host_assisted_quant_kv_and_attn_gpu, supports_single_batch_quant_kv,
+    },
     lora::{BlueprintLoraOverlay, LayerLoraOverlay},
     scratch::BlueprintScratch,
     spec::{ChannelMixerSpec, DecoderBlueprint, LayerBlueprint, MoeRouterSpec, PosEncodingSpec},
@@ -22,7 +26,7 @@ use super::{
 };
 use crate::{
     error::{ModelKitError, Result},
-    kv_cache::UnifiedKvCache,
+    kv_cache::{KvDType, UnifiedKvCache},
     transformer::NormPlacement,
 };
 
@@ -71,12 +75,30 @@ pub(crate) fn forward_gpu<B: Backend>(
     scratch: &mut BlueprintScratch<B>,
     input: BlueprintInput<'_>,
     start_pos: usize,
+    rope_pos_offset: i32,
+    mrope: Option<(&[i32], MRoPeSectionSpec)>,
     readout: BlueprintReadout,
     bidirectional: bool,
 ) -> Result<BlueprintOutput> {
     let m = input.len();
     let is_tokens = matches!(input, BlueprintInput::Tokens(_));
+    let kv_dtype = kv_cache.config().dtype;
+    let single_batch_kv = supports_single_batch_quant_kv(ops, kv_cache, bidirectional);
     let mut reallocated = scratch.ensure_batch_cap(dev, bp, m)?;
+    let needs_deq_buf = !single_batch_kv
+        || (kv_dtype == KvDType::RotQ4
+            && bp
+                .layers
+                .iter()
+                .any(|l| l.token_mixer.window_size().is_some()));
+    reallocated |= scratch.ensure_quant_kv_scratch(
+        dev,
+        bp,
+        kv_dtype,
+        m,
+        kv_cache.max_seq_len(),
+        needs_deq_buf,
+    )?;
     if let Some(lo) = lora
         && !lo.is_empty()
     {
@@ -95,16 +117,31 @@ pub(crate) fn forward_gpu<B: Backend>(
         BlueprintInput::EmbedsBf16(embeds, _) => dev.write_device_slice(&mut scratch.h, embeds)?,
     }
     let mut pos_u32 = Vec::with_capacity(m);
-    let mut pos3 = Vec::with_capacity(m * 3);
-    for t in 0..m {
-        let p = start_pos + t;
-        pos_u32.push(u32::try_from(p).unwrap_or(u32::MAX));
-        pos3.push(i32::try_from(p).unwrap_or(i32::MAX));
-        pos3.push(0);
-        pos3.push(0);
+    if let Some((pos_ids, _)) = mrope {
+        if pos_ids.len() < m * 3 {
+            return Err(ModelKitError::InvalidInput(format!(
+                "mrope pos_ids too short: got {}, expected {}",
+                pos_ids.len(),
+                m * 3
+            )));
+        }
+        for t in 0..m {
+            pos_u32.push(u32::try_from(pos_ids[t * 3].max(0)).unwrap_or(0));
+        }
+        dev.write_device_slice(&mut scratch.pos_u32, &pos_u32)?;
+        dev.write_device_slice(&mut scratch.rope_pos3, &pos_ids[..m * 3])?;
+    } else {
+        let mut pos3 = Vec::with_capacity(m * 3);
+        for t in 0..m {
+            let p = ((start_pos + t) as i64 + i64::from(rope_pos_offset)).max(0);
+            pos_u32.push(u32::try_from(p).unwrap_or(u32::MAX));
+            pos3.push(i32::try_from(p).unwrap_or(i32::MAX));
+            pos3.push(0);
+            pos3.push(0);
+        }
+        dev.write_device_slice(&mut scratch.pos_u32, &pos_u32)?;
+        dev.write_device_slice(&mut scratch.rope_pos3, &pos3)?;
     }
-    dev.write_device_slice(&mut scratch.pos_u32, &pos_u32)?;
-    dev.write_device_slice(&mut scratch.rope_pos3, &pos3)?;
 
     for (l_idx, _) in bp.layers.iter().enumerate() {
         let cap = kv_cache.layer_capacity(l_idx)?;
@@ -150,24 +187,32 @@ pub(crate) fn forward_gpu<B: Backend>(
         )
     }) && ops.moe_router_softmax.is_none();
 
-    if m == 1
+    let mrope_spec = mrope.map(|(_, s)| s);
+    let can_graph_capture = m == 1
         && is_tokens
+        && mrope_spec.is_none()
         && !needs_host_moe_router
+        && single_batch_kv
         && !bidirectional
         && readout == BlueprintReadout::LastLogits
-    {
-        let gkey = if can_use_constant_decode_graph(bp, ops) {
+        && matches!(kv_dtype, KvDType::Bf16 | KvDType::Fp8E4m3);
+
+    if can_graph_capture {
+        let gkey = if kv_dtype == KvDType::Bf16 && can_use_constant_decode_graph(bp, ops) {
             decode_graph_key(&[0, 1])
+        } else if kv_dtype == KvDType::Fp8E4m3 {
+            decode_graph_key(&[0xF8E4, 1])
         } else {
             let slot0 = kv_cache.slot_for_pos(0, start_pos)?;
             decode_graph_key(&[slot0 as u64, 1])
         };
         step_graph.run_or_capture_sync(gkey, || {
             encode_and_submit_single_batch(
-                dev, ops, bp, weights, lora, kv_cache, scratch, m, start_pos, readout, false, true,
+                dev, ops, bp, weights, lora, kv_cache, scratch, m, start_pos, mrope_spec, readout,
+                false, true,
             )
         })?;
-    } else if !needs_host_moe_router {
+    } else if !needs_host_moe_router && single_batch_kv {
         encode_and_submit_single_batch(
             dev,
             ops,
@@ -178,12 +223,13 @@ pub(crate) fn forward_gpu<B: Backend>(
             scratch,
             m,
             start_pos,
+            mrope_spec,
             readout,
             bidirectional,
             is_tokens,
         )?;
     } else {
-        run_with_host_softmax_moe_fallback(
+        run_with_host_step_fallback(
             dev,
             ops,
             bp,
@@ -193,9 +239,11 @@ pub(crate) fn forward_gpu<B: Backend>(
             scratch,
             m,
             start_pos,
+            mrope_spec,
             readout,
             bidirectional,
             is_tokens,
+            single_batch_kv,
         )?;
     }
 
@@ -213,6 +261,7 @@ fn encode_and_submit_single_batch<B: Backend>(
     scratch: &BlueprintScratch<B>,
     m: usize,
     start_pos: usize,
+    mrope_spec: Option<MRoPeSectionSpec>,
     readout: BlueprintReadout,
     bidirectional: bool,
     run_embed: bool,
@@ -236,6 +285,7 @@ fn encode_and_submit_single_batch<B: Backend>(
             l_idx,
             m,
             start_pos,
+            mrope_spec,
             bidirectional,
         )?;
         encode_channel_and_residual_gpu(&mut batch, ops, bp, layer_bp, lw, layer_lora, scratch, m)?;
@@ -259,16 +309,15 @@ fn encode_attn_and_pre_ffn_gpu<B: Backend>(
     l_idx: usize,
     m: usize,
     start_pos: usize,
+    mrope_spec: Option<MRoPeSectionSpec>,
     bidirectional: bool,
 ) -> Result<()> {
     let lora_sv = scratch.lora_scratch.as_ref().map(DeviceBuffer::view);
     let q_lora = layer_lora.and_then(|l| l.q_proj.as_ref());
     let k_lora = layer_lora.and_then(|l| l.k_proj.as_ref());
     let v_lora = layer_lora.and_then(|l| l.v_proj.as_ref());
-    let o_lora = layer_lora.and_then(|l| l.o_proj.as_ref());
     let d = bp.hidden_size;
     let h_bytes = m.saturating_mul(d).saturating_mul(2);
-    let h_elems = m.saturating_mul(d);
     let eps = layer_bp.norm.eps();
 
     let n_heads = layer_bp.token_mixer.num_heads();
@@ -291,7 +340,11 @@ fn encode_attn_and_pre_ffn_gpu<B: Backend>(
         eps,
     )?;
 
-    let fused_decode_kv = m == 1 && supports_fused_qk_rope_scatter(layer_bp);
+    let kv_dtype = kv_cache.config().dtype;
+    let fused_decode_kv = m == 1
+        && mrope_spec.is_none()
+        && kv_dtype == KvDType::Bf16
+        && supports_fused_qk_rope_scatter(layer_bp);
     if fused_decode_kv {
         let qkv_stride = q_dim + 2 * kv_dim;
         ops.linear_proj(
@@ -322,7 +375,7 @@ fn encode_attn_and_pre_ffn_gpu<B: Backend>(
             scratch.ones.view(),
             1,
             v_lora,
-            lora_sv.map(B::reborrow),
+            lora_sv,
         )?;
         let PosEncodingSpec::Rope { theta, .. } = layer_bp.pos_encoding;
         let q_norm_v = lw
@@ -356,85 +409,17 @@ fn encode_attn_and_pre_ffn_gpu<B: Backend>(
             },
         )?;
     } else {
-        ops.linear_proj(
-            batch,
-            &lw.attn.q_proj,
-            scratch.norm_buf.slice(0, h_bytes)?,
-            scratch.q.slice(0, q_bytes)?,
-            scratch.ones.view(),
-            m,
-            q_lora,
-            lora_sv.map(B::reborrow),
+        encode_qkv_and_rope_gpu(
+            batch, ops, bp, layer_bp, lw, layer_lora, scratch, m, mrope_spec,
         )?;
-        ops.linear_proj(
-            batch,
-            &lw.attn.k_proj,
-            scratch.norm_buf.slice(0, h_bytes)?,
-            scratch.k.slice(0, kv_bytes)?,
-            scratch.ones.view(),
-            m,
-            k_lora,
-            lora_sv.map(B::reborrow),
-        )?;
-        ops.linear_proj(
-            batch,
-            &lw.attn.v_proj,
-            scratch.norm_buf.slice(0, h_bytes)?,
-            scratch.v.slice(0, kv_bytes)?,
-            scratch.ones.view(),
-            m,
-            v_lora,
-            lora_sv.map(B::reborrow),
-        )?;
-        if let (Some(qn), Some(kn)) = (&lw.attn.q_norm, &lw.attn.k_norm) {
-            ops.dense.rmsnorm_bf16(
-                batch,
-                scratch.q.slice(0, q_bytes)?,
-                qn.view(),
-                scratch.q.slice(0, q_bytes)?,
-                m * n_heads,
-                hd,
-                eps,
+        if kv_dtype != KvDType::Bf16 {
+            encode_quant_kv_and_attn_gpu(
+                batch, ops, layer_bp, kv_cache, scratch, l_idx, m, start_pos,
             )?;
-            ops.dense.rmsnorm_bf16(
-                batch,
-                scratch.k.slice(0, kv_bytes)?,
-                kn.view(),
-                scratch.k.slice(0, kv_bytes)?,
-                m * n_kv,
-                hd,
-                eps,
-            )?;
+            return finish_attn_o_proj_and_pre_ffn_gpu(
+                batch, ops, bp, layer_bp, lw, layer_lora, scratch, m,
+            );
         }
-        let PosEncodingSpec::Rope {
-            theta, interleaved, ..
-        } = layer_bp.pos_encoding;
-        let rot_pairs = u32::try_from(layer_bp.pos_encoding.rotary_pairs(hd)).unwrap_or(1);
-        let pos3_v = scratch.rope_pos3.slice(0, m * 12)?;
-        ops.diffusion.rope_nd_bf16(
-            batch,
-            scratch.q.slice(0, q_bytes)?,
-            pos3_v,
-            scratch.q.slice(0, q_bytes)?,
-            m,
-            n_heads,
-            hd,
-            [rot_pairs, 0, 0],
-            interleaved,
-            theta,
-        )?;
-        ops.diffusion.rope_nd_bf16(
-            batch,
-            scratch.k.slice(0, kv_bytes)?,
-            pos3_v,
-            scratch.k.slice(0, kv_bytes)?,
-            m,
-            n_kv,
-            hd,
-            [rot_pairs, 0, 0],
-            interleaved,
-            theta,
-        )?;
         let kv_row_bytes = kv_dim * 2;
         for t in 0..m {
             let slot = kv_cache.slot_for_pos(l_idx, start_pos + t)?;
@@ -492,47 +477,7 @@ fn encode_attn_and_pre_ffn_gpu<B: Backend>(
         },
     )?;
 
-    ops.linear_proj(
-        batch,
-        &lw.attn.o_proj,
-        scratch.attn_out.slice(0, q_bytes)?,
-        scratch.proj_out.slice(0, h_bytes)?,
-        scratch.ones.view(),
-        m,
-        o_lora,
-        lora_sv,
-    )?;
-    if layer_bp.norm_placement == NormPlacement::PreAndPostNorm
-        && let Some(ref pan) = lw.post_attn_norm
-    {
-        ops.dense.rmsnorm_bf16(
-            batch,
-            scratch.proj_out.slice(0, h_bytes)?,
-            pan.view(),
-            scratch.proj_out.slice(0, h_bytes)?,
-            m,
-            d,
-            eps,
-        )?;
-    }
-    ops.dense.add_scaled_bf16(
-        batch,
-        scratch.h.slice(0, h_bytes)?,
-        scratch.proj_out.slice(0, h_bytes)?,
-        scratch.h.slice(0, h_bytes)?,
-        1.0,
-        h_elems,
-    )?;
-    ops.dense.rmsnorm_bf16(
-        batch,
-        scratch.h.slice(0, h_bytes)?,
-        lw.pre_ffn_norm.view(),
-        scratch.norm_buf.slice(0, h_bytes)?,
-        m,
-        d,
-        eps,
-    )?;
-    Ok(())
+    finish_attn_o_proj_and_pre_ffn_gpu(batch, ops, bp, layer_bp, lw, layer_lora, scratch, m)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -864,24 +809,26 @@ fn encode_channel_and_residual_gpu<B: Backend>(
     }
 }
 
-/// Fallback used ONLY on standalone Metal builds where `tensa-ops/train` (and therefore
-/// `moe_router_topk_softmax_fwd_f32`) was not compiled into the metallib. On CUDA and full
-/// workspace builds, `moe_router_topk_softmax_fwd_f32` is always present and the single-batch
-/// zero-sync GPU path above is used exclusively.
+/// Layer-stepping GPU fallback used for host-assisted quantized KV (`Int8`, or `Fp8E4m3` without
+/// `SharedPagedInferOps`) or standalone Metal builds where `moe_router_topk_softmax_fwd_f32` is
+/// unavailable. On CUDA and full workspace builds with `Bf16` / `Fp8E4m3` / `RotQ4`, the
+/// single-batch zero-sync GPU path above is used exclusively.
 #[allow(clippy::too_many_arguments)]
-fn run_with_host_softmax_moe_fallback<B: Backend>(
+fn run_with_host_step_fallback<B: Backend>(
     dev: &B,
     ops: &BlueprintGpuOps<B>,
     bp: &DecoderBlueprint,
     weights: &BlueprintWeights<B>,
     lora: Option<&BlueprintLoraOverlay<B>>,
-    kv_cache: &UnifiedKvCache<B>,
+    kv_cache: &mut UnifiedKvCache<B>,
     scratch: &mut BlueprintScratch<B>,
     m: usize,
     start_pos: usize,
+    mrope_spec: Option<MRoPeSectionSpec>,
     readout: BlueprintReadout,
     bidirectional: bool,
     run_embed: bool,
+    single_batch_kv: bool,
 ) -> Result<()> {
     let d = bp.hidden_size;
     let h_bytes = m.saturating_mul(d).saturating_mul(2);
@@ -893,20 +840,51 @@ fn run_with_host_softmax_moe_fallback<B: Backend>(
 
     for (l_idx, (layer_bp, lw)) in bp.layers.iter().zip(&weights.layers).enumerate() {
         let layer_lora = lora.and_then(|lo| lo.layer(l_idx));
-        encode_attn_and_pre_ffn_gpu(
-            &mut batch,
-            ops,
-            bp,
-            layer_bp,
-            lw,
-            layer_lora,
-            kv_cache,
-            scratch,
-            l_idx,
-            m,
-            start_pos,
-            bidirectional,
-        )?;
+        if single_batch_kv {
+            encode_attn_and_pre_ffn_gpu(
+                &mut batch,
+                ops,
+                bp,
+                layer_bp,
+                lw,
+                layer_lora,
+                kv_cache,
+                scratch,
+                l_idx,
+                m,
+                start_pos,
+                mrope_spec,
+                bidirectional,
+            )?;
+        } else {
+            ops.dense.rmsnorm_bf16(
+                &mut batch,
+                scratch.h.slice(0, h_bytes)?,
+                lw.input_norm.view(),
+                scratch.norm_buf.slice(0, h_bytes)?,
+                m,
+                d,
+                layer_bp.norm.eps(),
+            )?;
+            encode_qkv_and_rope_gpu(
+                &mut batch, ops, bp, layer_bp, lw, layer_lora, scratch, m, mrope_spec,
+            )?;
+            host_assisted_quant_kv_and_attn_gpu(
+                dev,
+                &mut batch,
+                ops,
+                layer_bp,
+                kv_cache,
+                scratch,
+                l_idx,
+                m,
+                start_pos,
+                bidirectional,
+            )?;
+            finish_attn_o_proj_and_pre_ffn_gpu(
+                &mut batch, ops, bp, layer_bp, lw, layer_lora, scratch, m,
+            )?;
+        }
 
         if let (
             ChannelMixerSpec::SparseMoe {
@@ -918,6 +896,7 @@ fn run_with_host_softmax_moe_fallback<B: Backend>(
             },
             ChannelWeights::SparseMoe(moe_w),
         ) = (&layer_bp.channel_mixer, &lw.channel)
+            && ops.moe_router_softmax.is_none()
         {
             let e = *num_experts;
             let k = *top_k;

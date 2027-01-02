@@ -901,7 +901,10 @@ fn resolve_linear_prefix<B: Backend>(
     candidates: &[String],
 ) -> Result<String> {
     for p in candidates {
-        if loader.contains(&format!("{p}.weight")) {
+        if loader.contains(&format!("{p}.weight"))
+            || loader.contains(&format!("{p}.qweight"))
+            || loader.contains(p)
+        {
             return Ok(p.clone());
         }
     }
@@ -920,8 +923,10 @@ fn load_linear_with_bias<B: Backend>(
 ) -> Result<VisionLinear<B>> {
     for p in prefix_candidates {
         let w_key = format!("{p}.weight");
-        if loader.contains(&w_key) {
-            let weight = loader.load_linear(p, out_dim, in_dim, Some(default_quant), None)?;
+        let qw_key = format!("{p}.qweight");
+        if loader.contains(&w_key) || loader.contains(&qw_key) || loader.contains(p) {
+            let weight =
+                loader.load_unified_linear(p, out_dim, in_dim, Some(default_quant), None)?;
             let b_key = format!("{p}.bias");
             let bias = loader.load_optional_bias_bf16(&b_key, out_dim)?;
             return Ok(VisionLinear { weight, bias });
@@ -931,6 +936,42 @@ fn load_linear_with_bias<B: Backend>(
         .first()
         .map_or_else(|| "<empty>.weight".to_owned(), |s| format!("{s}.weight"));
     Err(ModelKitError::MissingTensor { name: first })
+}
+
+/// Auto-detects the multimodal projector kind present in `loader` for a VLM checkpoint.
+pub(crate) fn detect_projector_kind_from_loader<B: Backend>(
+    loader: &ModelWeightLoader<B>,
+    cfg: &VisionTowerConfig,
+) -> VisionProjectorKind {
+    let pfx = detect_projector_prefix(loader);
+    let has = |suffix: &str| {
+        loader.contains(&format!("{pfx}{suffix}.weight"))
+            || loader.contains(&format!("{pfx}{suffix}.qweight"))
+    };
+    if cfg.spatial_merge_size > 1
+        && (has("mlp.0") || has("linear_fc1") || has("fc1") || has("linear_1"))
+    {
+        return VisionProjectorKind::SpatialMergeMlp {
+            spatial_merge_size: cfg.spatial_merge_size,
+            activation: VisionProjectorActivation::Gelu,
+        };
+    }
+    if (has("linear_1") || has("linear_fc1") || has("fc1") || has("mlp.0") || has("0"))
+        && (has("linear_2") || has("linear_fc2") || has("fc2") || has("mlp.2") || has("2"))
+    {
+        return cfg
+            .projector_kind
+            .unwrap_or(VisionProjectorKind::Mlp2Layer {
+                activation: VisionProjectorActivation::Gelu,
+            });
+    }
+    if has("linear") || has("proj") || has("linear_1") || has("0") {
+        return VisionProjectorKind::Linear;
+    }
+    cfg.projector_kind
+        .unwrap_or(VisionProjectorKind::Mlp2Layer {
+            activation: VisionProjectorActivation::Gelu,
+        })
 }
 
 fn split_linear_rows<B: Backend>(

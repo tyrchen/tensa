@@ -62,6 +62,91 @@ pub enum KvDType {
     RotQ4,
 }
 
+/// Runtime KV-cache quantization mode selectable by serving engines and CLI flags
+/// (`--kv-cache <bf16|fp8|int8|rotq4>`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum KvQuantMode {
+    /// Lossless BF16 KV cache (default fast path).
+    #[default]
+    Bf16,
+    /// OCP FP8 E4M3 quantized KV cache (~2x VRAM savings).
+    #[serde(rename = "fp8", alias = "fp8_e4m3", alias = "fp8e4m3")]
+    Fp8E4m3,
+    /// Symmetric signed 8-bit integer quantized KV cache (~2x VRAM savings).
+    Int8,
+    /// 4-bit Walsh-Hadamard rotated quantized KV cache (~3.2x-4x VRAM savings).
+    RotQ4,
+}
+
+impl KvQuantMode {
+    /// Converts this runtime mode into its corresponding [`KvDType`].
+    #[must_use]
+    pub const fn to_kv_dtype(self) -> KvDType {
+        match self {
+            Self::Bf16 => KvDType::Bf16,
+            Self::Fp8E4m3 => KvDType::Fp8E4m3,
+            Self::Int8 => KvDType::Int8,
+            Self::RotQ4 => KvDType::RotQ4,
+        }
+    }
+
+    /// Canonical lowercase CLI / API wire string (`"bf16"`, `"fp8"`, `"int8"`, `"rotq4"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Bf16 => "bf16",
+            Self::Fp8E4m3 => "fp8",
+            Self::Int8 => "int8",
+            Self::RotQ4 => "rotq4",
+        }
+    }
+}
+
+impl fmt::Display for KvQuantMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for KvQuantMode {
+    type Err = ModelKitError;
+
+    fn from_str(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "bf16" | "16" => Ok(Self::Bf16),
+            "fp8" | "fp8_e4m3" | "fp8e4m3" | "e4m3" => Ok(Self::Fp8E4m3),
+            "int8" | "i8" | "q8" => Ok(Self::Int8),
+            "rotq4" | "q4" | "4" => Ok(Self::RotQ4),
+            other => Err(ModelKitError::InvalidConfig(format!(
+                "invalid kv-cache mode `{other}` (expected `bf16`, `fp8`, `int8`, or `rotq4`)"
+            ))),
+        }
+    }
+}
+
+impl From<KvQuantMode> for KvDType {
+    fn from(mode: KvQuantMode) -> Self {
+        mode.to_kv_dtype()
+    }
+}
+
+impl TryFrom<KvDType> for KvQuantMode {
+    type Error = ModelKitError;
+
+    fn try_from(dtype: KvDType) -> Result<Self> {
+        match dtype {
+            KvDType::Bf16 => Ok(Self::Bf16),
+            KvDType::Fp8E4m3 => Ok(Self::Fp8E4m3),
+            KvDType::Int8 => Ok(Self::Int8),
+            KvDType::RotQ4 => Ok(Self::RotQ4),
+            other => Err(ModelKitError::InvalidConfig(format!(
+                "KvDType::{other:?} is not a supported runtime KvQuantMode"
+            ))),
+        }
+    }
+}
+
 impl KvDType {
     /// Nominal element size in bytes (`2` for `Bf16`/`F16`, `4` for `F32`, `1` for 8-bit and
     /// sub-byte packed formats).

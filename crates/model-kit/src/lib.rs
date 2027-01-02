@@ -46,9 +46,9 @@ pub mod vision;
 pub mod weight_loader;
 
 pub use blueprint::{
-    BlueprintDecoderModel, BlueprintOpsBackend, BlueprintSession, ChannelMixerSpec,
-    DecoderBlueprint, DecoderFamily, LayerBlueprint, MoeRouterSpec, NormSpec, PosEncodingSpec,
-    TokenMixerSpec,
+    BlueprintDecoderModel, BlueprintLoraOverlay, BlueprintLoraTarget, BlueprintOpsBackend,
+    BlueprintSession, ChannelMixerSpec, DecoderBlueprint, DecoderFamily, LayerBlueprint,
+    MoeRouterSpec, NormSpec, PosEncodingSpec, TokenMixerSpec,
 };
 pub use diffusion::{
     ConditioningEmbeddings, DiTConfig, DiffusionGuidanceConfig, FlowMatchConfig,
@@ -72,7 +72,9 @@ pub use hybrid_decoder::{
     HybridGenerateOutcome, HybridLayerKind, HybridModelRunner, HybridPrefixSnapshot, HybridStepFn,
     MoeLayerMetadata,
 };
-pub use kv_cache::{KvCacheConfig, KvCacheSnapshot, KvDType, KvLayerLayout, UnifiedKvCache};
+pub use kv_cache::{
+    KvCacheConfig, KvCacheSnapshot, KvDType, KvLayerLayout, KvQuantMode, UnifiedKvCache,
+};
 #[cfg(any(feature = "cuda", target_os = "macos", target_os = "ios"))]
 pub use runtime::{
     ActiveBackendResidencySet, ActiveBatch, ActiveBuffer, ActiveBufferSlice, ActiveDeviceContext,
@@ -100,10 +102,12 @@ pub use transformer::{
     SessionPrefixSnapshot, TransformerBlockConfig,
 };
 pub use vision::{
-    BlueprintVlmModel, ImagePreprocessor, ImagePreprocessorConfig, PixtralVitTower,
-    PreparedVlmInputs, PreprocessedImages, PreprocessedNchwImage, QwenNaViTTower, RawImage,
-    ResizeFilter, ResizeMode, Siglip2Tower, VisionArchitecture, VisionEmbeddings, VisionMlpKind,
-    VisionNormKind, VisionOpsBackend, VisionProjector, VisionProjectorActivation,
-    VisionProjectorKind, VisionTower, VisionTowerConfig, smart_resize,
+    BlueprintVlmModel, DEFAULT_VLM_MAX_IMAGE_BYTES, DEFAULT_VLM_MAX_IMAGES,
+    DEFAULT_VLM_MAX_PIXELS_PER_IMAGE, DEFAULT_VLM_MAX_TOTAL_IMAGE_BYTES, ImagePreprocessor,
+    ImagePreprocessorConfig, PixtralVitTower, PreparedVlmInputs, PreprocessedImages,
+    PreprocessedNchwImage, QwenNaViTTower, RawImage, ResizeFilter, ResizeMode, Siglip2Tower,
+    VisionArchitecture, VisionEmbeddings, VisionMlpKind, VisionNormKind, VisionOpsBackend,
+    VisionProjector, VisionProjectorActivation, VisionProjectorKind, VisionTower,
+    VisionTowerConfig, VlmInputLimits, VlmOpsBackend, smart_resize,
 };
 pub use weight_loader::{ModelWeightLoader, WeightLoaderRef, WeightSource};

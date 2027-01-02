@@ -1875,12 +1875,12 @@ fn test_cli_serve_rejects_bad_qwen4_config_or_dense_bits_without_binding() {
             "127.0.0.1:0",
             "--data-dir",
             &tmp.path().join("data_q2").to_string_lossy(),
-            "--qwen4-model-dir",
-            &fake_model_dir.to_string_lossy(),
             "--config",
             &tmp.path()
                 .join("missing_serve_config.yaml")
                 .to_string_lossy(),
+            "--qwen4-model-dir",
+            &fake_model_dir.to_string_lossy(),
         ],
     );
     assert!(!bad_cfg.status.success());
@@ -1888,5 +1888,44 @@ fn test_cli_serve_rejects_bad_qwen4_config_or_dense_bits_without_binding() {
     assert!(
         err_cfg.contains("failed to load config") || is_gpuless_host_err(&err_cfg),
         "unexpected stderr: {err_cfg}"
+    );
+}
+
+#[test]
+fn test_cli_serve_kv_cache_flag_help_and_validation() {
+    let tmp = TempDir::new().unwrap();
+
+    // 1. `tensa serve --help` documents `--kv-cache` and `TENSA_KV_CACHE`.
+    let help = run_tensa(tmp.path(), &["serve", "--help"]);
+    assert!(help.status.success(), "stderr: {}", stderr_str(&help));
+    let help_out = stdout_str(&help);
+    assert!(
+        help_out.contains("--kv-cache") && help_out.contains("TENSA_KV_CACHE"),
+        "expected --kv-cache / TENSA_KV_CACHE in help:\n{help_out}"
+    );
+
+    // 2. Invalid `--kv-cache` value fails fast before binding TCP.
+    let bad_kv = run_tensa(
+        tmp.path(),
+        &["serve", "--bind", "127.0.0.1:0", "--kv-cache", "bogus_kv"],
+    );
+    assert!(!bad_kv.status.success());
+    let err_kv = stderr_str(&bad_kv);
+    assert!(
+        err_kv.contains("invalid --kv-cache") && err_kv.contains("rotq4"),
+        "unexpected stderr for bad --kv-cache: {err_kv}"
+    );
+
+    // 3. Invalid `TENSA_KV_CACHE` env var fallback also fails fast before binding TCP.
+    let bad_env = tensa_cmd(tmp.path())
+        .env("TENSA_KV_CACHE", "not_a_mode")
+        .args(["serve", "--bind", "127.0.0.1:0"])
+        .output()
+        .expect("spawn tensa");
+    assert!(!bad_env.status.success());
+    let err_env = stderr_str(&bad_env);
+    assert!(
+        err_env.contains("invalid --kv-cache"),
+        "unexpected stderr for bad TENSA_KV_CACHE: {err_env}"
     );
 }

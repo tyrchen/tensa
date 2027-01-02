@@ -6,6 +6,7 @@
 mod encoder;
 pub(crate) mod gguf;
 mod qwen3_specialized;
+mod vlm;
 
 use std::{path::Path, sync::Arc};
 
@@ -27,6 +28,7 @@ pub use self::{
         EncoderCheckpointKind, detect_encoder_checkpoint, detect_encoder_checkpoint_with_hint,
     },
     qwen3_specialized::{Qwen3SpecializedKind, detect_qwen3_specialized},
+    vlm::{is_blueprint_vlm_checkpoint, is_blueprint_vlm_checkpoint_with_hint},
 };
 
 #[derive(Deserialize)]
@@ -111,6 +113,9 @@ pub fn all_detectors() -> Vec<Arc<dyn CheckpointDetector>> {
 /// and sequence classification models.
 #[must_use]
 pub fn is_blueprint_lm_checkpoint_with_hint(hint_name: &str, dir: &Path) -> bool {
+    if is_blueprint_vlm_checkpoint_with_hint(hint_name, dir) {
+        return false;
+    }
     let has = |name: &str| is_populated_file(&dir.join(name));
     if !has("tokenizer.json") {
         return false;

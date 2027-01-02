@@ -65,6 +65,14 @@ pub(crate) struct BlueprintScratch<B: Backend> {
     // Opt-in LoRA scratch buffer (allocated ONLY when RuntimeLoraOverlay is mounted)
     pub(crate) lora_scratch: Option<B::Buffer>,
     pub(crate) lora_cap_bytes: usize,
+    // Opt-in quantized KV scratch buffers (allocated ONLY when UnifiedKvCache is quantized)
+    pub(crate) fp8_query_seq_idx: Option<B::Buffer>,
+    pub(crate) rot_q: Option<B::Buffer>,
+    pub(crate) rot_out: Option<B::Buffer>,
+    pub(crate) kv_deq_k: Option<B::Buffer>,
+    pub(crate) kv_deq_v: Option<B::Buffer>,
+    pub(crate) quant_kv_cap_m: usize,
+    pub(crate) quant_kv_cap_seq: usize,
 }
 
 impl<B: Backend> fmt::Debug for BlueprintScratch<B> {
@@ -273,6 +281,13 @@ impl<B: Backend> BlueprintScratch<B> {
             moe_shared_out,
             lora_scratch: None,
             lora_cap_bytes: 0,
+            fp8_query_seq_idx: None,
+            rot_q: None,
+            rot_out: None,
+            kv_deq_k: None,
+            kv_deq_v: None,
+            quant_kv_cap_m: 0,
+            quant_kv_cap_seq: 0,
         })
     }
 
@@ -321,5 +336,54 @@ impl<B: Backend> BlueprintScratch<B> {
         self.argmax_out_ids = Some(dev.alloc_buffer(cap * 4 + 64, Placement::Host)?);
         self.argmax_cap_m = cap;
         Ok(())
+    }
+
+    pub(crate) fn ensure_quant_kv_scratch(
+        &mut self,
+        dev: &B,
+        bp: &DecoderBlueprint,
+        kv_dtype: crate::kv_cache::KvDType,
+        m: usize,
+        max_kv_rows: usize,
+        needs_deq_buf: bool,
+    ) -> Result<bool> {
+        if !kv_dtype.is_quantized() {
+            return Ok(false);
+        }
+        let need_m = m.max(self.cap_m);
+        let need_seq = max_kv_rows.max(1);
+        let max_q_dim = bp
+            .layers
+            .iter()
+            .map(|l| l.token_mixer.num_heads() * l.token_mixer.head_dim())
+            .max()
+            .unwrap_or(bp.hidden_size);
+        let max_kv_dim = bp
+            .layers
+            .iter()
+            .map(|l| l.token_mixer.num_kv_heads() * l.token_mixer.head_dim())
+            .max()
+            .unwrap_or(bp.hidden_size);
+
+        let mut changed = false;
+        if need_m > self.quant_kv_cap_m {
+            self.fp8_query_seq_idx =
+                Some(dev.alloc_zeroed_buffer(need_m.saturating_mul(4).max(64), Placement::Host)?);
+            if kv_dtype == crate::kv_cache::KvDType::RotQ4 {
+                let q_bytes = need_m.saturating_mul(max_q_dim).saturating_mul(2) + 64;
+                self.rot_q = Some(dev.alloc_buffer(q_bytes, Placement::Device)?);
+                self.rot_out = Some(dev.alloc_buffer(q_bytes, Placement::Device)?);
+            }
+            self.quant_kv_cap_m = need_m;
+            changed = true;
+        }
+        if needs_deq_buf && need_seq > self.quant_kv_cap_seq {
+            let kv_bytes = need_seq.saturating_mul(max_kv_dim).saturating_mul(2) + 64;
+            self.kv_deq_k = Some(dev.alloc_buffer(kv_bytes, Placement::Device)?);
+            self.kv_deq_v = Some(dev.alloc_buffer(kv_bytes, Placement::Device)?);
+            self.quant_kv_cap_seq = need_seq;
+            changed = true;
+        }
+        Ok(changed)
     }
 }

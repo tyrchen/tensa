@@ -17,10 +17,11 @@ use tensa::ops::LoadTimeQuantBits;
 use tensa_core::Backend;
 use tensa_model_kit::{
     BlueprintDecoderModel, BlueprintOpsBackend, BlueprintSession, DecoderBlueprint, DecoderFamily,
-    SamplerConfig,
+    KvQuantMode, SamplerConfig,
 };
 use tokenizers::Tokenizer;
 
+use super::kv_mode::default_kv_quant_mode;
 pub use crate::chat_runtime::token_lm::{
     TokenLmDelta as BlueprintLmDelta, TokenLmGenerationOptions as BlueprintLmGenerationOptions,
     TokenLmGenerationResult as BlueprintLmGenerationResult, TokenLmMessage as BlueprintLmMessage,
@@ -31,7 +32,7 @@ use crate::chat_runtime::{
     token_lm::{PromptDialect, TokenLmStepper, run_token_lm_decode},
 };
 
-fn build_blueprint_encoder(
+pub(crate) fn build_blueprint_encoder(
     tokenizer: Arc<Tokenizer>,
     bp: &DecoderBlueprint,
 ) -> BlueprintPromptEncoder {
@@ -119,14 +120,40 @@ impl<B: Backend> BlueprintLmEngine<B> {
     where
         B: BlueprintOpsBackend,
     {
+        Self::load_gpu_with_kv_mode(
+            dev,
+            model_dir,
+            max_context,
+            default_quant,
+            default_kv_quant_mode(),
+        )
+    }
+
+    /// Loads a blueprint decoder checkpoint onto a GPU backend with an explicit runtime
+    /// [`KvQuantMode`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a descriptive error string on config, weight, tokenizer, or KV allocation failure.
+    pub fn load_gpu_with_kv_mode(
+        dev: Arc<B>,
+        model_dir: &Path,
+        max_context: usize,
+        default_quant: LoadTimeQuantBits,
+        kv_mode: KvQuantMode,
+    ) -> Result<Self, String>
+    where
+        B: BlueprintOpsBackend,
+    {
         let model = Arc::new(
             BlueprintDecoderModel::load_from_dir(dev, model_dir, default_quant)
-                .map_err(|e| format!("failed to load blueprint decoder weights: {e}"))?,
+                .map_err(|e| format!("failed to load blueprint decoder weights: {e}"))?
+                .with_kv_mode(kv_mode),
         );
         let encoder = BlueprintPromptEncoder::load_from_dir(model_dir, |tok| {
             build_blueprint_encoder(tok, model.blueprint())
         })?;
-        Self::from_model(model, encoder, max_context)
+        Self::from_model_with_kv_mode(model, encoder, max_context, kv_mode)
     }
 
     /// Loads a blueprint decoder checkpoint onto a CPU backend (`DeviceKind::Cpu`) for
@@ -136,6 +163,20 @@ impl<B: Backend> BlueprintLmEngine<B> {
     ///
     /// Returns a descriptive error string on config, weight, tokenizer, or KV allocation failure.
     pub fn load_cpu(dev: Arc<B>, model_dir: &Path, max_context: usize) -> Result<Self, String> {
+        Self::load_cpu_with_kv_mode(dev, model_dir, max_context, default_kv_quant_mode())
+    }
+
+    /// Loads a blueprint decoder checkpoint onto a CPU backend with an explicit [`KvQuantMode`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a descriptive error string on config, weight, tokenizer, or KV allocation failure.
+    pub fn load_cpu_with_kv_mode(
+        dev: Arc<B>,
+        model_dir: &Path,
+        max_context: usize,
+        kv_mode: KvQuantMode,
+    ) -> Result<Self, String> {
         let model = Arc::new(
             BlueprintDecoderModel::load_from_dir_with_library(
                 dev,
@@ -143,12 +184,13 @@ impl<B: Backend> BlueprintLmEngine<B> {
                 model_dir,
                 LoadTimeQuantBits::None,
             )
-            .map_err(|e| format!("failed to load CPU blueprint decoder weights: {e}"))?,
+            .map_err(|e| format!("failed to load CPU blueprint decoder weights: {e}"))?
+            .with_kv_mode(kv_mode),
         );
         let encoder = BlueprintPromptEncoder::load_from_dir(model_dir, |tok| {
             build_blueprint_encoder(tok, model.blueprint())
         })?;
-        Self::from_model(model, encoder, max_context)
+        Self::from_model_with_kv_mode(model, encoder, max_context, kv_mode)
     }
 
     /// Wraps an already-loaded [`BlueprintDecoderModel<B>`] and [`BlueprintPromptEncoder`].
@@ -161,24 +203,29 @@ impl<B: Backend> BlueprintLmEngine<B> {
         encoder: BlueprintPromptEncoder,
         max_context: usize,
     ) -> Result<Self, String> {
+        let kv_mode = model.kv_mode();
+        Self::from_model_with_kv_mode(model, encoder, max_context, kv_mode)
+    }
+
+    /// Wraps an already-loaded [`BlueprintDecoderModel<B>`] with an explicit [`KvQuantMode`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a descriptive error string if the session KV cache cannot be allocated.
+    pub fn from_model_with_kv_mode(
+        model: Arc<BlueprintDecoderModel<B>>,
+        encoder: BlueprintPromptEncoder,
+        max_context: usize,
+        kv_mode: KvQuantMode,
+    ) -> Result<Self, String> {
         let effective_ctx = max_context
             .min(model.blueprint().max_position_embeddings)
             .max(1);
         let session = model
-            .new_session(effective_ctx, SamplerConfig::default())
+            .new_session_with_kv_mode(effective_ctx, SamplerConfig::default(), kv_mode)
             .map_err(|e| format!("failed to allocate blueprint KV cache: {e}"))?;
         let weight_bytes = u64::try_from(model.memory_bytes()).unwrap_or(u64::MAX);
-        let kv_per_tok: u64 = model
-            .blueprint()
-            .layers
-            .iter()
-            .map(|l| {
-                (l.token_mixer.num_kv_heads() as u64)
-                    .saturating_mul(l.token_mixer.head_dim() as u64)
-                    .saturating_mul(4)
-            })
-            .sum();
-        let kv_bytes = kv_per_tok.saturating_mul(effective_ctx as u64);
+        let kv_bytes = u64::try_from(session.kv_cache().total_bytes()).unwrap_or(u64::MAX);
         let memory_bytes = weight_bytes.saturating_add(kv_bytes);
         Ok(Self {
             model,
@@ -187,6 +234,18 @@ impl<B: Backend> BlueprintLmEngine<B> {
             max_context: effective_ctx,
             memory_bytes,
         })
+    }
+
+    /// Active runtime [`KvQuantMode`].
+    #[must_use]
+    pub const fn kv_mode(&self) -> KvQuantMode {
+        self.session.kv_quant_mode()
+    }
+
+    /// Realized KV cache compression ratio vs lossless BF16.
+    #[must_use]
+    pub fn kv_compression_ratio(&self) -> f64 {
+        self.session.kv_cache().compression_ratio_vs_bf16()
     }
 
     /// Total estimated device bytes held by weights and KV cache.

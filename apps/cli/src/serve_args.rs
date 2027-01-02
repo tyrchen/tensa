@@ -10,7 +10,7 @@ use anyhow::Context as _;
 use clap::Args;
 use tensa_hub::HubOptions as GenericHubOptions;
 use tensa_server::host::ModelSpec;
-use tensa_server_builtins::PluginRegistry;
+use tensa_server_builtins::{KvCacheMode, PluginRegistry};
 
 impl ServeArgs {
     pub(crate) fn resolved_bind(&self) -> SocketAddr {
@@ -80,6 +80,10 @@ pub(crate) struct ServeArgs {
 
 #[derive(Debug, Args)]
 pub(crate) struct ServeLlmArgs {
+    /// Runtime KV-cache quantization mode for declarative Blueprint LM and VLM engines
+    /// (`bf16`, `fp8`, `int8`, or `rotq4`; default: `bf16`).
+    #[arg(long = "kv-cache", env = "TENSA_KV_CACHE", default_value = "bf16")]
+    pub(crate) kv_cache: String,
     /// Optional YAML configuration file for Qwen4 chat server parameters.
     #[arg(long)]
     pub(crate) config: Option<PathBuf>,
@@ -338,6 +342,11 @@ pub(crate) struct ServeExtraArgs {
     pub(crate) lm_routers: Vec<String>,
 }
 
+/// Parses and validates `--kv-cache <bf16|fp8|int8|rotq4>` (or `TENSA_KV_CACHE`).
+pub(crate) fn parse_kv_cache_arg(raw: &str) -> anyhow::Result<KvCacheMode> {
+    raw.parse::<KvCacheMode>().map_err(anyhow::Error::msg)
+}
+
 /// Parsed `--model <repo_or_path>[=alias]` CLI specification.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ParsedModelArg {
@@ -513,6 +522,21 @@ mod tests {
         let spec = resolve_generic_model(&raw, &registry)?;
         assert_eq!(spec.id(), Some("ds-custom"));
         assert_eq!(spec.family(), Some("mla-lm"));
+        Ok(())
+    }
+
+    #[test]
+    fn test_should_parse_and_validate_kv_cache_arg() -> anyhow::Result<()> {
+        assert_eq!(parse_kv_cache_arg("bf16")?, KvCacheMode::Bf16);
+        assert_eq!(parse_kv_cache_arg("FP8")?, KvCacheMode::Fp8E4m3);
+        assert_eq!(parse_kv_cache_arg("int8")?, KvCacheMode::Int8);
+        assert_eq!(parse_kv_cache_arg("rotq4")?, KvCacheMode::RotQ4);
+        for bad in ["", "fp32", "int4_bad", "turbo"] {
+            assert!(
+                parse_kv_cache_arg(bad).is_err(),
+                "expected error for --kv-cache {bad:?}"
+            );
+        }
         Ok(())
     }
 }

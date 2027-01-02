@@ -186,14 +186,18 @@ use std::sync::Arc;
 ))]
 pub use adapters::*;
 use axum::Router;
+#[cfg(feature = "blueprint")]
+pub use blueprint_lm::{BLUEPRINT_VLM_CAPABILITY_GROUP, BlueprintVlm};
 pub use detectors::{
     ACE_MUSIC_REQUIRED_FILES, EncoderCheckpointKind, GROOVA_MUSIC_REQUIRED_FILES, all_detectors,
     detect_encoder_checkpoint, detect_encoder_checkpoint_with_hint, hf_cache,
-    is_blueprint_lm_checkpoint, is_blueprint_lm_checkpoint_with_hint, is_mla_lm_checkpoint,
+    is_blueprint_lm_checkpoint, is_blueprint_lm_checkpoint_with_hint, is_blueprint_vlm_checkpoint,
+    is_blueprint_vlm_checkpoint_with_hint, is_mla_lm_checkpoint,
 };
 pub use plugin::{
-    BiEncoderEmbedPlugin, BlueprintLmPlugin, CrossEncoderRerankPlugin, MlaLmPlugin,
-    ModelFamilyPlugin, PluginRegisterCtx, PluginRegistry, ZImagePlugin, builtin_registry,
+    BiEncoderEmbedPlugin, BlueprintLmPlugin, BlueprintVlmPlugin, CrossEncoderRerankPlugin,
+    KvCacheMode, MlaLmPlugin, ModelFamilyPlugin, PluginRegisterCtx, PluginRegistry, ZImagePlugin,
+    builtin_registry, builtin_registry_with_kv_mode,
 };
 use tensa_server::{RouterExtensions, TensaServerState, build_unified_router_with_extensions};
 
@@ -224,6 +228,11 @@ pub trait TensaServerStateExt: Sized {
     #[cfg(feature = "blueprint")]
     #[must_use]
     fn with_blueprint_chat(self, blueprint_chat: blueprint_lm::BlueprintLmAppState) -> Self;
+
+    /// Attaches native declarative Blueprint VLM multimodal chat and metrics state.
+    #[cfg(feature = "blueprint")]
+    #[must_use]
+    fn with_blueprint_vlm_chat(self, blueprint_vlm: blueprint_lm::BlueprintVlmAppState) -> Self;
 
     /// Attaches native MLA-LM (`deepseek_v2` / `deepseek_v3` / `moonlight`) chat and metrics state.
     #[cfg(feature = "mla")]
@@ -282,6 +291,8 @@ impl TensaServerStateExt for TensaServerState {
         fn with_nemotron_chat(nemotron_chat: nemotron::NemotronAppState, chat_bridges::NemotronChatBackend::new);
         #[cfg(feature = "blueprint")]
         fn with_blueprint_chat(blueprint_chat: blueprint_lm::BlueprintLmAppState, chat_bridges::BlueprintLmChatBackend::new);
+        #[cfg(feature = "blueprint")]
+        fn with_blueprint_vlm_chat(blueprint_vlm: blueprint_lm::BlueprintVlmAppState, blueprint_lm::BlueprintVlmChatBackend::new);
         #[cfg(feature = "mla")]
         fn with_mla_chat(mla_chat: mla_lm::MlaLmAppState, chat_bridges::MlaLmChatBackend::new);
         #[cfg(feature = "train")]
@@ -357,6 +368,10 @@ fn apply_builtin_extensions(
     }
     #[cfg(feature = "blueprint")]
     if let Some(s) = state.extension::<blueprint_lm::BlueprintLmAppState>() {
+        bump_max_body(&mut extensions, s.max_body_bytes);
+    }
+    #[cfg(feature = "blueprint")]
+    if let Some(s) = state.extension::<blueprint_lm::BlueprintVlmAppState>() {
         bump_max_body(&mut extensions, s.max_body_bytes);
     }
     #[cfg(feature = "mla")]
