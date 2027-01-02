@@ -15,10 +15,11 @@
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 use core::arch::wasm32::{
     f32x4, f32x4_abs, f32x4_convert_i32x4, f32x4_extract_lane, f32x4_max, f32x4_min, f32x4_mul,
-    f32x4_nearest, f32x4_splat, i8x16_splat, i8x16_sub, i16x8_extend_high_i8x16,
-    i16x8_extend_low_i8x16, i32x4_add, i32x4_extend_high_i16x8, i32x4_extend_low_i16x8,
-    i32x4_extract_lane, i32x4_splat, i32x4_trunc_sat_f32x4, u8x16_shr, u8x16_shuffle, u8x16_splat,
-    u64x2, v128, v128_and,
+    f32x4_nearest, f32x4_splat, i8x16_narrow_i16x8, i8x16_splat, i8x16_sub,
+    i16x8_extend_high_i8x16, i16x8_extend_low_i8x16, i16x8_narrow_i32x4, i32x4_add,
+    i32x4_extend_high_i16x8, i32x4_extend_low_i16x8, i32x4_extract_lane, i32x4_splat,
+    i32x4_trunc_sat_f32x4, u8x16_shr, u8x16_shuffle, u8x16_splat, u64x2, u64x2_extract_lane, v128,
+    v128_and,
 };
 #[cfg(all(
     target_arch = "wasm32",
@@ -34,7 +35,7 @@ use crate::simd::store_v4;
 /// in exact `[k..k+16]` order using a single `v128.load64_zero` (`u64x2`).
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline(always)]
-fn unpack_q4_u4x16(p: &[u8; 8]) -> v128 {
+pub(crate) fn unpack_q4_u4x16(p: &[u8; 8]) -> v128 {
     let raw = u64x2(u64::from_le_bytes(*p), 0);
     let mask = u8x16_splat(0x0f);
     let lo = v128_and(raw, mask);
@@ -99,7 +100,7 @@ pub(crate) fn dequant_row_q4_group_simd128(
     target_feature = "relaxed-simd"
 ))]
 #[inline(always)]
-fn hsum_i32x4(v: v128) -> i32 {
+pub(crate) fn hsum_i32x4(v: v128) -> i32 {
     i32x4_extract_lane::<0>(v)
         .wrapping_add(i32x4_extract_lane::<1>(v))
         .wrapping_add(i32x4_extract_lane::<2>(v))
@@ -112,7 +113,7 @@ fn hsum_i32x4(v: v128) -> i32 {
     target_feature = "relaxed-simd"
 ))]
 #[inline(always)]
-fn load_i8x16(c: &[i8; 16]) -> v128 {
+pub(crate) fn load_i8x16(c: &[i8; 16]) -> v128 {
     i8x16(
         c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[9], c[10], c[11], c[12], c[13],
         c[14], c[15],
@@ -125,7 +126,7 @@ fn load_i8x16(c: &[i8; 16]) -> v128 {
     target_feature = "relaxed-simd"
 ))]
 #[inline(always)]
-fn load_u8x16(c: &[u8; 16]) -> v128 {
+pub(crate) fn load_u8x16(c: &[u8; 16]) -> v128 {
     u8x16(
         c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[9], c[10], c[11], c[12], c[13],
         c[14], c[15],
@@ -151,9 +152,9 @@ pub struct QuantizedActivationsI8 {
 }
 
 /// Quantizes one activation row `xt[..in_dim]` per group into `xq_t`, `scales_t`, `sums8_t`
-/// using 4-wide SIMD128 `max_abs` + `f32x4_nearest` on `wasm32`.
+/// using 16-wide SIMD128 narrowing (`i16x8_narrow_i32x4` + `i8x16_narrow_i16x8`) on `wasm32`.
 #[inline]
-fn quantize_row_group_i8_into(
+pub(crate) fn quantize_row_group_i8_into(
     xt: &[f32],
     group_size: usize,
     xq_t: &mut [i8],
@@ -213,23 +214,35 @@ fn quantize_row_group_i8_into(
             let vlo = f32x4_splat(-127.0);
             let vhi = f32x4_splat(127.0);
             let mut vsum = i32x4_splat(0);
-            let (xc, xr) = xg.as_chunks::<4>();
-            let (dc, dr) = dst_g.as_chunks_mut::<4>();
-            for (d, c) in dc.iter_mut().zip(xc.iter()) {
-                let vx = f32x4(c[0], c[1], c[2], c[3]);
-                let qf = f32x4_min(f32x4_max(f32x4_nearest(f32x4_mul(vx, vinv)), vlo), vhi);
-                let qi = i32x4_trunc_sat_f32x4(qf);
-                vsum = i32x4_add(vsum, qi);
-                d[0] = i32x4_extract_lane::<0>(qi) as i8;
-                d[1] = i32x4_extract_lane::<1>(qi) as i8;
-                d[2] = i32x4_extract_lane::<2>(qi) as i8;
-                d[3] = i32x4_extract_lane::<3>(qi) as i8;
+            let (xc16, xr16) = xg.as_chunks::<16>();
+            let (dc16, dr16) = dst_g.as_chunks_mut::<16>();
+            let quant4 = |a: &[f32]| -> v128 {
+                let vx = f32x4(a[0], a[1], a[2], a[3]);
+                i32x4_trunc_sat_f32x4(f32x4_min(
+                    f32x4_max(f32x4_nearest(f32x4_mul(vx, vinv)), vlo),
+                    vhi,
+                ))
+            };
+            for (d, c) in dc16.iter_mut().zip(xc16.iter()) {
+                let q0 = quant4(&c[0..4]);
+                let q1 = quant4(&c[4..8]);
+                let q2 = quant4(&c[8..12]);
+                let q3 = quant4(&c[12..16]);
+                vsum = i32x4_add(vsum, i32x4_add(i32x4_add(q0, q1), i32x4_add(q2, q3)));
+                let packed =
+                    i8x16_narrow_i16x8(i16x8_narrow_i32x4(q0, q1), i16x8_narrow_i32x4(q2, q3));
+                let lo = u64x2_extract_lane::<0>(packed).to_le_bytes();
+                let hi = u64x2_extract_lane::<1>(packed).to_le_bytes();
+                for j in 0..8 {
+                    d[j] = lo[j] as i8;
+                    d[8 + j] = hi[j] as i8;
+                }
             }
             let mut s = i32x4_extract_lane::<0>(vsum)
                 .wrapping_add(i32x4_extract_lane::<1>(vsum))
                 .wrapping_add(i32x4_extract_lane::<2>(vsum))
                 .wrapping_add(i32x4_extract_lane::<3>(vsum));
-            for (d, &v) in dr.iter_mut().zip(xr.iter()) {
+            for (d, &v) in dr16.iter_mut().zip(xr16.iter()) {
                 let q = (v * inv).round_ties_even().clamp(-127.0, 127.0) as i32;
                 *d = q as i8;
                 s += q;
@@ -289,13 +302,36 @@ pub fn quantize_activations_group_i8(
     target_feature = "simd128",
     target_feature = "relaxed-simd"
 ))]
-#[cfg_attr(target_arch = "wasm32", inline(never))]
+#[inline]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn linear_q4_group_batch_sdot_prequant(
     xq: &QuantizedActivationsI8,
     w_packed: &[u8],
     scales: &[f32],
     out_dim: usize,
+    bias: Option<&[f32]>,
+    out: &mut [f32],
+    accumulate: bool,
+) {
+    linear_q4_group_batch_sdot_prequant_range(
+        xq, w_packed, scales, out_dim, 0, out_dim, bias, out, accumulate,
+    );
+}
+
+#[cfg(all(
+    target_arch = "wasm32",
+    target_feature = "simd128",
+    target_feature = "relaxed-simd"
+))]
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn linear_q4_group_batch_sdot_prequant_range(
+    xq: &QuantizedActivationsI8,
+    w_packed: &[u8],
+    scales: &[f32],
+    out_dim: usize,
+    row_start: usize,
+    row_end: usize,
     bias: Option<&[f32]>,
     out: &mut [f32],
     accumulate: bool,
@@ -310,9 +346,10 @@ pub(crate) fn linear_q4_group_batch_sdot_prequant(
     let x_scales = &xq.scales;
     let x_sums8 = &xq.sums8;
 
+    let r_end = row_end.min(out_dim);
     let zero_v = i32x4_splat(0);
-    let mut r = 0usize;
-    while r + 4 <= out_dim {
+    let mut r = row_start;
+    while r + 4 <= r_end {
         let (w_c0, _) = w_packed[r * bytes_per_row..(r + 1) * bytes_per_row].as_chunks::<8>();
         let (w_c1, _) = w_packed[(r + 1) * bytes_per_row..(r + 2) * bytes_per_row].as_chunks::<8>();
         let (w_c2, _) = w_packed[(r + 2) * bytes_per_row..(r + 3) * bytes_per_row].as_chunks::<8>();
@@ -473,7 +510,7 @@ pub(crate) fn linear_q4_group_batch_sdot_prequant(
         r += 4;
     }
 
-    while r < out_dim {
+    while r < r_end {
         let (w_chunks, _) = w_packed[r * bytes_per_row..(r + 1) * bytes_per_row].as_chunks::<8>();
         let w_s = &scales[r * groups_per_row..(r + 1) * groups_per_row];
         let b_val = bias.map_or(0.0, |bs| bs[r]);
@@ -837,7 +874,7 @@ pub(crate) fn linear_q4_group_vec_sdot(
     target_feature = "relaxed-simd"
 ))]
 #[allow(clippy::too_many_arguments)]
-fn linear_q4_group_vec_sdot_inner(
+pub(crate) fn linear_q4_group_vec_sdot_inner(
     x_q: &[i8],
     x_scales: &[f32],
     x_sums8: &[i32],
@@ -915,156 +952,6 @@ fn linear_q4_group_vec_sdot_inner(
             f0 = ((hsum_i32x4(a0) - x_sums8[g]) as f32).mul_add(x_scales[g] * s0[g], f0);
         }
         out[r] = f0;
-        r += 1;
-    }
-}
-
-/// Baseline WASM32 SIMD128 2-row unrolled 16-nibble vectorized single-vector Q4 MatVec (`t_len = 1`)
-/// with bounds-check-free zipped slices and single-instruction `v128.load64_zero` unpacks.
-#[cfg(all(
-    target_arch = "wasm32",
-    target_feature = "simd128",
-    not(target_feature = "relaxed-simd")
-))]
-#[cfg_attr(target_arch = "wasm32", inline(never))]
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn linear_q4_group_vec_simd128(
-    x: &[f32],
-    in_dim: usize,
-    w_packed: &[u8],
-    scales: &[f32],
-    group_size: usize,
-    out_dim: usize,
-    bias: Option<&[f32]>,
-    out: &mut [f32],
-) {
-    use core::arch::wasm32::f32x4_add;
-
-    let groups_per_row = in_dim / group_size;
-    let bytes_per_row = in_dim / 2;
-    let chunks_per_group = group_size / 16;
-    let eight = i8x16_splat(8);
-    let zero = f32x4_splat(0.0);
-    let (x16, _) = x[..in_dim].as_chunks::<16>();
-
-    let mut r = 0usize;
-    while r + 2 <= out_dim {
-        let (w0, _) = w_packed[r * bytes_per_row..(r + 1) * bytes_per_row].as_chunks::<8>();
-        let (w1, _) = w_packed[(r + 1) * bytes_per_row..(r + 2) * bytes_per_row].as_chunks::<8>();
-        let s0 = &scales[r * groups_per_row..(r + 1) * groups_per_row];
-        let s1 = &scales[(r + 1) * groups_per_row..(r + 2) * groups_per_row];
-        let mut t0 = bias.map_or(0.0, |bs| bs[r]);
-        let mut t1 = bias.map_or(0.0, |bs| bs[r + 1]);
-        for g in 0..groups_per_row {
-            let c0 = g * chunks_per_group;
-            let c1 = c0 + chunks_per_group;
-            let (mut a00, mut a01) = (zero, zero);
-            let (mut a10, mut a11) = (zero, zero);
-            for (xc, (cw0, cw1)) in x16[c0..c1].iter().zip(w0[c0..c1].iter().zip(&w1[c0..c1])) {
-                let xv0 = f32x4(xc[0], xc[1], xc[2], xc[3]);
-                let xv1 = f32x4(xc[4], xc[5], xc[6], xc[7]);
-                let xv2 = f32x4(xc[8], xc[9], xc[10], xc[11]);
-                let xv3 = f32x4(xc[12], xc[13], xc[14], xc[15]);
-
-                let q0 = i8x16_sub(unpack_q4_u4x16(cw0), eight);
-                let l0 = i16x8_extend_low_i8x16(q0);
-                let h0 = i16x8_extend_high_i8x16(q0);
-                a00 = f32x4_add(
-                    a00,
-                    f32x4_mul(xv0, f32x4_convert_i32x4(i32x4_extend_low_i16x8(l0))),
-                );
-                a01 = f32x4_add(
-                    a01,
-                    f32x4_mul(xv1, f32x4_convert_i32x4(i32x4_extend_high_i16x8(l0))),
-                );
-                a00 = f32x4_add(
-                    a00,
-                    f32x4_mul(xv2, f32x4_convert_i32x4(i32x4_extend_low_i16x8(h0))),
-                );
-                a01 = f32x4_add(
-                    a01,
-                    f32x4_mul(xv3, f32x4_convert_i32x4(i32x4_extend_high_i16x8(h0))),
-                );
-
-                let q1 = i8x16_sub(unpack_q4_u4x16(cw1), eight);
-                let l1 = i16x8_extend_low_i8x16(q1);
-                let h1 = i16x8_extend_high_i8x16(q1);
-                a10 = f32x4_add(
-                    a10,
-                    f32x4_mul(xv0, f32x4_convert_i32x4(i32x4_extend_low_i16x8(l1))),
-                );
-                a11 = f32x4_add(
-                    a11,
-                    f32x4_mul(xv1, f32x4_convert_i32x4(i32x4_extend_high_i16x8(l1))),
-                );
-                a10 = f32x4_add(
-                    a10,
-                    f32x4_mul(xv2, f32x4_convert_i32x4(i32x4_extend_low_i16x8(h1))),
-                );
-                a11 = f32x4_add(
-                    a11,
-                    f32x4_mul(xv3, f32x4_convert_i32x4(i32x4_extend_high_i16x8(h1))),
-                );
-            }
-            let sv0 = f32x4_add(a00, a01);
-            let sv1 = f32x4_add(a10, a11);
-            let g0 = f32x4_extract_lane::<0>(sv0)
-                + f32x4_extract_lane::<1>(sv0)
-                + f32x4_extract_lane::<2>(sv0)
-                + f32x4_extract_lane::<3>(sv0);
-            let g1 = f32x4_extract_lane::<0>(sv1)
-                + f32x4_extract_lane::<1>(sv1)
-                + f32x4_extract_lane::<2>(sv1)
-                + f32x4_extract_lane::<3>(sv1);
-            t0 = g0.mul_add(s0[g], t0);
-            t1 = g1.mul_add(s1[g], t1);
-        }
-        out[r] = t0;
-        out[r + 1] = t1;
-        r += 2;
-    }
-
-    while r < out_dim {
-        let (w_c, _) = w_packed[r * bytes_per_row..(r + 1) * bytes_per_row].as_chunks::<8>();
-        let s_row = &scales[r * groups_per_row..(r + 1) * groups_per_row];
-        let mut total = bias.map_or(0.0, |bs| bs[r]);
-        for (g, &sc) in s_row.iter().enumerate() {
-            let c0 = g * chunks_per_group;
-            let c1 = c0 + chunks_per_group;
-            let (mut acc0, mut acc1) = (zero, zero);
-            for (xc, cw) in x16[c0..c1].iter().zip(&w_c[c0..c1]) {
-                let q = i8x16_sub(unpack_q4_u4x16(cw), eight);
-                let lo16 = i16x8_extend_low_i8x16(q);
-                let hi16 = i16x8_extend_high_i8x16(q);
-                let xv0 = f32x4(xc[0], xc[1], xc[2], xc[3]);
-                let xv1 = f32x4(xc[4], xc[5], xc[6], xc[7]);
-                let xv2 = f32x4(xc[8], xc[9], xc[10], xc[11]);
-                let xv3 = f32x4(xc[12], xc[13], xc[14], xc[15]);
-                acc0 = f32x4_add(
-                    acc0,
-                    f32x4_mul(xv0, f32x4_convert_i32x4(i32x4_extend_low_i16x8(lo16))),
-                );
-                acc1 = f32x4_add(
-                    acc1,
-                    f32x4_mul(xv1, f32x4_convert_i32x4(i32x4_extend_high_i16x8(lo16))),
-                );
-                acc0 = f32x4_add(
-                    acc0,
-                    f32x4_mul(xv2, f32x4_convert_i32x4(i32x4_extend_low_i16x8(hi16))),
-                );
-                acc1 = f32x4_add(
-                    acc1,
-                    f32x4_mul(xv3, f32x4_convert_i32x4(i32x4_extend_high_i16x8(hi16))),
-                );
-            }
-            let sum_v = f32x4_add(acc0, acc1);
-            let g_sum = f32x4_extract_lane::<0>(sum_v)
-                + f32x4_extract_lane::<1>(sum_v)
-                + f32x4_extract_lane::<2>(sum_v)
-                + f32x4_extract_lane::<3>(sum_v);
-            total = g_sum.mul_add(sc, total);
-        }
-        out[r] = total;
         r += 1;
     }
 }

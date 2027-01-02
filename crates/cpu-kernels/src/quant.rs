@@ -12,12 +12,18 @@
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 use core::arch::wasm32::{f32x4, f32x4_convert_i32x4, f32x4_extract_lane, f32x4_splat, i32x4};
 
-pub use crate::quant_sdot::{QuantizedActivationsI8, quantize_activations_group_i8};
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 use crate::simd::fma_x4;
 use crate::{
     math::bf16_bits_to_f32,
     packed_gemm::{EpilogueAct, linear_batch_packed, pack_rhs_f32, packed_rhs_len},
+};
+pub use crate::{
+    quant_packed::{
+        PackedQ4Rhs, linear_q4_group_batch_prequant_row_range, linear_q4_group_vec_prequant,
+        linear_q4_packed_vec, linear_q4_packed_vec_prequant, pack_q4_rhs_4row,
+    },
+    quant_sdot::{QuantizedActivationsI8, quantize_activations_group_i8},
 };
 
 /// Number of output rows dequantized per L2-resident tile during batched Q4/Q8 GEMM.
@@ -128,50 +134,57 @@ pub fn dequant_row_q4_group(
     }
 }
 
-/// Computes `dot(x, w_i8)` using 4-wide `wasm32::simd128` FMA on WebAssembly or 4-way unrolled
-/// accumulation on native targets.
+/// Computes `dot(x, w_i8)` using 4-wide `wasm32::simd128` FMA on WebAssembly, native `pulp`
+/// AVX2/NEON runtime SIMD when enabled, or 4-way unrolled accumulation otherwise.
 #[inline]
 #[must_use]
 pub fn dot_f32_i8(x: &[f32], w: &[i8]) -> f32 {
-    let n = x.len().min(w.len());
-    let (xc, xr) = x[..n].as_chunks::<4>();
-    let (wc, wr) = w[..n].as_chunks::<4>();
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    #[cfg(all(feature = "pulp", not(target_arch = "wasm32")))]
     {
-        let mut acc = f32x4_splat(0.0);
-        for (&xv, &wv) in xc.iter().zip(wc.iter()) {
-            let vx = f32x4(xv[0], xv[1], xv[2], xv[3]);
-            let vi = i32x4(
-                i32::from(wv[0]),
-                i32::from(wv[1]),
-                i32::from(wv[2]),
-                i32::from(wv[3]),
-            );
-            acc = fma_x4(vx, f32x4_convert_i32x4(vi), acc);
-        }
-        let mut sum = f32x4_extract_lane::<0>(acc)
-            + f32x4_extract_lane::<1>(acc)
-            + f32x4_extract_lane::<2>(acc)
-            + f32x4_extract_lane::<3>(acc);
-        for (&xv, &wv) in xr.iter().zip(wr.iter()) {
-            sum += xv * f32::from(wv);
-        }
-        sum
+        crate::quant_packed::dot_f32_i8_pulp(x, w)
     }
-    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    #[cfg(not(all(feature = "pulp", not(target_arch = "wasm32"))))]
     {
-        let mut s = [0.0f32; 4];
-        for (xv, wv) in xc.iter().zip(wc.iter()) {
-            s[0] += xv[0] * f32::from(wv[0]);
-            s[1] += xv[1] * f32::from(wv[1]);
-            s[2] += xv[2] * f32::from(wv[2]);
-            s[3] += xv[3] * f32::from(wv[3]);
+        let n = x.len().min(w.len());
+        let (xc, xr) = x[..n].as_chunks::<4>();
+        let (wc, wr) = w[..n].as_chunks::<4>();
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        {
+            let mut acc = f32x4_splat(0.0);
+            for (&xv, &wv) in xc.iter().zip(wc.iter()) {
+                let vx = f32x4(xv[0], xv[1], xv[2], xv[3]);
+                let vi = i32x4(
+                    i32::from(wv[0]),
+                    i32::from(wv[1]),
+                    i32::from(wv[2]),
+                    i32::from(wv[3]),
+                );
+                acc = fma_x4(vx, f32x4_convert_i32x4(vi), acc);
+            }
+            let mut sum = f32x4_extract_lane::<0>(acc)
+                + f32x4_extract_lane::<1>(acc)
+                + f32x4_extract_lane::<2>(acc)
+                + f32x4_extract_lane::<3>(acc);
+            for (&xv, &wv) in xr.iter().zip(wr.iter()) {
+                sum += xv * f32::from(wv);
+            }
+            sum
         }
-        let mut sum = (s[0] + s[1]) + (s[2] + s[3]);
-        for (&xv, &wv) in xr.iter().zip(wr.iter()) {
-            sum += xv * f32::from(wv);
+        #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+        {
+            let mut s = [0.0f32; 4];
+            for (xv, wv) in xc.iter().zip(wc.iter()) {
+                s[0] += xv[0] * f32::from(wv[0]);
+                s[1] += xv[1] * f32::from(wv[1]);
+                s[2] += xv[2] * f32::from(wv[2]);
+                s[3] += xv[3] * f32::from(wv[3]);
+            }
+            let mut sum = (s[0] + s[1]) + (s[2] + s[3]);
+            for (&xv, &wv) in xr.iter().zip(wr.iter()) {
+                sum += xv * f32::from(wv);
+            }
+            sum
         }
-        sum
     }
 }
 
@@ -188,6 +201,20 @@ pub fn linear_q8_per_channel_vec(
     bias: Option<&[f32]>,
     out: &mut [f32],
 ) {
+    if in_dim == 0 || out_dim == 0 {
+        return;
+    }
+    #[cfg(all(
+        target_arch = "wasm32",
+        target_feature = "simd128",
+        target_feature = "relaxed-simd"
+    ))]
+    if in_dim >= 16 {
+        crate::quant_packed::linear_q8_per_channel_vec_sdot(
+            x, in_dim, w_i8, scales, out_dim, bias, out,
+        );
+        return;
+    }
     for r in 0..out_dim {
         let row = &w_i8[r * in_dim..(r + 1) * in_dim];
         let b = bias.map_or(0.0, |bs| bs[r]);
@@ -365,33 +392,42 @@ pub fn linear_q4_group_vec(
         not(target_feature = "relaxed-simd")
     ))]
     if in_dim.is_multiple_of(group_size) && group_size.is_multiple_of(16) {
-        crate::quant_sdot::linear_q4_group_vec_simd128(
+        crate::quant_packed::linear_q4_group_vec_simd128(
             x, in_dim, w_packed, scales, group_size, out_dim, bias, out,
         );
         return;
     }
-    let bytes_per_row = in_dim / 2;
-    let groups_per_row = in_dim.div_ceil(group_size);
-    for r in 0..out_dim {
-        let row = &w_packed[r * bytes_per_row..(r + 1) * bytes_per_row];
-        let s_row = &scales[r * groups_per_row..(r + 1) * groups_per_row];
-        let mut total = bias.map_or(0.0, |bs| bs[r]);
-        for (g, &sc) in s_row.iter().enumerate() {
-            let k0 = g * group_size;
-            let k1 = (k0 + group_size).min(in_dim);
-            let mut g_acc = 0.0f32;
-            let mut k = k0;
-            while k + 1 < k1 {
-                let byte = row[k >> 1];
-                let q0 = ((byte & 0x0f) as i32 - 8) as f32;
-                let q1 = ((byte >> 4) as i32 - 8) as f32;
-                g_acc = x[k].mul_add(q0, g_acc);
-                g_acc = x[k + 1].mul_add(q1, g_acc);
-                k += 2;
+    #[cfg(all(feature = "pulp", not(target_arch = "wasm32")))]
+    {
+        crate::quant_packed::linear_q4_group_vec_pulp(
+            x, in_dim, w_packed, scales, group_size, out_dim, bias, out,
+        );
+    }
+    #[cfg(not(all(feature = "pulp", not(target_arch = "wasm32"))))]
+    {
+        let bytes_per_row = in_dim / 2;
+        let groups_per_row = in_dim.div_ceil(group_size);
+        for r in 0..out_dim {
+            let row = &w_packed[r * bytes_per_row..(r + 1) * bytes_per_row];
+            let s_row = &scales[r * groups_per_row..(r + 1) * groups_per_row];
+            let mut total = bias.map_or(0.0, |bs| bs[r]);
+            for (g, &sc) in s_row.iter().enumerate() {
+                let k0 = g * group_size;
+                let k1 = (k0 + group_size).min(in_dim);
+                let mut g_acc = 0.0f32;
+                let mut k = k0;
+                while k + 1 < k1 {
+                    let byte = row[k >> 1];
+                    let q0 = ((byte & 0x0f) as i32 - 8) as f32;
+                    let q1 = ((byte >> 4) as i32 - 8) as f32;
+                    g_acc = x[k].mul_add(q0, g_acc);
+                    g_acc = x[k + 1].mul_add(q1, g_acc);
+                    k += 2;
+                }
+                total = g_acc.mul_add(sc, total);
             }
-            total = g_acc.mul_add(sc, total);
+            out[r] = total;
         }
-        out[r] = total;
     }
 }
 
@@ -520,7 +556,7 @@ pub fn prepare_q4_activations_i8(
         target_feature = "simd128",
         target_feature = "relaxed-simd"
     ))]
-    if t_len >= 4 && in_dim.is_multiple_of(group_size) && group_size.is_multiple_of(16) {
+    if t_len >= 1 && in_dim.is_multiple_of(group_size) && group_size.is_multiple_of(16) {
         quantize_activations_group_i8(x, x_stride, t_len, in_dim, group_size, dst);
         return;
     }

@@ -195,6 +195,7 @@ pub fn linear_batch_packed_panel_range(
             }
         };
 
+        const KC: usize = 256;
         for p in panel_start..p_end {
             let r0 = p * 8;
             let nr = (out_dim - r0).min(8);
@@ -207,128 +208,153 @@ pub fn linear_batch_packed_panel_range(
             let b_hi = f32x4(b_arr[4], b_arr[5], b_arr[6], b_arr[7]);
             let (w_chunks, _) = w_panel.as_chunks::<8>();
 
-            let mut t = 0usize;
-            while t + 4 <= t_len {
-                let x0 = &x[t * x_stride..t * x_stride + in_dim];
-                let x1 = &x[(t + 1) * x_stride..(t + 1) * x_stride + in_dim];
-                let x2 = &x[(t + 2) * x_stride..(t + 2) * x_stride + in_dim];
-                let x3 = &x[(t + 3) * x_stride..(t + 3) * x_stride + in_dim];
+            // Cache-block K in KC=256 chunks (256*8*4B = 8 KiB panel stays L1-resident across all tokens)
+            let mut k0 = 0usize;
+            while k0 < in_dim {
+                let k1 = (k0 + KC).min(in_dim);
+                let is_first = k0 == 0;
+                let is_last = k1 == in_dim;
+                let w_sub = &w_chunks[k0..k1];
+                let init_lo = if is_first { b_lo } else { zero };
+                let init_hi = if is_first { b_hi } else { zero };
+                let acc_this = accumulate || !is_first;
 
-                let mut c0_lo = b_lo;
-                let mut c0_hi = b_hi;
-                let mut c1_lo = b_lo;
-                let mut c1_hi = b_hi;
-                let mut c2_lo = b_lo;
-                let mut c2_hi = b_hi;
-                let mut c3_lo = b_lo;
-                let mut c3_hi = b_hi;
+                let mut t = 0usize;
+                while t + 4 <= t_len {
+                    let x0 = &x[t * x_stride + k0..t * x_stride + k1];
+                    let x1 = &x[(t + 1) * x_stride + k0..(t + 1) * x_stride + k1];
+                    let x2 = &x[(t + 2) * x_stride + k0..(t + 2) * x_stride + k1];
+                    let x3 = &x[(t + 3) * x_stride + k0..(t + 3) * x_stride + k1];
 
-                for (wp, (((&s0, &s1), &s2), &s3)) in
-                    w_chunks.iter().zip(x0.iter().zip(x1).zip(x2).zip(x3))
-                {
-                    let wl = f32x4(wp[0], wp[1], wp[2], wp[3]);
-                    let wh = f32x4(wp[4], wp[5], wp[6], wp[7]);
-                    let vx0 = f32x4_splat(s0);
-                    let vx1 = f32x4_splat(s1);
-                    let vx2 = f32x4_splat(s2);
-                    let vx3 = f32x4_splat(s3);
-                    c0_lo = fma_x4(vx0, wl, c0_lo);
-                    c0_hi = fma_x4(vx0, wh, c0_hi);
-                    c1_lo = fma_x4(vx1, wl, c1_lo);
-                    c1_hi = fma_x4(vx1, wh, c1_hi);
-                    c2_lo = fma_x4(vx2, wl, c2_lo);
-                    c2_hi = fma_x4(vx2, wh, c2_hi);
-                    c3_lo = fma_x4(vx3, wl, c3_lo);
-                    c3_hi = fma_x4(vx3, wh, c3_hi);
+                    let mut c0_lo = init_lo;
+                    let mut c0_hi = init_hi;
+                    let mut c1_lo = init_lo;
+                    let mut c1_hi = init_hi;
+                    let mut c2_lo = init_lo;
+                    let mut c2_hi = init_hi;
+                    let mut c3_lo = init_lo;
+                    let mut c3_hi = init_hi;
+
+                    for (wp, (((&s0, &s1), &s2), &s3)) in
+                        w_sub.iter().zip(x0.iter().zip(x1).zip(x2).zip(x3))
+                    {
+                        let wl = f32x4(wp[0], wp[1], wp[2], wp[3]);
+                        let wh = f32x4(wp[4], wp[5], wp[6], wp[7]);
+                        let vx0 = f32x4_splat(s0);
+                        let vx1 = f32x4_splat(s1);
+                        let vx2 = f32x4_splat(s2);
+                        let vx3 = f32x4_splat(s3);
+                        c0_lo = fma_x4(vx0, wl, c0_lo);
+                        c0_hi = fma_x4(vx0, wh, c0_hi);
+                        c1_lo = fma_x4(vx1, wl, c1_lo);
+                        c1_hi = fma_x4(vx1, wh, c1_hi);
+                        c2_lo = fma_x4(vx2, wl, c2_lo);
+                        c2_hi = fma_x4(vx2, wh, c2_hi);
+                        c3_lo = fma_x4(vx3, wl, c3_lo);
+                        c3_hi = fma_x4(vx3, wh, c3_hi);
+                    }
+
+                    let rows = [
+                        (c0_lo, c0_hi),
+                        (c1_lo, c1_hi),
+                        (c2_lo, c2_hi),
+                        (c3_lo, c3_hi),
+                    ];
+                    for (dt, (mut vlo, mut vhi)) in rows.into_iter().enumerate() {
+                        let dst = &mut out[(t + dt) * out_dim + r0..(t + dt) * out_dim + r0 + nr];
+                        if nr == 8 {
+                            if acc_this {
+                                vlo = f32x4_add(vlo, f32x4(dst[0], dst[1], dst[2], dst[3]));
+                                vhi = f32x4_add(vhi, f32x4(dst[4], dst[5], dst[6], dst[7]));
+                            }
+                            if is_last {
+                                vlo = apply_v4(vlo);
+                                vhi = apply_v4(vhi);
+                            }
+                            let (lo_dst, hi_dst) = dst.split_at_mut(4);
+                            if let Ok(a) = <&mut [f32; 4]>::try_from(lo_dst) {
+                                store_v4(a, vlo);
+                            }
+                            if let Ok(b) = <&mut [f32; 4]>::try_from(hi_dst) {
+                                store_v4(b, vhi);
+                            }
+                        } else {
+                            let mut tmp = [0.0f32; 8];
+                            let (lo_t, hi_t) = tmp.split_at_mut(4);
+                            if let Ok(a) = <&mut [f32; 4]>::try_from(lo_t) {
+                                store_v4(a, vlo);
+                            }
+                            if let Ok(b) = <&mut [f32; 4]>::try_from(hi_t) {
+                                store_v4(b, vhi);
+                            }
+                            for lane in 0..nr {
+                                let val = if acc_this {
+                                    dst[lane] + tmp[lane]
+                                } else {
+                                    tmp[lane]
+                                };
+                                dst[lane] = if is_last {
+                                    apply_linear_epilogue_scalar(val, act)
+                                } else {
+                                    val
+                                };
+                            }
+                        }
+                    }
+                    t += 4;
                 }
 
-                let rows = [
-                    (c0_lo, c0_hi),
-                    (c1_lo, c1_hi),
-                    (c2_lo, c2_hi),
-                    (c3_lo, c3_hi),
-                ];
-                for (dt, (mut vlo, mut vhi)) in rows.into_iter().enumerate() {
-                    let dst = &mut out[(t + dt) * out_dim + r0..(t + dt) * out_dim + r0 + nr];
+                while t < t_len {
+                    let xt = &x[t * x_stride + k0..t * x_stride + k1];
+                    let mut c_lo = init_lo;
+                    let mut c_hi = init_hi;
+                    for (wp, &s) in w_sub.iter().zip(xt.iter()) {
+                        let vx = f32x4_splat(s);
+                        c_lo = fma_x4(vx, f32x4(wp[0], wp[1], wp[2], wp[3]), c_lo);
+                        c_hi = fma_x4(vx, f32x4(wp[4], wp[5], wp[6], wp[7]), c_hi);
+                    }
+                    let dst = &mut out[t * out_dim + r0..t * out_dim + r0 + nr];
                     if nr == 8 {
-                        if accumulate {
-                            vlo = f32x4_add(vlo, f32x4(dst[0], dst[1], dst[2], dst[3]));
-                            vhi = f32x4_add(vhi, f32x4(dst[4], dst[5], dst[6], dst[7]));
+                        if acc_this {
+                            c_lo = f32x4_add(c_lo, f32x4(dst[0], dst[1], dst[2], dst[3]));
+                            c_hi = f32x4_add(c_hi, f32x4(dst[4], dst[5], dst[6], dst[7]));
                         }
-                        vlo = apply_v4(vlo);
-                        vhi = apply_v4(vhi);
+                        if is_last {
+                            c_lo = apply_v4(c_lo);
+                            c_hi = apply_v4(c_hi);
+                        }
                         let (lo_dst, hi_dst) = dst.split_at_mut(4);
                         if let Ok(a) = <&mut [f32; 4]>::try_from(lo_dst) {
-                            store_v4(a, vlo);
+                            store_v4(a, c_lo);
                         }
                         if let Ok(b) = <&mut [f32; 4]>::try_from(hi_dst) {
-                            store_v4(b, vhi);
+                            store_v4(b, c_hi);
                         }
                     } else {
                         let mut tmp = [0.0f32; 8];
                         let (lo_t, hi_t) = tmp.split_at_mut(4);
                         if let Ok(a) = <&mut [f32; 4]>::try_from(lo_t) {
-                            store_v4(a, vlo);
+                            store_v4(a, c_lo);
                         }
                         if let Ok(b) = <&mut [f32; 4]>::try_from(hi_t) {
-                            store_v4(b, vhi);
+                            store_v4(b, c_hi);
                         }
                         for lane in 0..nr {
-                            let val = if accumulate {
+                            let val = if acc_this {
                                 dst[lane] + tmp[lane]
                             } else {
                                 tmp[lane]
                             };
-                            dst[lane] = apply_linear_epilogue_scalar(val, act);
+                            dst[lane] = if is_last {
+                                apply_linear_epilogue_scalar(val, act)
+                            } else {
+                                val
+                            };
                         }
                     }
+                    t += 1;
                 }
-                t += 4;
-            }
-
-            while t < t_len {
-                let xt = &x[t * x_stride..t * x_stride + in_dim];
-                let mut c_lo = b_lo;
-                let mut c_hi = b_hi;
-                for (wp, &s) in w_chunks.iter().zip(xt.iter()) {
-                    let vx = f32x4_splat(s);
-                    c_lo = fma_x4(vx, f32x4(wp[0], wp[1], wp[2], wp[3]), c_lo);
-                    c_hi = fma_x4(vx, f32x4(wp[4], wp[5], wp[6], wp[7]), c_hi);
-                }
-                let dst = &mut out[t * out_dim + r0..t * out_dim + r0 + nr];
-                if nr == 8 {
-                    if accumulate {
-                        c_lo = f32x4_add(c_lo, f32x4(dst[0], dst[1], dst[2], dst[3]));
-                        c_hi = f32x4_add(c_hi, f32x4(dst[4], dst[5], dst[6], dst[7]));
-                    }
-                    c_lo = apply_v4(c_lo);
-                    c_hi = apply_v4(c_hi);
-                    let (lo_dst, hi_dst) = dst.split_at_mut(4);
-                    if let Ok(a) = <&mut [f32; 4]>::try_from(lo_dst) {
-                        store_v4(a, c_lo);
-                    }
-                    if let Ok(b) = <&mut [f32; 4]>::try_from(hi_dst) {
-                        store_v4(b, c_hi);
-                    }
-                } else {
-                    let mut tmp = [0.0f32; 8];
-                    let (lo_t, hi_t) = tmp.split_at_mut(4);
-                    if let Ok(a) = <&mut [f32; 4]>::try_from(lo_t) {
-                        store_v4(a, c_lo);
-                    }
-                    if let Ok(b) = <&mut [f32; 4]>::try_from(hi_t) {
-                        store_v4(b, c_hi);
-                    }
-                    for lane in 0..nr {
-                        let val = if accumulate {
-                            dst[lane] + tmp[lane]
-                        } else {
-                            tmp[lane]
-                        };
-                        dst[lane] = apply_linear_epilogue_scalar(val, act);
-                    }
-                }
-                t += 1;
+                k0 = k1;
             }
         }
     }

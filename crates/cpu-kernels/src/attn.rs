@@ -1,9 +1,16 @@
 //! Single-head and zero-copy strided multi-head Rotary Position Embedding (`RoPE`) and Scaled
 //! Dot-Product Attention (`SDPA`) pure-slice microkernels (`clade:DES-605`).
 
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+use core::arch::wasm32::{f32x4, f32x4_add, f32x4_mul, f32x4_neg, f32x4_sub};
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+use crate::simd::{fma_x4, store_v4};
 use crate::{
-    math::{powf_fast, sin_cos_fast},
-    packed_gemm::{EpilogueAct, linear_batch_packed, pack_rhs_f32, packed_rhs_len},
+    math::{exp_fast, powf_fast, sin_cos_fast},
+    packed_gemm::{
+        EpilogueAct, linear_batch_packed, pack_rhs_f32, pack_rhs_transposed_f32, packed_rhs_len,
+    },
     simd::{axpy_f32, dot_f32, scale_slice_f32, softmax_inplace},
 };
 
@@ -23,23 +30,57 @@ pub enum RopeMode {
 #[inline]
 pub fn rope_apply_cos_sin_half_split_f32(x: &mut [f32], cos: &[f32], sin: &[f32], inverse: bool) {
     let half = cos.len().min(sin.len()).min(x.len() / 2);
+    let (lo, hi) = x.split_at_mut(half);
+    let hi = &mut hi[..half];
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        let (lc, lr) = lo.as_chunks_mut::<4>();
+        let (hc, hr) = hi.as_chunks_mut::<4>();
+        let (cc, cr) = cos[..half].as_chunks::<4>();
+        let (sc, sr) = sin[..half].as_chunks::<4>();
+        if !inverse {
+            for (((a, b), c), s) in lc.iter_mut().zip(hc.iter_mut()).zip(cc).zip(sc) {
+                let vx0 = f32x4(a[0], a[1], a[2], a[3]);
+                let vx1 = f32x4(b[0], b[1], b[2], b[3]);
+                let vc = f32x4(c[0], c[1], c[2], c[3]);
+                let vs = f32x4(s[0], s[1], s[2], s[3]);
+                store_v4(a, fma_x4(vx0, vc, f32x4_neg(f32x4_mul(vx1, vs))));
+                store_v4(b, fma_x4(vx1, vc, f32x4_mul(vx0, vs)));
+            }
+            for (((a, b), &c), &s) in lr.iter_mut().zip(hr.iter_mut()).zip(cr).zip(sr) {
+                let (x0, x1) = (*a, *b);
+                *a = x0.mul_add(c, -x1 * s);
+                *b = x1.mul_add(c, x0 * s);
+            }
+        } else {
+            for (((a, b), c), s) in lc.iter_mut().zip(hc.iter_mut()).zip(cc).zip(sc) {
+                let vx0 = f32x4(a[0], a[1], a[2], a[3]);
+                let vx1 = f32x4(b[0], b[1], b[2], b[3]);
+                let vc = f32x4(c[0], c[1], c[2], c[3]);
+                let vs = f32x4(s[0], s[1], s[2], s[3]);
+                store_v4(a, fma_x4(vx0, vc, f32x4_mul(vx1, vs)));
+                store_v4(b, f32x4_sub(f32x4_mul(vx1, vc), f32x4_mul(vx0, vs)));
+            }
+            for (((a, b), &c), &s) in lr.iter_mut().zip(hr.iter_mut()).zip(cr).zip(sr) {
+                let (x0, x1) = (*a, *b);
+                *a = x0.mul_add(c, x1 * s);
+                *b = x1.mul_add(c, -x0 * s);
+            }
+        }
+        let _ = f32x4_add;
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
     if !inverse {
         for i in 0..half {
-            let x0 = x[i];
-            let x1 = x[half + i];
-            let c = cos[i];
-            let s = sin[i];
-            x[i] = x0.mul_add(c, -x1 * s);
-            x[half + i] = x1.mul_add(c, x0 * s);
+            let (x0, x1, c, s) = (lo[i], hi[i], cos[i], sin[i]);
+            lo[i] = x0.mul_add(c, -x1 * s);
+            hi[i] = x1.mul_add(c, x0 * s);
         }
     } else {
         for i in 0..half {
-            let x0 = x[i];
-            let x1 = x[half + i];
-            let c = cos[i];
-            let s = sin[i];
-            x[i] = x0.mul_add(c, x1 * s);
-            x[half + i] = x1.mul_add(c, -x0 * s);
+            let (x0, x1, c, s) = (lo[i], hi[i], cos[i], sin[i]);
+            lo[i] = x0.mul_add(c, x1 * s);
+            hi[i] = x1.mul_add(c, -x0 * s);
         }
     }
 }
@@ -228,10 +269,12 @@ pub fn sdpa_mha_strided_f32(
     }
 }
 
-/// Long-sequence blocked 4×8 outer-product GEMM Multi-Head / GQA Attention.
+/// Long-sequence online-softmax FlashAttention backed by `4×8` packed outer-product GEMM.
 ///
-/// Packs each KV head's `K_h [kv_len, D]` and `V_h^T [D, kv_len]` once and processes queries in
-/// L2-resident tiles of 64 via [`linear_batch_packed`], avoiding `O(T^2)` strided cache misses.
+/// Tiles both queries (`Q_TILE = 64`) and keys/values (`KV_TILE = 64`) so the score tile stays
+/// strictly L1-resident (`64 × 64 = 16 KiB` regardless of sequence length, eliminating `O(T^2)`
+/// scores scratch on long ViT / Whisper sequences such as `T = 1370`) and packs `V` directly via
+/// [`pack_rhs_transposed_f32`] with zero intermediate transpose buffer.
 #[cfg_attr(target_arch = "wasm32", inline(never))]
 fn sdpa_mha_tiled_gemm_f32(
     q: &[f32],
@@ -243,6 +286,7 @@ fn sdpa_mha_tiled_gemm_f32(
     scratch: &mut Vec<f32>,
 ) {
     const Q_TILE: usize = 64;
+    const KV_TILE: usize = 64;
     let d = p.head_dim;
     let kv_len = p.kv_len;
     let q_stride = p.num_heads * d;
@@ -252,12 +296,13 @@ fn sdpa_mha_tiled_gemm_f32(
 
     let q_tile_len = Q_TILE * d;
     let o_tile_len = Q_TILE * d;
-    let scores_len = Q_TILE * kv_len;
-    let kh_len = kv_len * d;
-    let kh_pack_len = packed_rhs_len(kv_len, d);
-    let vt_len = d * kv_len;
-    let vt_pack_len = packed_rhs_len(d, kv_len);
-    let needed = q_tile_len + o_tile_len + scores_len + kh_len + kh_pack_len + vt_len + vt_pack_len;
+    let scores_len = Q_TILE * KV_TILE;
+    let k_blk_len = KV_TILE * d;
+    let v_blk_len = KV_TILE * d;
+    let k_pack_len = packed_rhs_len(KV_TILE, d);
+    let v_pack_len = packed_rhs_len(d, KV_TILE);
+    let needed =
+        q_tile_len + o_tile_len + scores_len + k_blk_len + v_blk_len + k_pack_len + v_pack_len;
     if scratch.len() < needed {
         scratch.resize(needed, 0.0);
     }
@@ -265,31 +310,18 @@ fn sdpa_mha_tiled_gemm_f32(
     let (q_tile, rest) = scratch.split_at_mut(q_tile_len);
     let (o_tile, rest) = rest.split_at_mut(o_tile_len);
     let (scores_buf, rest) = rest.split_at_mut(scores_len);
-    let (kh_buf, rest) = rest.split_at_mut(kh_len);
-    let (kh_pack, rest) = rest.split_at_mut(kh_pack_len);
-    let (vt_buf, vt_pack_all) = rest.split_at_mut(vt_len);
-    let vt_pack = &mut vt_pack_all[..vt_pack_len];
+    let (k_blk, rest) = rest.split_at_mut(k_blk_len);
+    let (v_blk, rest) = rest.split_at_mut(v_blk_len);
+    let (k_pack, v_pack_all) = rest.split_at_mut(k_pack_len);
+    let v_pack = &mut v_pack_all[..v_pack_len];
 
-    let mut loaded_kv_h = usize::MAX;
+    let mut row_max = [f32::NEG_INFINITY; Q_TILE];
+    let mut row_sum = [0.0f32; Q_TILE];
+
     for h in 0..p.num_heads {
         let kv_h = h / gqa_ratio;
         let q_h_off = h * d;
         let kv_h_off = kv_h * d;
-
-        if kv_h != loaded_kv_h {
-            for j in 0..kv_len {
-                let k_src = &k[j * kv_stride + kv_h_off..j * kv_stride + kv_h_off + d];
-                kh_buf[j * d..(j + 1) * d].copy_from_slice(k_src);
-                let v_src = &v[j * kv_stride + kv_h_off..j * kv_stride + kv_h_off + d];
-                for dim in 0..d {
-                    vt_buf[dim * kv_len + j] = v_src[dim];
-                }
-            }
-            pack_rhs_f32(kh_buf, kv_len, d, kh_pack);
-            pack_rhs_f32(vt_buf, d, kv_len, vt_pack);
-            loaded_kv_h = kv_h;
-        }
-
         let head_bias = attn_bias.map(|b| {
             if b.len() >= (h + 1) * bias_plane {
                 &b[h * bias_plane..(h + 1) * bias_plane]
@@ -306,57 +338,116 @@ fn sdpa_mha_tiled_gemm_f32(
                     &q[(q0 + qi) * q_stride + q_h_off..(q0 + qi) * q_stride + q_h_off + d],
                 );
             }
+            let o_slice = &mut o_tile[..qb * d];
+            o_slice.fill(0.0);
+            row_max[..qb].fill(f32::NEG_INFINITY);
+            row_sum[..qb].fill(0.0);
 
-            let sc_slice = &mut scores_buf[..qb * kv_len];
-            linear_batch_packed(
-                &q_tile[..qb * d],
-                d,
-                qb,
-                d,
-                kh_pack,
-                kv_len,
-                None,
-                sc_slice,
-                false,
-                EpilogueAct::None,
-            );
+            let max_kv_for_tile = if p.causal {
+                (p.query_pos_offset + q0 + qb).min(kv_len)
+            } else {
+                kv_len
+            };
 
-            for qi in 0..qb {
-                let abs_q = q0 + qi;
-                let row = &mut sc_slice[qi * kv_len..(qi + 1) * kv_len];
-                scale_slice_f32(row, p.scale);
-                if let Some(hb) = head_bias {
-                    let br = &hb[abs_q * kv_len..(abs_q + 1) * kv_len];
-                    for (s, &b) in row.iter_mut().zip(br.iter()) {
-                        *s += b;
+            let mut kv0 = 0usize;
+            while kv0 < max_kv_for_tile {
+                let kb = (max_kv_for_tile - kv0).min(KV_TILE);
+                for j in 0..kb {
+                    let base = (kv0 + j) * kv_stride + kv_h_off;
+                    k_blk[j * d..(j + 1) * d].copy_from_slice(&k[base..base + d]);
+                    v_blk[j * d..(j + 1) * d].copy_from_slice(&v[base..base + d]);
+                }
+                let kp_len = packed_rhs_len(kb, d);
+                let vp_len = packed_rhs_len(d, kb);
+                pack_rhs_f32(&k_blk[..kb * d], kb, d, &mut k_pack[..kp_len]);
+                pack_rhs_transposed_f32(&v_blk[..kb * d], kb, d, &mut v_pack[..vp_len]);
+
+                let sc_slice = &mut scores_buf[..qb * kb];
+                linear_batch_packed(
+                    &q_tile[..qb * d],
+                    d,
+                    qb,
+                    d,
+                    &k_pack[..kp_len],
+                    kb,
+                    None,
+                    sc_slice,
+                    false,
+                    EpilogueAct::None,
+                );
+
+                for qi in 0..qb {
+                    let abs_q = q0 + qi;
+                    let valid_k = if p.causal {
+                        (p.query_pos_offset + abs_q + 1).saturating_sub(kv0).min(kb)
+                    } else {
+                        kb
+                    };
+                    let row = &mut sc_slice[qi * kb..(qi + 1) * kb];
+                    if valid_k == 0 {
+                        row.fill(0.0);
+                        continue;
                     }
+                    let active = &mut row[..valid_k];
+                    scale_slice_f32(active, p.scale);
+                    if let Some(hb) = head_bias {
+                        let br = &hb[abs_q * kv_len + kv0..abs_q * kv_len + kv0 + valid_k];
+                        for (s, &b) in active.iter_mut().zip(br.iter()) {
+                            *s += b;
+                        }
+                    }
+                    let mut blk_max = f32::NEG_INFINITY;
+                    for &s in active.iter() {
+                        if s > blk_max {
+                            blk_max = s;
+                        }
+                    }
+                    let old_m = row_max[qi];
+                    let new_m = old_m.max(blk_max);
+                    let rescale = if old_m.is_finite() {
+                        exp_fast(old_m - new_m)
+                    } else {
+                        0.0
+                    };
+                    if rescale != 1.0 && old_m.is_finite() {
+                        scale_slice_f32(&mut o_slice[qi * d..(qi + 1) * d], rescale);
+                    }
+                    let mut blk_sum = 0.0f32;
+                    for s in active.iter_mut() {
+                        let e = exp_fast(*s - new_m);
+                        *s = e;
+                        blk_sum += e;
+                    }
+                    row[valid_k..].fill(0.0);
+                    row_max[qi] = new_m;
+                    row_sum[qi] = row_sum[qi].mul_add(rescale, blk_sum);
                 }
-                if p.causal {
-                    let valid = (p.query_pos_offset + abs_q + 1).min(kv_len);
-                    softmax_inplace(&mut row[..valid]);
-                    row[valid..].fill(0.0);
-                } else {
-                    softmax_inplace(row);
-                }
+
+                linear_batch_packed(
+                    sc_slice,
+                    kb,
+                    qb,
+                    kb,
+                    &v_pack[..vp_len],
+                    d,
+                    None,
+                    o_slice,
+                    true,
+                    EpilogueAct::None,
+                );
+                kv0 += kb;
             }
 
-            let o_slice = &mut o_tile[..qb * d];
-            linear_batch_packed(
-                sc_slice,
-                kv_len,
-                qb,
-                kv_len,
-                vt_pack,
-                d,
-                None,
-                o_slice,
-                false,
-                EpilogueAct::None,
-            );
-
             for qi in 0..qb {
+                let inv_l = if row_sum[qi] > 0.0 {
+                    1.0 / row_sum[qi]
+                } else {
+                    0.0
+                };
+                let o_row = &mut o_slice[qi * d..(qi + 1) * d];
+                scale_slice_f32(o_row, inv_l);
                 out[(q0 + qi) * q_stride + q_h_off..(q0 + qi) * q_stride + q_h_off + d]
-                    .copy_from_slice(&o_slice[qi * d..(qi + 1) * d]);
+                    .copy_from_slice(o_row);
             }
             q0 += qb;
         }

@@ -102,7 +102,45 @@ pub fn conv2d_winograd_3x3_prepacked(
     out: &mut [f32],
     scratch: &mut Vec<f32>,
 ) {
-    if in_channels == 0 || out_channels == 0 || h == 0 || w == 0 {
+    let total_tiles = h.div_ceil(2) * w.div_ceil(2);
+    conv2d_winograd_3x3_prepacked_tile_range(
+        input,
+        packed_filter,
+        bias,
+        in_channels,
+        out_channels,
+        h,
+        w,
+        0,
+        total_tiles,
+        act,
+        out,
+        scratch,
+    );
+}
+
+/// Tile-sharded Winograd `F(2×2, 3×3)` operating on 2×2 output tiles `[tile_start..tile_end)`,
+/// enabling lock-free multithreading across `rayon` or WASM Worker threads without duplicating
+/// Winograd transforms or packed GEMM kernels.
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+#[allow(clippy::too_many_arguments)]
+pub fn conv2d_winograd_3x3_prepacked_tile_range(
+    input: &[f32],
+    packed_filter: &[f32],
+    bias: Option<&[f32]>,
+    in_channels: usize,
+    out_channels: usize,
+    h: usize,
+    w: usize,
+    tile_start: usize,
+    tile_end: usize,
+    act: EpilogueAct,
+    out: &mut [f32],
+    scratch: &mut Vec<f32>,
+) {
+    let total_tiles = h.div_ceil(2) * w.div_ceil(2);
+    let t_end = tile_end.min(total_tiles);
+    if in_channels == 0 || out_channels == 0 || h == 0 || w == 0 || tile_start >= t_end {
         return;
     }
     const TILE_BATCH: usize = 64;
@@ -122,6 +160,8 @@ pub fn conv2d_winograd_3x3_prepacked(
         out_channels,
         h,
         w,
+        tile_start,
+        t_end,
         act,
         out,
         v_buf,
@@ -161,8 +201,21 @@ pub(crate) fn conv2d_winograd_3x3_s1_p1(
     let m_buf = &mut m_buf[..m_buf_len];
 
     transform_and_pack_filter_3x3(weight, c_out, c_in, u_plane_tmp, u_packed);
+    let total_tiles = p.in_h.div_ceil(2) * p.in_w.div_ceil(2);
     conv2d_winograd_3x3_with_packed_filter(
-        input, u_packed, bias, c_in, c_out, p.in_h, p.in_w, act, out, v_buf, m_buf,
+        input,
+        u_packed,
+        bias,
+        c_in,
+        c_out,
+        p.in_h,
+        p.in_w,
+        0,
+        total_tiles,
+        act,
+        out,
+        v_buf,
+        m_buf,
     );
 }
 
@@ -175,21 +228,21 @@ fn conv2d_winograd_3x3_with_packed_filter(
     c_out: usize,
     h: usize,
     w: usize,
+    range_start: usize,
+    range_end: usize,
     act: EpilogueAct,
     out: &mut [f32],
     v_buf: &mut [f32],
     m_buf: &mut [f32],
 ) {
     let hw = h * w;
-    let th = h.div_ceil(2);
     let tw = w.div_ceil(2);
-    let total_tiles = th * tw;
     const TILE_BATCH: usize = 64;
     let p_len = packed_rhs_len(c_out, c_in);
 
-    let mut tile_start = 0usize;
-    while tile_start < total_tiles {
-        let tb = (total_tiles - tile_start).min(TILE_BATCH);
+    let mut tile_start = range_start;
+    while tile_start < range_end {
+        let tb = (range_end - tile_start).min(TILE_BATCH);
         let v_plane_stride = tb * c_in;
         let m_plane_stride = tb * c_out;
 
@@ -318,10 +371,38 @@ fn conv2d_winograd_3x3_with_packed_filter(
         tile_start += tb;
     }
 
-    match act {
-        EpilogueAct::Silu => silu_inplace(&mut out[..c_out * hw]),
-        EpilogueAct::GeluExact => gelu_exact_inplace(&mut out[..c_out * hw]),
-        EpilogueAct::None | EpilogueAct::Relu | EpilogueAct::Relu6 | EpilogueAct::HardSwish => {}
+    let full_range = range_start == 0 && range_end == h.div_ceil(2) * tw;
+    if matches!(act, EpilogueAct::Silu | EpilogueAct::GeluExact) {
+        if full_range {
+            match act {
+                EpilogueAct::Silu => silu_inplace(&mut out[..c_out * hw]),
+                EpilogueAct::GeluExact => gelu_exact_inplace(&mut out[..c_out * hw]),
+                _ => {}
+            }
+        } else {
+            for oc in 0..c_out {
+                let out_c = &mut out[oc * hw..(oc + 1) * hw];
+                for tile_idx in range_start..range_end {
+                    let oy = (tile_idx / tw) * 2;
+                    let ox = (tile_idx % tw) * 2;
+                    let apply_nl = |v: f32| match act {
+                        EpilogueAct::Silu => crate::math::silu(v),
+                        EpilogueAct::GeluExact => crate::math::gelu_exact(v),
+                        _ => v,
+                    };
+                    out_c[oy * w + ox] = apply_nl(out_c[oy * w + ox]);
+                    if ox + 1 < w {
+                        out_c[oy * w + ox + 1] = apply_nl(out_c[oy * w + ox + 1]);
+                    }
+                    if oy + 1 < h {
+                        out_c[(oy + 1) * w + ox] = apply_nl(out_c[(oy + 1) * w + ox]);
+                        if ox + 1 < w {
+                            out_c[(oy + 1) * w + ox + 1] = apply_nl(out_c[(oy + 1) * w + ox + 1]);
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 

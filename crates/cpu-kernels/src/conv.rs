@@ -6,12 +6,18 @@
 //! - Zero-im2col 1×1 pointwise Conv2d fast path lowered directly into 4×4 SIMD [`linear_batch`]
 //! - Spatial-tiled im2col lowering into [`linear_batch`] for both `conv1d_f32` and `conv2d_f32`
 
+pub use crate::conv_prepacked::{
+    conv_transpose_1d_packed_weight_len, conv_transpose_1d_prepacked, conv1d_packed_weight_len,
+    conv1d_prepacked_fused, conv2d_1x1_prepacked_fused, prepack_conv_transpose_1d_weight,
+    prepack_conv1d_weight, prepack_conv2d_1x1_weight, transpose_chw_tile_f32,
+};
 pub use crate::conv_transpose::{
     ConvTranspose1dParams, ConvTranspose2dParams, conv_transpose_1d_f32,
     conv_transpose_1d_f32_with_scratch, conv_transpose_2d_f32,
 };
 pub use crate::conv_winograd::{
-    conv2d_winograd_3x3_prepacked, prepack_winograd_3x3_filter, winograd_3x3_packed_filter_len,
+    conv2d_winograd_3x3_prepacked, conv2d_winograd_3x3_prepacked_tile_range,
+    prepack_winograd_3x3_filter, winograd_3x3_packed_filter_len,
 };
 use crate::{
     conv_winograd::conv2d_winograd_3x3_s1_p1,
@@ -261,12 +267,14 @@ pub fn conv1d_f32_fused_with_scratch(
         while pos < out_len {
             let tn = (out_len - pos).min(TILE_L);
             if is_pointwise_1x1 {
-                for ic_local in 0..c_in_g {
-                    let in_c = &input[(ic_base + ic_local) * p.in_len + pos..];
-                    for t in 0..tn {
-                        col_buf[t * c_in_g + ic_local] = in_c[t];
-                    }
-                }
+                transpose_chw_tile_f32(
+                    &input[ic_base * p.in_len..],
+                    c_in_g,
+                    p.in_len,
+                    pos,
+                    tn,
+                    &mut col_buf[..tn * c_in_g],
+                );
             } else {
                 for t in 0..tn {
                     let base = ((pos + t) as isize) * stride - pad;
@@ -502,9 +510,56 @@ pub fn depthwise_conv2d_f32(
                 let r_mid = &in_c[iy * p.in_w..(iy + 1) * p.in_w];
                 let r_bot = &in_c[(iy + 1) * p.in_w..(iy + 2) * p.in_w];
                 let d_row = &mut out_c[y * ow..(y + 1) * ow];
-                for (x, slot) in d_row.iter_mut().enumerate().take(x_end).skip(1) {
+                let mut x = 1usize;
+                #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+                {
+                    use crate::simd::{fma_x4, store_v4};
+                    use core::arch::wasm32::{f32x4, f32x4_splat, i32x4_shuffle};
+                    let (vb, vw0, vw1, vw2) = (
+                        f32x4_splat(b),
+                        f32x4_splat(w0),
+                        f32x4_splat(w1),
+                        f32x4_splat(w2),
+                    );
+                    let (vw3, vw4, vw5) = (f32x4_splat(w3), f32x4_splat(w4), f32x4_splat(w5));
+                    let (vw6, vw7, vw8) = (f32x4_splat(w6), f32x4_splat(w7), f32x4_splat(w8));
+                    let deinterleave = |row: &[f32],
+                                        s: usize|
+                     -> (
+                        core::arch::wasm32::v128,
+                        core::arch::wasm32::v128,
+                        core::arch::wasm32::v128,
+                    ) {
+                        let a = f32x4(row[s], row[s + 1], row[s + 2], row[s + 3]);
+                        let c = f32x4(row[s + 4], row[s + 5], row[s + 6], row[s + 7]);
+                        let left = i32x4_shuffle::<0, 2, 4, 6>(a, c);
+                        let mid = i32x4_shuffle::<1, 3, 5, 7>(a, c);
+                        let right = f32x4(row[s + 2], row[s + 4], row[s + 6], row[s + 8]);
+                        (left, mid, right)
+                    };
+                    while x + 4 <= x_end {
+                        let s = x * 2 - 1;
+                        let (t0, t1, t2) = deinterleave(r_top, s);
+                        let (m0, m1, m2) = deinterleave(r_mid, s);
+                        let (b0, b1, b2) = deinterleave(r_bot, s);
+                        let mut acc = fma_x4(t0, vw0, vb);
+                        acc = fma_x4(t1, vw1, acc);
+                        acc = fma_x4(t2, vw2, acc);
+                        acc = fma_x4(m0, vw3, acc);
+                        acc = fma_x4(m1, vw4, acc);
+                        acc = fma_x4(m2, vw5, acc);
+                        acc = fma_x4(b0, vw6, acc);
+                        acc = fma_x4(b1, vw7, acc);
+                        acc = fma_x4(b2, vw8, acc);
+                        if let Ok(dst4) = <&mut [f32; 4]>::try_from(&mut d_row[x..x + 4]) {
+                            store_v4(dst4, acc);
+                        }
+                        x += 4;
+                    }
+                }
+                while x < x_end {
                     let ix = x * 2;
-                    *slot = b
+                    d_row[x] = b
                         + r_top[ix - 1] * w0
                         + r_top[ix] * w1
                         + r_top[ix + 1] * w2
@@ -514,6 +569,7 @@ pub fn depthwise_conv2d_f32(
                         + r_bot[ix - 1] * w6
                         + r_bot[ix] * w7
                         + r_bot[ix + 1] * w8;
+                    x += 1;
                 }
             }
             let eval_border = |y: usize, x: usize| -> f32 {
@@ -692,13 +748,14 @@ pub fn conv2d_f32_fused(
         while pos < out_hw {
             let tile_n = (out_hw - pos).min(TILE_SPATIAL);
             if is_pointwise_1x1 {
-                // Fast 1x1 pointwise transpose gather: [C_in_g, tile_n] -> [tile_n, C_in_g]
-                for ic_local in 0..c_in_g {
-                    let in_c = &input[(ic_base + ic_local) * in_hw + pos..];
-                    for t in 0..tile_n {
-                        col_buf[t * c_in_g + ic_local] = in_c[t];
-                    }
-                }
+                transpose_chw_tile_f32(
+                    &input[ic_base * in_hw..],
+                    c_in_g,
+                    in_hw,
+                    pos,
+                    tile_n,
+                    &mut col_buf[..tile_n * c_in_g],
+                );
             } else {
                 for t in 0..tile_n {
                     let s = pos + t;

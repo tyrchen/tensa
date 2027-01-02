@@ -548,4 +548,13 @@ cosyvoice3-golden-synthetic:
 bench-llada3-live:
 	cargo run --release -p tensa-llada3-live --example llada3_live_bench
 
-.PHONY: build bench-quant bench-ops bench-kernels bench-decode bench-mtp bench-inkling2 bench-nemotron bench-llada3-live golden-check golden-record web-install web-dev web-build build-cli install package-release package-release-linux-cuda package-release-linux-arm64-cuda serve cuda-kernels-check cuda-sync cuda-test cuda-bench-kernels cuda-golden-check cuda-golden-record check fmt lint test audit ci doc-backend check-agent-sync check-hub-safety check-boundaries-static check-lifecycle check-cuda-nvrtc check-crate-metadata release-plan semver-check publish-crates release update-submodule cosyvoice3-convert cosyvoice3-golden-synthetic
+test-cpu-kernels-wasm:
+	@TDIR=$$(cargo metadata --no-deps --format-version 1 | python3 -c "import json,sys; print(json.load(sys.stdin)['target_directory'])"); \
+	WASM="$$TDIR/wasm32-unknown-unknown/release/examples/wasm_selftest.wasm"; \
+	RUSTFLAGS="-C target-feature=+simd128" cargo build --release --target wasm32-unknown-unknown --no-default-features -p tensa-cpu-kernels --example wasm_selftest && \
+	(if command -v wasmtime >/dev/null 2>&1; then wasmtime --wasm simd --invoke main "$$WASM" 0 0; else node -e "const fs=require('fs'); WebAssembly.instantiate(fs.readFileSync('$$WASM')).then(r=>{if(r.instance.exports.main(0,0)!==0)process.exit(1)})"; fi) && \
+	RUSTFLAGS="-C target-feature=+simd128,+relaxed-simd" cargo build --release --target wasm32-unknown-unknown --no-default-features -p tensa-cpu-kernels --example wasm_selftest && \
+	(if command -v wasmtime >/dev/null 2>&1; then wasmtime --wasm simd,relaxed-simd --invoke main "$$WASM" 0 0; else node -e "const fs=require('fs'); WebAssembly.instantiate(fs.readFileSync('$$WASM')).then(r=>{if(r.instance.exports.main(0,0)!==0)process.exit(1)})"; fi) && \
+	echo "tensa-cpu-kernels wasm32 (+simd128 & +relaxed-simd) selftest OK"
+
+.PHONY: build bench-quant bench-ops bench-kernels bench-decode bench-mtp bench-inkling2 bench-nemotron bench-llada3-live test-cpu-kernels-wasm golden-check golden-record web-install web-dev web-build build-cli install package-release package-release-linux-cuda package-release-linux-arm64-cuda serve cuda-kernels-check cuda-sync cuda-test cuda-bench-kernels cuda-golden-check cuda-golden-record check fmt lint test audit ci doc-backend check-agent-sync check-hub-safety check-boundaries-static check-lifecycle check-cuda-nvrtc check-crate-metadata release-plan semver-check publish-crates release update-submodule cosyvoice3-convert cosyvoice3-golden-synthetic

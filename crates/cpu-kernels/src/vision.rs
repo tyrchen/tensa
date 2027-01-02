@@ -1,5 +1,14 @@
 //! Pure-slice 2D vision primitives (`bilinear_resize_2d_f32`, `global_avg_pool_2d_f32`,
-//! `avg_pool_2d_f32`, `max_pool_2d_f32`) in CHW layout (`clade:DES-605`).
+//! `avg_pool_2d_f32`, `max_pool_2d_f32`) in CHW layout with 4-wide `wasm32::simd128`
+//! vectorization (`clade:DES-605`).
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+use core::arch::wasm32::{
+    f32x4, f32x4_add, f32x4_extract_lane, f32x4_max, f32x4_mul, f32x4_splat, f32x4_sub,
+};
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+use crate::simd::{fma_x4, store_v4};
 
 /// Coordinate transformation mode for 2D bilinear resizing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,6 +52,33 @@ pub fn bilinear_resize_2d_f32(
             let r1 = &s_ch[y1 * in_w..(y1 + 1) * in_w];
             let d_row = &mut d_ch[oy * out_w..(oy + 1) * out_w];
             let wy0 = 1.0 - wy;
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+            {
+                let vwy0 = f32x4_splat(wy0);
+                let vwy = f32x4_splat(wy);
+                let (xc, xr) = x_idx.as_chunks::<4>();
+                let (dc, dr) = d_row.as_chunks_mut::<4>();
+                for (d, c4) in dc.iter_mut().zip(xc.iter()) {
+                    let (a0, a1, wx0) = c4[0];
+                    let (b0, b1, wx1) = c4[1];
+                    let (c0, c1, wx2) = c4[2];
+                    let (e0, e1, wx3) = c4[3];
+                    let vwx = f32x4(wx0, wx1, wx2, wx3);
+                    let t0 = f32x4(r0[a0], r0[b0], r0[c0], r0[e0]);
+                    let t1 = f32x4(r0[a1], r0[b1], r0[c1], r0[e1]);
+                    let b_0 = f32x4(r1[a0], r1[b0], r1[c0], r1[e0]);
+                    let b_1 = f32x4(r1[a1], r1[b1], r1[c1], r1[e1]);
+                    let top = fma_x4(f32x4_sub(t1, t0), vwx, t0);
+                    let bot = fma_x4(f32x4_sub(b_1, b_0), vwx, b_0);
+                    store_v4(d, fma_x4(bot, vwy, f32x4_mul(top, vwy0)));
+                }
+                for (d, &(x0, x1, wx)) in dr.iter_mut().zip(xr.iter()) {
+                    let top = r0[x0] + (r0[x1] - r0[x0]) * wx;
+                    let bot = r1[x0] + (r1[x1] - r1[x0]) * wx;
+                    *d = top.mul_add(wy0, bot * wy);
+                }
+            }
+            #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
             for (ox, &(x0, x1, wx)) in x_idx.iter().enumerate() {
                 let top = r0[x0] + (r0[x1] - r0[x0]) * wx;
                 let bot = r1[x0] + (r1[x1] - r1[x0]) * wx;
@@ -87,7 +123,8 @@ fn build_resize_coords(
     coords
 }
 
-/// Global average pooling over a single CHW tensor `[channels, spatial]` -> `[channels]`.
+/// Global average pooling over a single CHW tensor `[channels, spatial]` -> `[channels]`
+/// (4-wide SIMD128 on `wasm32`).
 #[inline]
 pub fn global_avg_pool_2d_f32(src: &[f32], channels: usize, spatial: usize, dst: &mut [f32]) {
     if channels == 0 || spatial == 0 {
@@ -95,10 +132,31 @@ pub fn global_avg_pool_2d_f32(src: &[f32], channels: usize, spatial: usize, dst:
     }
     let inv = 1.0 / (spatial as f32);
     for (c, out) in dst.iter_mut().take(channels).enumerate() {
-        let mut s = 0.0f32;
-        for &v in &src[c * spatial..(c + 1) * spatial] {
-            s += v;
-        }
+        let ch = &src[c * spatial..(c + 1) * spatial];
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        let s = {
+            let (chunks, rem) = ch.as_chunks::<4>();
+            let mut acc = f32x4_splat(0.0);
+            for v in chunks {
+                acc = f32x4_add(acc, f32x4(v[0], v[1], v[2], v[3]));
+            }
+            let mut sum = f32x4_extract_lane::<0>(acc)
+                + f32x4_extract_lane::<1>(acc)
+                + f32x4_extract_lane::<2>(acc)
+                + f32x4_extract_lane::<3>(acc);
+            for &v in rem {
+                sum += v;
+            }
+            sum
+        };
+        #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+        let s = {
+            let mut sum = 0.0f32;
+            for &v in ch {
+                sum += v;
+            }
+            sum
+        };
         *out = s * inv;
     }
 }
@@ -230,6 +288,22 @@ pub fn max_pool_2d_f32(
             d_row.copy_from_slice(&tmp[ys * ow..(ys + 1) * ow]);
             for iy in (ys + 1)..ye {
                 let t_row = &tmp[iy * ow..(iy + 1) * ow];
+                #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+                {
+                    let (dc, dr) = d_row.as_chunks_mut::<4>();
+                    let (tc, tr) = t_row.as_chunks::<4>();
+                    for (d, t) in dc.iter_mut().zip(tc.iter()) {
+                        let vd = f32x4(d[0], d[1], d[2], d[3]);
+                        let vt = f32x4(t[0], t[1], t[2], t[3]);
+                        store_v4(d, f32x4_max(vd, vt));
+                    }
+                    for (d, &v) in dr.iter_mut().zip(tr.iter()) {
+                        if v > *d {
+                            *d = v;
+                        }
+                    }
+                }
+                #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
                 for (d, &v) in d_row.iter_mut().zip(t_row.iter()) {
                     if v > *d {
                         *d = v;

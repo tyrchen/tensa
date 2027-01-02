@@ -5,8 +5,9 @@
 //! `4×8` packed outer-product SIMD GEMM ([`linear_batch_packed`]) for DPT / ViT upsamplers, plus
 //! a general grouped scatter-add path for audio/vocoder/UNet decoders.
 
-use crate::packed_gemm::{
-    EpilogueAct, linear_batch_packed, pack_rhs_transposed_f32, packed_rhs_len,
+use crate::{
+    conv_prepacked::transpose_chw_tile_f32,
+    packed_gemm::{EpilogueAct, linear_batch_packed, pack_rhs_transposed_f32, packed_rhs_len},
 };
 
 /// Shape and stride parameters for 1D transposed convolution (`[C, L]` layout).
@@ -117,12 +118,7 @@ pub fn conv_transpose_1d_f32_with_scratch(
             let tn = (p.in_len - t0).min(TILE_L);
             let x_t = &mut x_t_all[..tn * c_in];
             let y_t = &mut y_t_all[..tn * out_m];
-            for ic in 0..c_in {
-                let src_c = &input[ic * p.in_len + t0..ic * p.in_len + t0 + tn];
-                for (dt, &xv) in src_c.iter().enumerate() {
-                    x_t[dt * c_in + ic] = xv;
-                }
-            }
+            transpose_chw_tile_f32(input, c_in, p.in_len, t0, tn, x_t);
             linear_batch_packed(
                 x_t,
                 c_in,
@@ -301,12 +297,7 @@ pub fn conv_transpose_2d_f32(
         let y_t = &mut y_t_all[..y_t_len];
 
         // Transpose input [C_in, in_hw] -> [in_hw, C_in]
-        for ic in 0..c_in {
-            let src_c = &input[ic * in_hw..(ic + 1) * in_hw];
-            for s in 0..in_hw {
-                x_t[s * c_in + ic] = src_c[s];
-            }
-        }
+        transpose_chw_tile_f32(input, c_in, in_hw, 0, in_hw, x_t);
         // Pack weight [C_in, C_out * kh * kw] directly into [ceil(out_m / 8), C_in, 8]
         pack_rhs_transposed_f32(weight, c_in, out_m, w_pack);
 
