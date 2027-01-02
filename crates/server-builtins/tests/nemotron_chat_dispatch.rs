@@ -10,8 +10,9 @@
     clippy::expect_used
 )]
 
+mod common;
+
 use std::{
-    fs,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -19,17 +20,17 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{Context, Result};
-use axum::{
-    body::{Body, to_bytes},
-    http::{Request, StatusCode},
+use anyhow::Result;
+use axum::http::StatusCode;
+use common::{
+    fixtures::write_stub_hf_checkpoint, get_text, new_test_server_state, post_json_value,
+    post_json_with_headers, post_raw_response, post_sse,
 };
 use serde_json::{Value, json};
 use tensa_nemotron::{
     ChatMessage, FinishReason, GenerationResult, StreamDelta, ToolCallRecord, ToolDefinition,
 };
-use tensa_runtime::{ArtifactStore, JobManager, MemoryDriver, ModelManager, RuntimeConfig};
-use tensa_server::{TensaServerState, host::ModelDiscovery as _};
+use tensa_server::host::ModelDiscovery as _;
 use tensa_server_builtins::{
     TensaServerStateExt as _, build_platform_router, hf_cache,
     nemotron::{
@@ -39,31 +40,6 @@ use tensa_server_builtins::{
     },
 };
 use tokio::sync::mpsc;
-use tower::ServiceExt;
-
-#[derive(Debug)]
-struct DummyDriver;
-
-impl MemoryDriver for DummyDriver {
-    fn device_name(&self) -> String {
-        "test-gpu".to_owned()
-    }
-    fn device_kind(&self) -> tensa_core::DeviceKind {
-        tensa_core::DeviceKind::Metal
-    }
-    fn metal_tier(&self) -> Option<tensa_core::MetalTier> {
-        None
-    }
-    fn recommended_max_working_set_bytes(&self) -> u64 {
-        32 * 1024 * 1024 * 1024
-    }
-    fn current_allocated_bytes(&self) -> u64 {
-        0
-    }
-    fn reclaim(&self, drop_handle: Box<dyn FnOnce() + Send + 'static>) {
-        drop_handle();
-    }
-}
 
 #[derive(Debug, Clone, Copy)]
 enum MockMode {
@@ -127,6 +103,12 @@ impl MockNemotronExecutor {
             },
         }
     }
+
+    fn record_call(&self, input: &NemotronChatInput, cancel: Arc<AtomicBool>) {
+        *self.last_session.lock().expect("lock") = Some(input.session_id.as_str().to_owned());
+        *self.last_enable_thinking.lock().expect("lock") = Some(input.options.enable_thinking);
+        *self.last_cancel.lock().expect("lock") = Some(cancel);
+    }
 }
 
 impl NemotronExecutor for MockNemotronExecutor {
@@ -136,9 +118,7 @@ impl NemotronExecutor for MockNemotronExecutor {
         cancel: Arc<AtomicBool>,
     ) -> BoxFuture<'_, Result<GenerationResult, NemotronApiError>> {
         Box::pin(async move {
-            *self.last_session.lock().expect("lock") = Some(input.session_id.as_str().to_owned());
-            *self.last_enable_thinking.lock().expect("lock") = Some(input.options.enable_thinking);
-            *self.last_cancel.lock().expect("lock") = Some(cancel);
+            self.record_call(&input, cancel);
             if matches!(self.mode, MockMode::Overloaded) {
                 return Err(NemotronApiError::overloaded("queue full"));
             }
@@ -155,9 +135,7 @@ impl NemotronExecutor for MockNemotronExecutor {
         cancel: Arc<AtomicBool>,
     ) -> BoxFuture<'_, Result<mpsc::Receiver<NemotronStreamEvent>, NemotronApiError>> {
         Box::pin(async move {
-            *self.last_session.lock().expect("lock") = Some(input.session_id.as_str().to_owned());
-            *self.last_enable_thinking.lock().expect("lock") = Some(input.options.enable_thinking);
-            *self.last_cancel.lock().expect("lock") = Some(cancel);
+            self.record_call(&input, cancel);
             if matches!(self.mode, MockMode::Overloaded) {
                 return Err(NemotronApiError::overloaded("queue full"));
             }
@@ -233,10 +211,7 @@ impl NemotronExecutor for MockNemotronExecutor {
 fn build_test_router(
     mode: MockMode,
 ) -> Result<(axum::Router, Arc<MockNemotronExecutor>, tempfile::TempDir)> {
-    let dir = tempfile::tempdir().context("tempdir")?;
-    let models = ModelManager::new(Arc::new(DummyDriver), RuntimeConfig::default());
-    let artifacts = ArtifactStore::open(dir.path().join("artifacts"))?;
-    let jobs = JobManager::new();
+    let (dir, state) = new_test_server_state("test")?;
     let metrics = Arc::new(NemotronMetrics::new());
     let exec = Arc::new(MockNemotronExecutor::new(Arc::clone(&metrics), mode));
     let app = NemotronAppState::with_executor(
@@ -246,8 +221,11 @@ fn build_test_router(
         DEFAULT_NEMOTRON_MAX_BODY_BYTES,
         tensa_server::ShutdownSignal::new(),
     );
-    let state = TensaServerState::new(models, jobs, artifacts, "test").with_nemotron_chat(app);
-    Ok((build_platform_router(state), exec, dir))
+    Ok((
+        build_platform_router(state.with_nemotron_chat(app)),
+        exec,
+        dir,
+    ))
 }
 
 #[tokio::test]
@@ -255,22 +233,19 @@ async fn nemotron_openai_anthropic_responses_streaming_and_metrics() -> Result<(
     let (router, exec, _dir) = build_test_router(MockMode::Normal)?;
 
     // 1. OpenAI /v1/chat/completions non-streaming with session header + thinking
-    let req = Request::builder()
-        .method("POST")
-        .uri("/v1/chat/completions")
-        .header("content-type", "application/json")
-        .header("x-tensa-session-id", "agent-session-42")
-        .body(Body::from(
-            json!({
-                "model": "nemotron",
-                "messages": [{"role": "user", "content": "Hi"}],
-                "enable_thinking": true
-            })
-            .to_string(),
-        ))?;
-    let resp = router.clone().oneshot(req).await?;
-    assert_eq!(resp.status(), StatusCode::OK);
-    let body: Value = serde_json::from_slice(&to_bytes(resp.into_body(), 1 << 20).await?)?;
+    let (st, raw) = post_json_with_headers(
+        &router,
+        "/v1/chat/completions",
+        &[("x-tensa-session-id", "agent-session-42")],
+        json!({
+            "model": "nemotron",
+            "messages": [{"role": "user", "content": "Hi"}],
+            "enable_thinking": true
+        }),
+    )
+    .await?;
+    assert_eq!(st, StatusCode::OK);
+    let body: Value = serde_json::from_slice(&raw)?;
     assert_eq!(
         body["choices"][0]["message"]["content"],
         "Hello from Cascade-3!"
@@ -286,71 +261,46 @@ async fn nemotron_openai_anthropic_responses_streaming_and_metrics() -> Result<(
     );
 
     // 2. OpenAI /v1/chat/completions SSE streaming
-    let req = Request::builder()
-        .method("POST")
-        .uri("/v1/chat/completions")
-        .header("content-type", "application/json")
-        .body(Body::from(
-            json!({
-                "model": "cascade3",
-                "messages": [{"role": "user", "content": "Stream"}],
-                "stream": true
-            })
-            .to_string(),
-        ))?;
-    let resp = router.clone().oneshot(req).await?;
-    assert_eq!(resp.status(), StatusCode::OK);
-    let text = String::from_utf8(to_bytes(resp.into_body(), 1 << 20).await?.to_vec())?;
+    let (st, text) = post_sse(
+        &router,
+        "/v1/chat/completions",
+        json!({
+            "model": "cascade3",
+            "messages": [{"role": "user", "content": "Stream"}],
+            "stream": true
+        }),
+    )
+    .await?;
+    assert_eq!(st, StatusCode::OK);
     assert!(text.contains("reasoning_content"));
     assert!(text.contains("Hello from Cascade-3!"));
-    assert!(
-        text.contains("data: [DONE]"),
-        "missing [DONE] in chat SSE: {text}"
-    );
+    assert!(text.contains("data: [DONE]"), "missing [DONE]: {text}");
 
     // 2b. OpenAI /v1/completions SSE streaming uses text_completion + [DONE]
-    let req = Request::builder()
-        .method("POST")
-        .uri("/v1/completions")
-        .header("content-type", "application/json")
-        .body(Body::from(
-            json!({
-                "model": "nemotron",
-                "prompt": "Hello",
-                "stream": true
-            })
-            .to_string(),
-        ))?;
-    let resp = router.clone().oneshot(req).await?;
-    assert_eq!(resp.status(), StatusCode::OK);
-    let cmpl_sse = String::from_utf8(to_bytes(resp.into_body(), 1 << 20).await?.to_vec())?;
-    assert!(
-        cmpl_sse.contains("\"object\":\"text_completion\""),
-        "expected text_completion object: {cmpl_sse}"
-    );
+    let (st, cmpl_sse) = post_sse(
+        &router,
+        "/v1/completions",
+        json!({ "model": "nemotron", "prompt": "Hello", "stream": true }),
+    )
+    .await?;
+    assert_eq!(st, StatusCode::OK);
+    assert!(cmpl_sse.contains("\"object\":\"text_completion\""));
     assert!(cmpl_sse.contains("Hello from Cascade-3!"));
-    assert!(
-        cmpl_sse.contains("data: [DONE]"),
-        "missing [DONE] in completion SSE: {cmpl_sse}"
-    );
+    assert!(cmpl_sse.contains("data: [DONE]"));
 
     // 2c. Anthropic /v1/messages SSE streaming emits proper block lifecycle & message_stop
-    let req = Request::builder()
-        .method("POST")
-        .uri("/v1/messages")
-        .header("content-type", "application/json")
-        .body(Body::from(
-            json!({
-                "model": "nemotron",
-                "messages": [{"role": "user", "content": "Stream anth"}],
-                "max_tokens": 128,
-                "stream": true
-            })
-            .to_string(),
-        ))?;
-    let resp = router.clone().oneshot(req).await?;
-    assert_eq!(resp.status(), StatusCode::OK);
-    let anth_sse = String::from_utf8(to_bytes(resp.into_body(), 1 << 20).await?.to_vec())?;
+    let (st, anth_sse) = post_sse(
+        &router,
+        "/v1/messages",
+        json!({
+            "model": "nemotron",
+            "messages": [{"role": "user", "content": "Stream anth"}],
+            "max_tokens": 128,
+            "stream": true
+        }),
+    )
+    .await?;
+    assert_eq!(st, StatusCode::OK);
     for expected in [
         "event: message_start",
         "event: content_block_start",
@@ -366,27 +316,23 @@ async fn nemotron_openai_anthropic_responses_streaming_and_metrics() -> Result<(
     ] {
         assert!(
             anth_sse.contains(expected),
-            "Anthropic SSE missing `{expected}`: {anth_sse}"
+            "Anthropic SSE missing `{expected}`"
         );
     }
 
     // 3. Anthropic /v1/messages + /v1/messages/count_tokens
-    let req = Request::builder()
-        .method("POST")
-        .uri("/v1/messages")
-        .header("content-type", "application/json")
-        .body(Body::from(
-            json!({
-                "model": "nemotron",
-                "messages": [{"role": "user", "content": "Hello"}],
-                "max_tokens": 128,
-                "thinking": {"type": "disabled"}
-            })
-            .to_string(),
-        ))?;
-    let resp = router.clone().oneshot(req).await?;
-    assert_eq!(resp.status(), StatusCode::OK);
-    let body: Value = serde_json::from_slice(&to_bytes(resp.into_body(), 1 << 20).await?)?;
+    let (st, body) = post_json_value(
+        &router,
+        "/v1/messages",
+        json!({
+            "model": "nemotron",
+            "messages": [{"role": "user", "content": "Hello"}],
+            "max_tokens": 128,
+            "thinking": {"type": "disabled"}
+        }),
+    )
+    .await?;
+    assert_eq!(st, StatusCode::OK);
     assert_eq!(body["stop_reason"], "end_turn");
     assert_eq!(body["content"][0]["text"], "Hello from Cascade-3!");
     assert_eq!(
@@ -394,41 +340,32 @@ async fn nemotron_openai_anthropic_responses_streaming_and_metrics() -> Result<(
         Some(false)
     );
 
-    let req = Request::builder()
-        .method("POST")
-        .uri("/v1/messages/count_tokens")
-        .header("content-type", "application/json")
-        .body(Body::from(
-            json!({
-                "model": "nemotron",
-                "messages": [{"role": "user", "content": "Count me"}],
-                "tools": [{"name": "calc", "input_schema": {"type": "object"}}]
-            })
-            .to_string(),
-        ))?;
-    let resp = router.clone().oneshot(req).await?;
-    assert_eq!(resp.status(), StatusCode::OK);
-    let body: Value = serde_json::from_slice(&to_bytes(resp.into_body(), 1 << 20).await?)?;
+    let (st, body) = post_json_value(
+        &router,
+        "/v1/messages/count_tokens",
+        json!({
+            "model": "nemotron",
+            "messages": [{"role": "user", "content": "Count me"}],
+            "tools": [{"name": "calc", "input_schema": {"type": "object"}}]
+        }),
+    )
+    .await?;
+    assert_eq!(st, StatusCode::OK);
     assert_eq!(body["input_tokens"], 35);
 
     // 4. OpenAI /v1/responses
-    let req = Request::builder()
-        .method("POST")
-        .uri("/v1/responses")
-        .header("content-type", "application/json")
-        .body(Body::from(
-            json!({ "model": "nemotron", "input": "Ping" }).to_string(),
-        ))?;
-    let resp = router.clone().oneshot(req).await?;
-    assert_eq!(resp.status(), StatusCode::OK);
-    let body: Value = serde_json::from_slice(&to_bytes(resp.into_body(), 1 << 20).await?)?;
+    let (st, body) = post_json_value(
+        &router,
+        "/v1/responses",
+        json!({ "model": "nemotron", "input": "Ping" }),
+    )
+    .await?;
+    assert_eq!(st, StatusCode::OK);
     assert_eq!(body["output_text"], "Hello from Cascade-3!");
 
     // 5. Prometheus /metrics includes nemotron family samples
-    let req = Request::builder().uri("/metrics").body(Body::empty())?;
-    let resp = router.oneshot(req).await?;
-    assert_eq!(resp.status(), StatusCode::OK);
-    let prom = String::from_utf8(to_bytes(resp.into_body(), 1 << 20).await?.to_vec())?;
+    let (st, prom) = get_text(&router, "/metrics").await?;
+    assert_eq!(st, StatusCode::OK);
     assert!(
         prom.contains("nemotron"),
         "metrics missing nemotron: {prom}"
@@ -439,40 +376,33 @@ async fn nemotron_openai_anthropic_responses_streaming_and_metrics() -> Result<(
 #[tokio::test]
 async fn nemotron_tool_call_and_overload_429() -> Result<()> {
     let (router_tc, _exec, _dir1) = build_test_router(MockMode::ToolCall)?;
-    let req = Request::builder()
-        .method("POST")
-        .uri("/v1/messages")
-        .header("content-type", "application/json")
-        .body(Body::from(
-            json!({
-                "model": "nemotron",
-                "messages": [{"role": "user", "content": "Weather in Tokyo?"}],
-                "tools": [{"name": "get_weather", "input_schema": {"type": "object"}}],
-                "max_tokens": 128
-            })
-            .to_string(),
-        ))?;
-    let resp = router_tc.oneshot(req).await?;
-    assert_eq!(resp.status(), StatusCode::OK);
-    let body: Value = serde_json::from_slice(&to_bytes(resp.into_body(), 1 << 20).await?)?;
+    let (st, body) = post_json_value(
+        &router_tc,
+        "/v1/messages",
+        json!({
+            "model": "nemotron",
+            "messages": [{"role": "user", "content": "Weather in Tokyo?"}],
+            "tools": [{"name": "get_weather", "input_schema": {"type": "object"}}],
+            "max_tokens": 128
+        }),
+    )
+    .await?;
+    assert_eq!(st, StatusCode::OK);
     assert_eq!(body["stop_reason"], "tool_use");
     assert!(body["content"].as_array().expect("arr").iter().any(|b| {
         b["type"] == "tool_use" && b["name"] == "get_weather" && b["input"]["city"] == "Tokyo"
     }));
 
     let (router_ov, exec2, _dir2) = build_test_router(MockMode::Overloaded)?;
-    let req = Request::builder()
-        .method("POST")
-        .uri("/v1/chat/completions")
-        .header("content-type", "application/json")
-        .body(Body::from(
-            json!({
-                "model": "nemotron",
-                "messages": [{"role": "user", "content": "Busy"}]
-            })
-            .to_string(),
-        ))?;
-    let resp = router_ov.oneshot(req).await?;
+    let resp = post_raw_response(
+        &router_ov,
+        "/v1/chat/completions",
+        json!({
+            "model": "nemotron",
+            "messages": [{"role": "user", "content": "Busy"}]
+        }),
+    )
+    .await?;
     assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
     assert!(resp.headers().contains_key("retry-after"));
     let prom = exec2.metrics.render_prometheus();
@@ -487,32 +417,18 @@ async fn nemotron_tool_call_and_overload_429() -> Result<()> {
 #[test]
 fn offline_hf_cache_detects_nemotron_h_checkpoint() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let snap = dir
-        .path()
-        .join("models--mlx-community--Nemotron-Labs-Cascade-3-30B-A3B-MLX-4bit")
-        .join("snapshots")
-        .join("abc123");
-    fs::create_dir_all(&snap)?;
-    fs::write(
-        snap.join("config.json"),
+    write_stub_hf_checkpoint(
+        &dir.path().join(
+            "models--mlx-community--Nemotron-Labs-Cascade-3-30B-A3B-MLX-4bit/snapshots/abc123",
+        ),
         r#"{"model_type":"nemotron_h","architectures":["NemotronHForCausalLM"]}"#,
     )?;
-    fs::write(snap.join("tokenizer.json"), "{}")?;
-    fs::write(snap.join("model.safetensors"), "stub")?;
-
     // Non-hybrid NVIDIA Nemotron-4 checkpoint must NOT be misclassified as Nemotron-H.
-    let legacy = dir
-        .path()
-        .join("models--nvidia--nemotron-4-mini-4b")
-        .join("snapshots")
-        .join("def456");
-    fs::create_dir_all(&legacy)?;
-    fs::write(
-        legacy.join("config.json"),
+    write_stub_hf_checkpoint(
+        &dir.path()
+            .join("models--nvidia--nemotron-4-mini-4b/snapshots/def456"),
         r#"{"model_type":"nemotron","architectures":["NemotronForCausalLM"]}"#,
     )?;
-    fs::write(legacy.join("tokenizer.json"), "{}")?;
-    fs::write(legacy.join("model.safetensors"), "stub")?;
 
     let specs = hf_cache(dir.path()).discover()?;
     assert_eq!(specs.len(), 1);

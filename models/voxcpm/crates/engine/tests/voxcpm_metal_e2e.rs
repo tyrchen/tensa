@@ -1132,48 +1132,26 @@ fn e2e_prepend_cls_token_and_gather_seq_pos_bf16() -> TestResult {
 }
 
 #[test]
-fn e2e_f32_bf16_roundtrip_and_transpose_3d_12_involution() -> TestResult {
+fn e2e_f32_bf16_roundtrip() -> TestResult {
     let ctx = Arc::new(MetalContext::new()?);
     let ops = MetalOps::new(Arc::clone(&ctx))?;
 
-    // 1. F32 <-> BF16 cast parity on prime count.
+    // F32 <-> BF16 cast parity on prime count.
     let count = 173usize;
     let src_f32 = det_f32(count, 4.0, 660);
     let f32_in = ctx.buffer_from_slice(&src_f32)?;
     let bf_mid = ctx.alloc_buffer(count * 2)?;
     let f32_out = ctx.alloc_buffer(count * 4)?;
 
-    // 2. 3D transpose + double-transpose involution on [3, 7, 13].
-    let b_n = 3usize;
-    let d1 = 7usize;
-    let d2 = 13usize;
-    let t_src = to_bf16(&det_f32(b_n * d1 * d2, 1.0, 661));
-    let t_in = ctx.buffer_from_slice(&t_src)?;
-    let t_mid = ctx.alloc_buffer(b_n * d1 * d2 * 2)?;
-    let t_back = ctx.alloc_buffer(b_n * d1 * d2 * 2)?;
-
     let batch = ctx.begin_batch()?;
     ops.f32_to_bf16(&batch, f32_in.as_slice(), bf_mid.as_slice(), count)?;
     ops.bf16_to_f32(&batch, bf_mid.as_slice(), f32_out.as_slice(), count)?;
-    ops.transpose_3d_12_bf16(&batch, t_in.as_slice(), t_mid.as_slice(), b_n, d1, d2)?;
-    ops.transpose_3d_12_bf16(&batch, t_mid.as_slice(), t_back.as_slice(), b_n, d2, d1)?;
     batch.commit_and_wait()?;
 
     let got_f32: Vec<f32> = f32_out.read_vec(0, count)?;
     for (i, &orig) in src_f32.iter().enumerate() {
         let expected = bf16::from_f32(orig).to_f32();
         assert!((got_f32[i] - expected).abs() < 1e-6);
-    }
-
-    let got_t: Vec<bf16> = t_mid.read_vec(0, b_n * d1 * d2)?;
-    let got_inv: Vec<bf16> = t_back.read_vec(0, b_n * d1 * d2)?;
-    assert_eq!(got_inv, t_src);
-    for b in 0..b_n {
-        for i in 0..d1 {
-            for j in 0..d2 {
-                assert_eq!(got_t[(b * d2 + j) * d1 + i], t_src[(b * d1 + i) * d2 + j]);
-            }
-        }
     }
     Ok(())
 }

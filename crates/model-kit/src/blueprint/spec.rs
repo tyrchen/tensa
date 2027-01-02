@@ -467,15 +467,23 @@ fn parse_all_u32(val: Option<&serde_json::Value>) -> Vec<u32> {
 }
 
 impl DecoderBlueprint {
-    /// Reads and parses `<model_dir>/config.json`.
+    /// Reads and parses `<model_dir>/config.json`, or falls back to GGUF header metadata when
+    /// `model_dir` is a GGUF checkpoint directory (or `.gguf` file) without `config.json`.
     ///
     /// # Errors
     ///
-    /// Returns [`ModelKitError::InvalidConfig`] on I/O, size-limit, JSON, or schema validation
-    /// errors.
+    /// Returns [`ModelKitError::InvalidConfig`] on I/O, size-limit, JSON, GGUF metadata, or
+    /// schema validation errors.
     #[allow(clippy::disallowed_methods)]
     pub fn from_dir(model_dir: &Path) -> Result<Self> {
         let path = model_dir.join("config.json");
+        if !path.is_file() && crate::hub::is_gguf_checkpoint_path(model_dir) {
+            let src = crate::weight_loader::WeightSource::open_gguf(model_dir)?;
+            let repo = src.as_gguf().ok_or_else(|| {
+                ModelKitError::InvalidConfig("expected GGUF weight source".to_owned())
+            })?;
+            return super::gguf_spec::from_gguf_repo(repo);
+        }
         let meta = std::fs::metadata(&path).map_err(|e| {
             ModelKitError::InvalidConfig(format!("failed to stat {}: {e}", path.display()))
         })?;

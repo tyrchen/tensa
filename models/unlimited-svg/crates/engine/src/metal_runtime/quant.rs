@@ -1,11 +1,11 @@
-//! Weight representations (native `BF16` and load-time GPU affine `Q8` / `Q4` group-64).
+//! Weight representations (native `BF16` and load-time MLX-affine `Q8` / `Q4` group-64).
 
-use tensa_core::{CommandList, DeviceBuffer, KernelEncoder};
+use tensa_core::{DeviceBuffer, quantize_bf16_mlx_affine};
 
 use crate::{
     core::Precision,
     metal_runtime::{
-        buffer::{MetalBuffer, StorageMode},
+        buffer::MetalBuffer,
         context::MetalContext,
         error::{MetalError, Result},
     },
@@ -78,44 +78,24 @@ impl WeightMatrix {
                     });
                 }
                 let bits: u8 = if precision == Precision::Q8 { 8 } else { 4 };
-                let q_bytes = if bits == 8 {
-                    rows * cols
-                } else {
-                    rows * (cols / 2)
-                };
-                let n_groups = cols / QUANT_GROUP_SIZE;
-                let meta_bytes = rows * n_groups * 2;
-
-                let q_buf = ctx.alloc_buffer(q_bytes, StorageMode::Private)?;
-                let scales = ctx.alloc_buffer(meta_bytes, StorageMode::Private)?;
-                let biases = ctx.alloc_buffer(meta_bytes, StorageMode::Private)?;
-
-                let kernel_name = if bits == 8 {
-                    "requantize_bf16_q8"
-                } else {
-                    "requantize_bf16_q4"
-                };
-                let pipe = ctx.pipeline(kernel_name)?;
-                let mut batch = ctx.begin_batch()?;
-                #[repr(C)]
-                #[derive(Clone, Copy)]
-                struct RequantParams {
-                    rows: u32,
-                    cols: u32,
-                }
-                let params = RequantParams {
-                    rows: rows as u32,
-                    cols: cols as u32,
-                };
-                batch.set_kernel(&pipe)?;
-                batch.set_buffer(0, src.view())?;
-                batch.set_buffer(1, q_buf.view())?;
-                batch.set_buffer(2, scales.view())?;
-                batch.set_buffer(3, biases.view())?;
-                batch.set_bytes(4, &params)?;
-                batch.dispatch_threadgroups((n_groups, rows, 1), (32, 1, 1))?;
-                batch.commit_and_wait()?;
+                let expected_bytes = rows * cols * 2;
+                let mut raw_bf16 = src.to_vec::<u8>()?;
+                raw_bf16.truncate(expected_bytes);
                 drop(src);
+
+                let (packed, scales_bf, biases_bf) = quantize_bf16_mlx_affine(
+                    &raw_bf16,
+                    rows,
+                    cols,
+                    u32::from(bits),
+                    QUANT_GROUP_SIZE as u32,
+                )?;
+                let scales_u16: Vec<u16> = scales_bf.into_iter().map(half::bf16::to_bits).collect();
+                let biases_u16: Vec<u16> = biases_bf.into_iter().map(half::bf16::to_bits).collect();
+
+                let q_buf = ctx.buffer_from_slice(&packed)?;
+                let scales = ctx.buffer_from_slice(&scales_u16)?;
+                let biases = ctx.buffer_from_slice(&biases_u16)?;
 
                 Ok(Self::Affine {
                     q_buf,

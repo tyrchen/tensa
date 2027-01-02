@@ -8,9 +8,11 @@
 #![forbid(unsafe_code)]
 #![allow(clippy::expect_used)]
 
+mod common;
+
 use std::io::{self, Write};
 
-use realfft::{RealFftPlanner, num_complex::Complex32};
+use common::{decode_i24_le, forward_centered_stft};
 use tensa_ace_music::{
     core::{SAMPLE_RATE, SAMPLES_PER_FRAME},
     decoder::{
@@ -33,57 +35,6 @@ impl Write for FailingWriter {
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
-}
-
-fn decode_i24_le(bytes: [u8; 3]) -> i32 {
-    let raw = i32::from(bytes[0]) | (i32::from(bytes[1]) << 8) | (i32::from(bytes[2]) << 16);
-    if (raw & 0x0080_0000) != 0 {
-        raw | !0x00FF_FFFF
-    } else {
-        raw
-    }
-}
-
-fn forward_centered_stft(signal: &[f32], fft_size: usize, hop_size: usize) -> Vec<f32> {
-    let mut planner = RealFftPlanner::<f32>::new();
-    let r2c = planner.plan_fft_forward(fft_size);
-    let window: Vec<f32> = (0..fft_size)
-        .map(|n| {
-            let phase = 2.0 * std::f64::consts::PI * (n as f64) / (fft_size as f64);
-            (0.5 - 0.5 * phase.cos()) as f32
-        })
-        .collect();
-    let pad = fft_size / 2;
-    let n_frames = signal.len() / hop_size;
-    let padded_len = fft_size + (n_frames - 1) * hop_size;
-    let mut padded = vec![0.0f32; padded_len];
-    let copy_len = signal.len().min(padded_len - pad);
-    padded[pad..pad + copy_len].copy_from_slice(&signal[..copy_len]);
-
-    let full_bins = fft_size / 2 + 1;
-    let mut out = vec![0.0f32; n_frames * full_bins * 2];
-    let mut frame_buf = vec![0.0f32; fft_size];
-    let mut spec = vec![Complex32::new(0.0, 0.0); full_bins];
-    let mut scratch = r2c.make_scratch_vec();
-
-    for f in 0..n_frames {
-        let start = f * hop_size;
-        for ((dst, &s), &w) in frame_buf
-            .iter_mut()
-            .zip(&padded[start..start + fft_size])
-            .zip(&window)
-        {
-            *dst = s * w;
-        }
-        r2c.process_with_scratch(&mut frame_buf, &mut spec, &mut scratch)
-            .expect("r2c");
-        let base = f * full_bins * 2;
-        for (bin, c) in spec.iter().enumerate() {
-            out[base + bin * 2] = c.re;
-            out[base + bin * 2 + 1] = c.im;
-        }
-    }
-    out
 }
 
 #[test]
@@ -481,47 +432,20 @@ fn decoder_e2e_decoder_error_display_and_conversions() {
 
 #[cfg(all(target_os = "macos", not(feature = "cuda")))]
 mod metal_e2e {
-    use std::{io::Write as _, sync::Arc};
+    use std::sync::Arc;
 
-    use half::f16;
-    use tempfile::NamedTempFile;
     use tensa_ace_music::{
-        decoder::{
-            Bottleneck1dWeights, DecoderBlockSpec, DecoderBlockWeights, DecoderError,
-            DecoderProgress, SpecDecoder,
-        },
-        metal_runtime::{MetalBuffer, MetalContext, SafetensorsReader},
+        decoder::{DecoderBlockSpec, DecoderError, DecoderProgress, SpecDecoder},
+        metal_runtime::{MetalContext, SafetensorsReader},
     };
 
-    fn f32_buf(ctx: &MetalContext, n: usize, val: f32) -> MetalBuffer {
-        ctx.buffer_from_slice(&vec![val; n]).expect("f32 buf")
-    }
-
-    fn f16_buf(ctx: &MetalContext, n: usize, salt: usize, scale: f32) -> MetalBuffer {
-        let v: Vec<f16> = (0..n)
-            .map(|i| f16::from_f32((((i + salt * 3) % 11) as f32 - 5.0) * scale))
-            .collect();
-        ctx.buffer_from_slice(&v).expect("f16 buf")
-    }
-
-    fn mini_block(ctx: &MetalContext, spec: DecoderBlockSpec, salt: usize) -> DecoderBlockWeights {
-        DecoderBlockWeights {
-            spec,
-            act_alpha_f32: f32_buf(ctx, spec.in_freq, 1.0),
-            act_inv_beta_f32: f32_buf(ctx, spec.in_freq, 0.5),
-            conv1_weight_f16: f16_buf(ctx, spec.c_out * 9 * spec.c_in, salt + 1, 0.02),
-            conv1_bias_f32: f32_buf(ctx, spec.c_out, 0.0),
-            tconv_weight_f16: f16_buf(
-                ctx,
-                spec.c_out * spec.k_t * spec.k_f * spec.c_out,
-                salt + 2,
-                0.02,
-            ),
-            tconv_bias_f32: f32_buf(ctx, spec.c_out, 0.0),
-            proj_weight_f16: f16_buf(ctx, spec.c_out * spec.c_in, salt + 3, 0.02),
-            proj_bias_f32: f32_buf(ctx, spec.c_out, 0.0),
-        }
-    }
+    use super::common::{
+        builders::{
+            build_mini_decoder as build_mini_dec, f16_buf, f32_buf, mini_bottleneck,
+            mini_decoder_block,
+        },
+        write_safetensors,
+    };
 
     fn build_mini_decoder(
         ctx: Arc<MetalContext>,
@@ -529,108 +453,7 @@ mod metal_e2e {
         chunk_frames: usize,
         chunk_overlap: usize,
     ) -> SpecDecoder {
-        let bn = Bottleneck1dWeights {
-            act1_alpha: f32_buf(&ctx, 8, 1.0),
-            act1_inv_beta: f32_buf(&ctx, 8, 0.5),
-            conv1_weight: f32_buf(&ctx, bn_out * 8, 0.02),
-            conv1_bias: f32_buf(&ctx, bn_out, 0.0),
-            act2_alpha: f32_buf(&ctx, bn_out, 1.0),
-            act2_inv_beta: f32_buf(&ctx, bn_out, 0.5),
-            conv2_weight: f32_buf(&ctx, bn_out * bn_out, 0.01),
-            conv2_bias: f32_buf(&ctx, bn_out, 0.0),
-            shortcut_weight: f32_buf(&ctx, bn_out * 8, 0.02),
-            shortcut_bias: f32_buf(&ctx, bn_out, 0.0),
-            in_channels: 8,
-            out_channels: bn_out,
-        };
-        let pre = mini_block(
-            &ctx,
-            DecoderBlockSpec {
-                c_in: 8,
-                c_out: 16,
-                in_freq: 4,
-                stride_t: 1,
-                stride_f: 1,
-                k_t: 3,
-                k_f: 3,
-                pad_t: 1,
-                pad_f: 1,
-            },
-            10,
-        );
-        let stream = vec![
-            mini_block(
-                &ctx,
-                DecoderBlockSpec {
-                    c_in: 8,
-                    c_out: 8,
-                    in_freq: 4,
-                    stride_t: 2,
-                    stride_f: 2,
-                    k_t: 4,
-                    k_f: 4,
-                    pad_t: 1,
-                    pad_f: 1,
-                },
-                20,
-            ),
-            mini_block(
-                &ctx,
-                DecoderBlockSpec {
-                    c_in: 8,
-                    c_out: 4,
-                    in_freq: 8,
-                    stride_t: 2,
-                    stride_f: 2,
-                    k_t: 4,
-                    k_f: 4,
-                    pad_t: 1,
-                    pad_f: 1,
-                },
-                30,
-            ),
-        ];
-        let out_w = f16_buf(&ctx, 2 * 9 * 4, 40, 0.05);
-        let out_b = f32_buf(&ctx, 2, 0.0);
-        SpecDecoder::from_parts(
-            ctx,
-            bn,
-            pre,
-            stream,
-            out_w,
-            out_b,
-            3,
-            32,
-            8,
-            chunk_frames,
-            chunk_overlap,
-        )
-        .expect("mini decoder")
-    }
-
-    fn write_safetensors(tensors: &[(&str, &str, &[usize], Vec<u8>)]) -> NamedTempFile {
-        let mut header = serde_json::Map::new();
-        let mut payload = Vec::new();
-        for (name, dtype, shape, bytes) in tensors {
-            let start = payload.len();
-            payload.extend_from_slice(bytes);
-            let end = payload.len();
-            header.insert(
-                (*name).to_owned(),
-                serde_json::json!({
-                    "dtype": dtype,
-                    "shape": shape,
-                    "data_offsets": [start, end],
-                }),
-            );
-        }
-        let hb = serde_json::to_vec(&header).expect("ser");
-        let mut f = NamedTempFile::new().expect("tmp");
-        f.write_all(&(hb.len() as u64).to_le_bytes()).expect("len");
-        f.write_all(&hb).expect("hdr");
-        f.write_all(&payload).expect("payload");
-        f.flush().expect("flush");
-        f
+        build_mini_dec(ctx, 8, bn_out, chunk_frames, chunk_overlap)
     }
 
     #[test]
@@ -714,21 +537,8 @@ mod metal_e2e {
     #[test]
     fn decoder_e2e_metal_spec_decoder_from_parts_invalid_istft_rejected() {
         let ctx = Arc::new(MetalContext::new().expect("MetalContext"));
-        let bn = Bottleneck1dWeights {
-            act1_alpha: f32_buf(&ctx, 8, 1.0),
-            act1_inv_beta: f32_buf(&ctx, 8, 0.5),
-            conv1_weight: f32_buf(&ctx, 32 * 8, 0.02),
-            conv1_bias: f32_buf(&ctx, 32, 0.0),
-            act2_alpha: f32_buf(&ctx, 32, 1.0),
-            act2_inv_beta: f32_buf(&ctx, 32, 0.5),
-            conv2_weight: f32_buf(&ctx, 32 * 32, 0.01),
-            conv2_bias: f32_buf(&ctx, 32, 0.0),
-            shortcut_weight: f32_buf(&ctx, 32 * 8, 0.02),
-            shortcut_bias: f32_buf(&ctx, 32, 0.0),
-            in_channels: 8,
-            out_channels: 32,
-        };
-        let pre = mini_block(
+        let bn = mini_bottleneck(&ctx, 8, 32);
+        let pre = mini_decoder_block(
             &ctx,
             DecoderBlockSpec {
                 c_in: 8,
@@ -742,6 +552,7 @@ mod metal_e2e {
                 pad_f: 1,
             },
             1,
+            0.02,
         );
         let res = SpecDecoder::from_parts(
             Arc::clone(&ctx),

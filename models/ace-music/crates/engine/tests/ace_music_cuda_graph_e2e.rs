@@ -6,168 +6,27 @@
 #![forbid(unsafe_code)]
 #![allow(clippy::cast_precision_loss, clippy::expect_used, clippy::unwrap_used)]
 
+mod common;
+
 use std::sync::Arc;
 
-use half::bf16;
-use tensa_ace_music::{
-    core::{LoopDepth, Stage},
-    lm::{
-        FullAttnLayerWeights, GdnLayerWeights, LmState, LoopBoundaryWeights, LoopedQwen35Config,
-        LoopedQwen35Model, PhysicalLayerWeights, VocabLayout,
-    },
-    metal_runtime::{LinearWeight, MetalBuffer, MetalContext},
+use common::{
+    builders::{build_mini_lm, mini_lm_cfg, try_cuda_ctx},
+    mini_vocab,
 };
-
-fn try_cuda_ctx() -> Option<Arc<MetalContext>> {
-    let cuda = match tensa_cuda::CudaContext::with_ordinal(0) {
-        Ok(c) => Arc::new(c),
-        Err(tensa_core::BackendError::NoDevice) => return None,
-        Err(err) => panic!("unexpected CUDA init error: {err}"),
-    };
-    Some(Arc::new(
-        MetalContext::from_shared(cuda).expect("ace-music MetalContext::from_shared"),
-    ))
-}
-
-fn mini_cfg(depth: LoopDepth, max_seq_len: usize) -> LoopedQwen35Config {
-    LoopedQwen35Config {
-        hidden_size: 32,
-        intermediate_size: 64,
-        num_physical_layers: 6,
-        core_start: 2,
-        core_end: 4,
-        full_attention_interval: 2,
-        num_q_heads: 2,
-        num_kv_heads: 1,
-        head_dim: 32,
-        rotary_dim: 16,
-        rope_theta: 10_000_000.0,
-        gdn_num_k_heads: 1,
-        gdn_num_v_heads: 1,
-        gdn_head_k_dim: 32,
-        gdn_head_v_dim: 32,
-        gdn_conv_kernel: 4,
-        vocab_size: 64,
-        rms_norm_eps: 1e-6,
-        max_seq_len,
-        loop_depth: depth,
-    }
-}
-
-fn mini_vocab() -> VocabLayout {
-    VocabLayout {
-        vocab_size: 64,
-        text_limit: 40,
-        first_music_id: 44,
-        last_music_id: 59,
-        eos_token_id: 62,
-        im_end_token_id: 63,
-        think_end_token_id: 42,
-    }
-}
-
-fn det_bf16_buf(ctx: &MetalContext, len: usize, salt: usize, scale: f32) -> MetalBuffer {
-    let vals: Vec<bf16> = (0..len)
-        .map(|i| {
-            let x = (((i * 13 + salt * 7) % 29) as f32 - 14.0) * scale;
-            bf16::from_f32(x)
-        })
-        .collect();
-    ctx.buffer_from_slice(&vals).expect("bf16 buf")
-}
-
-fn det_linear(ctx: &MetalContext, out_f: usize, in_f: usize, salt: usize) -> LinearWeight {
-    let vals: Vec<bf16> = (0..out_f * in_f)
-        .map(|i| {
-            let x = (((i * 7 + salt * 5) % 19) as f32 - 9.0) * 0.02;
-            bf16::from_f32(x)
-        })
-        .collect();
-    LinearWeight::Bf16 {
-        weight: ctx.buffer_from_slice(&vals).expect("w"),
-        bias: None,
-        in_features: in_f,
-        out_features: out_f,
-    }
-}
-
-fn build_mini_model(ctx: Arc<MetalContext>, cfg: LoopedQwen35Config) -> LoopedQwen35Model {
-    let conv_dim = cfg.gdn_conv_dim();
-    let val_dim = cfg.gdn_num_v_heads * cfg.gdn_head_v_dim;
-    let q_tot = cfg.num_q_heads * cfg.head_dim;
-    let kv_tot = cfg.num_kv_heads * cfg.head_dim;
-
-    let mut layers = Vec::with_capacity(cfg.num_physical_layers);
-    for i in 0..cfg.num_physical_layers {
-        if cfg.is_full_attention(i) {
-            layers.push(PhysicalLayerWeights::FullAttn(FullAttnLayerWeights {
-                input_layernorm: det_bf16_buf(&ctx, cfg.hidden_size, i + 1, 0.01),
-                q_proj: det_linear(&ctx, 2 * q_tot, cfg.hidden_size, i + 2),
-                k_proj: det_linear(&ctx, kv_tot, cfg.hidden_size, i + 3),
-                v_proj: det_linear(&ctx, kv_tot, cfg.hidden_size, i + 4),
-                q_norm: det_bf16_buf(&ctx, cfg.head_dim, i + 5, 0.01),
-                k_norm: det_bf16_buf(&ctx, cfg.head_dim, i + 6, 0.01),
-                o_proj: det_linear(&ctx, cfg.hidden_size, q_tot, i + 7),
-                post_layernorm: det_bf16_buf(&ctx, cfg.hidden_size, i + 8, 0.01),
-                mlp_gate_up: det_linear(&ctx, 2 * cfg.intermediate_size, cfg.hidden_size, i + 9),
-                mlp_down: det_linear(&ctx, cfg.hidden_size, cfg.intermediate_size, i + 10),
-            }));
-        } else {
-            layers.push(PhysicalLayerWeights::Gdn(GdnLayerWeights {
-                input_layernorm: det_bf16_buf(&ctx, cfg.hidden_size, i + 11, 0.01),
-                in_proj_qkv: det_linear(&ctx, conv_dim, cfg.hidden_size, i + 12),
-                in_proj_z: det_linear(&ctx, val_dim, cfg.hidden_size, i + 13),
-                in_proj_b: det_linear(&ctx, cfg.gdn_num_v_heads, cfg.hidden_size, i + 14),
-                in_proj_a: det_linear(&ctx, cfg.gdn_num_v_heads, cfg.hidden_size, i + 15),
-                conv1d_weight: det_bf16_buf(&ctx, conv_dim * cfg.gdn_conv_kernel, i + 16, 0.04),
-                a_log_f32: ctx
-                    .buffer_from_slice(&vec![-1.0f32; cfg.gdn_num_v_heads])
-                    .expect("a_log"),
-                dt_bias_f32: ctx
-                    .buffer_from_slice(&vec![0.1f32; cfg.gdn_num_v_heads])
-                    .expect("dt_bias"),
-                norm_weight: ctx
-                    .buffer_from_slice(&vec![bf16::ONE; cfg.gdn_head_v_dim])
-                    .expect("norm"),
-                out_proj: det_linear(&ctx, cfg.hidden_size, val_dim, i + 17),
-                post_layernorm: det_bf16_buf(&ctx, cfg.hidden_size, i + 18, 0.01),
-                mlp_gate_up: det_linear(&ctx, 2 * cfg.intermediate_size, cfg.hidden_size, i + 19),
-                mlp_down: det_linear(&ctx, cfg.hidden_size, cfg.intermediate_size, i + 20),
-            }));
-        }
-    }
-
-    let loop_boundary = LoopBoundaryWeights {
-        projection: det_linear(&ctx, cfg.hidden_size, cfg.hidden_size, 99),
-        scale_f32: ctx
-            .buffer_from_slice(&vec![0.5f32; cfg.hidden_size])
-            .expect("scale"),
-        decay_f32: ctx
-            .buffer_from_slice(&vec![0.7f32; cfg.hidden_size])
-            .expect("decay"),
-        initial_state: det_bf16_buf(&ctx, cfg.max_seq_len * cfg.hidden_size, 101, 0.01),
-        ortho_eps: Some(1e-6),
-    };
-
-    LoopedQwen35Model::from_parts(
-        Arc::clone(&ctx),
-        cfg,
-        det_bf16_buf(&ctx, cfg.vocab_size * cfg.hidden_size, 103, 0.03),
-        layers,
-        loop_boundary,
-        det_bf16_buf(&ctx, cfg.hidden_size, 107, 0.01),
-    )
-    .expect("from_parts")
-}
+use tensa_ace_music::{
+    core::{LoopDepth, Stage, WeightPrecision},
+    lm::LmState,
+};
 
 #[test]
 fn ace_music_cuda_graph_solo_decode_parity_and_reset_invalidation() {
     let Some(ctx) = try_cuda_ctx() else {
         return;
     };
-    let cfg = mini_cfg(LoopDepth::Two, 32);
+    let cfg = mini_lm_cfg(LoopDepth::Two, 32);
     let vocab = mini_vocab();
-    let model = build_mini_model(Arc::clone(&ctx), cfg);
+    let model = build_mini_lm(Arc::clone(&ctx), cfg, WeightPrecision::Bf16, Some(1e-6));
 
     let mut st_eager = LmState::new(&ctx, &cfg).expect("st_eager");
     st_eager.set_decode_graph_enabled(false);

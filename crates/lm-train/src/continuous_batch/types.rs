@@ -9,8 +9,13 @@ use crate::{
     sampler::SamplingParams,
 };
 
-/// Power-of-2 decode batch buckets aligned with `tensa-cuda` `GraphCache` capture.
-pub const DECODE_BATCH_BUCKETS: &[usize] = &[1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024];
+/// Tensor-Core-aligned decode batch buckets for `tensa-cuda` `GraphCache` capture/replay.
+///
+/// Every bucket `>= 32` is a multiple of 32 (and `>= 256` a multiple of 64) to match
+/// Ampere/Hopper/Blackwell Tensor Core tiles while capping dummy-pad GEMM overhead below 12.5%.
+pub const DECODE_BATCH_BUCKETS: &[usize] = &[
+    1, 2, 4, 8, 16, 32, 64, 96, 128, 160, 192, 224, 256, 320, 384, 448, 512, 640, 768, 896, 1024,
+];
 
 /// Maximum concurrent sequences supported by [`super::ContinuousBatchEngine`].
 pub const MAX_SUPPORTED_SEQS: usize = 1024;

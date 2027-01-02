@@ -26,334 +26,20 @@
     clippy::too_many_lines
 )]
 
-use std::sync::{Arc, OnceLock};
+mod common;
 
-use half::bf16;
-use tensa_ltx::metal_runtime::{
-    BufferSlice, LinearWeight, MetalBuffer, MetalContext, MetalOps, ScratchArena, VaeMetalOps,
+use common::{
+    assert_bf16_close, assert_f32_close, bf16_slice_bytes as bf16_bytes, cpu_conv1d_f64,
+    cpu_conv2d_f64, cpu_conv3d_f64, cpu_fwht_block as cpu_fwht_f64,
+    cpu_gelu_tanh_f64 as cpu_gelu_f64, cpu_layernorm_adaln_f64, cpu_linear_bf16_f64,
+    cpu_linear_int8_f64, cpu_transpose_conv1d_f64, det_i8, det_vec as det_f32, max_bf16_diff,
+    metal::{ALL_FWHT_GROUPS, CanaryBuf, NanInput, PRE_GUARD, harness},
+    to_bf16,
 };
+use half::bf16;
+use tensa_ltx::metal_runtime::{LinearWeight, ScratchArena};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
-
-const CANARY_U32: u32 = 0xDEAD_BEEF;
-const CANARY_BYTES: [u8; 4] = CANARY_U32.to_le_bytes();
-const PRE_GUARD: usize = 264;
-const POST_GUARD: usize = 256;
-const ALL_FWHT_GROUPS: [usize; 10] = [2, 4, 8, 16, 32, 64, 128, 256, 512, 1024];
-
-struct LtxHarness {
-    ctx: Arc<MetalContext>,
-    ops: MetalOps,
-    vae: VaeMetalOps,
-    ctx_m3: Arc<MetalContext>,
-    ops_m3: MetalOps,
-}
-
-fn harness() -> &'static LtxHarness {
-    static H: OnceLock<LtxHarness> = OnceLock::new();
-    H.get_or_init(|| {
-        let ctx = Arc::new(MetalContext::new().expect("MetalContext::new"));
-        let ops = MetalOps::new(Arc::clone(&ctx)).expect("MetalOps::new");
-        let vae = VaeMetalOps::new(Arc::clone(&ctx)).expect("VaeMetalOps::new");
-        let ctx_m3 = Arc::new(MetalContext::new_metal3().expect("MetalContext::new_metal3"));
-        let ops_m3 = MetalOps::new(Arc::clone(&ctx_m3)).expect("MetalOps::new m3");
-        LtxHarness {
-            ctx,
-            ops,
-            vae,
-            ctx_m3,
-            ops_m3,
-        }
-    })
-}
-
-fn det_f32(seed: u64, len: usize, scale: f32) -> Vec<f32> {
-    let mut s = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
-    (0..len)
-        .map(|_| {
-            s = s.wrapping_add(0x9E37_79B9_7F4A_7C15);
-            let mut z = s;
-            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-            z ^= z >> 31;
-            let u = ((z >> 11) as f64) / ((1u64 << 53) as f64);
-            ((u * 2.0 - 1.0) as f32) * scale
-        })
-        .collect()
-}
-
-fn det_i8(seed: u64, len: usize) -> Vec<i8> {
-    let mut s = seed.wrapping_add(0x517C_C1B7_2722_0A95);
-    (0..len)
-        .map(|_| {
-            s = s
-                .wrapping_mul(6_364_136_223_846_793_005)
-                .wrapping_add(1_442_695_040_888_963_407);
-            (((s >> 33) % 241) as i32 - 120) as i8
-        })
-        .collect()
-}
-
-fn to_bf16(v: &[f32]) -> Vec<bf16> {
-    v.iter().map(|&x| bf16::from_f32(x)).collect()
-}
-
-fn bf16_bytes(v: &[bf16]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(v.len() * 2);
-    for &x in v {
-        out.extend_from_slice(&x.to_le_bytes());
-    }
-    out
-}
-
-fn f32_bytes(v: &[f32]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(v.len() * 4);
-    for &x in v {
-        out.extend_from_slice(&x.to_le_bytes());
-    }
-    out
-}
-
-fn u32_bytes(v: &[u32]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(v.len() * 4);
-    for &x in v {
-        out.extend_from_slice(&x.to_le_bytes());
-    }
-    out
-}
-
-struct CanaryBuf {
-    buf: MetalBuffer,
-    pre: usize,
-    payload: usize,
-    post: usize,
-}
-
-impl CanaryBuf {
-    fn new_output(ctx: &MetalContext, payload: usize, pre: usize) -> Result<Self, String> {
-        let post = POST_GUARD;
-        let mut raw = vec![0u8; pre + payload + post];
-        for (i, b) in raw[..pre].iter_mut().enumerate() {
-            *b = CANARY_BYTES[i % 4];
-        }
-        for (i, b) in raw[pre..pre + payload].iter_mut().enumerate() {
-            *b = CANARY_BYTES[i % 4];
-        }
-        for (i, b) in raw[pre + payload..].iter_mut().enumerate() {
-            *b = CANARY_BYTES[i % 4];
-        }
-        let buf = ctx
-            .buffer_from_bytes(&raw)
-            .map_err(|e| format!("canary alloc: {e}"))?;
-        Ok(Self {
-            buf,
-            pre,
-            payload,
-            post,
-        })
-    }
-
-    fn new_init(ctx: &MetalContext, init: &[u8], pre: usize) -> Result<Self, String> {
-        let post = POST_GUARD;
-        let payload = init.len();
-        let mut raw = vec![0u8; pre + payload + post];
-        for (i, b) in raw[..pre].iter_mut().enumerate() {
-            *b = CANARY_BYTES[i % 4];
-        }
-        raw[pre..pre + payload].copy_from_slice(init);
-        for (i, b) in raw[pre + payload..].iter_mut().enumerate() {
-            *b = CANARY_BYTES[i % 4];
-        }
-        let buf = ctx
-            .buffer_from_bytes(&raw)
-            .map_err(|e| format!("canary init: {e}"))?;
-        Ok(Self {
-            buf,
-            pre,
-            payload,
-            post,
-        })
-    }
-
-    fn slice(&self) -> BufferSlice<'_> {
-        self.buf
-            .subslice(self.pre, self.payload)
-            .expect("canary subslice")
-    }
-
-    fn read_bf16(&self) -> Vec<bf16> {
-        self.buf
-            .read_vec::<bf16>(self.pre, self.payload / 2)
-            .expect("read bf16")
-    }
-
-    fn read_f32(&self) -> Vec<f32> {
-        self.buf
-            .read_vec::<f32>(self.pre, self.payload / 4)
-            .expect("read f32")
-    }
-
-    fn assert_canaries_intact(&self, label: &str) {
-        let bytes = self
-            .buf
-            .read_vec::<u8>(0, self.pre + self.payload + self.post)
-            .expect("read canary");
-        for (i, &b) in bytes[..self.pre].iter().enumerate() {
-            let exp = CANARY_BYTES[i % 4];
-            assert_eq!(
-                b, exp,
-                "{label}: PRE-GUARD corrupted at byte {i}: got 0x{b:02X}, exp 0x{exp:02X}"
-            );
-        }
-        for (i, &b) in bytes[self.pre + self.payload..].iter().enumerate() {
-            let exp = CANARY_BYTES[i % 4];
-            assert_eq!(
-                b, exp,
-                "{label}: POST-GUARD corrupted at post byte {i} (payload={}): got 0x{b:02X}, exp \
-                 0x{exp:02X}",
-                self.payload
-            );
-        }
-    }
-}
-
-struct NanInput {
-    buf: MetalBuffer,
-    pre: usize,
-    payload: usize,
-}
-
-impl NanInput {
-    fn from_bf16(ctx: &MetalContext, data: &[bf16], pre: usize) -> Self {
-        let payload = data.len() * 2;
-        let nan = bf16::NAN.to_le_bytes();
-        let mut raw = vec![0u8; pre + payload + POST_GUARD];
-        for c in raw[..pre].as_chunks_mut::<2>().0 {
-            *c = nan;
-        }
-        raw[pre..pre + payload].copy_from_slice(&bf16_bytes(data));
-        for c in raw[pre + payload..].as_chunks_mut::<2>().0 {
-            *c = nan;
-        }
-        Self {
-            buf: ctx.buffer_from_bytes(&raw).expect("nan bf16"),
-            pre,
-            payload,
-        }
-    }
-
-    fn from_f32(ctx: &MetalContext, data: &[f32], pre: usize) -> Self {
-        let payload = data.len() * 4;
-        let nan = f32::NAN.to_le_bytes();
-        let mut raw = vec![0u8; pre + payload + POST_GUARD];
-        for c in raw[..pre].as_chunks_mut::<4>().0 {
-            *c = nan;
-        }
-        raw[pre..pre + payload].copy_from_slice(&f32_bytes(data));
-        for c in raw[pre + payload..].as_chunks_mut::<4>().0 {
-            *c = nan;
-        }
-        Self {
-            buf: ctx.buffer_from_bytes(&raw).expect("nan f32"),
-            pre,
-            payload,
-        }
-    }
-
-    fn from_u32(ctx: &MetalContext, data: &[u32], pre: usize) -> Self {
-        let payload = data.len() * 4;
-        let mut raw = vec![0xFFu8; pre + payload + POST_GUARD];
-        raw[pre..pre + payload].copy_from_slice(&u32_bytes(data));
-        Self {
-            buf: ctx.buffer_from_bytes(&raw).expect("guard u32"),
-            pre,
-            payload,
-        }
-    }
-
-    fn slice(&self) -> BufferSlice<'_> {
-        self.buf
-            .subslice(self.pre, self.payload)
-            .expect("input subslice")
-    }
-}
-
-fn cpu_fwht_f64(data: &mut [f64], group_size: usize) {
-    let inv_sqrt = 1.0 / (group_size as f64).sqrt();
-    let is_pow4 =
-        group_size >= 4 && group_size.is_power_of_two() && (group_size & 0x5555_5555) != 0;
-    for chunk in data.chunks_exact_mut(group_size) {
-        if is_pow4 {
-            let mut stride = 1;
-            while stride < group_size {
-                for base in (0..group_size).step_by(stride * 4) {
-                    for off in 0..stride {
-                        let a = chunk[base + off];
-                        let b = chunk[base + off + stride];
-                        let c = chunk[base + off + 2 * stride];
-                        let d = chunk[base + off + 3 * stride];
-                        let s = (a + b) + (c + d);
-                        chunk[base + off] = s - 2.0 * d;
-                        chunk[base + off + stride] = s - 2.0 * c;
-                        chunk[base + off + 2 * stride] = s - 2.0 * b;
-                        chunk[base + off + 3 * stride] = s - 2.0 * a;
-                    }
-                }
-                stride <<= 2;
-            }
-        } else {
-            let mut stride = 1;
-            while stride < group_size {
-                for base in (0..group_size).step_by(stride * 2) {
-                    for off in 0..stride {
-                        let a = chunk[base + off];
-                        let b = chunk[base + off + stride];
-                        chunk[base + off] = a + b;
-                        chunk[base + off + stride] = a - b;
-                    }
-                }
-                stride <<= 1;
-            }
-        }
-        for v in chunk.iter_mut() {
-            *v *= inv_sqrt;
-        }
-    }
-}
-
-fn cpu_gelu_f64(v: f64) -> f64 {
-    const SQRT_2_OVER_PI: f64 = 0.797_884_560_802_865_4;
-    let inner = (SQRT_2_OVER_PI * (v + 0.044_715 * v * v * v)).clamp(-15.0, 15.0);
-    0.5 * v * (1.0 + inner.tanh())
-}
-
-fn assert_bf16_close(got: &[bf16], exp: &[f64], tol: f64, label: &str) {
-    assert_eq!(got.len(), exp.len(), "{label}: len mismatch");
-    let mut max_err = 0.0_f64;
-    for (i, (g, &e)) in got.iter().zip(exp.iter()).enumerate() {
-        let gv = f64::from(g.to_f32());
-        assert!(gv.is_finite(), "{label}: non-finite at {i}: {gv}");
-        max_err = max_err.max((gv - e).abs());
-    }
-    assert!(
-        max_err <= tol,
-        "{label}: max_err={max_err:.6} exceeds tol={tol:.6}"
-    );
-}
-
-fn assert_f32_close(got: &[f32], exp: &[f64], tol: f64, label: &str) {
-    assert_eq!(got.len(), exp.len(), "{label}: len mismatch");
-    let mut max_err = 0.0_f64;
-    for (i, (&g, &e)) in got.iter().zip(exp.iter()).enumerate() {
-        let gv = f64::from(g);
-        assert!(gv.is_finite(), "{label}: non-finite at {i}: {gv}");
-        max_err = max_err.max((gv - e).abs());
-    }
-    assert!(
-        max_err <= tol,
-        "{label}: max_err={max_err:.6} exceeds tol={tol:.6}"
-    );
-}
 
 // ============================================================================
 // 1. MetalOps Canary OOB Sentinels + Non-Zero Offsets (Tests 1-15)
@@ -458,16 +144,7 @@ fn canary_linear_bf16_gemv_and_gemm_prime_dims_nonzero_offset() -> TestResult {
         batch.commit_and_wait()?;
         yo.assert_canaries_intact(&format!("ltx_bf16_{m}x{k}x{n}"));
 
-        let mut exp = vec![0.0_f64; m * n];
-        for r in 0..m {
-            for c in 0..n {
-                let mut acc = f64::from(b[c].to_f32());
-                for p in 0..k {
-                    acc += f64::from(x[r * k + p].to_f32()) * f64::from(w[c * k + p].to_f32());
-                }
-                exp[r * n + c] = acc;
-            }
-        }
+        let exp = cpu_linear_bf16_f64(&x, &w, Some(&b), m, k, n);
         assert_bf16_close(
             &yo.read_bf16(),
             &exp,
@@ -506,16 +183,7 @@ fn canary_linear_int8_rowwise_m1_m5_m35_m67_prime_dims_nonzero_offset() -> TestR
         batch.commit_and_wait()?;
         yo.assert_canaries_intact(&format!("int8_rowwise_{m}x{k}x{n}"));
 
-        let mut exp = vec![0.0_f64; m * n];
-        for r in 0..m {
-            for c in 0..n {
-                let mut dot = 0.0_f64;
-                for p in 0..k {
-                    dot += f64::from(x[r * k + p].to_f32()) * f64::from(w[c * k + p]);
-                }
-                exp[r * n + c] = dot * f64::from(sc[c]) + f64::from(b[c].to_f32());
-            }
-        }
+        let exp = cpu_linear_int8_f64(&x, &w, &sc, Some(&b), m, k, n);
         assert_bf16_close(
             &yo.read_bf16(),
             &exp,
@@ -724,22 +392,7 @@ fn canary_layernorm_adaln_affine_mod_and_add_broadcast_row_nonzero_offset() -> T
     o_aff.assert_canaries_intact("affine_mod");
     o_bcast.assert_canaries_intact("add_broadcast_row");
 
-    let mut exp_ln = vec![0.0_f64; rows * dim];
-    for r in 0..rows {
-        let mean: f64 = (0..dim)
-            .map(|c| f64::from(x[r * dim + c].to_f32()))
-            .sum::<f64>()
-            / dim as f64;
-        let var: f64 = (0..dim)
-            .map(|c| (f64::from(x[r * dim + c].to_f32()) - mean).powi(2))
-            .sum::<f64>()
-            / dim as f64;
-        let inv = 1.0 / (var + 1e-6).sqrt();
-        for c in 0..dim {
-            let n = (f64::from(x[r * dim + c].to_f32()) - mean) * inv;
-            exp_ln[r * dim + c] = n * (1.0 + f64::from(sc[c].to_f32())) + f64::from(sh[c].to_f32());
-        }
-    }
+    let exp_ln = cpu_layernorm_adaln_f64(&x, &sc, &sh, rows, dim, 1e-6);
     assert_bf16_close(&o_ln.read_bf16(), &exp_ln, 0.04, "layernorm_adaln");
     Ok(())
 }
@@ -1077,54 +730,7 @@ fn canary_vae_conv3d_all_three_temporal_modes_prime_dims_nonzero_offset_fp64_ora
         batch.commit_and_wait()?;
         yo.assert_canaries_intact(&format!("conv3d_mode_{mode}"));
 
-        // FP64 reference
-        let mut exp = vec![0.0_f64; co * t * hh * ww];
-        for oc in 0..co {
-            for ot in 0..t {
-                for oh in 0..hh {
-                    for ow in 0..ww {
-                        let mut acc = f64::from(bias[oc]);
-                        for ic in 0..ci {
-                            for dt in 0..kt {
-                                let it_raw = match mode {
-                                    0 | 1 => ot as isize + dt as isize - (kt / 2) as isize,
-                                    _ => ot as isize + dt as isize - (kt - 1) as isize,
-                                };
-                                let it = if mode == 0 {
-                                    if it_raw < 0 || it_raw >= t as isize {
-                                        continue;
-                                    }
-                                    it_raw as usize
-                                } else {
-                                    it_raw.clamp(0, (t - 1) as isize) as usize
-                                };
-                                for dh in 0..kh {
-                                    let ih = oh as isize + dh as isize - (kh / 2) as isize;
-                                    if ih < 0 || ih >= hh as isize {
-                                        continue;
-                                    }
-                                    for dw in 0..kw {
-                                        let iw = ow as isize + dw as isize - (kw / 2) as isize;
-                                        if iw < 0 || iw >= ww as isize {
-                                            continue;
-                                        }
-                                        let xv = f64::from(
-                                            x[((ic * t + it) * hh + ih as usize) * ww
-                                                + iw as usize],
-                                        );
-                                        let wv = f64::from(
-                                            w[(((oc * ci + ic) * kt + dt) * kh + dh) * kw + dw],
-                                        );
-                                        acc += xv * wv;
-                                    }
-                                }
-                            }
-                        }
-                        exp[((oc * t + ot) * hh + oh) * ww + ow] = acc;
-                    }
-                }
-            }
-        }
+        let exp = cpu_conv3d_f64(&x, &w, Some(&bias), ci, co, t, hh, ww, (kt, kh, kw), mode);
         assert_f32_close(&yo.read_f32(), &exp, 2e-4, &format!("conv3d_mode_{mode}"));
     }
     Ok(())
@@ -1172,40 +778,7 @@ fn canary_vae_conv2d_small_and_tiled_causal_h_prime_dims_nonzero_offset_fp64_ora
         let tag = format!("vae_conv2d_{ci}x{co}_ch_{causal_h}");
         yo.assert_canaries_intact(&tag);
 
-        let mut exp = vec![0.0_f64; b * co * hh * ww];
-        for bi in 0..b {
-            for oc in 0..co {
-                for oh in 0..hh {
-                    for ow in 0..ww {
-                        let mut acc = f64::from(bias[oc]);
-                        for ic in 0..ci {
-                            for dh in 0..kh {
-                                let ih = if causal_h {
-                                    oh as isize + dh as isize - (kh - 1) as isize
-                                } else {
-                                    oh as isize + dh as isize - (kh / 2) as isize
-                                };
-                                if ih < 0 || ih >= hh as isize {
-                                    continue;
-                                }
-                                for dw in 0..kw {
-                                    let iw = ow as isize + dw as isize - (kw / 2) as isize;
-                                    if iw < 0 || iw >= ww as isize {
-                                        continue;
-                                    }
-                                    let xv = f64::from(
-                                        x[((bi * ci + ic) * hh + ih as usize) * ww + iw as usize],
-                                    );
-                                    let wv = f64::from(w[((oc * ci + ic) * kh + dh) * kw + dw]);
-                                    acc += xv * wv;
-                                }
-                            }
-                        }
-                        exp[((bi * co + oc) * hh + oh) * ww + ow] = acc;
-                    }
-                }
-            }
-        }
+        let exp = cpu_conv2d_f64(&x, &w, Some(&bias), b, ci, co, hh, ww, (kh, kw), causal_h);
         assert_f32_close(&yo.read_f32(), &exp, 3e-4, &tag);
     }
     Ok(())
@@ -1244,24 +817,7 @@ fn canary_vae_conv1d_small_and_tiled_dilated_prime_dims_nonzero_offset_fp64_orac
         let tag = format!("vae_conv1d_{ci}x{co}_d{dil}");
         yo.assert_canaries_intact(&tag);
 
-        let pad = ((k - 1) * dil) / 2;
-        let mut exp = vec![0.0_f64; co * len];
-        for oc in 0..co {
-            for t in 0..len {
-                let mut acc = f64::from(bias[oc]);
-                for ic in 0..ci {
-                    for dk in 0..k {
-                        let it = t as isize + (dk * dil) as isize - pad as isize;
-                        if it < 0 || it >= len as isize {
-                            continue;
-                        }
-                        acc += f64::from(x[ic * len + it as usize])
-                            * f64::from(w[(oc * ci + ic) * k + dk]);
-                    }
-                }
-                exp[oc * len + t] = acc;
-            }
-        }
+        let exp = cpu_conv1d_f64(&x, &w, Some(&bias), ci, co, len, k, dil);
         assert_f32_close(&yo.read_f32(), &exp, 3e-4, &tag);
     }
     Ok(())
@@ -1299,27 +855,7 @@ fn canary_vae_transpose_conv1d_prime_dims_nonzero_offset_fp64_oracle() -> TestRe
     batch.commit_and_wait()?;
     yo.assert_canaries_intact("vae_transpose_conv1d");
 
-    let mut exp = vec![0.0_f64; co * l_out];
-    for oc in 0..co {
-        for ot in 0..l_out {
-            exp[oc * l_out + ot] = f64::from(bias[oc]);
-        }
-    }
-    for ic in 0..ci {
-        for it in 0..l_in {
-            let xv = f64::from(x[ic * l_in + it]);
-            for dk in 0..k {
-                let ot_s = (it * stride + dk) as isize - pad as isize;
-                if ot_s < 0 || ot_s >= l_out as isize {
-                    continue;
-                }
-                let ot = ot_s as usize;
-                for oc in 0..co {
-                    exp[oc * l_out + ot] += xv * f64::from(w[(ic * co + oc) * k + dk]);
-                }
-            }
-        }
-    }
+    let exp = cpu_transpose_conv1d_f64(&x, &w, Some(&bias), ci, co, l_in, l_out, k, stride, pad);
     assert_f32_close(&yo.read_f32(), &exp, 3e-4, "vae_transpose_conv1d");
     Ok(())
 }
@@ -1537,12 +1073,97 @@ fn canary_vae_depth_to_space_3d_upsample2x_reshape_mel_copy_add_scaled_cthw_nonz
 // 3. Hardware NaN Poisoning & Causal Isolation Invariants (Tests 24-31)
 // ============================================================================
 
+fn run_sdpa_pair(
+    ctx: &tensa_ltx::metal_runtime::MetalContext,
+    ops: &tensa_ltx::metal_runtime::MetalOps,
+    q: &[bf16],
+    k_clean: &[bf16],
+    v_clean: &[bf16],
+    k_poison: &[bf16],
+    v_poison: &[bf16],
+    l_q: usize,
+    l_k: usize,
+    hq: usize,
+    hkv: usize,
+    hd: usize,
+    causal: bool,
+    window: usize,
+    first_valid_k: usize,
+    label: &str,
+) -> Result<(Vec<bf16>, Vec<bf16>), Box<dyn std::error::Error>> {
+    let scale = 1.0 / (hd as f32).sqrt();
+    let qi = NanInput::from_bf16(ctx, q, PRE_GUARD);
+    let kc = NanInput::from_bf16(ctx, k_clean, 136);
+    let vc = NanInput::from_bf16(ctx, v_clean, 200);
+    let kp = NanInput::from_bf16(ctx, k_poison, 136);
+    let vp = NanInput::from_bf16(ctx, v_poison, 200);
+    let oc = CanaryBuf::new_output(ctx, l_q * hq * hd * 2, PRE_GUARD)?;
+    let op = CanaryBuf::new_output(ctx, l_q * hq * hd * 2, PRE_GUARD)?;
+    let batch = ctx.begin_batch()?;
+    for (k_s, v_s, o_s) in [
+        (kc.slice(), vc.slice(), oc.slice()),
+        (kp.slice(), vp.slice(), op.slice()),
+    ] {
+        if first_valid_k > 0 {
+            ops.flash_sdpa_masked(
+                &batch,
+                qi.slice(),
+                k_s,
+                v_s,
+                o_s,
+                l_q,
+                l_k,
+                hq,
+                hkv,
+                hd,
+                scale,
+                causal,
+                window,
+                first_valid_k,
+            )?;
+        } else if window > 0 {
+            ops.flash_sdpa_windowed(
+                &batch,
+                qi.slice(),
+                k_s,
+                v_s,
+                o_s,
+                l_q,
+                l_k,
+                hq,
+                hkv,
+                hd,
+                scale,
+                causal,
+                window,
+            )?;
+        } else {
+            ops.flash_sdpa(
+                &batch,
+                qi.slice(),
+                k_s,
+                v_s,
+                o_s,
+                l_q,
+                l_k,
+                hq,
+                hkv,
+                hd,
+                scale,
+                causal,
+            )?;
+        }
+    }
+    batch.commit_and_wait()?;
+    op.assert_canaries_intact(label);
+    Ok((oc.read_bf16(), op.read_bf16()))
+}
+
 #[test]
 fn poison_flash_sdpa_masked_prefix_k_lt_first_valid_k_nan_causal_and_bidir_bit_exact() -> TestResult
 {
     let h = harness();
     let (l_q, l_k, hq, hkv, hd, first_valid_k) = (17, 17, 6, 2, 64, 5);
-    let scale = 1.0 / (hd as f32).sqrt();
     let q = to_bf16(&det_f32(3001, l_q * hq * hd, 0.4));
     let k_clean = to_bf16(&det_f32(3002, l_k * hkv * hd, 0.4));
     let v_clean = to_bf16(&det_f32(3003, l_k * hkv * hd, 0.4));
@@ -1554,52 +1175,24 @@ fn poison_flash_sdpa_masked_prefix_k_lt_first_valid_k_nan_causal_and_bidir_bit_e
     v_poison[..first_valid_k * hkv * hd].fill(bf16::NAN);
 
     for is_causal in [false, true] {
-        let qi = NanInput::from_bf16(&h.ctx, &q, PRE_GUARD);
-        let kc = NanInput::from_bf16(&h.ctx, &k_clean, 136);
-        let vc = NanInput::from_bf16(&h.ctx, &v_clean, 200);
-        let kp = NanInput::from_bf16(&h.ctx, &k_poison, 136);
-        let vp = NanInput::from_bf16(&h.ctx, &v_poison, 200);
-        let oc = CanaryBuf::new_output(&h.ctx, l_q * hq * hd * 2, PRE_GUARD)?;
-        let op = CanaryBuf::new_output(&h.ctx, l_q * hq * hd * 2, PRE_GUARD)?;
-
-        let batch = h.ctx.begin_batch()?;
-        h.ops.flash_sdpa_masked(
-            &batch,
-            qi.slice(),
-            kc.slice(),
-            vc.slice(),
-            oc.slice(),
+        let (cv, pv) = run_sdpa_pair(
+            &h.ctx,
+            &h.ops,
+            &q,
+            &k_clean,
+            &v_clean,
+            &k_poison,
+            &v_poison,
             l_q,
             l_k,
             hq,
             hkv,
             hd,
-            scale,
             is_causal,
             0,
             first_valid_k,
+            &format!("sdpa_masked_prefix_causal_{is_causal}"),
         )?;
-        h.ops.flash_sdpa_masked(
-            &batch,
-            qi.slice(),
-            kp.slice(),
-            vp.slice(),
-            op.slice(),
-            l_q,
-            l_k,
-            hq,
-            hkv,
-            hd,
-            scale,
-            is_causal,
-            0,
-            first_valid_k,
-        )?;
-        batch.commit_and_wait()?;
-        op.assert_canaries_intact(&format!("sdpa_masked_prefix_causal_{is_causal}"));
-
-        let cv = oc.read_bf16();
-        let pv = op.read_bf16();
         let start_q = if is_causal { first_valid_k } else { 0 };
         for i in (start_q * hq * hd)..(l_q * hq * hd) {
             assert_eq!(
@@ -1616,7 +1209,6 @@ fn poison_flash_sdpa_masked_prefix_k_lt_first_valid_k_nan_causal_and_bidir_bit_e
 fn poison_flash_sdpa_windowed_outside_sliding_window_nan_bit_exact() -> TestResult {
     let h = harness();
     let (l_q, l_k, hq, hkv, hd, window) = (19, 19, 4, 2, 64, 5);
-    let scale = 1.0 / (hd as f32).sqrt();
     let q = to_bf16(&det_f32(3101, l_q * hq * hd, 0.4));
     let k_clean = to_bf16(&det_f32(3102, l_k * hkv * hd, 0.4));
     let v_clean = to_bf16(&det_f32(3103, l_k * hkv * hd, 0.4));
@@ -1634,50 +1226,24 @@ fn poison_flash_sdpa_windowed_outside_sliding_window_nan_bit_exact() -> TestResu
         }
     }
 
-    let qi = NanInput::from_bf16(&h.ctx, &q, PRE_GUARD);
-    let kc = NanInput::from_bf16(&h.ctx, &k_clean, 136);
-    let vc = NanInput::from_bf16(&h.ctx, &v_clean, 200);
-    let kp = NanInput::from_bf16(&h.ctx, &k_poison, 136);
-    let vp = NanInput::from_bf16(&h.ctx, &v_poison, 200);
-    let oc = CanaryBuf::new_output(&h.ctx, l_q * hq * hd * 2, PRE_GUARD)?;
-    let op = CanaryBuf::new_output(&h.ctx, l_q * hq * hd * 2, PRE_GUARD)?;
-
-    let batch = h.ctx.begin_batch()?;
-    h.ops.flash_sdpa_windowed(
-        &batch,
-        qi.slice(),
-        kc.slice(),
-        vc.slice(),
-        oc.slice(),
+    let (cv, pv) = run_sdpa_pair(
+        &h.ctx,
+        &h.ops,
+        &q,
+        &k_clean,
+        &v_clean,
+        &k_poison,
+        &v_poison,
         l_q,
         l_k,
         hq,
         hkv,
         hd,
-        scale,
         true,
         window,
+        0,
+        "sdpa_windowed_poison",
     )?;
-    h.ops.flash_sdpa_windowed(
-        &batch,
-        qi.slice(),
-        kp.slice(),
-        vp.slice(),
-        op.slice(),
-        l_q,
-        l_k,
-        hq,
-        hkv,
-        hd,
-        scale,
-        true,
-        window,
-    )?;
-    batch.commit_and_wait()?;
-    op.assert_canaries_intact("sdpa_windowed_poison");
-
-    let cv = oc.read_bf16();
-    let pv = op.read_bf16();
     let row_off = q_pos * hq * hd;
     for i in 0..(hq * hd) {
         assert_eq!(
@@ -1694,7 +1260,6 @@ fn poison_flash_sdpa_causal_future_kv_nan_m3_and_nax_bit_exact() -> TestResult {
     let h = harness();
     // 1. Metal 3 (`ops_m3`) intra-tile K+V NaN poisoning (`l_q=37, l_k=37, cut=19`)
     let (l_q, l_k, hq, hkv, hd, cut) = (37, 37, 4, 2, 128, 19);
-    let scale = 1.0 / (hd as f32).sqrt();
     let q = to_bf16(&det_f32(3201, l_q * hq * hd, 0.35));
     let k_clean = to_bf16(&det_f32(3202, l_k * hkv * hd, 0.35));
     let v_clean = to_bf16(&det_f32(3203, l_k * hkv * hd, 0.35));
@@ -1703,46 +1268,24 @@ fn poison_flash_sdpa_causal_future_kv_nan_m3_and_nax_bit_exact() -> TestResult {
     k_p[(cut + 1) * hkv * hd..].fill(bf16::NAN);
     v_p[(cut + 1) * hkv * hd..].fill(bf16::NAN);
 
-    let q3 = NanInput::from_bf16(&h.ctx_m3, &q, PRE_GUARD);
-    let kc3 = NanInput::from_bf16(&h.ctx_m3, &k_clean, 136);
-    let vc3 = NanInput::from_bf16(&h.ctx_m3, &v_clean, 200);
-    let kp3 = NanInput::from_bf16(&h.ctx_m3, &k_p, 136);
-    let vp3 = NanInput::from_bf16(&h.ctx_m3, &v_p, 200);
-    let oc3 = CanaryBuf::new_output(&h.ctx_m3, l_q * hq * hd * 2, PRE_GUARD)?;
-    let op3 = CanaryBuf::new_output(&h.ctx_m3, l_q * hq * hd * 2, PRE_GUARD)?;
-    let b3 = h.ctx_m3.begin_batch()?;
-    h.ops_m3.flash_sdpa(
-        &b3,
-        q3.slice(),
-        kc3.slice(),
-        vc3.slice(),
-        oc3.slice(),
+    let (c3, p3) = run_sdpa_pair(
+        &h.ctx_m3,
+        &h.ops_m3,
+        &q,
+        &k_clean,
+        &v_clean,
+        &k_p,
+        &v_p,
         l_q,
         l_k,
         hq,
         hkv,
         hd,
-        scale,
         true,
+        0,
+        0,
+        "ltx_sdpa_m3_causal_poison",
     )?;
-    h.ops_m3.flash_sdpa(
-        &b3,
-        q3.slice(),
-        kp3.slice(),
-        vp3.slice(),
-        op3.slice(),
-        l_q,
-        l_k,
-        hq,
-        hkv,
-        hd,
-        scale,
-        true,
-    )?;
-    b3.commit_and_wait()?;
-    op3.assert_canaries_intact("ltx_sdpa_m3_causal_poison");
-    let c3 = oc3.read_bf16();
-    let p3 = op3.read_bf16();
     for i in 0..((cut + 1) * hq * hd) {
         assert_eq!(
             p3[i].to_bits(),
@@ -1757,64 +1300,42 @@ fn poison_flash_sdpa_causal_future_kv_nan_m3_and_nax_bit_exact() -> TestResult {
     k_tile[32 * hkv * hd..].fill(bf16::NAN);
     v_tile[32 * hkv * hd..].fill(bf16::NAN);
 
-    let qd = NanInput::from_bf16(&h.ctx, &q, PRE_GUARD);
-    let kcd = NanInput::from_bf16(&h.ctx, &k_clean, 136);
-    let vcd = NanInput::from_bf16(&h.ctx, &v_clean, 200);
-    let ktd = NanInput::from_bf16(&h.ctx, &k_tile, 136);
-    let vtd = NanInput::from_bf16(&h.ctx, &v_tile, 200);
-    let kpd = NanInput::from_bf16(&h.ctx, &k_p, 136);
-    let ocd = CanaryBuf::new_output(&h.ctx, l_q * hq * hd * 2, PRE_GUARD)?;
-    let otd = CanaryBuf::new_output(&h.ctx, l_q * hq * hd * 2, PRE_GUARD)?;
-    let okd = CanaryBuf::new_output(&h.ctx, l_q * hq * hd * 2, PRE_GUARD)?;
-    let bd = h.ctx.begin_batch()?;
-    h.ops.flash_sdpa(
-        &bd,
-        qd.slice(),
-        kcd.slice(),
-        vcd.slice(),
-        ocd.slice(),
+    let (cd, td) = run_sdpa_pair(
+        &h.ctx,
+        &h.ops,
+        &q,
+        &k_clean,
+        &v_clean,
+        &k_tile,
+        &v_tile,
         l_q,
         l_k,
         hq,
         hkv,
         hd,
-        scale,
         true,
+        0,
+        0,
+        "ltx_sdpa_nax_tile_poison",
     )?;
-    h.ops.flash_sdpa(
-        &bd,
-        qd.slice(),
-        ktd.slice(),
-        vtd.slice(),
-        otd.slice(),
+    let (_, kd) = run_sdpa_pair(
+        &h.ctx,
+        &h.ops,
+        &q,
+        &k_clean,
+        &v_clean,
+        &k_p,
+        &v_clean,
         l_q,
         l_k,
         hq,
         hkv,
         hd,
-        scale,
         true,
+        0,
+        0,
+        "ltx_sdpa_nax_k_only_poison",
     )?;
-    h.ops.flash_sdpa(
-        &bd,
-        qd.slice(),
-        kpd.slice(),
-        vcd.slice(),
-        okd.slice(),
-        l_q,
-        l_k,
-        hq,
-        hkv,
-        hd,
-        scale,
-        true,
-    )?;
-    bd.commit_and_wait()?;
-    otd.assert_canaries_intact("ltx_sdpa_nax_tile_poison");
-    okd.assert_canaries_intact("ltx_sdpa_nax_k_only_poison");
-    let cd = ocd.read_bf16();
-    let td = otd.read_bf16();
-    let kd = okd.read_bf16();
     for i in 0..(32 * hq * hd) {
         assert_eq!(
             td[i].to_bits(),
@@ -1836,7 +1357,6 @@ fn poison_flash_sdpa_causal_future_kv_nan_m3_and_nax_bit_exact() -> TestResult {
 fn poison_flash_sdpa_kv_head1_nan_isolation_q_heads_group0_bit_exact() -> TestResult {
     let h = harness();
     let (l_q, l_k, hq, hkv, hd) = (17, 23, 6, 2, 64);
-    let scale = 1.0 / (hd as f32).sqrt();
     let q = to_bf16(&det_f32(3301, l_q * hq * hd, 0.4));
     let k_clean = to_bf16(&det_f32(3302, l_k * hkv * hd, 0.4));
     let v_clean = to_bf16(&det_f32(3303, l_k * hkv * hd, 0.4));
@@ -1848,48 +1368,24 @@ fn poison_flash_sdpa_kv_head1_nan_isolation_q_heads_group0_bit_exact() -> TestRe
         v_p[base..base + hd].fill(bf16::NAN);
     }
 
-    let qi = NanInput::from_bf16(&h.ctx, &q, PRE_GUARD);
-    let kc = NanInput::from_bf16(&h.ctx, &k_clean, 136);
-    let vc = NanInput::from_bf16(&h.ctx, &v_clean, 200);
-    let kp = NanInput::from_bf16(&h.ctx, &k_p, 136);
-    let vp = NanInput::from_bf16(&h.ctx, &v_p, 200);
-    let oc = CanaryBuf::new_output(&h.ctx, l_q * hq * hd * 2, PRE_GUARD)?;
-    let op = CanaryBuf::new_output(&h.ctx, l_q * hq * hd * 2, PRE_GUARD)?;
-
-    let batch = h.ctx.begin_batch()?;
-    h.ops.flash_sdpa(
-        &batch,
-        qi.slice(),
-        kc.slice(),
-        vc.slice(),
-        oc.slice(),
+    let (cv, pv) = run_sdpa_pair(
+        &h.ctx,
+        &h.ops,
+        &q,
+        &k_clean,
+        &v_clean,
+        &k_p,
+        &v_p,
         l_q,
         l_k,
         hq,
         hkv,
         hd,
-        scale,
         false,
+        0,
+        0,
+        "sdpa_kv_head1_poison",
     )?;
-    h.ops.flash_sdpa(
-        &batch,
-        qi.slice(),
-        kp.slice(),
-        vp.slice(),
-        op.slice(),
-        l_q,
-        l_k,
-        hq,
-        hkv,
-        hd,
-        scale,
-        false,
-    )?;
-    batch.commit_and_wait()?;
-    op.assert_canaries_intact("sdpa_kv_head1_poison");
-
-    let cv = oc.read_bf16();
-    let pv = op.read_bf16();
     let ratio = hq / hkv;
     for t in 0..l_q {
         for hh in 0..ratio {
@@ -2165,6 +1661,40 @@ fn poison_scatter_layer_rms_other_layers_untouched_with_sentinel_and_mask_zero()
 // 4. Metal 4 NAX vs Metal 3 Dual-Path Parity & Arena Reuse (Tests 32-35)
 // ============================================================================
 
+fn assert_dual_path_linear_parity(
+    arena_d: &ScratchArena,
+    arena_3: &ScratchArena,
+    x: &[bf16],
+    lw_d: &LinearWeight,
+    lw_3: &LinearWeight,
+    m: usize,
+    k: usize,
+    n: usize,
+    kind: &str,
+) -> TestResult {
+    let h = harness();
+    let xd = NanInput::from_bf16(&h.ctx, x, PRE_GUARD);
+    let x3 = NanInput::from_bf16(&h.ctx_m3, x, PRE_GUARD);
+    let yd = CanaryBuf::new_output(&h.ctx, m * n * 2, PRE_GUARD)?;
+    let y3 = CanaryBuf::new_output(&h.ctx_m3, m * n * 2, PRE_GUARD)?;
+    let bd = h.ctx.begin_batch()?;
+    h.ops
+        .linear(&bd, arena_d, xd.slice(), lw_d, yd.slice(), m)?;
+    bd.commit_and_wait()?;
+    let b3 = h.ctx_m3.begin_batch()?;
+    h.ops_m3
+        .linear(&b3, arena_3, x3.slice(), lw_3, y3.slice(), m)?;
+    b3.commit_and_wait()?;
+    yd.assert_canaries_intact(&format!("dual_{kind}_nax_{m}x{k}x{n}"));
+    y3.assert_canaries_intact(&format!("dual_{kind}_m3_{m}x{k}x{n}"));
+    let max_diff = max_bf16_diff(&yd.read_bf16(), &y3.read_bf16());
+    assert!(
+        max_diff < 0.08,
+        "NAX vs M3 {kind} linear drift for {m}x{k}x{n}: max_diff={max_diff}"
+    );
+    Ok(())
+}
+
 #[test]
 fn dual_path_nax_vs_metal3_parity_linear_bf16_prime_and_tile_edge_dims() -> TestResult {
     let h = harness();
@@ -2188,7 +1718,6 @@ fn dual_path_nax_vs_metal3_parity_linear_bf16_prime_and_tile_edge_dims() -> Test
         let x = to_bf16(&det_f32(4000 + idx as u64, m * k, 0.3));
         let w = to_bf16(&det_f32(4100 + idx as u64, n * k, 0.3));
         let b = to_bf16(&det_f32(4200 + idx as u64, n, 0.15));
-
         let lw_d = LinearWeight::Bf16 {
             weight: h.ctx.buffer_from_slice(&w)?,
             bias: Some(h.ctx.buffer_from_slice(&b)?),
@@ -2201,33 +1730,7 @@ fn dual_path_nax_vs_metal3_parity_linear_bf16_prime_and_tile_edge_dims() -> Test
             in_features: k,
             out_features: n,
         };
-        let xd = NanInput::from_bf16(&h.ctx, &x, PRE_GUARD);
-        let x3 = NanInput::from_bf16(&h.ctx_m3, &x, PRE_GUARD);
-        let yd = CanaryBuf::new_output(&h.ctx, m * n * 2, PRE_GUARD)?;
-        let y3 = CanaryBuf::new_output(&h.ctx_m3, m * n * 2, PRE_GUARD)?;
-
-        let bd = h.ctx.begin_batch()?;
-        h.ops
-            .linear(&bd, &arena_d, xd.slice(), &lw_d, yd.slice(), m)?;
-        bd.commit_and_wait()?;
-        let b3 = h.ctx_m3.begin_batch()?;
-        h.ops_m3
-            .linear(&b3, &arena_3, x3.slice(), &lw_3, y3.slice(), m)?;
-        b3.commit_and_wait()?;
-
-        yd.assert_canaries_intact(&format!("dual_bf16_nax_{m}x{k}x{n}"));
-        y3.assert_canaries_intact(&format!("dual_bf16_m3_{m}x{k}x{n}"));
-
-        let max_diff = yd
-            .read_bf16()
-            .iter()
-            .zip(y3.read_bf16().iter())
-            .map(|(a, b)| (a.to_f32() - b.to_f32()).abs())
-            .fold(0.0_f32, f32::max);
-        assert!(
-            max_diff < 0.08,
-            "NAX vs M3 BF16 linear drift for {m}x{k}x{n}: max_diff={max_diff}"
-        );
+        assert_dual_path_linear_parity(&arena_d, &arena_3, &x, &lw_d, &lw_3, m, k, n, "bf16")?;
     }
     Ok(())
 }
@@ -2255,7 +1758,6 @@ fn dual_path_nax_vs_metal3_parity_linear_int8_gemv_32_64_tile_edges() -> TestRes
             .map(|v| v.abs() + 0.001)
             .collect();
         let b = to_bf16(&det_f32(4600 + idx as u64, n, 0.15));
-
         let lw_d = LinearWeight::Int8 {
             weight: h.ctx.buffer_from_slice(&w)?,
             scale: h.ctx.buffer_from_slice(&sc)?,
@@ -2272,33 +1774,7 @@ fn dual_path_nax_vs_metal3_parity_linear_int8_gemv_32_64_tile_edges() -> TestRes
             out_features: n,
             convrot_group_size: None,
         };
-        let xd = NanInput::from_bf16(&h.ctx, &x, PRE_GUARD);
-        let x3 = NanInput::from_bf16(&h.ctx_m3, &x, PRE_GUARD);
-        let yd = CanaryBuf::new_output(&h.ctx, m * n * 2, PRE_GUARD)?;
-        let y3 = CanaryBuf::new_output(&h.ctx_m3, m * n * 2, PRE_GUARD)?;
-
-        let bd = h.ctx.begin_batch()?;
-        h.ops
-            .linear(&bd, &arena_d, xd.slice(), &lw_d, yd.slice(), m)?;
-        bd.commit_and_wait()?;
-        let b3 = h.ctx_m3.begin_batch()?;
-        h.ops_m3
-            .linear(&b3, &arena_3, x3.slice(), &lw_3, y3.slice(), m)?;
-        b3.commit_and_wait()?;
-
-        yd.assert_canaries_intact(&format!("dual_int8_nax_{m}x{k}x{n}"));
-        y3.assert_canaries_intact(&format!("dual_int8_m3_{m}x{k}x{n}"));
-
-        let max_diff = yd
-            .read_bf16()
-            .iter()
-            .zip(y3.read_bf16().iter())
-            .map(|(a, b)| (a.to_f32() - b.to_f32()).abs())
-            .fold(0.0_f32, f32::max);
-        assert!(
-            max_diff < 0.08,
-            "NAX vs M3 INT8 linear drift for {m}x{k}x{n}: max_diff={max_diff}"
-        );
+        assert_dual_path_linear_parity(&arena_d, &arena_3, &x, &lw_d, &lw_3, m, k, n, "int8")?;
     }
     Ok(())
 }
@@ -2366,12 +1842,7 @@ fn dual_path_nax_vs_metal3_parity_flash_sdpa_d64_d128_causal_and_bidir_prime_seq
         od.assert_canaries_intact("dual_sdpa_nax");
         o3.assert_canaries_intact("dual_sdpa_m3");
 
-        let max_diff = od
-            .read_bf16()
-            .iter()
-            .zip(o3.read_bf16().iter())
-            .map(|(a, b)| (a.to_f32() - b.to_f32()).abs())
-            .fold(0.0_f32, f32::max);
+        let max_diff = max_bf16_diff(&od.read_bf16(), &o3.read_bf16());
         assert!(
             max_diff < 0.03,
             "NAX vs M3 flash_sdpa drift ({l_q}x{l_k}, d={hd}, causal={causal}): {max_diff}"

@@ -1,6 +1,5 @@
 //! Shared multimodal image validation, SSRF-safe data-URI parsing, async `spawn_blocking`
-//! preprocessing, and tokenizer placeholder expansion for OpenAI, Anthropic, and Responses routes
-//! (`clade:DES-508`).
+//! preprocessing, and tokenizer placeholder expansion for Qwen4 routes (`clade:DES-508`).
 
 use tensa_qwen4::{
     core::{
@@ -12,7 +11,11 @@ use tensa_qwen4::{
 };
 use tokio::task;
 
-use super::super::{LazyGuidanceFactory, middleware::ApiError};
+use super::{
+    super::{LazyGuidanceFactory, middleware::ApiError},
+    compile_guidance_matcher,
+};
+use crate::chat_runtime::messages::reject_remote_image_url;
 
 /// Prepared multimodal prompt ready for [`crate::qwen4::actor::GenerateCommand`].
 pub(crate) struct PreparedMultimodalPrompt {
@@ -23,9 +26,8 @@ pub(crate) struct PreparedMultimodalPrompt {
     pub(crate) matcher: Option<GuidanceMatcher>,
 }
 
-/// Validates an OpenAI / Responses `image_url` string at the HTTP boundary:
-/// accepts `data:image/<subtype>;base64,<payload>` or raw base64, and explicitly rejects
-/// `http://`, `https://`, `file://`, and other external URLs to eliminate SSRF (`clade:DES-508`).
+/// Validates an OpenAI / Responses / Anthropic inline image payload at the HTTP boundary and
+/// rejects remote URL schemes (`http://`, `https://`, `file://`, `ftp://`) to prevent SSRF.
 pub(crate) fn validate_image_url_or_data(
     raw: &str,
     detail: ImageDetail,
@@ -34,17 +36,7 @@ pub(crate) fn validate_image_url_or_data(
     if trimmed.is_empty() {
         return Err(ApiError::bad_request("image_url must not be empty"));
     }
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("http://")
-        || lower.starts_with("https://")
-        || lower.starts_with("file://")
-        || lower.starts_with("ftp://")
-    {
-        return Err(ApiError::bad_request(
-            "remote image URLs are disabled for security; pass a base64 \
-             `data:image/...;base64,...` URI",
-        ));
-    }
+    reject_remote_image_url(trimmed)?;
     let att = ImageAttachment {
         data: trimmed.to_owned(),
         detail,
@@ -54,29 +46,8 @@ pub(crate) fn validate_image_url_or_data(
     Ok(att)
 }
 
-/// Validates an Anthropic `image` block (`source.type == "base64"`, `media_type`, `data`).
-pub(crate) fn validate_anthropic_base64_image(
-    media_type: &str,
-    data: &str,
-) -> Result<ImageAttachment, ApiError> {
-    let mt = media_type.trim();
-    if !mt.starts_with("image/") {
-        return Err(ApiError::bad_request(format!(
-            "unsupported image media_type `{mt}`"
-        )));
-    }
-    let att = ImageAttachment {
-        data: data.trim().to_owned(),
-        detail: ImageDetail::Auto,
-    };
-    att.validate()
-        .map_err(|e| ApiError::bad_request(e.to_string()))?;
-    Ok(att)
-}
-
-/// Asynchronously decodes & patchifies all attached images on Tokio's blocking pool (never
-/// stalling the single-thread GPU actor) and encodes the multimodal chat conversation with exact
-/// `<|image_pad|>` expansion and anti-injection sentinel isolation (`clade:DES-508`).
+/// Asynchronously decodes & patchifies all attached images on Tokio's blocking pool and encodes
+/// the multimodal chat conversation with `<|image_pad|>` expansion (`clade:DES-508`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn prepare_multimodal_prompt_and_guidance(
     tokenizer: &Qwen4Tokenizer,
@@ -126,27 +97,10 @@ pub(crate) async fn prepare_multimodal_prompt_and_guidance(
              such as Qwen4-35B-A3B-oQ4e-mtp)",
         )
     })?;
-    let tok = tokenizer.clone();
-    let gf = guidance.cloned();
+    let (tok, gf) = (tokenizer.clone(), guidance.cloned());
 
     task::spawn_blocking(move || {
-        let matcher = match constraint {
-            Some(ref c) => {
-                let factory = gf
-                    .as_ref()
-                    .and_then(LazyGuidanceFactory::get_or_init)
-                    .ok_or_else(|| {
-                        ApiError::bad_request("structured output guidance engine is unavailable")
-                    })?;
-                Some(
-                    factory
-                        .create_matcher(c)
-                        .map_err(|e| ApiError::bad_request(e.to_string()))?,
-                )
-            }
-            None => None,
-        };
-
+        let matcher = compile_guidance_matcher(gf.as_ref(), constraint.as_ref())?;
         let mut prepared = Vec::with_capacity(attachments.len());
         let mut specs = Vec::with_capacity(attachments.len());
         for att in &attachments {
@@ -161,7 +115,6 @@ pub(crate) async fn prepare_multimodal_prompt_and_guidance(
             });
             prepared.push(im);
         }
-
         let encoded = tok
             .encode_multimodal_chat_with_checkpoints(
                 &messages,
@@ -172,7 +125,6 @@ pub(crate) async fn prepare_multimodal_prompt_and_guidance(
                 &specs,
             )
             .map_err(|e| ApiError::bad_request(e.to_string()))?;
-
         Ok(PreparedMultimodalPrompt {
             token_ids: encoded.token_ids,
             checkpoint_offsets: encoded.checkpoint_offsets,

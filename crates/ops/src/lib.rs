@@ -73,6 +73,7 @@ pub mod moe_relu2;
 pub mod moe_router;
 pub mod moe_swiglu;
 pub mod moe_train;
+pub mod mrope;
 pub mod nvfp;
 mod nvfp_moe_grouped;
 pub mod optim_fused;
@@ -204,6 +205,10 @@ pub use moe_swiglu::{SharedSwiGluMoeOps, SwiGluMoeParams, SwiGluMoeQ4Bank};
 pub use moe_train::{
     MOE_TRAIN_MAX_EXPERTS, MOE_TRAIN_MAX_TOP_K, MOE_TRAIN_TILE_M, MOE_TRAIN_TILE_N,
     MoeGroupedGemmParams, MoePermuteParams, MoeRouterTrainParams, SharedMoeTrainOps, moe_max_tiles,
+};
+pub use mrope::{
+    MRoPeMode, MRoPeParams, MRoPePositions, MRoPeSectionSpec, MultimodalSpan, SharedMRoPeOps,
+    build_mrope_3d_positions, build_vit_2d_positions, encode_mrope_bf16, mrope_bf16_cpu,
 };
 pub use nvfp::{
     Mxfp8MatParams, Mxfp8View, NVFP_NAX_MIN_M, Nvfp4MatParams, Nvfp4View, Nvfp4W4a4MatParams,

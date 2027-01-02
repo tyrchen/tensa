@@ -19,15 +19,10 @@ pub const COHERE_TRANSCRIBE_CUDA_BUNDLE: tensa_core::CudaSourceBundle =
         name: "cohere_transcribe_kernels.cu",
         prelude_name: "common.cuh",
         prelude: tensa_ops::TENSA_CUDA_PRELUDE,
-        sources: &[
-            ("dense_ops.cu", include_str!("../../cuda/dense_ops.cu")),
-            (
-                "conformer_ops.cu",
-                include_str!("../../cuda/conformer_ops.cu"),
-            ),
-            ("decoder_ops.cu", include_str!("../../cuda/decoder_ops.cu")),
-            ("align_ops.cu", include_str!("../../cuda/align_ops.cu")),
-        ],
+        sources: &[(
+            "conformer_ops.cu",
+            include_str!("../../cuda/conformer_ops.cu"),
+        )],
     };
 
 /// Errors produced by the Cohere Transcribe Metal runtime and safetensors loader.

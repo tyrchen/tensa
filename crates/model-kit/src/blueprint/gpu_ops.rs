@@ -8,13 +8,17 @@ use tensa_core::{
     Backend, DeviceBuffer, DeviceKind, DeviceView, KernelEncoder, KernelLibrary, Placement,
 };
 use tensa_ops::{
-    ActivationDType, SharedDenseBf16Ops, SharedDiffusionOps, SharedInferOps, SharedLinearWeight,
-    SharedMoeRouterOps, SharedQuantOps, SharedSwiGluMoeOps, SoftcapParams,
+    ActivationDType, InferArgmaxParams, InferEmbedParams, RuntimeLoraOverlay, SharedDenseBf16Ops,
+    SharedDiffusionOps, SharedGgufOps, SharedInferOps, SharedLinearWeight, SharedMoeRouterOps,
+    SharedNvfpOps, SharedQuantOps, SharedSwiGluMoeOps, SoftcapParams, UnifiedLinearOps,
 };
 
 use super::{
+    BlueprintOutput, BlueprintReadout,
+    lora::LayerLoraOverlay,
+    scratch::BlueprintScratch,
     spec::{ChannelMixerSpec, DecoderBlueprint, MoeRouterSpec},
-    weights::{DenseFfnWeights, ProjWeight},
+    weights::{BlueprintEmbedWeights, BlueprintWeights, DenseFfnWeights, ProjWeight},
 };
 use crate::error::{ModelKitError, Result};
 
@@ -25,6 +29,8 @@ pub(crate) struct BlueprintGpuOps<B: Backend> {
     pub(crate) quant: SharedQuantOps<B>,
     pub(crate) infer: SharedInferOps<B>,
     pub(crate) diffusion: SharedDiffusionOps<B>,
+    pub(crate) gguf: Option<SharedGgufOps<B>>,
+    pub(crate) nvfp: Option<SharedNvfpOps<B>>,
     pub(crate) geglu_bf16: B::Kernel,
     pub(crate) softcap_bf16: B::Kernel,
     pub(crate) moe_swiglu: Option<SharedSwiGluMoeOps<B>>,
@@ -37,6 +43,8 @@ impl<B: Backend> fmt::Debug for BlueprintGpuOps<B> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("BlueprintGpuOps")
             .field("is_cuda", &self.is_cuda)
+            .field("has_gguf", &self.gguf.is_some())
+            .field("has_nvfp", &self.nvfp.is_some())
             .field("has_moe_swiglu", &self.moe_swiglu.is_some())
             .field("has_moe_router_softmax", &self.moe_router_softmax.is_some())
             .finish_non_exhaustive()
@@ -62,6 +70,8 @@ impl<B: Backend> BlueprintGpuOps<B> {
             quant: SharedQuantOps::from_library(dev, lib)?,
             infer: SharedInferOps::from_library(lib, ActivationDType::Bf16)?,
             diffusion: SharedDiffusionOps::from_library(lib)?,
+            gguf: SharedGgufOps::from_library(lib).ok(),
+            nvfp: SharedNvfpOps::from_library(dev, lib).ok(),
             geglu_bf16: lib.kernel("geglu_bf16")?,
             softcap_bf16: lib.kernel("softcap_bf16")?,
             moe_swiglu: if has_moe {
@@ -83,6 +93,19 @@ impl<B: Backend> BlueprintGpuOps<B> {
         })
     }
 
+    #[inline]
+    pub(crate) fn unified_linear_ops(&self) -> UnifiedLinearOps<'_, B> {
+        let mut uops = UnifiedLinearOps::new(&self.dense, &self.quant).with_infer(&self.infer);
+        if let Some(ref g) = self.gguf {
+            uops = uops.with_gguf(g);
+        }
+        if let Some(ref n) = self.nvfp {
+            uops = uops.with_nvfp(n);
+        }
+        uops
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn linear_proj(
         &self,
         batch: &mut B::Batch,
@@ -91,52 +114,49 @@ impl<B: Backend> BlueprintGpuOps<B> {
         y: B::View<'_>,
         ones: B::View<'_>,
         m: usize,
+        lora: Option<&RuntimeLoraOverlay<B>>,
+        lora_scratch: Option<B::View<'_>>,
     ) -> Result<()> {
         let (out_dim, in_dim) = proj.weight.dims();
-        match &proj.weight {
-            SharedLinearWeight::Bf16 { buf, .. } => {
-                self.dense.linear_bf16(
-                    batch,
-                    x,
-                    buf.view(),
-                    proj.bias.as_ref().map(DeviceBuffer::view),
-                    y,
-                    m,
-                    in_dim,
-                    out_dim,
-                    true,
-                )?;
-            }
-            SharedLinearWeight::Quant(_)
-            | SharedLinearWeight::Marlin(_)
-            | SharedLinearWeight::BlockFp8 { .. }
-            | SharedLinearWeight::NvFp4 { .. }
-            | SharedLinearWeight::Gguf { .. } => {
-                proj.weight.linear_bf16_with(
-                    batch,
-                    &self.quant,
-                    x,
-                    y,
-                    m,
-                    |enc, xv, wv, yv, mm, kk, nn| {
-                        self.dense
-                            .linear_bf16(enc, xv, wv, None, yv, mm, kk, nn, true)
-                    },
-                )?;
-                if let Some(ref b) = proj.bias {
-                    let ones_bytes = m.saturating_mul(out_dim).saturating_mul(2);
-                    self.diffusion.gated_residual_add_bf16(
-                        batch,
-                        y,
-                        ones.subslice(0, ones_bytes)?,
-                        b.view(),
-                        y,
-                        m,
-                        out_dim,
-                        true,
-                    )?;
-                }
-            }
+        // Preserve single-kernel fused BF16 bias epilogue when BF16 + bias + no LoRA.
+        if lora.is_none()
+            && let (SharedLinearWeight::Bf16 { buf, .. }, Some(bias)) = (&proj.weight, &proj.bias)
+        {
+            self.dense.linear_bf16(
+                batch,
+                x,
+                buf.view(),
+                Some(bias.view()),
+                y,
+                m,
+                in_dim,
+                out_dim,
+                true,
+            )?;
+            return Ok(());
+        }
+        let uops = self.unified_linear_ops();
+        proj.weight.encode_forward_bf16_with_lora(
+            batch,
+            &uops,
+            x,
+            B::reborrow(y),
+            m,
+            lora,
+            lora_scratch,
+        )?;
+        if let Some(ref b) = proj.bias {
+            let ones_bytes = m.saturating_mul(out_dim).saturating_mul(2);
+            self.diffusion.gated_residual_add_bf16(
+                batch,
+                B::reborrow(y),
+                ones.subslice(0, ones_bytes)?,
+                b.view(),
+                y,
+                m,
+                out_dim,
+                true,
+            )?;
         }
         Ok(())
     }
@@ -202,17 +222,298 @@ impl<B: Backend> BlueprintGpuOps<B> {
         m: usize,
         inter: usize,
         is_geglu: bool,
+        layer_lora: Option<&LayerLoraOverlay<B>>,
+        lora_scratch: Option<B::View<'_>>,
     ) -> Result<()> {
-        self.linear_proj(batch, &ffn.gate_proj, x, gate_buf, ones, m)?;
-        self.linear_proj(batch, &ffn.up_proj, x, up_buf, ones, m)?;
+        let g_lora = layer_lora.and_then(|l| l.gate_proj.as_ref());
+        let u_lora = layer_lora.and_then(|l| l.up_proj.as_ref());
+        let d_lora = layer_lora.and_then(|l| l.down_proj.as_ref());
+        self.linear_proj(
+            batch,
+            &ffn.gate_proj,
+            B::reborrow(x),
+            B::reborrow(gate_buf),
+            B::reborrow(ones),
+            m,
+            g_lora,
+            lora_scratch.map(B::reborrow),
+        )?;
+        self.linear_proj(
+            batch,
+            &ffn.up_proj,
+            x,
+            B::reborrow(up_buf),
+            B::reborrow(ones),
+            m,
+            u_lora,
+            lora_scratch.map(B::reborrow),
+        )?;
         let count = m.saturating_mul(inter);
         if is_geglu {
-            self.geglu_dispatch(batch, gate_buf, up_buf, gate_buf, count)?;
+            self.geglu_dispatch(
+                batch,
+                B::reborrow(gate_buf),
+                up_buf,
+                B::reborrow(gate_buf),
+                count,
+            )?;
         } else {
-            self.dense
-                .swiglu_bf16(batch, gate_buf, up_buf, gate_buf, count)?;
+            self.dense.swiglu_bf16(
+                batch,
+                B::reborrow(gate_buf),
+                up_buf,
+                B::reborrow(gate_buf),
+                count,
+            )?;
         }
-        self.linear_proj(batch, &ffn.down_proj, gate_buf, out, ones, m)?;
+        self.linear_proj(
+            batch,
+            &ffn.down_proj,
+            gate_buf,
+            out,
+            ones,
+            m,
+            d_lora,
+            lora_scratch,
+        )?;
         Ok(())
+    }
+
+    pub(crate) fn encode_embed(
+        &self,
+        batch: &mut B::Batch,
+        bp: &DecoderBlueprint,
+        weights: &BlueprintWeights<B>,
+        scratch: &BlueprintScratch<B>,
+        m: usize,
+    ) -> Result<()> {
+        let (d, h_bytes) = (
+            bp.hidden_size,
+            m.saturating_mul(bp.hidden_size).saturating_mul(2),
+        );
+        match &weights.embed_tokens {
+            BlueprintEmbedWeights::Bf16(buf) => self.dense.embed_lookup_bf16(
+                batch,
+                scratch.token_ids.slice(0, m * 4)?,
+                buf.view(),
+                scratch.h.slice(0, h_bytes)?,
+                m,
+                d,
+                bp.vocab_size,
+                bp.embed_scale,
+            )?,
+            BlueprintEmbedWeights::MlxQuant(SharedLinearWeight::Quant(qw)) => {
+                self.infer.embed_lookup_quant(
+                    batch,
+                    scratch.token_ids.slice(0, m * 4)?,
+                    qw.w_q.view(),
+                    qw.scales.view(),
+                    qw.biases.view(),
+                    scratch.h.slice(0, h_bytes)?,
+                    qw.bits,
+                    InferEmbedParams {
+                        m: u32::try_from(m).unwrap_or(1),
+                        hidden: u32::try_from(d).unwrap_or(1),
+                        g: qw.group_size,
+                        vocab_size: u32::try_from(bp.vocab_size).unwrap_or(1),
+                    },
+                )?
+            }
+            BlueprintEmbedWeights::MlxQuant(_) => {
+                return Err(ModelKitError::InvalidConfig(
+                    "quantized embed must be Quant".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn encode_lm_head(
+        &self,
+        batch: &mut B::Batch,
+        bp: &DecoderBlueprint,
+        weights: &BlueprintWeights<B>,
+        x_bf16: B::View<'_>,
+        logits_bf16: B::View<'_>,
+        rows: usize,
+    ) -> Result<()> {
+        let (d, v) = (bp.hidden_size, bp.vocab_size);
+        match (&weights.lm_head, &weights.embed_tokens) {
+            (Some(w), _) | (None, BlueprintEmbedWeights::MlxQuant(w)) => {
+                w.encode_forward_bf16(
+                    batch,
+                    &self.unified_linear_ops(),
+                    x_bf16,
+                    B::reborrow(logits_bf16),
+                    rows,
+                )?;
+            }
+            (None, BlueprintEmbedWeights::Bf16(buf)) => {
+                self.dense.linear_bf16(
+                    batch,
+                    x_bf16,
+                    buf.view(),
+                    None,
+                    B::reborrow(logits_bf16),
+                    rows,
+                    d,
+                    v,
+                    true,
+                )?;
+            }
+        }
+        if let Some(cap) = bp.final_logit_softcap {
+            self.softcap_dispatch(
+                batch,
+                B::reborrow(logits_bf16),
+                logits_bf16,
+                rows.saturating_mul(v),
+                cap,
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn encode_readout(
+        &self,
+        batch: &mut B::Batch,
+        bp: &DecoderBlueprint,
+        weights: &BlueprintWeights<B>,
+        scratch: &BlueprintScratch<B>,
+        m: usize,
+        readout: BlueprintReadout,
+    ) -> Result<()> {
+        if readout == BlueprintReadout::KvOnly {
+            return Ok(());
+        }
+        let (d, v, eps) = (bp.hidden_size, bp.vocab_size, bp.final_norm.eps());
+        let last_only = matches!(
+            readout,
+            BlueprintReadout::LastLogits | BlueprintReadout::LastHidden
+        );
+        let (rows, src_off) = if last_only {
+            (1, (m - 1).saturating_mul(d).saturating_mul(2))
+        } else {
+            (m, 0)
+        };
+        let elems = rows.saturating_mul(d);
+        let norm_dst = if last_only {
+            scratch.last_h.slice(0, d * 2)?
+        } else {
+            scratch.norm_buf.slice(0, elems * 2)?
+        };
+        self.dense.rmsnorm_bf16(
+            batch,
+            scratch.h.slice(src_off, elems * 2)?,
+            weights.final_norm.view(),
+            B::reborrow(norm_dst),
+            rows,
+            d,
+            eps,
+        )?;
+        match readout {
+            BlueprintReadout::KvOnly => Ok(()),
+            BlueprintReadout::LastHidden | BlueprintReadout::AllHidden => {
+                self.dense.bf16_to_f32(
+                    batch,
+                    norm_dst,
+                    scratch.hidden_f32.slice(0, elems * 4)?,
+                    elems,
+                )?;
+                Ok(())
+            }
+            BlueprintReadout::LastLogits => {
+                self.encode_lm_head(
+                    batch,
+                    bp,
+                    weights,
+                    norm_dst,
+                    scratch.logits_bf16.slice(0, v * 2)?,
+                    1,
+                )?;
+                self.dense.bf16_to_f32(
+                    batch,
+                    scratch.logits_bf16.slice(0, v * 2)?,
+                    scratch.logits_f32.slice(0, v * 4)?,
+                    v,
+                )?;
+                Ok(())
+            }
+            BlueprintReadout::AllArgmax => {
+                let (Some(lg), Some(pv), Some(pi), Some(out_ids)) = (
+                    &scratch.argmax_logits_bf16,
+                    &scratch.argmax_partial_vals,
+                    &scratch.argmax_partial_idxs,
+                    &scratch.argmax_out_ids,
+                ) else {
+                    return Err(ModelKitError::InvalidConfig(
+                        "argmax scratch missing".into(),
+                    ));
+                };
+                self.encode_lm_head(batch, bp, weights, norm_dst, lg.slice(0, m * v * 2)?, m)?;
+                self.infer.argmax_two_stage(
+                    batch,
+                    lg.slice(0, m * v * 2)?,
+                    pv.slice(0, m * 256 * 4)?,
+                    pi.slice(0, m * 256 * 4)?,
+                    out_ids.slice(0, m * 4)?,
+                    InferArgmaxParams {
+                        m: u32::try_from(m).unwrap_or(1),
+                        n: u32::try_from(v).unwrap_or(1),
+                        num_blocks: 256,
+                    },
+                )?;
+                Ok(())
+            }
+        }
+    }
+}
+
+pub(crate) fn read_blueprint_output<B: Backend>(
+    dev: &B,
+    bp: &DecoderBlueprint,
+    scratch: &BlueprintScratch<B>,
+    m: usize,
+    readout: BlueprintReadout,
+) -> Result<BlueprintOutput> {
+    let read_f32 = |buf: &B::Buffer, count: usize| -> Result<Vec<f32>> {
+        let mut raw = vec![0_u8; count.saturating_mul(4)];
+        dev.read_device_bytes_at(buf, 0, &mut raw)?;
+        Ok(raw
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| f32::from_le_bytes(c))
+            .collect())
+    };
+    match readout {
+        BlueprintReadout::KvOnly => Ok(BlueprintOutput::None),
+        BlueprintReadout::LastLogits => Ok(BlueprintOutput::Floats(read_f32(
+            &scratch.logits_f32,
+            bp.vocab_size,
+        )?)),
+        BlueprintReadout::LastHidden => Ok(BlueprintOutput::Floats(read_f32(
+            &scratch.hidden_f32,
+            bp.hidden_size,
+        )?)),
+        BlueprintReadout::AllHidden => Ok(BlueprintOutput::Floats(read_f32(
+            &scratch.hidden_f32,
+            m.saturating_mul(bp.hidden_size),
+        )?)),
+        BlueprintReadout::AllArgmax => {
+            let out_buf = scratch
+                .argmax_out_ids
+                .as_ref()
+                .ok_or_else(|| ModelKitError::InvalidConfig("argmax_out_ids missing".into()))?;
+            let mut raw = vec![0_u8; m.saturating_mul(4)];
+            dev.read_device_bytes_at(out_buf, 0, &mut raw)?;
+            Ok(BlueprintOutput::Tokens(
+                raw.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|&c| u32::from_le_bytes(c))
+                    .collect(),
+            ))
+        }
     }
 }

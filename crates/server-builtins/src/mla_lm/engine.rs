@@ -9,321 +9,57 @@
 use std::{
     fmt,
     path::Path,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-    time::Instant,
+    sync::{Arc, atomic::AtomicBool},
 };
 
 use tensa_mla_lm::{MlaLmBackend, MlaLmConfig, MlaLmModel};
-use tensa_model_kit::{SamplerConfig, SamplingRng, UnifiedStateCache, sample_next_token};
+use tensa_model_kit::UnifiedStateCache;
 use tokenizers::Tokenizer;
 
+pub use crate::chat_runtime::token_lm::{
+    TokenLmDelta as MlaLmDelta, TokenLmGenerationOptions as MlaLmGenerationOptions,
+    TokenLmGenerationResult as MlaLmGenerationResult, TokenLmMessage as MlaLmMessage,
+    TokenLmPromptEncoder as MlaLmPromptEncoder, TokenLmRole as MlaLmRole,
+};
 use crate::chat_runtime::{
-    ChatApiError, ChatFinishReason, OwnedIncrementalDecoder, StopSequenceTracker,
+    ChatApiError,
+    token_lm::{PromptDialect, TokenLmStepper, run_token_lm_decode},
 };
 
 /// Default prefill scratch token capacity allocated at model load time.
 const INITIAL_SCRATCH_TOKENS: usize = 256;
 
-/// Chat message role accepted by [`MlaLmEngine`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MlaLmRole {
-    /// System / developer instruction message.
-    System,
-    /// End-user turn.
-    User,
-    /// Assistant turn.
-    Assistant,
-    /// Tool response message.
-    Tool,
-}
-
-/// Single conversation message formatted by [`MlaLmPromptEncoder`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MlaLmMessage {
-    /// Conversation role.
-    pub role: MlaLmRole,
-    /// Visible message content.
-    pub content: String,
-}
-
-impl MlaLmMessage {
-    /// Constructs a plain-text chat message.
-    #[must_use]
-    pub fn text(role: MlaLmRole, content: impl Into<String>) -> Self {
-        Self {
-            role,
-            content: content.into(),
-        }
-    }
-}
-
-/// Per-request decoding options for [`MlaLmEngine`].
-#[derive(Debug, Clone)]
-pub struct MlaLmGenerationOptions {
-    /// Maximum number of generated completion tokens (`>= 1`).
-    pub max_tokens: usize,
-    /// Sampling parameters passed directly to [`sample_next_token`].
-    pub sampler: SamplerConfig,
-    /// Optional UTF-8 stop sequences terminating generation early.
-    pub stop_sequences: Vec<String>,
-    /// Whether to prime `<think>` reasoning format when supported by the checkpoint.
-    pub enable_thinking: bool,
-}
-
-impl Default for MlaLmGenerationOptions {
-    fn default() -> Self {
-        Self {
-            max_tokens: 2048,
-            sampler: SamplerConfig::default(),
-            stop_sequences: Vec::new(),
-            enable_thinking: false,
-        }
-    }
-}
-
-/// Incremental UTF-8 text delta emitted during streaming decode.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum MlaLmDelta {
-    /// Visible assistant text fragment.
-    Text(String),
-}
-
-/// Completed generation outcome returned by [`MlaLmEngine`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MlaLmGenerationResult {
-    /// Complete visible generated text.
-    pub text: String,
-    /// Terminal stop reason.
-    pub finish_reason: ChatFinishReason,
-    /// Exact stop sequence matched when `finish_reason == ChatFinishReason::StopSequence`.
-    pub matched_stop: Option<String>,
-    /// Total prompt tokens (including any reused prefix tokens).
-    pub prompt_tokens: usize,
-    /// Prompt tokens served directly from $O(1)$ MLA latent KV prefix reuse.
-    pub cached_prompt_tokens: usize,
-    /// Number of completion tokens sampled.
-    pub completion_tokens: usize,
-    /// Time to first generated token in milliseconds.
-    pub ttft_ms: u64,
-    /// Total elapsed wall time in milliseconds.
-    pub elapsed_ms: u64,
-}
-
-/// Detected chat template dialect for DeepSeek-V2 / DeepSeek-V3 / Moonlight checkpoints.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PromptDialect {
-    /// DeepSeek-V2 / DeepSeek-V3 / R1 (`<｜User｜>` / `<｜Assistant｜>`).
-    DeepSeek,
-    /// Moonlight / ChatML (`<|im_start|>` / `<|im_end|>`).
-    ChatMl,
-    /// Generic role-prefixed fallback (used by minimal/synthetic tokenizers).
-    Plain,
-}
-
-/// Immutable, lock-free tokenizer and prompt encoder shared across `/v1/messages/count_tokens`
-/// and generation workers.
-#[derive(Clone)]
-pub struct MlaLmPromptEncoder {
-    tokenizer: Arc<Tokenizer>,
-    dialect: PromptDialect,
-    bos_token: Option<String>,
-    stop_tokens: Vec<u32>,
-}
-
-impl fmt::Debug for MlaLmPromptEncoder {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("MlaLmPromptEncoder")
-            .field("dialect", &self.dialect)
-            .field("stop_tokens", &self.stop_tokens)
-            .finish_non_exhaustive()
-    }
-}
-
-impl MlaLmPromptEncoder {
-    /// Loads `tokenizer.json` from `model_dir` and collects EOS stop token IDs from both `cfg`
-    /// and well-known DeepSeek / Moonlight special tokens.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error string if `tokenizer.json` cannot be read or parsed.
-    pub fn from_dir(model_dir: &Path, cfg: &MlaLmConfig) -> Result<Self, String> {
-        let tok_path = model_dir.join("tokenizer.json");
-        let tokenizer = Tokenizer::from_file(&tok_path)
-            .map_err(|e| format!("failed to load {}: {e}", tok_path.display()))?;
-        Ok(Self::from_tokenizer(Arc::new(tokenizer), cfg))
-    }
-
-    /// Wraps an already-loaded [`Tokenizer`] with DeepSeek/Moonlight dialect detection.
-    #[must_use]
-    pub fn from_tokenizer(tokenizer: Arc<Tokenizer>, cfg: &MlaLmConfig) -> Self {
-        let dialect = if tokenizer.token_to_id("<｜User｜>").is_some()
-            && tokenizer.token_to_id("<｜Assistant｜>").is_some()
-        {
-            PromptDialect::DeepSeek
-        } else if tokenizer.token_to_id("<|im_start|>").is_some()
-            && tokenizer.token_to_id("<|im_end|>").is_some()
-        {
-            PromptDialect::ChatMl
-        } else {
-            PromptDialect::Plain
-        };
-
-        let bos_token = [
+fn build_mla_encoder(tokenizer: Arc<Tokenizer>, cfg: &MlaLmConfig) -> MlaLmPromptEncoder {
+    let dialect = if tokenizer.token_to_id("<｜User｜>").is_some()
+        && tokenizer.token_to_id("<｜Assistant｜>").is_some()
+    {
+        PromptDialect::DeepSeek
+    } else if tokenizer.token_to_id("<|im_start|>").is_some()
+        && tokenizer.token_to_id("<|im_end|>").is_some()
+    {
+        PromptDialect::ChatMl
+    } else {
+        PromptDialect::Plain
+    };
+    MlaLmPromptEncoder::build(
+        tokenizer,
+        dialect,
+        &[
             "<｜begin▁of▁sentence｜>",
             "<|begin_of_sentence|>",
             "<|bos|>",
             "<s>",
-        ]
-        .into_iter()
-        .find(|t| tokenizer.token_to_id(t).is_some())
-        .map(str::to_owned);
-
-        let mut stop_tokens = cfg.eos_token_ids.clone();
-        for tok in [
+        ],
+        &cfg.eos_token_ids,
+        &[
             "<｜end▁of▁sentence｜>",
             "<|end_of_sentence|>",
             "<|im_end|>",
             "<|EOT|>",
             "<|eos|>",
             "</s>",
-        ] {
-            if let Some(id) = tokenizer.token_to_id(tok)
-                && !stop_tokens.contains(&id)
-            {
-                stop_tokens.push(id);
-            }
-        }
-
-        Self {
-            tokenizer,
-            dialect,
-            bos_token,
-            stop_tokens,
-        }
-    }
-
-    /// Underlying Hugging Face [`Tokenizer`].
-    #[must_use]
-    pub fn tokenizer(&self) -> &Arc<Tokenizer> {
-        &self.tokenizer
-    }
-
-    /// Collected EOS / stop token IDs.
-    #[must_use]
-    pub fn stop_tokens(&self) -> &[u32] {
-        &self.stop_tokens
-    }
-
-    /// Formats a chat conversation into a single model prompt string.
-    #[must_use]
-    pub fn format_chat(&self, messages: &[MlaLmMessage], enable_thinking: bool) -> String {
-        let mut prompt = String::new();
-        match self.dialect {
-            PromptDialect::DeepSeek => {
-                if let Some(ref bos) = self.bos_token {
-                    prompt.push_str(bos);
-                }
-                for msg in messages {
-                    match msg.role {
-                        MlaLmRole::System => {
-                            prompt.push_str(&msg.content);
-                            if !msg.content.ends_with('\n') {
-                                prompt.push('\n');
-                            }
-                        }
-                        MlaLmRole::User => {
-                            prompt.push_str("<｜User｜>");
-                            prompt.push_str(&msg.content);
-                        }
-                        MlaLmRole::Assistant => {
-                            prompt.push_str("<｜Assistant｜>");
-                            prompt.push_str(&msg.content);
-                            prompt.push_str("<｜end▁of▁sentence｜>");
-                        }
-                        MlaLmRole::Tool => {
-                            prompt.push_str("<｜User｜>[tool]\n");
-                            prompt.push_str(&msg.content);
-                        }
-                    }
-                }
-                prompt.push_str("<｜Assistant｜>");
-                if enable_thinking {
-                    prompt.push_str("<think>\n");
-                }
-            }
-            PromptDialect::ChatMl => {
-                for msg in messages {
-                    let role = match msg.role {
-                        MlaLmRole::System => "system",
-                        MlaLmRole::User => "user",
-                        MlaLmRole::Assistant => "assistant",
-                        MlaLmRole::Tool => "tool",
-                    };
-                    prompt.push_str("<|im_start|>");
-                    prompt.push_str(role);
-                    prompt.push('\n');
-                    prompt.push_str(&msg.content);
-                    prompt.push_str("<|im_end|>\n");
-                }
-                prompt.push_str("<|im_start|>assistant\n");
-                if enable_thinking {
-                    prompt.push_str("<think>\n");
-                }
-            }
-            PromptDialect::Plain => {
-                for msg in messages {
-                    let role = match msg.role {
-                        MlaLmRole::System => "System",
-                        MlaLmRole::User => "User",
-                        MlaLmRole::Assistant => "Assistant",
-                        MlaLmRole::Tool => "Tool",
-                    };
-                    prompt.push_str(role);
-                    prompt.push_str(": ");
-                    prompt.push_str(&msg.content);
-                    prompt.push('\n');
-                }
-                prompt.push_str("Assistant:");
-            }
-        }
-        prompt
-    }
-
-    /// Encodes a prompt string into token IDs.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ChatApiError::bad_request`] on tokenization failure or empty output.
-    pub fn encode(&self, text: &str) -> Result<Vec<u32>, ChatApiError> {
-        let encoding = self
-            .tokenizer
-            .encode(text, false)
-            .map_err(|e| ChatApiError::bad_request(format!("tokenization failed: {e}")))?;
-        let ids = encoding.get_ids().to_vec();
-        if ids.is_empty() {
-            return Err(ChatApiError::bad_request(
-                "tokenized prompt must not be empty",
-            ));
-        }
-        Ok(ids)
-    }
-
-    /// Encodes a chat conversation and returns its token IDs.
-    ///
-    /// # Errors
-    ///
-    /// Propagates [`Self::encode`] errors.
-    pub fn encode_chat(
-        &self,
-        messages: &[MlaLmMessage],
-        enable_thinking: bool,
-    ) -> Result<Vec<u32>, ChatApiError> {
-        let formatted = self.format_chat(messages, enable_thinking);
-        self.encode(&formatted)
-    }
+        ],
+    )
 }
 
 /// Statically monomorphized absorbed-MLA + DeepSeekMoE inference engine over backend `B`.
@@ -356,7 +92,9 @@ impl<B: MlaLmBackend> MlaLmEngine<B> {
     pub fn load(dev: Arc<B>, model_dir: &Path, max_context: usize) -> Result<Self, String> {
         let model = MlaLmModel::load_auto(Arc::clone(&dev), model_dir, INITIAL_SCRATCH_TOKENS)
             .map_err(|e| format!("failed to load mla-lm weights: {e}"))?;
-        let encoder = MlaLmPromptEncoder::from_dir(model_dir, model.config())?;
+        let encoder = MlaLmPromptEncoder::load_from_dir(model_dir, |tok| {
+            build_mla_encoder(tok, model.config())
+        })?;
         Self::from_model(model, encoder, max_context)
     }
 
@@ -427,26 +165,29 @@ impl<B: MlaLmBackend> MlaLmEngine<B> {
         prompt_tokens: &[u32],
         opts: &MlaLmGenerationOptions,
         cancel: &AtomicBool,
-        mut on_delta: impl FnMut(MlaLmDelta),
-    ) -> Result<MlaLmGenerationResult, ChatApiError> {
-        if prompt_tokens.is_empty() {
-            return Err(ChatApiError::bad_request("prompt must not be empty"));
-        }
-        if opts.max_tokens == 0 {
-            return Err(ChatApiError::bad_request("max_tokens must be >= 1"));
-        }
-        opts.sampler
-            .validate()
-            .map_err(|e| ChatApiError::bad_request(format!("invalid sampling params: {e}")))?;
-        if prompt_tokens.len() > self.max_context {
-            return Err(ChatApiError::bad_request(format!(
-                "prompt exceeds context window ({} > {})",
-                prompt_tokens.len(),
-                self.max_context
-            )));
-        }
+        on_delta: impl FnMut(MlaLmDelta),
+    ) -> Result<MlaLmGenerationResult, ChatApiError>
+    where
+        B: 'static,
+    {
+        run_token_lm_decode(self, prompt_tokens, opts, cancel, on_delta)
+    }
+}
 
-        let started = Instant::now();
+impl<B: MlaLmBackend + 'static> TokenLmStepper for MlaLmEngine<B> {
+    fn encoder(&self) -> &MlaLmPromptEncoder {
+        &self.encoder
+    }
+
+    fn max_context(&self) -> usize {
+        self.max_context
+    }
+
+    fn seq_len(&self) -> usize {
+        self.cache.seq_len()
+    }
+
+    fn prefill(&mut self, prompt_tokens: &[u32]) -> Result<(Vec<f32>, usize), ChatApiError> {
         let common_prefix = self
             .last_tokens
             .iter()
@@ -466,113 +207,31 @@ impl<B: MlaLmBackend> MlaLmEngine<B> {
                 .map_err(|e| ChatApiError::internal(format!("MLA KV reset failed: {e}")))?;
             0
         };
-
         let prefill_slice = &prompt_tokens[cached_prompt_tokens..];
-        let mut logits = self
+        let logits = self
             .model
             .forward_logits(prefill_slice, &mut self.cache)
             .map_err(|e| ChatApiError::internal(format!("MLA prefill forward failed: {e}")))?;
         self.cache
             .advance(prefill_slice.len())
             .map_err(|e| ChatApiError::internal(format!("MLA KV advance failed: {e}")))?;
+        Ok((logits, cached_prompt_tokens))
+    }
 
-        let mut history = prompt_tokens.to_vec();
-        let mut rng = SamplingRng::new(opts.sampler.seed);
-        let mut decoder = OwnedIncrementalDecoder::new();
-        let mut stop_tracker = StopSequenceTracker::new(opts.stop_sequences.clone());
-        let mut full_text = String::new();
-        let mut completion_tokens = 0_usize;
-        let mut finish_reason = ChatFinishReason::Length;
-        let mut ttft_ms = 0_u64;
+    fn decode_step(&mut self, token: u32) -> Result<Vec<f32>, ChatApiError> {
+        let logits = self
+            .model
+            .forward_logits(&[token], &mut self.cache)
+            .map_err(|e| ChatApiError::internal(format!("MLA decode forward failed: {e}")))?;
+        self.cache
+            .advance(1)
+            .map_err(|e| ChatApiError::internal(format!("MLA KV advance failed: {e}")))?;
+        Ok(logits)
+    }
 
-        let decode_fn = |ids: &[u32]| {
-            self.encoder
-                .tokenizer()
-                .decode(ids, true)
-                .map_err(|e| ChatApiError::internal(format!("token decode failed: {e}")))
-        };
-
-        for step in 0..opts.max_tokens {
-            if cancel.load(Ordering::Acquire) {
-                finish_reason = ChatFinishReason::Cancelled;
-                break;
-            }
-            let next_tok = sample_next_token(&mut logits, &history, &opts.sampler, &mut rng)
-                .map_err(|e| ChatApiError::internal(format!("token sampling failed: {e}")))?;
-            if step == 0 {
-                ttft_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-            }
-            if self.encoder.stop_tokens().contains(&next_tok) {
-                finish_reason = ChatFinishReason::Stop;
-                break;
-            }
-            completion_tokens = completion_tokens.saturating_add(1);
-            history.push(next_tok);
-
-            let piece = decoder.push(next_tok, decode_fn)?;
-            if !piece.is_empty() {
-                let (visible, hit_stop) = stop_tracker.push(&piece);
-                if !visible.is_empty() {
-                    full_text.push_str(&visible);
-                    on_delta(MlaLmDelta::Text(visible));
-                }
-                if hit_stop {
-                    finish_reason = ChatFinishReason::StopSequence;
-                    break;
-                }
-            }
-
-            if step + 1 >= opts.max_tokens || self.cache.seq_len() >= self.max_context {
-                finish_reason = ChatFinishReason::Length;
-                break;
-            }
-
-            if cancel.load(Ordering::Acquire) {
-                finish_reason = ChatFinishReason::Cancelled;
-                break;
-            }
-
-            logits = self
-                .model
-                .forward_logits(&[next_tok], &mut self.cache)
-                .map_err(|e| ChatApiError::internal(format!("MLA decode forward failed: {e}")))?;
-            self.cache
-                .advance(1)
-                .map_err(|e| ChatApiError::internal(format!("MLA KV advance failed: {e}")))?;
-        }
-
-        if finish_reason != ChatFinishReason::StopSequence {
-            let tail = decoder.flush(decode_fn)?;
-            if !tail.is_empty() {
-                let (visible, hit_stop) = stop_tracker.push(&tail);
-                if !visible.is_empty() {
-                    full_text.push_str(&visible);
-                    on_delta(MlaLmDelta::Text(visible));
-                }
-                if hit_stop {
-                    finish_reason = ChatFinishReason::StopSequence;
-                }
-            }
-            let remaining = stop_tracker.finish();
-            if !remaining.is_empty() {
-                full_text.push_str(&remaining);
-                on_delta(MlaLmDelta::Text(remaining));
-            }
-        }
-
+    fn on_finish(&mut self, history: &[u32]) {
         // Persist exact prefix covered by the live KV cache for subsequent turns.
         let committed = self.cache.seq_len().min(history.len());
         self.last_tokens = history[..committed].to_vec();
-
-        Ok(MlaLmGenerationResult {
-            text: full_text,
-            finish_reason,
-            matched_stop: stop_tracker.matched_stop().map(str::to_owned),
-            prompt_tokens: prompt_tokens.len(),
-            cached_prompt_tokens,
-            completion_tokens,
-            ttft_ms,
-            elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-        })
     }
 }

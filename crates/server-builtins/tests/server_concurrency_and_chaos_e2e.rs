@@ -30,51 +30,54 @@
     clippy::significant_drop_tightening
 )]
 
+mod common;
+
 use std::{
-    any::Any,
-    collections::HashMap,
     net::SocketAddr,
-    path::PathBuf,
+    ops::Deref,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicUsize, Ordering},
     },
     time::Duration,
 };
 
-use arc_swap::ArcSwap;
 use axum::{
     Router,
-    body::{Body, to_bytes},
     extract::DefaultBodyLimit,
-    http::{HeaderMap, Method, Request, StatusCode, header},
+    http::{Method, StatusCode, header},
+};
+use common::{
+    http::{
+        assert_tcp_health_ok, chat_req, connect_write_and_rst, drain_join_set, expect_get,
+        expect_post, expect_req, get_json_val, get_req, http_post_raw, msg_req, parse_json,
+        parse_prometheus_gauge, post_json_raw as post_json, post_ok_json, raw_tcp_request,
+        resp_req, send_req, spawn_loopback_server as spawn_loopback_with_label, stop_server,
+    },
+    mock_gemma4::{MockGemma4Executor as ChaosGemmaExecutor, wait_gemma_in_flight_zero},
+    mock_qwen4::{
+        MockActorControls, MockQwenActorConfig, OnDemandQwenLoader, SIMPLE_CHAT_TEMPLATE,
+        build_indexed_qwen4_tokenizer, disconnected_actor_handle, make_qwen4_app_state,
+        spawn_mock_qwen_actor, wait_in_flight_zero,
+    },
+    runtime_stubs::{
+        MockMemoryDriver as ChaosDriver, StubModelLoader as ConfigurableLoader, make_descriptor,
+        new_platform_bundle,
+    },
 };
 use serde_json::{Value, json};
-use tensa_core::{DeviceKind, MetalTier};
-use tensa_gemma4::{ChatMessage, GenerationResult, StreamDelta, ToolDefinition};
-use tensa_qwen4::{
-    core::{FinishReason, ServerConfig, StateId},
-    engine::StreamGenerationStats,
-    tokenizer::Qwen4Tokenizer,
-};
+use tensa_qwen4::{core::ServerConfig, tokenizer::Qwen4Tokenizer};
 use tensa_runtime::{
-    AcquireOptions, ArtifactStore, JobManager, JobState, LoadedModel, MemoryDriver,
-    ModelCapability, ModelDescriptor, ModelLoader, ModelManager, Result as RuntimeResult,
-    RuntimeConfig, RuntimeError,
+    AcquireOptions, ArtifactStore, JobManager, JobState, MemoryDriver, ModelCapability,
+    ModelLoader, ModelManager, RuntimeConfig,
 };
-use tensa_server::{ShutdownSignal, TensaServerState, serve_listener_with_shutdown};
+use tensa_server::{ShutdownSignal, TensaServerState};
 use tensa_server_builtins::{
     TensaServerStateExt as _, build_platform_router,
-    gemma4::{
-        BoxFuture, Gemma4ApiError, Gemma4AppState, Gemma4ChatInput, Gemma4CompletionInput,
-        Gemma4Executor, Gemma4Metrics, Gemma4StreamEvent,
-    },
+    gemma4::{Gemma4AppState, Gemma4Executor, Gemma4Metrics},
     qwen4::{
         AppState, ChatBackend,
-        actor::{
-            ActorCommand, ActorError, ActorHandle, ContextListResponse, ContextOpError, EngineInfo,
-            ForkResult, LoadedQwen4Engine, SnapshotResult, StateSummary, TokenEvent,
-        },
+        actor::ActorHandle,
         build_router,
         metrics::ServerMetrics,
         middleware,
@@ -83,238 +86,58 @@ use tensa_server_builtins::{
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, TcpStream},
-    sync::{Notify, Semaphore, mpsc},
+    net::TcpStream,
     task::JoinSet,
 };
-use tower::ServiceExt;
 
 // ================================================================================================
 // Shared Pure-CPU Chaos & Concurrency Harness
 // ================================================================================================
 
-#[derive(Debug)]
-struct ChaosDriver {
-    working_set_bytes: u64,
-    allocated: Arc<AtomicU64>,
-    reclaim_calls: Arc<AtomicUsize>,
-}
-
-impl ChaosDriver {
-    fn new(working_set_bytes: u64) -> Self {
-        Self {
-            working_set_bytes,
-            allocated: Arc::new(AtomicU64::new(0)),
-            reclaim_calls: Arc::new(AtomicUsize::new(0)),
-        }
-    }
-}
-
-impl MemoryDriver for ChaosDriver {
-    fn device_name(&self) -> String {
-        "Tensa-Chaos-CPU-Mock".to_owned()
-    }
-    fn device_kind(&self) -> DeviceKind {
-        DeviceKind::Metal
-    }
-    fn metal_tier(&self) -> Option<MetalTier> {
-        Some(MetalTier::Metal4)
-    }
-    fn recommended_max_working_set_bytes(&self) -> u64 {
-        self.working_set_bytes
-    }
-    fn current_allocated_bytes(&self) -> u64 {
-        self.allocated.load(Ordering::Relaxed)
-    }
-    fn reclaim(&self, drop_handle: Box<dyn FnOnce() + Send + 'static>) {
-        self.reclaim_calls.fetch_add(1, Ordering::Relaxed);
-        drop_handle();
-    }
-}
-
-#[derive(Debug)]
-struct TrackedLoadedModel {
-    bytes: u64,
-    caps: Vec<ModelCapability>,
-    drops: Arc<AtomicUsize>,
-}
-
-impl Drop for TrackedLoadedModel {
-    fn drop(&mut self) {
-        self.drops.fetch_add(1, Ordering::SeqCst);
-    }
-}
-
-impl LoadedModel for TrackedLoadedModel {
-    fn memory_bytes(&self) -> u64 {
-        self.bytes
-    }
-    fn capabilities(&self) -> &[ModelCapability] {
-        &self.caps
-    }
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-}
-
-#[derive(Debug)]
-struct ConfigurableLoader {
-    fail: Arc<AtomicBool>,
-    delay_ms: Arc<AtomicU64>,
-    load_calls: Arc<AtomicUsize>,
-    drop_calls: Arc<AtomicUsize>,
-}
-
-impl ConfigurableLoader {
-    fn new() -> Self {
-        Self {
-            fail: Arc::new(AtomicBool::new(false)),
-            delay_ms: Arc::new(AtomicU64::new(0)),
-            load_calls: Arc::new(AtomicUsize::new(0)),
-            drop_calls: Arc::new(AtomicUsize::new(0)),
-        }
-    }
-}
-
-impl ModelLoader for ConfigurableLoader {
-    fn load(&self, desc: &ModelDescriptor) -> RuntimeResult<Box<dyn LoadedModel>> {
-        self.load_calls.fetch_add(1, Ordering::SeqCst);
-        let delay = self.delay_ms.load(Ordering::Relaxed);
-        if delay > 0 {
-            std::thread::sleep(Duration::from_millis(delay));
-        }
-        if self.fail.load(Ordering::SeqCst) {
-            return Err(RuntimeError::LoadFailed {
-                id: desc.id.clone(),
-                reason: "injected chaos loader failure".to_owned(),
-            });
-        }
-        Ok(Box::new(TrackedLoadedModel {
-            bytes: desc.estimated_bytes,
-            caps: desc.capabilities.clone(),
-            drops: Arc::clone(&self.drop_calls),
-        }))
-    }
-}
-
-#[derive(Debug)]
-struct OnDemandQwenLoader {
-    handle: ActorHandle,
-    load_calls: Arc<AtomicUsize>,
-}
-
-impl ModelLoader for OnDemandQwenLoader {
-    fn load(&self, desc: &ModelDescriptor) -> RuntimeResult<Box<dyn LoadedModel>> {
-        self.load_calls.fetch_add(1, Ordering::SeqCst);
-        Ok(Box::new(LoadedQwen4Engine::from_mock_handle(
-            self.handle.clone(),
-            desc.estimated_bytes,
-        )))
-    }
-}
-
-fn make_descriptor(
-    id: &str,
-    family: &str,
-    caps: Vec<ModelCapability>,
-    bytes: u64,
-) -> ModelDescriptor {
-    ModelDescriptor {
-        id: id.to_owned(),
-        family: family.to_owned(),
-        capabilities: caps,
-        estimated_bytes: bytes,
-        source_path: Some(PathBuf::from(format!("/virtual/chaos/{id}"))),
-        default_keep_alive_s: Some(300),
-    }
-}
-
 fn build_chaos_tokenizer() -> Qwen4Tokenizer {
-    let entries: &[(&str, u32)] = &[
-        ("<|endoftext|>", 0),
-        ("<|im_start|>", 1),
-        ("<|im_end|>", 2),
-        ("<think>", 3),
-        ("</think>", 4),
-        ("system", 5),
-        ("user", 6),
-        ("assistant", 7),
-        ("hello", 8),
-        ("world", 9),
-        ("ok", 10),
-        ("alpha", 11),
-        ("beta", 12),
-        ("gamma", 13),
-        ("delta", 14),
-        ("done", 15),
+    const WORDS: &[&str] = &[
+        "<|endoftext|>",
+        "<|im_start|>",
+        "<|im_end|>",
+        "<think>",
+        "</think>",
+        "system",
+        "user",
+        "assistant",
+        "hello",
+        "world",
+        "ok",
+        "alpha",
+        "beta",
+        "gamma",
+        "delta",
+        "done",
     ];
-    let mut vocab = serde_json::Map::new();
-    for &(tok, id) in entries {
-        vocab.insert(tok.to_owned(), json!(id));
-    }
-    let tok_json = json!({
-        "version": "1.0",
-        "truncation": null,
-        "padding": null,
-        "added_tokens": [],
-        "normalizer": null,
-        "pre_tokenizer": { "type": "WhitespaceSplit" },
-        "post_processor": null,
-        "decoder": null,
-        "model": {
-            "type": "WordLevel",
-            "vocab": vocab,
-            "unk_token": "<|endoftext|>"
-        }
-    });
-    let hf = tokenizers::Tokenizer::from_bytes(tok_json.to_string().as_bytes())
-        .expect("build synthetic tokenizer");
-    let tmpl = "{% for m in messages %}<|im_start|> {{ m.role }} {{ m.content }} <|im_end|> {% \
-                endfor %}<|im_start|> assistant <think></think> ";
-    Qwen4Tokenizer::from_parts(hf, tmpl).expect("build Qwen4Tokenizer")
-}
-
-#[derive(Debug, Default)]
-struct ChaosActorStats {
-    started: AtomicUsize,
-    completed: AtomicUsize,
-    cancelled: AtomicUsize,
-    failed: AtomicUsize,
+    build_indexed_qwen4_tokenizer(WORDS, "<|endoftext|>", SIMPLE_CHAT_TEMPLATE).0
 }
 
 #[derive(Debug)]
 struct ChaosActorBehavior {
-    tokens_per_gen: usize,
-    per_token_delay_ms: u64,
-    fail_all: AtomicBool,
-    fail_mid_stream_after: AtomicUsize,
-    stall_until_cancel: AtomicBool,
-    hold_gate: AtomicBool,
-    stats: Arc<ChaosActorStats>,
+    cfg: MockQwenActorConfig,
+    controls: Arc<MockActorControls>,
+}
+
+impl Deref for ChaosActorBehavior {
+    type Target = MockActorControls;
+    fn deref(&self) -> &Self::Target {
+        &self.controls
+    }
 }
 
 impl ChaosActorBehavior {
     fn fast(tokens_per_gen: usize) -> Arc<Self> {
-        Arc::new(Self {
-            tokens_per_gen,
-            per_token_delay_ms: 0,
-            fail_all: AtomicBool::new(false),
-            fail_mid_stream_after: AtomicUsize::new(0),
-            stall_until_cancel: AtomicBool::new(false),
-            hold_gate: AtomicBool::new(false),
-            stats: Arc::new(ChaosActorStats::default()),
-        })
+        Self::paced(tokens_per_gen, 0)
     }
 
     fn paced(tokens_per_gen: usize, per_token_delay_ms: u64) -> Arc<Self> {
         Arc::new(Self {
-            tokens_per_gen,
-            per_token_delay_ms,
-            fail_all: AtomicBool::new(false),
-            fail_mid_stream_after: AtomicUsize::new(0),
-            stall_until_cancel: AtomicBool::new(false),
-            hold_gate: AtomicBool::new(false),
-            stats: Arc::new(ChaosActorStats::default()),
+            cfg: MockQwenActorConfig::chaos(tokens_per_gen, per_token_delay_ms),
+            controls: Arc::new(MockActorControls::default()),
         })
     }
 }
@@ -323,403 +146,11 @@ fn spawn_chaos_chat_actor(
     metrics: Arc<ServerMetrics>,
     behavior: Arc<ChaosActorBehavior>,
 ) -> ActorHandle {
-    let (tx, rx) = flume::bounded::<ActorCommand>(128);
-    let info = EngineInfo {
-        chip_brand: "Tensa-Chaos-CPU-Mock".to_owned(),
-        nax_verified: true,
-        mtp_available: false,
-        mtp_draft_depth: 0,
-        num_layers: 2,
-        vocab_size: 16,
-        supports_vision: false,
-        image_token_id: 99_999,
-        vision_config: None,
-    };
-    let handle = ActorHandle::from_parts(tx, info);
-    std::thread::spawn(move || {
-        let mut states: HashMap<String, usize> = HashMap::new();
-        let mut next_state = 1_u64;
-        let tok_cycle: [u32; 5] = [10, 11, 12, 13, 14];
-
-        while let Ok(cmd) = rx.recv() {
-            match cmd {
-                ActorCommand::Generate(req) => {
-                    let b = Arc::clone(&behavior);
-                    let m = Arc::clone(&metrics);
-                    // Spawn per-generation thread so concurrent streaming & barrier tests
-                    // never deadlock on a single blocking loop.
-                    std::thread::spawn(move || {
-                        b.stats.started.fetch_add(1, Ordering::SeqCst);
-
-                        while b.hold_gate.load(Ordering::SeqCst) {
-                            if req.cancel.load(Ordering::Relaxed) || req.tx.is_closed() {
-                                b.stats.cancelled.fetch_add(1, Ordering::SeqCst);
-                                return;
-                            }
-                            std::thread::sleep(Duration::from_millis(2));
-                        }
-
-                        if b.fail_all.load(Ordering::SeqCst) {
-                            b.stats.failed.fetch_add(1, Ordering::SeqCst);
-                            m.record_failure();
-                            let _ = req
-                                .tx
-                                .send(TokenEvent::Error(ActorError::internal("chaos actor fail")));
-                            return;
-                        }
-
-                        if b.stall_until_cancel.load(Ordering::SeqCst) {
-                            for _ in 0..400 {
-                                if req.cancel.load(Ordering::Relaxed) || req.tx.is_closed() {
-                                    b.stats.cancelled.fetch_add(1, Ordering::SeqCst);
-                                    let mut stats = StreamGenerationStats::default();
-                                    stats.prompt_tokens = req.prompt_ids.len();
-                                    stats.finish_reason = FinishReason::Cancelled;
-                                    m.record_generation(&stats);
-                                    return;
-                                }
-                                std::thread::sleep(Duration::from_millis(5));
-                            }
-                            return;
-                        }
-
-                        let fail_after = b.fail_mid_stream_after.load(Ordering::SeqCst);
-                        let max_toks = b.tokens_per_gen.min(req.params.max_tokens.max(1));
-                        let mut emitted = Vec::with_capacity(max_toks);
-
-                        for step in 0..max_toks {
-                            if req.cancel.load(Ordering::Relaxed) || req.tx.is_closed() {
-                                b.stats.cancelled.fetch_add(1, Ordering::SeqCst);
-                                let mut stats = StreamGenerationStats::default();
-                                stats.prompt_tokens = req.prompt_ids.len();
-                                stats.generated_tokens = emitted.len();
-                                stats.generated_ids = emitted;
-                                stats.finish_reason = FinishReason::Cancelled;
-                                m.record_generation(&stats);
-                                return;
-                            }
-                            if fail_after > 0 && step == fail_after {
-                                b.stats.failed.fetch_add(1, Ordering::SeqCst);
-                                m.record_failure();
-                                let _ = req.tx.send(TokenEvent::Error(ActorError::internal(
-                                    "injected mid-stream failure",
-                                )));
-                                return;
-                            }
-                            let tok = tok_cycle[step % tok_cycle.len()];
-                            emitted.push(tok);
-                            if req.tx.send(TokenEvent::Token(tok)).is_err() {
-                                b.stats.cancelled.fetch_add(1, Ordering::SeqCst);
-                                return;
-                            }
-                            if b.per_token_delay_ms > 0 {
-                                std::thread::sleep(Duration::from_millis(b.per_token_delay_ms));
-                            }
-                        }
-
-                        let mut stats = StreamGenerationStats::default();
-                        stats.prompt_tokens = req.prompt_ids.len();
-                        stats.generated_tokens = emitted.len();
-                        stats.generated_ids = emitted;
-                        stats.ttft_secs = 0.001;
-                        stats.decode_secs = 0.002;
-                        stats.finish_reason = FinishReason::Stop;
-                        m.record_generation(&stats);
-                        b.stats.completed.fetch_add(1, Ordering::SeqCst);
-                        let saved_state_id = if req.save_state {
-                            req.requested_state_id
-                                .or_else(|| StateId::try_from("st_chaos_saved".to_owned()).ok())
-                        } else {
-                            None
-                        };
-                        let _ = req.tx.send(TokenEvent::Done {
-                            stats,
-                            saved_state_id,
-                        });
-                    });
-                }
-                ActorCommand::Snapshot {
-                    requested_id,
-                    token_ids,
-                    reply,
-                    ..
-                } => {
-                    let id_str = requested_id.map_or_else(
-                        || {
-                            let n = next_state;
-                            next_state += 1;
-                            format!("st_chaos_{n}")
-                        },
-                        |s| s.as_str().to_owned(),
-                    );
-                    let tokens = token_ids.len();
-                    states.insert(id_str.clone(), tokens);
-                    metrics.set_active_states(states.len());
-                    let state_id = StateId::try_from(id_str).expect("valid StateId");
-                    let _ = reply.send(Ok(SnapshotResult {
-                        state_id,
-                        tokens,
-                        prefill_ms: 0.5,
-                        saved: None,
-                    }));
-                }
-                ActorCommand::Fork {
-                    source_id,
-                    count,
-                    reply,
-                } => {
-                    let key = source_id.as_str().to_owned();
-                    if let Some(&tokens) = states.get(&key) {
-                        let mut forked = Vec::with_capacity(count);
-                        for _ in 0..count {
-                            let n = next_state;
-                            next_state += 1;
-                            let fid = format!("st_fork_{n}");
-                            states.insert(fid.clone(), tokens);
-                            forked.push(StateId::try_from(fid).expect("valid StateId"));
-                        }
-                        metrics.record_state_fork(count);
-                        metrics.set_active_states(states.len());
-                        let _ = reply.send(Ok(ForkResult {
-                            source_state_id: source_id,
-                            forked_state_ids: forked,
-                            tokens,
-                            fork_ms: 0.1,
-                        }));
-                    } else {
-                        let _ = reply.send(Err(format!("unknown state `{key}`")));
-                    }
-                }
-                ActorCommand::ListStates { reply } => {
-                    let list: Vec<StateSummary> = states
-                        .iter()
-                        .map(|(k, &tokens)| StateSummary {
-                            state_id: StateId::try_from(k.clone()).expect("valid StateId"),
-                            tokens,
-                            age_secs: 0,
-                        })
-                        .collect();
-                    let _ = reply.send(list);
-                }
-                ActorCommand::DeleteState { state_id, reply } => {
-                    let existed = states.remove(state_id.as_str()).is_some();
-                    metrics.set_active_states(states.len());
-                    let _ = reply.send(existed);
-                }
-                ActorCommand::ListContexts { reply } => {
-                    let _ = reply.send(ContextListResponse {
-                        contexts: Vec::new(),
-                        total_tokens: 0,
-                        max_tokens: 4096,
-                        pinned_tokens: 0,
-                        max_pinned_tokens: 2048,
-                        pin_max_frac: 0.5,
-                    });
-                }
-                ActorCommand::PinContext { reply, .. }
-                | ActorCommand::UnpinContext { reply, .. } => {
-                    let _ = reply.send(Err(ContextOpError::NotFound("not found".to_owned())));
-                }
-                ActorCommand::DeleteContext { reply, .. } => {
-                    let _ = reply.send(false);
-                }
-                ActorCommand::OffloadContext { reply, .. } => {
-                    let _ = reply.send(Err(ContextOpError::NotFound("not found".to_owned())));
-                }
-                ActorCommand::SaveSnapshot { reply, .. } => {
-                    let _ = reply.send(Err("not implemented in chaos actor".to_owned()));
-                }
-                ActorCommand::LoadSnapshot { reply, .. } => {
-                    let _ = reply.send(Err("not implemented in chaos actor".to_owned()));
-                }
-                ActorCommand::ListSavedSnapshots { .. } => {}
-                ActorCommand::Shutdown => break,
-            }
-        }
-    });
-    handle
-}
-
-#[derive(Debug)]
-struct ChaosGemmaExecutor {
-    model_id: String,
-    fail: Arc<AtomicBool>,
-    chunks: usize,
-    per_chunk_delay_ms: u64,
-    concurrency: Arc<Semaphore>,
-    queued: Arc<AtomicUsize>,
-    max_queued: usize,
-    gate: Arc<Notify>,
-    use_gate: Arc<AtomicBool>,
-    started: Arc<AtomicUsize>,
-    cancelled: Arc<AtomicUsize>,
-    completed: Arc<AtomicUsize>,
-}
-
-impl ChaosGemmaExecutor {
-    fn new(model_id: &str) -> Self {
-        Self {
-            model_id: model_id.to_owned(),
-            fail: Arc::new(AtomicBool::new(false)),
-            chunks: 4,
-            per_chunk_delay_ms: 0,
-            concurrency: Arc::new(Semaphore::new(64)),
-            queued: Arc::new(AtomicUsize::new(0)),
-            max_queued: 16,
-            gate: Arc::new(Notify::new()),
-            use_gate: Arc::new(AtomicBool::new(false)),
-            started: Arc::new(AtomicUsize::new(0)),
-            cancelled: Arc::new(AtomicUsize::new(0)),
-            completed: Arc::new(AtomicUsize::new(0)),
-        }
-    }
-
-    fn with_single_slot_queue(model_id: &str, max_queued: usize) -> Self {
-        let mut s = Self::new(model_id);
-        s.concurrency = Arc::new(Semaphore::new(1));
-        s.max_queued = max_queued;
-        s.use_gate = Arc::new(AtomicBool::new(true));
-        s
-    }
-}
-
-impl Gemma4Executor for ChaosGemmaExecutor {
-    fn default_model_id(&self) -> &str {
-        &self.model_id
-    }
-
-    fn matches_model(&self, model_id: &str) -> bool {
-        model_id == self.model_id
-    }
-
-    fn count_chat_tokens(
-        &self,
-        _model_id: String,
-        _keep_alive: Option<Duration>,
-        messages: Vec<ChatMessage>,
-        _tools: Vec<ToolDefinition>,
-        _enable_thinking: bool,
-    ) -> BoxFuture<'_, Result<usize, Gemma4ApiError>> {
-        Box::pin(async move {
-            if self.fail.load(Ordering::SeqCst) {
-                return Err(Gemma4ApiError::internal("gemma4 chaos failure"));
-            }
-            Ok(messages.len().saturating_mul(8).max(4))
-        })
-    }
-
-    fn start_chat_stream(
-        &self,
-        input: Gemma4ChatInput,
-    ) -> BoxFuture<'_, Result<mpsc::Receiver<Gemma4StreamEvent>, Gemma4ApiError>> {
-        Box::pin(async move {
-            if self.fail.load(Ordering::SeqCst) {
-                return Err(Gemma4ApiError::internal("gemma4 chaos failure"));
-            }
-            let prev = self.queued.fetch_add(1, Ordering::AcqRel);
-            if prev > self.max_queued {
-                self.queued.fetch_sub(1, Ordering::AcqRel);
-                return Err(Gemma4ApiError::overloaded("gemma4 queue full"));
-            }
-            let permit = Arc::clone(&self.concurrency)
-                .acquire_owned()
-                .await
-                .map_err(|_| Gemma4ApiError::internal("semaphore closed"))?;
-            let queued = Arc::clone(&self.queued);
-            let started = Arc::clone(&self.started);
-            let cancelled = Arc::clone(&self.cancelled);
-            let completed = Arc::clone(&self.completed);
-            let chunks = self.chunks;
-            let delay_ms = self.per_chunk_delay_ms;
-            let use_gate = self.use_gate.load(Ordering::SeqCst);
-            let gate = Arc::clone(&self.gate);
-            let cancel = input.cancel;
-            let (tx, rx) = mpsc::channel(32);
-
-            tokio::spawn(async move {
-                let _permit = permit;
-                started.fetch_add(1, Ordering::SeqCst);
-                if use_gate {
-                    gate.notified().await;
-                }
-                let mut text = String::new();
-                for i in 0..chunks {
-                    if cancel.load(Ordering::Relaxed) || tx.is_closed() {
-                        cancelled.fetch_add(1, Ordering::SeqCst);
-                        queued.fetch_sub(1, Ordering::AcqRel);
-                        return;
-                    }
-                    let piece = format!("gemma-{i} ");
-                    text.push_str(&piece);
-                    if tx
-                        .send(Gemma4StreamEvent::Delta(StreamDelta::Text(piece)))
-                        .await
-                        .is_err()
-                    {
-                        cancelled.fetch_add(1, Ordering::SeqCst);
-                        queued.fetch_sub(1, Ordering::AcqRel);
-                        return;
-                    }
-                    if delay_ms > 0 {
-                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-                    }
-                }
-                completed.fetch_add(1, Ordering::SeqCst);
-                let res = GenerationResult {
-                    text,
-                    thinking: String::new(),
-                    tool_calls: Vec::new(),
-                    prompt_tokens: 6,
-                    cached_prefix_tokens: 0,
-                    generated_tokens: chunks,
-                    ttft_secs: 0.001,
-                    decode_secs: 0.002,
-                    finish_reason: "stop".to_owned(),
-                    matched_stop: None,
-                };
-                let _ = tx.send(Gemma4StreamEvent::Finished(res)).await;
-                queued.fetch_sub(1, Ordering::AcqRel);
-            });
-            Ok(rx)
-        })
-    }
-
-    fn start_completion_stream(
-        &self,
-        input: Gemma4CompletionInput,
-    ) -> BoxFuture<'_, Result<mpsc::Receiver<Gemma4StreamEvent>, Gemma4ApiError>> {
-        Box::pin(async move {
-            if self.fail.load(Ordering::SeqCst) {
-                return Err(Gemma4ApiError::internal("gemma4 chaos failure"));
-            }
-            let (tx, rx) = mpsc::channel(16);
-            let cancel = input.cancel;
-            tokio::spawn(async move {
-                if !cancel.load(Ordering::Relaxed) {
-                    let _ = tx
-                        .send(Gemma4StreamEvent::Delta(StreamDelta::Text(
-                            "gemma-comp ".to_owned(),
-                        )))
-                        .await;
-                    let _ = tx
-                        .send(Gemma4StreamEvent::Finished(GenerationResult {
-                            text: "gemma-comp ".to_owned(),
-                            thinking: String::new(),
-                            tool_calls: Vec::new(),
-                            prompt_tokens: 4,
-                            cached_prefix_tokens: 0,
-                            generated_tokens: 1,
-                            ttft_secs: 0.001,
-                            decode_secs: 0.001,
-                            finish_reason: "stop".to_owned(),
-                            matched_stop: None,
-                        }))
-                        .await;
-                }
-            });
-            Ok(rx)
-        })
-    }
+    spawn_mock_qwen_actor(
+        behavior.cfg.clone(),
+        metrics,
+        Arc::clone(&behavior.controls),
+    )
 }
 
 struct ChaosHarness {
@@ -734,6 +165,55 @@ struct ChaosHarness {
     driver: Arc<ChaosDriver>,
 }
 
+async fn wait_started(b: &ChaosActorBehavior, target: usize) {
+    for _ in 0..100 {
+        if b.stats.started.load(Ordering::SeqCst) >= target {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+async fn expect_chat_ok(app: &Router, model: &str, msg: &str, max_tokens: u32) {
+    expect_post(
+        app,
+        "/v1/chat/completions",
+        &chat_req(model, msg, max_tokens, false),
+        StatusCode::OK,
+    )
+    .await;
+}
+
+async fn assert_raw_sse_done(addr: SocketAddr, raw: &[u8]) {
+    let clean = raw_http_request(addr, raw).await;
+    assert!(clean.starts_with("HTTP/1.1 200 OK"));
+    assert!(clean.contains("data: [DONE]"));
+}
+
+async fn post_chat(app: &Router, body: &Value) -> (StatusCode, axum::http::HeaderMap, Vec<u8>) {
+    post_json(app, "/v1/chat/completions", body).await
+}
+
+fn chaos_fast(conc: usize, tokens: usize) -> ChaosHarness {
+    build_chaos_harness(
+        ServerConfig::default(),
+        conc,
+        ChaosActorBehavior::fast(tokens),
+        None,
+        None,
+    )
+}
+
+fn chaos_paced(conc: usize, tokens: usize, delay_ms: u64) -> ChaosHarness {
+    build_chaos_harness(
+        ServerConfig::default(),
+        conc,
+        ChaosActorBehavior::paced(tokens, delay_ms),
+        None,
+        None,
+    )
+}
+
 fn build_chaos_harness(
     cfg: ServerConfig,
     concurrency_limit: usize,
@@ -741,29 +221,27 @@ fn build_chaos_harness(
     gemma_exec: Option<Arc<ChaosGemmaExecutor>>,
     store: Option<ConversationStore>,
 ) -> ChaosHarness {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let driver = Arc::new(ChaosDriver::new(16 * 1024 * 1024 * 1024));
+    let driver = Arc::new(ChaosDriver::named(
+        "Tensa-Chaos-CPU-Mock",
+        16 * 1024 * 1024 * 1024,
+    ));
     let driver_dyn: Arc<dyn MemoryDriver> = Arc::clone(&driver) as Arc<dyn MemoryDriver>;
-    let models = ModelManager::new(driver_dyn, RuntimeConfig::default());
-    let jobs = JobManager::new();
-    let artifacts = ArtifactStore::open(dir.path()).expect("open ArtifactStore");
+    let (dir, _models, _jobs, _artifacts, base_state) =
+        new_platform_bundle(driver_dyn, RuntimeConfig::default(), "0.0.0-chaos");
     let metrics = Arc::new(ServerMetrics::new());
     let actor = spawn_chaos_chat_actor(Arc::clone(&metrics), Arc::clone(&actor_behavior));
-    let rate_limiter = Arc::new(ArcSwap::from_pointee(middleware::build_rate_limiter(&cfg)));
-    let qwen_state = AppState {
-        config: Arc::new(ArcSwap::from_pointee(cfg)),
-        backend: ChatBackend::Fixed(actor),
-        tokenizer: build_chaos_tokenizer().into(),
-        guidance: None.into(),
-        metrics: Arc::clone(&metrics),
-        concurrency: Arc::new(Semaphore::new(concurrency_limit)),
-        rate_limiter,
+    let qwen_state = make_qwen4_app_state(
+        cfg,
+        ChatBackend::Fixed(actor),
+        build_chaos_tokenizer(),
+        Arc::clone(&metrics),
+        concurrency_limit,
         store,
-    };
+    );
 
     let gemma_metrics = Arc::new(Gemma4Metrics::new());
-    let gemma_exec = gemma_exec.unwrap_or_else(|| Arc::new(ChaosGemmaExecutor::new("gemma4-e2b")));
-    let base_state = TensaServerState::new(models, jobs, artifacts, "0.0.0-chaos");
+    let gemma_exec =
+        gemma_exec.unwrap_or_else(|| Arc::new(ChaosGemmaExecutor::chaos("gemma4-e2b")));
     let shutdown = base_state.shutdown_signal();
     let gemma_state = Gemma4AppState::with_executor(
         Arc::clone(&gemma_exec) as Arc<dyn Gemma4Executor>,
@@ -787,122 +265,15 @@ fn build_chaos_harness(
     }
 }
 
-async fn send_req(
-    app: &Router,
-    method: Method,
-    uri: &str,
-    headers: &[(&str, &str)],
-    body: Option<Vec<u8>>,
-) -> (StatusCode, HeaderMap, Vec<u8>) {
-    let mut builder = Request::builder().method(method).uri(uri);
-    for &(k, v) in headers {
-        builder = builder.header(k, v);
-    }
-    let req = builder
-        .body(body.map_or_else(Body::empty, Body::from))
-        .expect("build request");
-    let resp = app.clone().oneshot(req).await.expect("oneshot");
-    let status = resp.status();
-    let hdrs = resp.headers().clone();
-    let bytes = to_bytes(resp.into_body(), 16 * 1024 * 1024)
-        .await
-        .expect("read body")
-        .to_vec();
-    (status, hdrs, bytes)
-}
-
-async fn post_json(app: &Router, uri: &str, payload: &Value) -> (StatusCode, HeaderMap, Vec<u8>) {
-    send_req(
-        app,
-        Method::POST,
-        uri,
-        &[("content-type", "application/json")],
-        Some(payload.to_string().into_bytes()),
-    )
-    .await
-}
-
 async fn spawn_loopback_server(
     router: Router,
     shutdown: ShutdownSignal,
 ) -> (SocketAddr, tokio::task::JoinHandle<std::io::Result<()>>) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let addr = listener.local_addr().expect("local addr");
-    let handle = tokio::spawn(async move {
-        serve_listener_with_shutdown(
-            listener,
-            router,
-            None,
-            Vec::new(),
-            "chaos".to_owned(),
-            shutdown,
-        )
-        .await
-    });
-    (addr, handle)
-}
-
-fn parse_prometheus_gauge(text: &str, name: &str) -> Option<f64> {
-    for line in text.lines() {
-        if let Some(rest) = line.strip_prefix(name)
-            && let Some(val) = rest.strip_prefix(' ')
-        {
-            return val.trim().parse::<f64>().ok();
-        }
-    }
-    None
-}
-
-async fn wait_in_flight_zero(metrics: &ServerMetrics) {
-    for _ in 0..100 {
-        let prom = metrics.render_prometheus();
-        if parse_prometheus_gauge(&prom, "qwen4_in_flight_requests") == Some(0.0) {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    let prom = metrics.render_prometheus();
-    assert_eq!(
-        parse_prometheus_gauge(&prom, "qwen4_in_flight_requests"),
-        Some(0.0),
-        "qwen4_in_flight_requests leaked:\n{prom}"
-    );
-}
-
-async fn wait_gemma_in_flight_zero(metrics: &Gemma4Metrics) {
-    for _ in 0..100 {
-        let prom = metrics.render_prometheus();
-        if parse_prometheus_gauge(&prom, "gemma4_in_flight_requests") == Some(0.0) {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    let prom = metrics.render_prometheus();
-    assert_eq!(
-        parse_prometheus_gauge(&prom, "gemma4_in_flight_requests"),
-        Some(0.0),
-        "gemma4_in_flight_requests leaked:\n{prom}"
-    );
+    spawn_loopback_with_label(router, shutdown, "chaos").await
 }
 
 async fn raw_http_request(addr: SocketAddr, raw: &[u8]) -> String {
-    let mut stream = TcpStream::connect(addr).await.expect("connect");
-    stream.write_all(raw).await.expect("write");
-    // Do NOT half-close (write-shutdown) before reading the response: hyper 1.x defaults to
-    // `half_close(false)` and treats an immediate client FIN as an aborted request. Requests
-    // carry `Connection: close`, so the server closes cleanly after flushing the full response.
-    let mut buf = Vec::new();
-    let _ = tokio::time::timeout(Duration::from_secs(3), stream.read_to_end(&mut buf)).await;
-    String::from_utf8_lossy(&buf).into_owned()
-}
-
-fn http_post_raw(path: &str, body: &str) -> Vec<u8> {
-    format!(
-        "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: \
-         application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    )
-    .into_bytes()
+    raw_tcp_request(addr, raw, Duration::from_secs(3)).await
 }
 
 // ================================================================================================
@@ -911,13 +282,7 @@ fn http_post_raw(path: &str, body: &str) -> Vec<u8> {
 
 #[tokio::test]
 async fn test_storm_32_clients_mixed_streaming_and_non_streaming_chat_anthropic_responses() {
-    let h = build_chaos_harness(
-        ServerConfig::default(),
-        64,
-        ChaosActorBehavior::fast(5),
-        None,
-        None,
-    );
+    let h = chaos_fast(64, 5);
     let mut set = JoinSet::new();
 
     for i in 0..32_usize {
@@ -925,7 +290,7 @@ async fn test_storm_32_clients_mixed_streaming_and_non_streaming_chat_anthropic_
         set.spawn(async move {
             match i % 6 {
                 0 => {
-                    let (s, _, b) = post_json(
+                    let v = post_ok_json(
                         &app,
                         "/v1/chat/completions",
                         &json!({
@@ -936,14 +301,11 @@ async fn test_storm_32_clients_mixed_streaming_and_non_streaming_chat_anthropic_
                         }),
                     )
                     .await;
-                    assert_eq!(s, StatusCode::OK);
-                    let v: Value = serde_json::from_slice(&b).expect("json");
                     assert_eq!(v["object"], "chat.completion");
                 }
                 1 => {
-                    let (s, _, b) = post_json(
+                    let (s, _, b) = post_chat(
                         &app,
-                        "/v1/chat/completions",
                         &json!({
                             "model": "qwen4-instant",
                             "messages": [{"role": "user", "content": format!("hello {i}")}],
@@ -960,7 +322,7 @@ async fn test_storm_32_clients_mixed_streaming_and_non_streaming_chat_anthropic_
                     );
                 }
                 2 => {
-                    let (s, _, b) = post_json(
+                    let v = post_ok_json(
                         &app,
                         "/v1/messages",
                         &json!({
@@ -971,8 +333,6 @@ async fn test_storm_32_clients_mixed_streaming_and_non_streaming_chat_anthropic_
                         }),
                     )
                     .await;
-                    assert_eq!(s, StatusCode::OK);
-                    let v: Value = serde_json::from_slice(&b).expect("json");
                     assert_eq!(v["type"], "message");
                 }
                 3 => {
@@ -993,31 +353,19 @@ async fn test_storm_32_clients_mixed_streaming_and_non_streaming_chat_anthropic_
                     assert!(text.contains("event: message_stop"));
                 }
                 4 => {
-                    let (s, _, b) = post_json(
+                    let v = post_ok_json(
                         &app,
                         "/v1/responses",
-                        &json!({
-                            "model": "qwen4-instant",
-                            "input": format!("hello {i}"),
-                            "max_output_tokens": 5,
-                            "stream": false
-                        }),
+                        &resp_req("qwen4-instant", &format!("hello {i}"), 5, false),
                     )
                     .await;
-                    assert_eq!(s, StatusCode::OK);
-                    let v: Value = serde_json::from_slice(&b).expect("json");
                     assert_eq!(v["object"], "response");
                 }
                 _ => {
                     let (s, _, b) = post_json(
                         &app,
                         "/v1/responses",
-                        &json!({
-                            "model": "qwen4-instant",
-                            "input": format!("hello {i}"),
-                            "max_output_tokens": 5,
-                            "stream": true
-                        }),
+                        &resp_req("qwen4-instant", &format!("hello {i}"), 5, true),
                     )
                     .await;
                     assert_eq!(s, StatusCode::OK);
@@ -1039,96 +387,35 @@ async fn test_storm_32_clients_mixed_streaming_and_non_streaming_chat_anthropic_
 
 #[tokio::test]
 async fn test_storm_32_clients_full_platform_mix_models_runtime_health_jobs_artifacts_chat() {
-    let h = build_chaos_harness(
-        ServerConfig::default(),
-        64,
-        ChaosActorBehavior::fast(3),
-        None,
-        None,
-    );
+    let h = chaos_fast(64, 3);
     let mut set = JoinSet::new();
 
     for i in 0..32_usize {
         let app = h.router.clone();
         set.spawn(async move {
             match i % 10 {
-                0 => assert_eq!(
-                    send_req(&app, Method::GET, "/health", &[], None).await.0,
-                    StatusCode::OK
-                ),
-                1 => assert_eq!(
-                    send_req(&app, Method::GET, "/v1/models", &[], None).await.0,
-                    StatusCode::OK
-                ),
-                2 => assert_eq!(
-                    send_req(&app, Method::GET, "/v1/runtime/status", &[], None)
-                        .await
-                        .0,
-                    StatusCode::OK
-                ),
-                3 => assert_eq!(
-                    send_req(&app, Method::GET, "/v1/runtime/models", &[], None)
-                        .await
-                        .0,
-                    StatusCode::OK
-                ),
-                4 => assert_eq!(
-                    send_req(&app, Method::GET, "/v1/jobs", &[], None).await.0,
-                    StatusCode::OK
-                ),
-                5 => assert_eq!(
-                    send_req(&app, Method::GET, "/v1/history", &[], None)
-                        .await
-                        .0,
-                    StatusCode::OK
-                ),
-                6 => assert_eq!(
-                    send_req(&app, Method::GET, "/v1/music/presets", &[], None)
-                        .await
-                        .0,
-                    StatusCode::OK
-                ),
-                7 => assert_eq!(
-                    send_req(&app, Method::GET, "/v1/train/presets", &[], None)
-                        .await
-                        .0,
-                    StatusCode::OK
-                ),
-                8 => assert_eq!(
-                    send_req(&app, Method::GET, "/metrics", &[], None).await.0,
-                    StatusCode::OK
-                ),
+                0 => expect_get(&app, "/health", StatusCode::OK).await,
+                1 => expect_get(&app, "/v1/models", StatusCode::OK).await,
+                2 => expect_get(&app, "/v1/runtime/status", StatusCode::OK).await,
+                3 => expect_get(&app, "/v1/runtime/models", StatusCode::OK).await,
+                4 => expect_get(&app, "/v1/jobs", StatusCode::OK).await,
+                5 => expect_get(&app, "/v1/history", StatusCode::OK).await,
+                6 => expect_get(&app, "/v1/music/presets", StatusCode::OK).await,
+                7 => expect_get(&app, "/v1/train/presets", StatusCode::OK).await,
+                8 => expect_get(&app, "/metrics", StatusCode::OK).await,
                 _ => {
-                    let (s, _, _) = post_json(
-                        &app,
-                        "/v1/chat/completions",
-                        &json!({
-                            "model": "qwen4-instant",
-                            "messages": [{"role": "user", "content": "hello"}],
-                            "max_tokens": 3
-                        }),
-                    )
-                    .await;
-                    assert_eq!(s, StatusCode::OK);
+                    expect_chat_ok(&app, "qwen4-instant", "hello", 3).await;
                 }
             }
         });
     }
-    while let Some(r) = set.join_next().await {
-        r.expect("no panic");
-    }
+    drain_join_set(set).await;
     wait_in_flight_zero(&h.metrics).await;
 }
 
 #[tokio::test]
 async fn test_storm_32_clients_over_real_tcp_loopback_socket_keepalive_and_fresh_conns() {
-    let h = build_chaos_harness(
-        ServerConfig::default(),
-        64,
-        ChaosActorBehavior::fast(4),
-        None,
-        None,
-    );
+    let h = chaos_fast(64, 4);
     let shutdown = h.state.shutdown_signal();
     let (addr, server_handle) = spawn_loopback_server(h.router.clone(), shutdown.clone()).await;
 
@@ -1157,23 +444,14 @@ async fn test_storm_32_clients_over_real_tcp_loopback_socket_keepalive_and_fresh
             }
         });
     }
-    while let Some(r) = set.join_next().await {
-        r.expect("tcp storm task");
-    }
+    drain_join_set(set).await;
     wait_in_flight_zero(&h.metrics).await;
-    shutdown.trigger();
-    let _ = tokio::time::timeout(Duration::from_secs(2), server_handle).await;
+    stop_server(&shutdown, server_handle).await;
 }
 
 #[tokio::test]
 async fn test_storm_32_clients_anthropic_sse_event_sequence_integrity() {
-    let h = build_chaos_harness(
-        ServerConfig::default(),
-        64,
-        ChaosActorBehavior::fast(6),
-        None,
-        None,
-    );
+    let h = chaos_fast(64, 6);
     let mut set = JoinSet::new();
 
     for i in 0..32_usize {
@@ -1204,21 +482,13 @@ async fn test_storm_32_clients_anthropic_sse_event_sequence_integrity() {
             assert!(events.contains(&"message_delta"));
         });
     }
-    while let Some(r) = set.join_next().await {
-        r.expect("anthropic sse task");
-    }
+    drain_join_set(set).await;
     wait_in_flight_zero(&h.metrics).await;
 }
 
 #[tokio::test]
 async fn test_storm_32_clients_responses_sse_monotonic_sequence_numbers() {
-    let h = build_chaos_harness(
-        ServerConfig::default(),
-        64,
-        ChaosActorBehavior::fast(5),
-        None,
-        None,
-    );
+    let h = chaos_fast(64, 5);
     let mut set = JoinSet::new();
 
     for i in 0..32_usize {
@@ -1227,12 +497,7 @@ async fn test_storm_32_clients_responses_sse_monotonic_sequence_numbers() {
             let (s, _, b) = post_json(
                 &app,
                 "/v1/responses",
-                &json!({
-                    "model": "qwen4-instant",
-                    "input": format!("hello {i}"),
-                    "max_output_tokens": 5,
-                    "stream": true
-                }),
+                &resp_req("qwen4-instant", &format!("hello {i}"), 5, true),
             )
             .await;
             assert_eq!(s, StatusCode::OK);
@@ -1252,21 +517,13 @@ async fn test_storm_32_clients_responses_sse_monotonic_sequence_numbers() {
             }
         });
     }
-    while let Some(r) = set.join_next().await {
-        r.expect("responses sse task");
-    }
+    drain_join_set(set).await;
     wait_in_flight_zero(&h.metrics).await;
 }
 
 #[tokio::test]
 async fn test_storm_32_clients_openai_sse_chunk_ordering_and_done_sentinel() {
-    let h = build_chaos_harness(
-        ServerConfig::default(),
-        64,
-        ChaosActorBehavior::fast(6),
-        None,
-        None,
-    );
+    let h = chaos_fast(64, 6);
     let mut set = JoinSet::new();
     let seen_ids = Arc::new(Mutex::new(std::collections::HashSet::new()));
 
@@ -1274,9 +531,8 @@ async fn test_storm_32_clients_openai_sse_chunk_ordering_and_done_sentinel() {
         let app = h.router.clone();
         let seen = Arc::clone(&seen_ids);
         set.spawn(async move {
-            let (s, _, b) = post_json(
+            let (s, _, b) = post_chat(
                 &app,
-                "/v1/chat/completions",
                 &json!({
                     "model": "qwen4-instant",
                     "messages": [{"role": "user", "content": format!("hello {i}")}],
@@ -1312,22 +568,14 @@ async fn test_storm_32_clients_openai_sse_chunk_ordering_and_done_sentinel() {
             );
         });
     }
-    while let Some(r) = set.join_next().await {
-        r.expect("openai sse task");
-    }
+    drain_join_set(set).await;
     assert_eq!(seen_ids.lock().unwrap().len(), 32);
     wait_in_flight_zero(&h.metrics).await;
 }
 
 #[tokio::test]
 async fn test_storm_32_clients_completions_and_count_tokens_concurrent() {
-    let h = build_chaos_harness(
-        ServerConfig::default(),
-        64,
-        ChaosActorBehavior::fast(4),
-        None,
-        None,
-    );
+    let h = chaos_fast(64, 4);
     let mut set = JoinSet::new();
 
     for i in 0..32_usize {
@@ -1352,7 +600,7 @@ async fn test_storm_32_clients_completions_and_count_tokens_concurrent() {
                     String::from_utf8_lossy(&b)
                 );
             } else {
-                let (s, _, b) = post_json(
+                let v = post_ok_json(
                     &app,
                     "/v1/messages/count_tokens",
                     &json!({
@@ -1361,27 +609,17 @@ async fn test_storm_32_clients_completions_and_count_tokens_concurrent() {
                     }),
                 )
                 .await;
-                assert_eq!(s, StatusCode::OK);
-                let v: Value = serde_json::from_slice(&b).expect("json");
                 assert!(v["input_tokens"].as_u64().unwrap_or(0) > 0);
             }
         });
     }
-    while let Some(r) = set.join_next().await {
-        r.expect("task");
-    }
+    drain_join_set(set).await;
     wait_in_flight_zero(&h.metrics).await;
 }
 
 #[tokio::test]
 async fn test_storm_32_clients_concurrent_artifact_put_get_meta_delete() {
-    let h = build_chaos_harness(
-        ServerConfig::default(),
-        32,
-        ChaosActorBehavior::fast(2),
-        None,
-        None,
-    );
+    let h = chaos_fast(32, 2);
     let mut set = JoinSet::new();
 
     for i in 0..32_usize {
@@ -1401,67 +639,37 @@ async fn test_storm_32_clients_concurrent_artifact_put_get_meta_delete() {
                 .await
                 .expect("put_bytes");
 
-            let (s_get, _, got) = send_req(
-                &app,
-                Method::GET,
-                &format!("/v1/artifacts/{}", meta.id),
-                &[],
-                None,
-            )
-            .await;
+            let (s_get, _, got) = get_req(&app, &format!("/v1/artifacts/{}", meta.id)).await;
             assert_eq!(s_get, StatusCode::OK);
             assert_eq!(got, payload, "byte mismatch for artifact {i}");
 
-            let (s_meta, _, mb) = send_req(
-                &app,
-                Method::GET,
-                &format!("/v1/artifacts/{}/meta", meta.id),
-                &[],
-                None,
-            )
-            .await;
+            let (s_meta, _, mb) = get_req(&app, &format!("/v1/artifacts/{}/meta", meta.id)).await;
             assert_eq!(s_meta, StatusCode::OK);
-            let mv: Value = serde_json::from_slice(&mb).expect("meta json");
+            let mv = parse_json(&mb);
             assert_eq!(mv["id"], meta.id);
 
-            let (s_hist, _, _) = send_req(
-                &app,
-                Method::GET,
-                "/v1/history?capability=svg&limit=50",
-                &[],
-                None,
-            )
-            .await;
-            assert_eq!(s_hist, StatusCode::OK);
+            expect_get(&app, "/v1/history?capability=svg&limit=50", StatusCode::OK).await;
 
-            let (s_del, _, _) = send_req(
+            expect_req(
                 &app,
                 Method::DELETE,
                 &format!("/v1/artifacts/{}", meta.id),
                 &[],
                 None,
+                StatusCode::NO_CONTENT,
             )
             .await;
-            assert_eq!(s_del, StatusCode::NO_CONTENT);
         });
     }
-    while let Some(r) = set.join_next().await {
-        r.expect("artifact storm task");
-    }
-    let (_, _, hist) = send_req(&h.router, Method::GET, "/v1/history", &[], None).await;
-    let hv: Value = serde_json::from_slice(&hist).expect("json");
+    drain_join_set(set).await;
+    let (_, _, hist) = get_req(&h.router, "/v1/history").await;
+    let hv = parse_json(&hist);
     assert_eq!(hv["items"].as_array().expect("items").len(), 0);
 }
 
 #[tokio::test]
 async fn test_storm_32_clients_concurrent_job_create_progress_cancel_and_list() {
-    let h = build_chaos_harness(
-        ServerConfig::default(),
-        32,
-        ChaosActorBehavior::fast(2),
-        None,
-        None,
-    );
+    let h = chaos_fast(32, 2);
     let mut set = JoinSet::new();
 
     for i in 0..32_usize {
@@ -1482,41 +690,25 @@ async fn test_storm_32_clients_concurrent_job_create_progress_cancel_and_list() 
                 .await;
                 assert_eq!(s, StatusCode::OK);
                 assert!(token.is_cancelled());
-                let v: Value = serde_json::from_slice(&b).expect("json");
+                let v = parse_json(&b);
                 assert_eq!(v["state"], "cancelled");
             } else {
                 let _ = jobs.complete(&rec.id, None);
-                let (s, _, b) = send_req(
-                    &app,
-                    Method::GET,
-                    &format!("/v1/jobs/{}", rec.id),
-                    &[],
-                    None,
-                )
-                .await;
+                let (s, _, b) = get_req(&app, &format!("/v1/jobs/{}", rec.id)).await;
                 assert_eq!(s, StatusCode::OK);
-                let v: Value = serde_json::from_slice(&b).expect("json");
+                let v = parse_json(&b);
                 assert_eq!(v["state"], "completed");
             }
-            let (s_list, _, _) = send_req(&app, Method::GET, "/v1/jobs", &[], None).await;
-            assert_eq!(s_list, StatusCode::OK);
+            expect_get(&app, "/v1/jobs", StatusCode::OK).await;
         });
     }
-    while let Some(r) = set.join_next().await {
-        r.expect("job storm task");
-    }
+    drain_join_set(set).await;
     assert_eq!(h.state.jobs.list().len(), 32);
 }
 
 #[tokio::test]
 async fn test_storm_32_clients_concurrent_job_sse_subscribers_receive_terminal_events() {
-    let h = build_chaos_harness(
-        ServerConfig::default(),
-        32,
-        ChaosActorBehavior::fast(2),
-        None,
-        None,
-    );
+    let h = chaos_fast(32, 2);
     let (rec, _) = h.state.jobs.create(ModelCapability::Music, "ace-music");
     let job_id = rec.id.clone();
 
@@ -1534,7 +726,7 @@ async fn test_storm_32_clients_concurrent_job_sse_subscribers_receive_terminal_e
         let app = h.router.clone();
         let uri = format!("/v1/jobs/{job_id}/events");
         set.spawn(async move {
-            let (s, _, b) = send_req(&app, Method::GET, &uri, &[], None).await;
+            let (s, _, b) = get_req(&app, &uri).await;
             assert_eq!(s, StatusCode::OK);
             let text = String::from_utf8(b).expect("utf8");
             assert!(
@@ -1544,20 +736,12 @@ async fn test_storm_32_clients_concurrent_job_sse_subscribers_receive_terminal_e
         });
     }
     driver_task.await.expect("driver");
-    while let Some(r) = set.join_next().await {
-        r.expect("job sse subscriber");
-    }
+    drain_join_set(set).await;
 }
 
 #[tokio::test]
 async fn test_storm_32_clients_concurrent_runtime_sse_subscribers_and_model_events() {
-    let h = build_chaos_harness(
-        ServerConfig::default(),
-        32,
-        ChaosActorBehavior::fast(2),
-        None,
-        None,
-    );
+    let h = chaos_fast(32, 2);
     let loader = Arc::new(ConfigurableLoader::new());
     h.state.models.register_model(
         make_descriptor("sse-model", "stub", vec![ModelCapability::Chat], 1024),
@@ -1591,11 +775,8 @@ async fn test_storm_32_clients_concurrent_runtime_sse_subscribers_and_model_even
         .models
         .preload("sse-model", AcquireOptions::default())
         .await;
-    while let Some(r) = set.join_next().await {
-        r.expect("runtime sse task");
-    }
-    shutdown.trigger();
-    let _ = tokio::time::timeout(Duration::from_secs(2), server_handle).await;
+    drain_join_set(set).await;
+    stop_server(&shutdown, server_handle).await;
 }
 
 #[tokio::test]
@@ -1616,15 +797,15 @@ async fn test_storm_32_clients_concurrent_conversations_users_settings_sqlite_wr
         set.spawn(async move {
             let uid = format!("storm_u_{i}");
             let cid = format!("storm_c_{i}");
-            let (s_u, _, _) = post_json(
+            expect_post(
                 &app,
                 "/v1/users",
                 &json!({"id": uid, "name": format!("Storm User {i}")}),
+                StatusCode::OK,
             )
             .await;
-            assert_eq!(s_u, StatusCode::OK);
 
-            let (s_c, _, _) = send_req(
+            expect_req(
                 &app,
                 Method::PUT,
                 &format!("/v1/conversations/{cid}"),
@@ -1641,11 +822,11 @@ async fn test_storm_32_clients_concurrent_conversations_users_settings_sqlite_wr
                     .to_string()
                     .into_bytes(),
                 ),
+                StatusCode::OK,
             )
             .await;
-            assert_eq!(s_c, StatusCode::OK);
 
-            let (s_set, _, _) = send_req(
+            expect_req(
                 &app,
                 Method::PUT,
                 "/v1/studio/settings",
@@ -1655,9 +836,9 @@ async fn test_storm_32_clients_concurrent_conversations_users_settings_sqlite_wr
                         .to_string()
                         .into_bytes(),
                 ),
+                StatusCode::OK,
             )
             .await;
-            assert_eq!(s_set, StatusCode::OK);
 
             let (s_list, _, body) = send_req(
                 &app,
@@ -1668,24 +849,16 @@ async fn test_storm_32_clients_concurrent_conversations_users_settings_sqlite_wr
             )
             .await;
             assert_eq!(s_list, StatusCode::OK);
-            let v: Value = serde_json::from_slice(&body).expect("json");
+            let v = parse_json(&body);
             assert_eq!(v["conversations"].as_array().expect("arr").len(), 1);
         });
     }
-    while let Some(r) = set.join_next().await {
-        r.expect("sqlite storm task");
-    }
+    drain_join_set(set).await;
 }
 
 #[tokio::test]
 async fn test_storm_32_clients_concurrent_state_snapshot_fork_list_delete() {
-    let h = build_chaos_harness(
-        ServerConfig::default(),
-        64,
-        ChaosActorBehavior::fast(2),
-        None,
-        None,
-    );
+    let h = chaos_fast(64, 2);
     let mut set = JoinSet::new();
 
     for i in 0..32_usize {
@@ -1717,47 +890,44 @@ async fn test_storm_32_clients_concurrent_state_snapshot_fork_list_delete() {
                 "fork {i}: {}",
                 String::from_utf8_lossy(&b2)
             );
-            let fv: Value = serde_json::from_slice(&b2).expect("fork json");
+            let fv = parse_json(&b2);
             let forked = fv["forkedStateIds"].as_array().expect("forked ids");
             assert_eq!(forked.len(), 2);
 
-            let (s3, _, _) = send_req(&app, Method::GET, "/v1/state", &[], None).await;
-            assert_eq!(s3, StatusCode::OK);
+            expect_get(&app, "/v1/state", StatusCode::OK).await;
 
             for fid in forked {
                 let fid_str = fid.as_str().expect("fid");
-                let (sd, _, _) = send_req(
+                expect_req(
                     &app,
                     Method::DELETE,
                     &format!("/v1/state/{fid_str}"),
                     &[],
                     None,
+                    StatusCode::OK,
                 )
                 .await;
-                assert_eq!(sd, StatusCode::OK);
             }
-            let (sd_src, _, _) =
-                send_req(&app, Method::DELETE, &format!("/v1/state/{sid}"), &[], None).await;
-            assert_eq!(sd_src, StatusCode::OK);
+            expect_req(
+                &app,
+                Method::DELETE,
+                &format!("/v1/state/{sid}"),
+                &[],
+                None,
+                StatusCode::OK,
+            )
+            .await;
         });
     }
-    while let Some(r) = set.join_next().await {
-        r.expect("state storm task");
-    }
-    let (_, _, list_b) = send_req(&h.router, Method::GET, "/v1/state", &[], None).await;
-    let lv: Value = serde_json::from_slice(&list_b).expect("json");
+    drain_join_set(set).await;
+    let (_, _, list_b) = get_req(&h.router, "/v1/state").await;
+    let lv = parse_json(&list_b);
     assert_eq!(lv["states"].as_array().expect("states").len(), 0);
 }
 
 #[tokio::test]
 async fn test_storm_32_clients_concurrent_embeddings_and_chat_validation_mix() {
-    let h = build_chaos_harness(
-        ServerConfig::default(),
-        64,
-        ChaosActorBehavior::fast(2),
-        None,
-        None,
-    );
+    let h = chaos_fast(64, 2);
     let mut set = JoinSet::new();
 
     for i in 0..32_usize {
@@ -1765,87 +935,51 @@ async fn test_storm_32_clients_concurrent_embeddings_and_chat_validation_mix() {
         set.spawn(async move {
             match i % 4 {
                 0 => {
-                    let (s, _, _) = post_json(
+                    expect_post(
                         &app,
                         "/v1/audio/chunk-preview",
                         &json!({"text": format!("Chaos chunk sentence {i}.")}),
+                        StatusCode::OK,
                     )
                     .await;
-                    assert_eq!(s, StatusCode::OK);
                 }
                 1 => {
-                    let (s, _, _) = post_json(
-                        &app,
-                        "/v1/chat/completions",
-                        &json!({
-                            "model": "qwen4-instant",
-                            "messages": [{"role": "user", "content": "hello"}],
-                            "max_tokens": 2
-                        }),
-                    )
-                    .await;
-                    assert_eq!(s, StatusCode::OK);
+                    expect_chat_ok(&app, "qwen4-instant", "hello", 2).await;
                 }
                 2 => {
-                    let (s, _, _) = post_json(
-                        &app,
-                        "/v1/chat/completions",
-                        &json!({
-                            "model": "gemma4-e2b",
-                            "messages": [{"role": "user", "content": "hello"}],
-                            "max_tokens": 4
-                        }),
-                    )
-                    .await;
-                    assert_eq!(s, StatusCode::OK);
+                    expect_chat_ok(&app, "gemma4-e2b", "hello", 4).await;
                 }
                 _ => {
-                    let (s, _, _) =
-                        post_json(&app, "/v1/audio/speech", &json!({"input": ""})).await;
-                    assert_eq!(s, StatusCode::BAD_REQUEST);
+                    expect_post(
+                        &app,
+                        "/v1/audio/speech",
+                        &json!({"input": ""}),
+                        StatusCode::BAD_REQUEST,
+                    )
+                    .await;
                 }
             }
         });
     }
-    while let Some(r) = set.join_next().await {
-        r.expect("mixed validation storm");
-    }
+    drain_join_set(set).await;
     wait_in_flight_zero(&h.metrics).await;
     wait_gemma_in_flight_zero(&h.gemma_metrics).await;
 }
 
 #[tokio::test]
 async fn test_storm_32_clients_prometheus_metrics_consistent_after_storm() {
-    let h = build_chaos_harness(
-        ServerConfig::default(),
-        64,
-        ChaosActorBehavior::fast(3),
-        None,
-        None,
-    );
+    let h = chaos_fast(64, 3);
     let mut set = JoinSet::new();
 
     for i in 0..32_usize {
         let app = h.router.clone();
         set.spawn(async move {
-            let (s, _, _) = post_json(
-                &app,
-                "/v1/chat/completions",
-                &json!({
-                    "model": "qwen4-instant",
-                    "messages": [{"role": "user", "content": format!("hello {i}")}],
-                    "max_tokens": 3
-                }),
-            )
-            .await;
-            assert_eq!(s, StatusCode::OK);
+            expect_chat_ok(&app, "qwen4-instant", &format!("hello {i}"), 3).await;
         });
     }
-    while let Some(r) = set.join_next().await {
-        r.expect("metrics storm");
-    }
+    drain_join_set(set).await;
     wait_in_flight_zero(&h.metrics).await;
-    let (s, hdrs, body) = send_req(&h.router, Method::GET, "/metrics", &[], None).await;
+    let (s, hdrs, body) = get_req(&h.router, "/metrics").await;
     assert_eq!(s, StatusCode::OK);
     assert!(
         hdrs.get(header::CONTENT_TYPE)
@@ -1867,30 +1001,15 @@ async fn test_storm_32_clients_prometheus_metrics_consistent_after_storm() {
 
 #[tokio::test]
 async fn test_rst_chaos_20_cycles_drop_after_0_bytes_openai_sse() {
-    let h = build_chaos_harness(
-        ServerConfig::default(),
-        4,
-        ChaosActorBehavior::paced(25, 3),
-        None,
-        None,
-    );
+    let h = chaos_paced(4, 25, 3);
     let shutdown = h.state.shutdown_signal();
     let (addr, server_handle) = spawn_loopback_server(h.router.clone(), shutdown.clone()).await;
 
-    let req_body = json!({
-        "model": "qwen4-instant",
-        "messages": [{"role": "user", "content": "hello"}],
-        "max_tokens": 25,
-        "stream": true
-    })
-    .to_string();
+    let req_body = chat_req("qwen4-instant", "hello", 25, true).to_string();
     let raw = http_post_raw("/v1/chat/completions", &req_body);
 
     for _ in 0..20 {
-        let mut stream = TcpStream::connect(addr).await.expect("connect");
-        stream.write_all(&raw).await.expect("write");
-        // Drop immediately after writing request — 0 response bytes read!
-        drop(stream);
+        connect_write_and_rst(addr, &raw, 0).await;
     }
 
     wait_in_flight_zero(&h.metrics).await;
@@ -1914,29 +1033,16 @@ async fn test_rst_chaos_20_cycles_drop_after_0_bytes_openai_sse() {
     wait_in_flight_zero(&h.metrics).await;
     assert_eq!(h.qwen_state.concurrency.available_permits(), 4);
 
-    shutdown.trigger();
-    let _ = tokio::time::timeout(Duration::from_secs(2), server_handle).await;
+    stop_server(&shutdown, server_handle).await;
 }
 
 #[tokio::test]
 async fn test_rst_chaos_20_cycles_drop_after_1_header_line_openai_sse() {
-    let h = build_chaos_harness(
-        ServerConfig::default(),
-        4,
-        ChaosActorBehavior::paced(30, 3),
-        None,
-        None,
-    );
+    let h = chaos_paced(4, 30, 3);
     let shutdown = h.state.shutdown_signal();
     let (addr, server_handle) = spawn_loopback_server(h.router.clone(), shutdown.clone()).await;
 
-    let req_body = json!({
-        "model": "qwen4-instant",
-        "messages": [{"role": "user", "content": "hello"}],
-        "max_tokens": 30,
-        "stream": true
-    })
-    .to_string();
+    let req_body = chat_req("qwen4-instant", "hello", 30, true).to_string();
     let raw = http_post_raw("/v1/chat/completions", &req_body);
 
     for _ in 0..20 {
@@ -1953,33 +1059,18 @@ async fn test_rst_chaos_20_cycles_drop_after_1_header_line_openai_sse() {
     }
 
     wait_in_flight_zero(&h.metrics).await;
-    let clean = raw_http_request(addr, &raw).await;
-    assert!(clean.starts_with("HTTP/1.1 200 OK"));
-    assert!(clean.contains("data: [DONE]"));
+    assert_raw_sse_done(addr, &raw).await;
 
-    shutdown.trigger();
-    let _ = tokio::time::timeout(Duration::from_secs(2), server_handle).await;
+    stop_server(&shutdown, server_handle).await;
 }
 
 #[tokio::test]
 async fn test_rst_chaos_20_cycles_drop_after_1_sse_chunk_openai_sse() {
-    let h = build_chaos_harness(
-        ServerConfig::default(),
-        4,
-        ChaosActorBehavior::paced(40, 3),
-        None,
-        None,
-    );
+    let h = chaos_paced(4, 40, 3);
     let shutdown = h.state.shutdown_signal();
     let (addr, server_handle) = spawn_loopback_server(h.router.clone(), shutdown.clone()).await;
 
-    let req_body = json!({
-        "model": "qwen4-instant",
-        "messages": [{"role": "user", "content": "hello"}],
-        "max_tokens": 40,
-        "stream": true
-    })
-    .to_string();
+    let req_body = chat_req("qwen4-instant", "hello", 40, true).to_string();
     let raw = http_post_raw("/v1/chat/completions", &req_body);
 
     for _ in 0..20 {
@@ -2008,41 +1099,22 @@ async fn test_rst_chaos_20_cycles_drop_after_1_sse_chunk_openai_sse() {
         h.actor_behavior.stats.cancelled.load(Ordering::SeqCst) > 0,
         "expected actor to observe cancellation on mid-stream TCP RST"
     );
-    let clean = raw_http_request(addr, &raw).await;
-    assert!(clean.starts_with("HTTP/1.1 200 OK"));
-    assert!(clean.contains("data: [DONE]"));
+    assert_raw_sse_done(addr, &raw).await;
 
-    shutdown.trigger();
-    let _ = tokio::time::timeout(Duration::from_secs(2), server_handle).await;
+    stop_server(&shutdown, server_handle).await;
 }
 
 #[tokio::test]
 async fn test_rst_chaos_20_cycles_drop_mid_stream_anthropic_sse() {
-    let h = build_chaos_harness(
-        ServerConfig::default(),
-        4,
-        ChaosActorBehavior::paced(30, 3),
-        None,
-        None,
-    );
+    let h = chaos_paced(4, 30, 3);
     let shutdown = h.state.shutdown_signal();
     let (addr, server_handle) = spawn_loopback_server(h.router.clone(), shutdown.clone()).await;
 
-    let req_body = json!({
-        "model": "qwen4-instant",
-        "max_tokens": 30,
-        "messages": [{"role": "user", "content": "hello"}],
-        "stream": true
-    })
-    .to_string();
+    let req_body = msg_req("qwen4-instant", "hello", 30, true).to_string();
     let raw = http_post_raw("/v1/messages", &req_body);
 
     for _ in 0..20 {
-        let mut stream = TcpStream::connect(addr).await.expect("connect");
-        stream.write_all(&raw).await.expect("write");
-        let mut buf = [0_u8; 256];
-        let _ = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut buf)).await;
-        drop(stream);
+        connect_write_and_rst(addr, &raw, 256).await;
     }
 
     wait_in_flight_zero(&h.metrics).await;
@@ -2050,37 +1122,20 @@ async fn test_rst_chaos_20_cycles_drop_mid_stream_anthropic_sse() {
     assert!(clean.starts_with("HTTP/1.1 200 OK"));
     assert!(clean.contains("event: message_stop"));
 
-    shutdown.trigger();
-    let _ = tokio::time::timeout(Duration::from_secs(2), server_handle).await;
+    stop_server(&shutdown, server_handle).await;
 }
 
 #[tokio::test]
 async fn test_rst_chaos_20_cycles_drop_mid_stream_responses_sse() {
-    let h = build_chaos_harness(
-        ServerConfig::default(),
-        4,
-        ChaosActorBehavior::paced(30, 3),
-        None,
-        None,
-    );
+    let h = chaos_paced(4, 30, 3);
     let shutdown = h.state.shutdown_signal();
     let (addr, server_handle) = spawn_loopback_server(h.router.clone(), shutdown.clone()).await;
 
-    let req_body = json!({
-        "model": "qwen4-instant",
-        "input": "hello",
-        "max_output_tokens": 30,
-        "stream": true
-    })
-    .to_string();
+    let req_body = resp_req("qwen4-instant", "hello", 30, true).to_string();
     let raw = http_post_raw("/v1/responses", &req_body);
 
     for _ in 0..20 {
-        let mut stream = TcpStream::connect(addr).await.expect("connect");
-        stream.write_all(&raw).await.expect("write");
-        let mut buf = [0_u8; 256];
-        let _ = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut buf)).await;
-        drop(stream);
+        connect_write_and_rst(addr, &raw, 256).await;
     }
 
     wait_in_flight_zero(&h.metrics).await;
@@ -2088,19 +1143,12 @@ async fn test_rst_chaos_20_cycles_drop_mid_stream_responses_sse() {
     assert!(clean.starts_with("HTTP/1.1 200 OK"));
     assert!(clean.contains("response.completed"));
 
-    shutdown.trigger();
-    let _ = tokio::time::timeout(Duration::from_secs(2), server_handle).await;
+    stop_server(&shutdown, server_handle).await;
 }
 
 #[tokio::test]
 async fn test_rst_chaos_20_cycles_drop_mid_stream_completions_sse() {
-    let h = build_chaos_harness(
-        ServerConfig::default(),
-        4,
-        ChaosActorBehavior::paced(30, 3),
-        None,
-        None,
-    );
+    let h = chaos_paced(4, 30, 3);
     let shutdown = h.state.shutdown_signal();
     let (addr, server_handle) = spawn_loopback_server(h.router.clone(), shutdown.clone()).await;
 
@@ -2114,28 +1162,18 @@ async fn test_rst_chaos_20_cycles_drop_mid_stream_completions_sse() {
     let raw = http_post_raw("/v1/completions", &req_body);
 
     for _ in 0..20 {
-        let mut stream = TcpStream::connect(addr).await.expect("connect");
-        stream.write_all(&raw).await.expect("write");
-        let mut buf = [0_u8; 256];
-        let _ = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut buf)).await;
-        drop(stream);
+        connect_write_and_rst(addr, &raw, 256).await;
     }
 
     wait_in_flight_zero(&h.metrics).await;
-    let clean = raw_http_request(addr, &raw).await;
-    assert!(clean.starts_with("HTTP/1.1 200 OK"));
-    assert!(clean.contains("data: [DONE]"));
+    assert_raw_sse_done(addr, &raw).await;
 
-    shutdown.trigger();
-    let _ = tokio::time::timeout(Duration::from_secs(2), server_handle).await;
+    stop_server(&shutdown, server_handle).await;
 }
 
 #[tokio::test]
 async fn test_rst_chaos_gemma4_mid_stream_disconnect_sets_cancel_flag_and_releases_semaphore() {
-    let mut gemma = ChaosGemmaExecutor::new("gemma4-e2b");
-    gemma.chunks = 30;
-    gemma.per_chunk_delay_ms = 5;
-    let gemma = Arc::new(gemma);
+    let gemma = Arc::new(ChaosGemmaExecutor::chaos_paced("gemma4-e2b", 30, 5));
     let h = build_chaos_harness(
         ServerConfig::default(),
         4,
@@ -2146,51 +1184,26 @@ async fn test_rst_chaos_gemma4_mid_stream_disconnect_sets_cancel_flag_and_releas
     let shutdown = h.state.shutdown_signal();
     let (addr, server_handle) = spawn_loopback_server(h.router.clone(), shutdown.clone()).await;
 
-    let body = json!({
-        "model": "gemma4-e2b",
-        "messages": [{"role": "user", "content": "hello"}],
-        "max_tokens": 30,
-        "stream": true
-    })
-    .to_string();
+    let body = chat_req("gemma4-e2b", "hello", 30, true).to_string();
     let raw = http_post_raw("/v1/chat/completions", &body);
 
     for _ in 0..10 {
-        let mut stream = TcpStream::connect(addr).await.expect("connect");
-        stream.write_all(&raw).await.expect("write");
-        let mut buf = [0_u8; 300];
-        let _ = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut buf)).await;
-        drop(stream);
+        connect_write_and_rst(addr, &raw, 300).await;
     }
 
     wait_gemma_in_flight_zero(&h.gemma_metrics).await;
-    let clean = raw_http_request(addr, &raw).await;
-    assert!(clean.starts_with("HTTP/1.1 200 OK"));
-    assert!(clean.contains("data: [DONE]"));
+    assert_raw_sse_done(addr, &raw).await;
 
-    shutdown.trigger();
-    let _ = tokio::time::timeout(Duration::from_secs(2), server_handle).await;
+    stop_server(&shutdown, server_handle).await;
 }
 
 #[tokio::test]
 async fn test_rst_chaos_concurrent_16_abrupt_drops_with_16_healthy_streams() {
-    let h = build_chaos_harness(
-        ServerConfig::default(),
-        64,
-        ChaosActorBehavior::paced(15, 2),
-        None,
-        None,
-    );
+    let h = chaos_paced(64, 15, 2);
     let shutdown = h.state.shutdown_signal();
     let (addr, server_handle) = spawn_loopback_server(h.router.clone(), shutdown.clone()).await;
 
-    let body = json!({
-        "model": "qwen4-instant",
-        "messages": [{"role": "user", "content": "hello"}],
-        "max_tokens": 15,
-        "stream": true
-    })
-    .to_string();
+    let body = chat_req("qwen4-instant", "hello", 15, true).to_string();
     let raw = Arc::new(http_post_raw("/v1/chat/completions", &body));
 
     let mut set = JoinSet::new();
@@ -2199,11 +1212,7 @@ async fn test_rst_chaos_concurrent_16_abrupt_drops_with_16_healthy_streams() {
         set.spawn(async move {
             if i % 2 == 0 {
                 // Chaos dropper
-                let mut stream = TcpStream::connect(addr).await.expect("connect");
-                stream.write_all(&raw).await.expect("write");
-                let mut buf = [0_u8; 128];
-                let _ = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut buf)).await;
-                drop(stream);
+                connect_write_and_rst(addr, &raw, 128).await;
             } else {
                 // Healthy full consumer
                 let resp = raw_http_request(addr, &raw).await;
@@ -2215,19 +1224,18 @@ async fn test_rst_chaos_concurrent_16_abrupt_drops_with_16_healthy_streams() {
             }
         });
     }
-    while let Some(r) = set.join_next().await {
-        r.expect("mixed rst/healthy task");
-    }
+    drain_join_set(set).await;
     wait_in_flight_zero(&h.metrics).await;
-    shutdown.trigger();
-    let _ = tokio::time::timeout(Duration::from_secs(2), server_handle).await;
+    stop_server(&shutdown, server_handle).await;
 }
 
 #[tokio::test]
 async fn test_rst_chaos_client_disconnect_releases_model_lease_allowing_unload() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let driver = Arc::new(ChaosDriver::new(16 * 1024 * 1024 * 1024));
-    let models = ModelManager::new(driver, RuntimeConfig::default());
+    let (_dir, models, _jobs, _artifacts, base) = new_platform_bundle(
+        Arc::new(ChaosDriver::new(16 * 1024 * 1024 * 1024)),
+        RuntimeConfig::default(),
+        "0.0.0-chaos",
+    );
     let metrics = Arc::new(ServerMetrics::new());
     let behavior = ChaosActorBehavior::paced(60, 5);
     let actor = spawn_chaos_chat_actor(Arc::clone(&metrics), Arc::clone(&behavior));
@@ -2240,38 +1248,23 @@ async fn test_rst_chaos_client_disconnect_releases_model_lease_allowing_unload()
         }),
     );
 
-    let cfg = ServerConfig::default();
-    let qwen_state = AppState {
-        config: Arc::new(ArcSwap::from_pointee(cfg.clone())),
-        backend: ChatBackend::OnDemand {
+    let qwen_state = make_qwen4_app_state(
+        ServerConfig::default(),
+        ChatBackend::OnDemand {
             manager: models.clone(),
             model_id: "qwen4-ondemand".to_owned(),
         },
-        tokenizer: build_chaos_tokenizer().into(),
-        guidance: None.into(),
-        metrics: Arc::clone(&metrics),
-        concurrency: Arc::new(Semaphore::new(4)),
-        rate_limiter: Arc::new(ArcSwap::from_pointee(None)),
-        store: None,
-    };
-    let state = TensaServerState::new(
-        models.clone(),
-        JobManager::new(),
-        ArtifactStore::open(dir.path()).expect("artifacts"),
-        "0.0.0-chaos",
-    )
-    .with_chat(qwen_state);
+        build_chaos_tokenizer(),
+        Arc::clone(&metrics),
+        4,
+        None,
+    );
+    let state = base.with_chat(qwen_state);
     let shutdown = state.shutdown_signal();
     let router = build_platform_router(state);
     let (addr, server_handle) = spawn_loopback_server(router.clone(), shutdown.clone()).await;
 
-    let body = json!({
-        "model": "qwen4-instant",
-        "messages": [{"role": "user", "content": "hello"}],
-        "max_tokens": 60,
-        "stream": true
-    })
-    .to_string();
+    let body = chat_req("qwen4-instant", "hello", 60, true).to_string();
     let mut stream = TcpStream::connect(addr).await.expect("connect");
     stream
         .write_all(&http_post_raw("/v1/chat/completions", &body))
@@ -2301,52 +1294,31 @@ async fn test_rst_chaos_client_disconnect_releases_model_lease_allowing_unload()
         unloaded,
         "ModelLease leaked after client TCP RST, preventing unload"
     );
-    shutdown.trigger();
-    let _ = tokio::time::timeout(Duration::from_secs(2), server_handle).await;
+    stop_server(&shutdown, server_handle).await;
 }
 
 #[tokio::test]
 async fn test_rst_chaos_runtime_events_sse_20_abrupt_disconnects_server_healthy() {
-    let h = build_chaos_harness(
-        ServerConfig::default(),
-        8,
-        ChaosActorBehavior::fast(2),
-        None,
-        None,
-    );
+    let h = chaos_fast(8, 2);
     let shutdown = h.state.shutdown_signal();
     let (addr, server_handle) = spawn_loopback_server(h.router.clone(), shutdown.clone()).await;
 
     for _ in 0..20 {
-        let mut stream = TcpStream::connect(addr).await.expect("connect");
-        stream
-            .write_all(b"GET /v1/runtime/events HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
-            .await
-            .expect("write");
-        let mut buf = [0_u8; 256];
-        let _ = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut buf)).await;
-        drop(stream);
+        connect_write_and_rst(
+            addr,
+            b"GET /v1/runtime/events HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+            256,
+        )
+        .await;
     }
 
-    let resp = raw_http_request(
-        addr,
-        b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
-    )
-    .await;
-    assert!(resp.starts_with("HTTP/1.1 200 OK"));
-    shutdown.trigger();
-    let _ = tokio::time::timeout(Duration::from_secs(2), server_handle).await;
+    assert_tcp_health_ok(addr).await;
+    stop_server(&shutdown, server_handle).await;
 }
 
 #[tokio::test]
 async fn test_rst_chaos_job_events_sse_20_abrupt_disconnects_job_continues_unaffected() {
-    let h = build_chaos_harness(
-        ServerConfig::default(),
-        8,
-        ChaosActorBehavior::fast(2),
-        None,
-        None,
-    );
+    let h = chaos_fast(8, 2);
     let (rec, _) = h.state.jobs.create(ModelCapability::Video, "ltx-2");
     let shutdown = h.state.shutdown_signal();
     let (addr, server_handle) = spawn_loopback_server(h.router.clone(), shutdown.clone()).await;
@@ -2363,31 +1335,17 @@ async fn test_rst_chaos_job_events_sse_20_abrupt_disconnects_job_continues_unaff
         drop(stream);
     }
     let _ = h.state.jobs.complete(&rec.id, None);
-    let (s, _, b) = send_req(
-        &h.router,
-        Method::GET,
-        &format!("/v1/jobs/{}", rec.id),
-        &[],
-        None,
-    )
-    .await;
+    let (s, _, b) = get_req(&h.router, &format!("/v1/jobs/{}", rec.id)).await;
     assert_eq!(s, StatusCode::OK);
-    let v: Value = serde_json::from_slice(&b).expect("json");
+    let v = parse_json(&b);
     assert_eq!(v["state"], "completed");
 
-    shutdown.trigger();
-    let _ = tokio::time::timeout(Duration::from_secs(2), server_handle).await;
+    stop_server(&shutdown, server_handle).await;
 }
 
 #[tokio::test]
 async fn test_rst_chaos_artifact_streaming_download_abrupt_drop_mid_transfer() {
-    let h = build_chaos_harness(
-        ServerConfig::default(),
-        8,
-        ChaosActorBehavior::fast(2),
-        None,
-        None,
-    );
+    let h = chaos_fast(8, 2);
     let big_blob: Vec<u8> = (0..512 * 1024_usize).map(|i| (i % 251) as u8).collect();
     let meta = h
         .state
@@ -2418,30 +1376,16 @@ async fn test_rst_chaos_artifact_streaming_download_abrupt_drop_mid_transfer() {
         drop(stream);
     }
 
-    let (s, _, full) = send_req(
-        &h.router,
-        Method::GET,
-        &format!("/v1/artifacts/{}", meta.id),
-        &[],
-        None,
-    )
-    .await;
+    let (s, _, full) = get_req(&h.router, &format!("/v1/artifacts/{}", meta.id)).await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(full, big_blob);
 
-    shutdown.trigger();
-    let _ = tokio::time::timeout(Duration::from_secs(2), server_handle).await;
+    stop_server(&shutdown, server_handle).await;
 }
 
 #[tokio::test]
 async fn test_rst_chaos_half_closed_client_write_shutdown_before_body_complete() {
-    let h = build_chaos_harness(
-        ServerConfig::default(),
-        8,
-        ChaosActorBehavior::fast(2),
-        None,
-        None,
-    );
+    let h = chaos_fast(8, 2);
     let shutdown = h.state.shutdown_signal();
     let (addr, server_handle) = spawn_loopback_server(h.router.clone(), shutdown.clone()).await;
 
@@ -2457,25 +1401,13 @@ async fn test_rst_chaos_half_closed_client_write_shutdown_before_body_complete()
         drop(stream);
     }
 
-    let ok = raw_http_request(
-        addr,
-        b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
-    )
-    .await;
-    assert!(ok.starts_with("HTTP/1.1 200 OK"));
-    shutdown.trigger();
-    let _ = tokio::time::timeout(Duration::from_secs(2), server_handle).await;
+    assert_tcp_health_ok(addr).await;
+    stop_server(&shutdown, server_handle).await;
 }
 
 #[tokio::test]
 async fn test_rst_chaos_graceful_shutdown_drains_multiple_open_sse_and_job_streams() {
-    let h = build_chaos_harness(
-        ServerConfig::default(),
-        8,
-        ChaosActorBehavior::fast(2),
-        None,
-        None,
-    );
+    let h = chaos_fast(8, 2);
     let (rec, _) = h.state.jobs.create(ModelCapability::Video, "ltx-2");
     let shutdown = h.state.shutdown_signal();
     let (addr, server_handle) = spawn_loopback_server(h.router.clone(), shutdown.clone()).await;
@@ -2511,13 +1443,7 @@ async fn test_rst_chaos_graceful_shutdown_drains_multiple_open_sse_and_job_strea
 
 #[tokio::test]
 async fn test_rst_chaos_tcp_connect_and_immediate_close_50_cycles() {
-    let h = build_chaos_harness(
-        ServerConfig::default(),
-        8,
-        ChaosActorBehavior::fast(2),
-        None,
-        None,
-    );
+    let h = chaos_fast(8, 2);
     let shutdown = h.state.shutdown_signal();
     let (addr, server_handle) = spawn_loopback_server(h.router.clone(), shutdown.clone()).await;
 
@@ -2525,36 +1451,18 @@ async fn test_rst_chaos_tcp_connect_and_immediate_close_50_cycles() {
         let stream = TcpStream::connect(addr).await.expect("connect");
         drop(stream);
     }
-    let resp = raw_http_request(
-        addr,
-        b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
-    )
-    .await;
-    assert!(resp.starts_with("HTTP/1.1 200 OK"));
-    shutdown.trigger();
-    let _ = tokio::time::timeout(Duration::from_secs(2), server_handle).await;
+    assert_tcp_health_ok(addr).await;
+    stop_server(&shutdown, server_handle).await;
 }
 
 #[tokio::test]
 async fn test_rst_chaos_pipelined_requests_abrupt_drop_after_first_response() {
-    let h = build_chaos_harness(
-        ServerConfig::default(),
-        8,
-        ChaosActorBehavior::paced(20, 3),
-        None,
-        None,
-    );
+    let h = chaos_paced(8, 20, 3);
     let shutdown = h.state.shutdown_signal();
     let (addr, server_handle) = spawn_loopback_server(h.router.clone(), shutdown.clone()).await;
 
     let mut stream = TcpStream::connect(addr).await.expect("connect");
-    let body = json!({
-        "model": "qwen4-instant",
-        "messages": [{"role": "user", "content": "hello"}],
-        "max_tokens": 20,
-        "stream": true
-    })
-    .to_string();
+    let body = chat_req("qwen4-instant", "hello", 20, true).to_string();
     let pipelined = format!(
         "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\nPOST /v1/chat/completions \
          HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: \
@@ -2571,14 +1479,8 @@ async fn test_rst_chaos_pipelined_requests_abrupt_drop_after_first_response() {
     drop(stream);
 
     wait_in_flight_zero(&h.metrics).await;
-    let health = raw_http_request(
-        addr,
-        b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
-    )
-    .await;
-    assert!(health.starts_with("HTTP/1.1 200 OK"));
-    shutdown.trigger();
-    let _ = tokio::time::timeout(Duration::from_secs(2), server_handle).await;
+    assert_tcp_health_ok(addr).await;
+    stop_server(&shutdown, server_handle).await;
 }
 
 // ================================================================================================
@@ -2592,22 +1494,17 @@ async fn test_backpressure_body_limit_exact_boundary_accept_vs_plus_one_413() {
     let h = build_chaos_harness(cfg, 8, ChaosActorBehavior::fast(2), None, None);
     let qwen_router = build_router(h.qwen_state.clone());
 
-    let small = json!({
-        "model": "qwen4-instant",
-        "messages": [{"role": "user", "content": "hi"}],
-        "max_tokens": 2
-    })
-    .to_string();
+    let small = chat_req("qwen4-instant", "hi", 2, false).to_string();
     assert!(small.len() <= 256);
-    let (s_ok, _, _) = send_req(
+    expect_req(
         &qwen_router,
         Method::POST,
         "/v1/chat/completions",
         &[("content-type", "application/json")],
         Some(small.into_bytes()),
+        StatusCode::OK,
     )
     .await;
-    assert_eq!(s_ok, StatusCode::OK);
 
     // Exactly 257 bytes -> 413 Payload Too Large across all POST/PUT routes.
     let over = vec![b' '; 257];
@@ -2652,19 +1549,12 @@ async fn test_backpressure_body_limit_enforced_over_chunked_transfer_encoding_41
         resp.contains("413 Payload Too Large"),
         "expected 413 for chunked oversized body, got: {resp}"
     );
-    shutdown.trigger();
-    let _ = tokio::time::timeout(Duration::from_secs(2), server_handle).await;
+    stop_server(&shutdown, server_handle).await;
 }
 
 #[tokio::test]
 async fn test_backpressure_oversized_multipart_audio_upload_413() {
-    let h = build_chaos_harness(
-        ServerConfig::default(),
-        8,
-        ChaosActorBehavior::fast(2),
-        None,
-        None,
-    );
+    let h = chaos_fast(8, 2);
     // Mount the ASR v1 sub-router directly under a tight 512-byte DefaultBodyLimit so the
     // multipart extractor rejects the 2 KiB upload cleanly with 413 / 400 (note: on
     // `build_platform_router`, an inner `DefaultBodyLimit::max(128 MiB)` floors body limits).
@@ -2722,30 +1612,11 @@ async fn test_backpressure_qwen4_standalone_router_rate_limit_enforces_429_on_bu
     // `/v1/chat/completions` consumes 2 GCRA tokens per request (a real production double-layering
     // bug!). With burst=3, request 1 consumes 2 tokens (200 OK) and request 2 trips 429 on the
     // inner layer!
-    let (s1, _, _) = post_json(
-        &standalone,
-        "/v1/chat/completions",
-        &json!({
-            "model": "qwen4-instant",
-            "messages": [{"role": "user", "content": "hi"}],
-            "max_tokens": 1
-        }),
-    )
-    .await;
-    assert_eq!(s1, StatusCode::OK);
+    expect_chat_ok(&standalone, "qwen4-instant", "hi", 1).await;
 
     let mut saw_429 = false;
     for _ in 0..3 {
-        let (s, hdrs, _) = post_json(
-            &standalone,
-            "/v1/chat/completions",
-            &json!({
-                "model": "qwen4-instant",
-                "messages": [{"role": "user", "content": "hi"}],
-                "max_tokens": 1
-            }),
-        )
-        .await;
+        let (s, hdrs, _) = post_chat(&standalone, &chat_req("qwen4-instant", "hi", 1, false)).await;
         if s == StatusCode::TOO_MANY_REQUESTS {
             assert!(hdrs.get(header::RETRY_AFTER).is_some());
             saw_429 = true;
@@ -2769,25 +1640,11 @@ async fn test_backpressure_qwen4_semaphore_saturation_returns_429_overloaded_wit
 
     let app_holder = h.router.clone();
     let holder = tokio::spawn(async move {
-        post_json(
-            &app_holder,
-            "/v1/chat/completions",
-            &json!({
-                "model": "qwen4-instant",
-                "messages": [{"role": "user", "content": "hello"}],
-                "max_tokens": 2
-            }),
-        )
-        .await
+        post_chat(&app_holder, &chat_req("qwen4-instant", "hello", 2, false)).await
     });
 
     // Wait until holder enters the actor (meaning semaphore permit is held).
-    for _ in 0..100 {
-        if behavior.stats.started.load(Ordering::SeqCst) >= 1 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    wait_started(&behavior, 1).await;
     assert_eq!(behavior.stats.started.load(Ordering::SeqCst), 1);
 
     // Fire 4 concurrent requests while permit is saturated -> all must get 429 + Retry-After.
@@ -2795,25 +1652,14 @@ async fn test_backpressure_qwen4_semaphore_saturation_returns_429_overloaded_wit
     for _ in 0..4 {
         let app = h.router.clone();
         set.spawn(async move {
-            let (s, hdrs, b) = post_json(
-                &app,
-                "/v1/chat/completions",
-                &json!({
-                    "model": "qwen4-instant",
-                    "messages": [{"role": "user", "content": "hello"}],
-                    "max_tokens": 2
-                }),
-            )
-            .await;
+            let (s, hdrs, b) = post_chat(&app, &chat_req("qwen4-instant", "hello", 2, false)).await;
             assert_eq!(s, StatusCode::TOO_MANY_REQUESTS);
             assert!(hdrs.get(header::RETRY_AFTER).is_some());
-            let v: Value = serde_json::from_slice(&b).expect("json");
+            let v = parse_json(&b);
             assert_eq!(v["error"]["type"], "overloaded_error");
         });
     }
-    while let Some(r) = set.join_next().await {
-        r.expect("overloaded task");
-    }
+    drain_join_set(set).await;
 
     // Release gate so holder finishes cleanly.
     behavior.hold_gate.store(false, Ordering::SeqCst);
@@ -2822,17 +1668,7 @@ async fn test_backpressure_qwen4_semaphore_saturation_returns_429_overloaded_wit
     wait_in_flight_zero(&h.metrics).await;
 
     // Next request must succeed cleanly.
-    let (s_next, _, _) = post_json(
-        &h.router,
-        "/v1/chat/completions",
-        &json!({
-            "model": "qwen4-instant",
-            "messages": [{"role": "user", "content": "hello"}],
-            "max_tokens": 2
-        }),
-    )
-    .await;
-    assert_eq!(s_next, StatusCode::OK);
+    expect_chat_ok(&h.router, "qwen4-instant", "hello", 2).await;
 }
 
 #[tokio::test]
@@ -2849,35 +1685,21 @@ async fn test_backpressure_qwen4_semaphore_saturation_across_anthropic_responses
 
     let app_holder = h.router.clone();
     let holder = tokio::spawn(async move {
-        post_json(
-            &app_holder,
-            "/v1/chat/completions",
-            &json!({
-                "model": "qwen4-instant",
-                "messages": [{"role": "user", "content": "hello"}],
-                "max_tokens": 2
-            }),
-        )
-        .await
+        post_chat(&app_holder, &chat_req("qwen4-instant", "hello", 2, false)).await
     });
 
-    for _ in 0..100 {
-        if behavior.stats.started.load(Ordering::SeqCst) >= 1 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    wait_started(&behavior, 1).await;
 
     let (s_anth, _, _) = post_json(
         &h.router,
         "/v1/messages",
-        &json!({"model": "qwen4-instant", "max_tokens": 2, "messages": [{"role": "user", "content": "hi"}]}),
+        &msg_req("qwen4-instant", "hi", 2, false),
     )
     .await;
     let (s_resp, _, _) = post_json(
         &h.router,
         "/v1/responses",
-        &json!({"model": "qwen4-instant", "input": "hi", "max_output_tokens": 2}),
+        &resp_req("qwen4-instant", "hi", 2, false),
     )
     .await;
     let (s_comp, _, _) = post_json(
@@ -2906,31 +1728,13 @@ async fn test_backpressure_qwen4_request_timeout_returns_500_and_releases_permit
     behavior.stall_until_cancel.store(true, Ordering::SeqCst);
     let h = build_chaos_harness(cfg, 1, Arc::clone(&behavior), None, None);
 
-    let (s, _, b) = post_json(
-        &h.router,
-        "/v1/chat/completions",
-        &json!({
-            "model": "qwen4-instant",
-            "messages": [{"role": "user", "content": "hello"}],
-            "max_tokens": 5
-        }),
-    )
-    .await;
+    let (s, _, b) = post_chat(&h.router, &chat_req("qwen4-instant", "hello", 5, false)).await;
     assert_eq!(s, StatusCode::INTERNAL_SERVER_ERROR);
     assert!(String::from_utf8_lossy(&b).contains("timed out"));
 
     wait_in_flight_zero(&h.metrics).await;
     behavior.stall_until_cancel.store(false, Ordering::SeqCst);
-    let (s2, _, _) = post_json(
-        &h.router,
-        "/v1/chat/completions",
-        &json!({
-            "model": "qwen4-instant",
-            "messages": [{"role": "user", "content": "hello"}],
-            "max_tokens": 2
-        }),
-    )
-    .await;
+    let (s2, _, _) = post_chat(&h.router, &chat_req("qwen4-instant", "hello", 2, false)).await;
     assert_eq!(
         s2,
         StatusCode::OK,
@@ -2946,17 +1750,7 @@ async fn test_backpressure_qwen4_sse_stream_timeout_emits_error_and_releases_per
     behavior.stall_until_cancel.store(true, Ordering::SeqCst);
     let h = build_chaos_harness(cfg, 1, Arc::clone(&behavior), None, None);
 
-    let (s, _, b) = post_json(
-        &h.router,
-        "/v1/chat/completions",
-        &json!({
-            "model": "qwen4-instant",
-            "messages": [{"role": "user", "content": "hello"}],
-            "max_tokens": 5,
-            "stream": true
-        }),
-    )
-    .await;
+    let (s, _, b) = post_chat(&h.router, &chat_req("qwen4-instant", "hello", 5, true)).await;
     assert_eq!(s, StatusCode::OK);
     let text = String::from_utf8_lossy(&b);
     assert!(
@@ -2966,22 +1760,12 @@ async fn test_backpressure_qwen4_sse_stream_timeout_emits_error_and_releases_per
 
     wait_in_flight_zero(&h.metrics).await;
     behavior.stall_until_cancel.store(false, Ordering::SeqCst);
-    let (s2, _, _) = post_json(
-        &h.router,
-        "/v1/chat/completions",
-        &json!({
-            "model": "qwen4-instant",
-            "messages": [{"role": "user", "content": "hello"}],
-            "max_tokens": 2
-        }),
-    )
-    .await;
-    assert_eq!(s2, StatusCode::OK);
+    expect_chat_ok(&h.router, "qwen4-instant", "hello", 2).await;
 }
 
 #[tokio::test]
 async fn test_backpressure_gemma4_concurrency_queue_serialization_and_overflow_429() {
-    let gemma = Arc::new(ChaosGemmaExecutor::with_single_slot_queue("gemma4-e2b", 4));
+    let gemma = Arc::new(ChaosGemmaExecutor::chaos_single_slot_queue("gemma4-e2b", 4));
     let h = build_chaos_harness(
         ServerConfig::default(),
         16,
@@ -2995,17 +1779,9 @@ async fn test_backpressure_gemma4_concurrency_queue_serialization_and_overflow_4
     for i in 0..8_usize {
         let app = h.router.clone();
         set.spawn(async move {
-            post_json(
-                &app,
-                "/v1/chat/completions",
-                &json!({
-                    "model": "gemma4-e2b",
-                    "messages": [{"role": "user", "content": format!("q {i}")}],
-                    "max_tokens": 4
-                }),
-            )
-            .await
-            .0
+            post_chat(&app, &chat_req("gemma4-e2b", &format!("q {i}"), 4, false))
+                .await
+                .0
         });
     }
 
@@ -3049,46 +1825,18 @@ async fn test_backpressure_rate_limit_burst_exhaustion_and_token_refill_recovery
     let h = build_chaos_harness(cfg, 8, ChaosActorBehavior::fast(2), None, None);
 
     for _ in 0..3 {
-        let (s, _, _) = post_json(
-            &h.router,
-            "/v1/chat/completions",
-            &json!({
-                "model": "qwen4-instant",
-                "messages": [{"role": "user", "content": "hi"}],
-                "max_tokens": 2
-            }),
-        )
-        .await;
-        assert_eq!(s, StatusCode::OK);
+        expect_chat_ok(&h.router, "qwen4-instant", "hi", 2).await;
     }
 
-    let (s4, hdrs4, b4) = post_json(
-        &h.router,
-        "/v1/chat/completions",
-        &json!({
-            "model": "qwen4-instant",
-            "messages": [{"role": "user", "content": "hi"}],
-            "max_tokens": 2
-        }),
-    )
-    .await;
+    let (s4, hdrs4, b4) = post_chat(&h.router, &chat_req("qwen4-instant", "hi", 2, false)).await;
     assert_eq!(s4, StatusCode::TOO_MANY_REQUESTS);
     assert!(hdrs4.get(header::RETRY_AFTER).is_some());
-    let v: Value = serde_json::from_slice(&b4).expect("json");
+    let v = parse_json(&b4);
     assert_eq!(v["error"]["type"], "rate_limit_error");
 
     // Wait 140ms for GCRA bucket refill and verify recovery.
     tokio::time::sleep(Duration::from_millis(140)).await;
-    let (s5, _, _) = post_json(
-        &h.router,
-        "/v1/chat/completions",
-        &json!({
-            "model": "qwen4-instant",
-            "messages": [{"role": "user", "content": "hi"}],
-            "max_tokens": 2
-        }),
-    )
-    .await;
+    let (s5, _, _) = post_chat(&h.router, &chat_req("qwen4-instant", "hi", 2, false)).await;
     assert_eq!(s5, StatusCode::OK, "expected GCRA refill recovery");
 }
 
@@ -3100,45 +1848,27 @@ async fn test_backpressure_rate_limit_enforced_before_json_deserialization_on_un
     let h = build_chaos_harness(cfg, 8, ChaosActorBehavior::fast(2), None, None);
 
     // Consume the 1 burst token.
-    let (s1, _, _) = post_json(
-        &h.router,
-        "/v1/chat/completions",
-        &json!({"model": "qwen4-instant", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 1}),
-    )
-    .await;
-    assert_eq!(s1, StatusCode::OK);
+    expect_chat_ok(&h.router, "qwen4-instant", "hi", 1).await;
 
     // Send malformed JSON -> must be rejected with 429 BEFORE body parsing!
-    let (s2, _, _) = send_req(
+    expect_req(
         &h.router,
         Method::POST,
         "/v1/chat/completions",
         &[("content-type", "application/json")],
         Some(b"{not valid json".to_vec()),
+        StatusCode::TOO_MANY_REQUESTS,
     )
     .await;
-    assert_eq!(s2, StatusCode::TOO_MANY_REQUESTS);
 }
 
 #[tokio::test]
 async fn test_backpressure_rate_limit_hot_reload_via_arcswap_takes_effect_immediately() {
-    let h = build_chaos_harness(
-        ServerConfig::default(),
-        8,
-        ChaosActorBehavior::fast(2),
-        None,
-        None,
-    );
+    let h = chaos_fast(8, 2);
 
     // Initially unlimited.
     for _ in 0..5 {
-        let (s, _, _) = post_json(
-            &h.router,
-            "/v1/chat/completions",
-            &json!({"model": "qwen4-instant", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 1}),
-        )
-        .await;
-        assert_eq!(s, StatusCode::OK);
+        expect_chat_ok(&h.router, "qwen4-instant", "hi", 1).await;
     }
 
     // Hot-enable burst=1 rate limiter via ArcSwap.
@@ -3149,50 +1879,27 @@ async fn test_backpressure_rate_limit_hot_reload_via_arcswap_takes_effect_immedi
         .rate_limiter
         .store(Arc::new(middleware::build_rate_limiter(&limited_cfg)));
 
-    let (s1, _, _) = post_json(
+    expect_chat_ok(&h.router, "qwen4-instant", "hi", 1).await;
+    expect_post(
         &h.router,
         "/v1/chat/completions",
-        &json!({"model": "qwen4-instant", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 1}),
+        &chat_req("qwen4-instant", "hi", 1, false),
+        StatusCode::TOO_MANY_REQUESTS,
     )
     .await;
-    assert_eq!(s1, StatusCode::OK);
-    let (s2, _, _) = post_json(
-        &h.router,
-        "/v1/chat/completions",
-        &json!({"model": "qwen4-instant", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 1}),
-    )
-    .await;
-    assert_eq!(s2, StatusCode::TOO_MANY_REQUESTS);
 
     // Hot-disable rate limiter -> immediate recovery.
     h.qwen_state.rate_limiter.store(Arc::new(None));
-    let (s3, _, _) = post_json(
-        &h.router,
-        "/v1/chat/completions",
-        &json!({"model": "qwen4-instant", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 1}),
-    )
-    .await;
-    assert_eq!(s3, StatusCode::OK);
+    expect_chat_ok(&h.router, "qwen4-instant", "hi", 1).await;
 }
 
 #[tokio::test]
 async fn test_backpressure_slow_trickle_body_over_loopback_tcp_succeeds_without_blocking_peers() {
-    let h = build_chaos_harness(
-        ServerConfig::default(),
-        8,
-        ChaosActorBehavior::fast(2),
-        None,
-        None,
-    );
+    let h = chaos_fast(8, 2);
     let shutdown = h.state.shutdown_signal();
     let (addr, server_handle) = spawn_loopback_server(h.router.clone(), shutdown.clone()).await;
 
-    let body = json!({
-        "model": "qwen4-instant",
-        "messages": [{"role": "user", "content": "hello"}],
-        "max_tokens": 2
-    })
-    .to_string();
+    let body = chat_req("qwen4-instant", "hello", 2, false).to_string();
     let head = format!(
         "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: \
          application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -3215,35 +1922,21 @@ async fn test_backpressure_slow_trickle_body_over_loopback_tcp_succeeds_without_
     let mut peers = JoinSet::new();
     for _ in 0..8 {
         peers.spawn(async move {
-            let r = raw_http_request(
-                addr,
-                b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
-            )
-            .await;
-            assert!(r.starts_with("HTTP/1.1 200 OK"));
+            assert_tcp_health_ok(addr).await;
         });
     }
-    while let Some(r) = peers.join_next().await {
-        r.expect("peer");
-    }
+    drain_join_set(peers).await;
     let slow_resp = slow_task.await.expect("slow task");
     assert!(
         slow_resp.starts_with("HTTP/1.1 200 OK"),
         "slow failed: {slow_resp}"
     );
-    shutdown.trigger();
-    let _ = tokio::time::timeout(Duration::from_secs(2), server_handle).await;
+    stop_server(&shutdown, server_handle).await;
 }
 
 #[tokio::test]
 async fn test_backpressure_invalid_chunked_transfer_encoding_rejected_400_over_tcp() {
-    let h = build_chaos_harness(
-        ServerConfig::default(),
-        8,
-        ChaosActorBehavior::fast(2),
-        None,
-        None,
-    );
+    let h = chaos_fast(8, 2);
     let shutdown = h.state.shutdown_signal();
     let (addr, server_handle) = spawn_loopback_server(h.router.clone(), shutdown.clone()).await;
 
@@ -3261,25 +1954,13 @@ async fn test_backpressure_invalid_chunked_transfer_encoding_rejected_400_over_t
         assert!(!resp.contains("200 OK"), "must never succeed: {resp}");
     }
 
-    let ok = raw_http_request(
-        addr,
-        b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
-    )
-    .await;
-    assert!(ok.starts_with("HTTP/1.1 200 OK"));
-    shutdown.trigger();
-    let _ = tokio::time::timeout(Duration::from_secs(2), server_handle).await;
+    assert_tcp_health_ok(addr).await;
+    stop_server(&shutdown, server_handle).await;
 }
 
 #[tokio::test]
 async fn test_backpressure_conflicting_content_length_and_transfer_encoding_rejected_over_tcp() {
-    let h = build_chaos_harness(
-        ServerConfig::default(),
-        8,
-        ChaosActorBehavior::fast(2),
-        None,
-        None,
-    );
+    let h = chaos_fast(8, 2);
     let shutdown = h.state.shutdown_signal();
     let (addr, server_handle) = spawn_loopback_server(h.router.clone(), shutdown.clone()).await;
 
@@ -3291,25 +1972,13 @@ async fn test_backpressure_conflicting_content_length_and_transfer_encoding_reje
         "CL+TE smuggling probe must not succeed with 200 OK: {resp}"
     );
 
-    let ok = raw_http_request(
-        addr,
-        b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
-    )
-    .await;
-    assert!(ok.starts_with("HTTP/1.1 200 OK"));
-    shutdown.trigger();
-    let _ = tokio::time::timeout(Duration::from_secs(2), server_handle).await;
+    assert_tcp_health_ok(addr).await;
+    stop_server(&shutdown, server_handle).await;
 }
 
 #[tokio::test]
 async fn test_backpressure_empty_body_on_all_post_put_endpoints_rejected_cleanly() {
-    let h = build_chaos_harness(
-        ServerConfig::default(),
-        8,
-        ChaosActorBehavior::fast(2),
-        None,
-        None,
-    );
+    let h = chaos_fast(8, 2);
     let endpoints: &[(Method, &str)] = &[
         (Method::POST, "/v1/chat/completions"),
         (Method::POST, "/v1/completions"),
@@ -3347,13 +2016,7 @@ async fn test_backpressure_empty_body_on_all_post_put_endpoints_rejected_cleanly
 
 #[tokio::test]
 async fn test_backpressure_sandbox_concurrency_cap_2_returns_429_on_3rd() {
-    let h = build_chaos_harness(
-        ServerConfig::default(),
-        8,
-        ChaosActorBehavior::fast(2),
-        None,
-        None,
-    );
+    let h = chaos_fast(8, 2);
     let mut set = JoinSet::new();
     for _ in 0..3 {
         let app = h.router.clone();
@@ -3398,15 +2061,15 @@ async fn test_backpressure_oversized_conversation_messages_and_settings_rejected
     );
     // Settings > 64 KiB must be rejected with 400.
     let big_settings = json!({ "blob": "A".repeat(70 * 1024) });
-    let (s_set, _, _) = send_req(
+    expect_req(
         &h.router,
         Method::PUT,
         "/v1/studio/settings",
         &[("content-type", "application/json")],
         Some(big_settings.to_string().into_bytes()),
+        StatusCode::BAD_REQUEST,
     )
     .await;
-    assert_eq!(s_set, StatusCode::BAD_REQUEST);
 
     // Conversation messages > 4 MiB must be rejected with 400.
     let big_conv = json!({
@@ -3417,62 +2080,38 @@ async fn test_backpressure_oversized_conversation_messages_and_settings_rejected
         "messages": [{"role": "user", "content": "B".repeat(4 * 1024 * 1024 + 512)}],
         "updatedAt": 1
     });
-    let (s_conv, _, _) = send_req(
+    expect_req(
         &h.router,
         Method::PUT,
         "/v1/conversations/big_c",
         &[("content-type", "application/json")],
         Some(big_conv.to_string().into_bytes()),
+        StatusCode::BAD_REQUEST,
     )
     .await;
-    assert_eq!(s_conv, StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]
 async fn test_backpressure_actor_channel_closed_returns_500_and_health_503() {
-    let (tx, rx) = flume::bounded::<ActorCommand>(4);
-    drop(rx); // Simulate dead actor thread!
-    let dead_handle = ActorHandle::from_parts(
-        tx,
-        EngineInfo {
-            chip_brand: "Dead-Mock".to_owned(),
-            nax_verified: false,
-            mtp_available: false,
-            mtp_draft_depth: 0,
-            num_layers: 1,
-            vocab_size: 16,
-            supports_vision: false,
-            image_token_id: 99_999,
-            vision_config: None,
-        },
-    );
     let metrics = Arc::new(ServerMetrics::new());
-    let state = AppState {
-        config: Arc::new(ArcSwap::from_pointee(ServerConfig::default())),
-        backend: ChatBackend::Fixed(dead_handle),
-        tokenizer: build_chaos_tokenizer().into(),
-        guidance: None.into(),
-        metrics: Arc::clone(&metrics),
-        concurrency: Arc::new(Semaphore::new(4)),
-        rate_limiter: Arc::new(ArcSwap::from_pointee(None)),
-        store: None,
-    };
-    let app = build_router(state);
+    let app = build_router(make_qwen4_app_state(
+        ServerConfig::default(),
+        ChatBackend::Fixed(disconnected_actor_handle()),
+        build_chaos_tokenizer(),
+        Arc::clone(&metrics),
+        4,
+        None,
+    ));
 
-    let (s_health, _, _) = send_req(&app, Method::GET, "/health", &[], None).await;
-    assert_eq!(s_health, StatusCode::SERVICE_UNAVAILABLE);
+    expect_get(&app, "/health", StatusCode::SERVICE_UNAVAILABLE).await;
 
-    let (s_chat, _, _) = post_json(
+    expect_post(
         &app,
         "/v1/chat/completions",
-        &json!({
-            "model": "qwen4-instant",
-            "messages": [{"role": "user", "content": "hello"}],
-            "max_tokens": 2
-        }),
+        &chat_req("qwen4-instant", "hello", 2, false),
+        StatusCode::INTERNAL_SERVER_ERROR,
     )
     .await;
-    assert_eq!(s_chat, StatusCode::INTERNAL_SERVER_ERROR);
     wait_in_flight_zero(&metrics).await;
 }
 
@@ -3494,15 +2133,15 @@ async fn test_sqlite_conversation_store_restart_persists_users_conversations_set
             None,
             Some(store),
         );
-        let (s, _, _) = post_json(
+        expect_post(
             &h.router,
             "/v1/users",
             &json!({"id": "alice", "name": "Alice", "avatarColor": "#3b82f6"}),
+            StatusCode::OK,
         )
         .await;
-        assert_eq!(s, StatusCode::OK);
 
-        let (s, _, _) = send_req(
+        expect_req(
             &h.router,
             Method::PUT,
             "/v1/conversations/conv_restart_1",
@@ -3524,11 +2163,11 @@ async fn test_sqlite_conversation_store_restart_persists_users_conversations_set
                 .to_string()
                 .into_bytes(),
             ),
+            StatusCode::OK,
         )
         .await;
-        assert_eq!(s, StatusCode::OK);
 
-        let (s, _, _) = send_req(
+        expect_req(
             &h.router,
             Method::PUT,
             "/v1/studio/settings",
@@ -3541,9 +2180,9 @@ async fn test_sqlite_conversation_store_restart_persists_users_conversations_set
                     .to_string()
                     .into_bytes(),
             ),
+            StatusCode::OK,
         )
         .await;
-        assert_eq!(s, StatusCode::OK);
     }
 
     // Re-open fresh ConversationStore + fresh Router on the exact same disk DB.
@@ -3564,7 +2203,7 @@ async fn test_sqlite_conversation_store_restart_persists_users_conversations_set
     )
     .await;
     assert_eq!(s_c, StatusCode::OK);
-    let vc: Value = serde_json::from_slice(&b_c).expect("json");
+    let vc = parse_json(&b_c);
     assert_eq!(vc["conversations"][0]["id"], "conv_restart_1");
     assert_eq!(vc["conversations"][0]["activeStateId"], "st_saved_1");
 
@@ -3577,7 +2216,7 @@ async fn test_sqlite_conversation_store_restart_persists_users_conversations_set
     )
     .await;
     assert_eq!(s_s, StatusCode::OK);
-    let vs: Value = serde_json::from_slice(&b_s).expect("json");
+    let vs = parse_json(&b_s);
     assert_eq!(vs["settings"]["fontSize"], 15);
 }
 
@@ -3611,27 +2250,13 @@ async fn test_sqlite_artifact_store_restart_persists_blobs_and_history_metadata(
     let state = TensaServerState::new(models, JobManager::new(), store2, "0.0.0-restart");
     let app = build_platform_router(state);
 
-    let (s_get, _, bytes) = send_req(
-        &app,
-        Method::GET,
-        &format!("/v1/artifacts/{artifact_id}"),
-        &[],
-        None,
-    )
-    .await;
+    let (s_get, _, bytes) = get_req(&app, &format!("/v1/artifacts/{artifact_id}")).await;
     assert_eq!(s_get, StatusCode::OK);
     assert_eq!(bytes, expected_bytes);
 
-    let (s_meta, _, mb) = send_req(
-        &app,
-        Method::GET,
-        &format!("/v1/artifacts/{artifact_id}/meta"),
-        &[],
-        None,
-    )
-    .await;
+    let (s_meta, _, mb) = get_req(&app, &format!("/v1/artifacts/{artifact_id}/meta")).await;
     assert_eq!(s_meta, StatusCode::OK);
-    let mv: Value = serde_json::from_slice(&mb).expect("meta");
+    let mv = parse_json(&mb);
     assert_eq!(mv["metadata"]["sampleRate"], 48_000);
 }
 
@@ -3796,13 +2421,7 @@ async fn test_sqlite_corrupt_wal_sidecar_file_handled_gracefully_on_reopen() {
 
 #[tokio::test]
 async fn test_sqlite_missing_blob_file_on_disk_for_indexed_artifact_returns_500_not_panic() {
-    let h = build_chaos_harness(
-        ServerConfig::default(),
-        8,
-        ChaosActorBehavior::fast(2),
-        None,
-        None,
-    );
+    let h = chaos_fast(8, 2);
     let meta = h
         .state
         .artifacts
@@ -3822,39 +2441,29 @@ async fn test_sqlite_missing_blob_file_on_disk_for_indexed_artifact_returns_500_
     std::fs::remove_file(&blob_path).expect("remove blob");
 
     // /meta still reads SQLite cleanly.
-    let (s_meta, _, _) = send_req(
+    expect_get(
         &h.router,
-        Method::GET,
         &format!("/v1/artifacts/{}/meta", meta.id),
-        &[],
-        None,
+        StatusCode::OK,
     )
     .await;
-    assert_eq!(s_meta, StatusCode::OK);
 
     // Downloading the missing blob returns clean 500 JSON (no panic!).
-    let (s_get, _, body) = send_req(
-        &h.router,
-        Method::GET,
-        &format!("/v1/artifacts/{}", meta.id),
-        &[],
-        None,
-    )
-    .await;
+    let (s_get, _, body) = get_req(&h.router, &format!("/v1/artifacts/{}", meta.id)).await;
     assert_eq!(s_get, StatusCode::INTERNAL_SERVER_ERROR);
-    let v: Value = serde_json::from_slice(&body).expect("error json");
+    let v = parse_json(&body);
     assert_eq!(v["code"], "internal_error");
 
     // DELETE still cleans up the orphaned DB row symmetrically!
-    let (s_del, _, _) = send_req(
+    expect_req(
         &h.router,
         Method::DELETE,
         &format!("/v1/artifacts/{}", meta.id),
         &[],
         None,
+        StatusCode::NO_CONTENT,
     )
     .await;
-    assert_eq!(s_del, StatusCode::NO_CONTENT);
 }
 
 #[tokio::test]
@@ -4041,9 +2650,7 @@ async fn test_sqlite_concurrent_two_store_handles_same_db_file_wal_contention() 
             .expect("concurrent wal put");
         });
     }
-    while let Some(r) = set.join_next().await {
-        r.expect("wal writer");
-    }
+    drain_join_set(set).await;
     assert_eq!(a1.list_history(None, 50).expect("a1").len(), 16);
     assert_eq!(a2.list_history(None, 50).expect("a2").len(), 16);
 }
@@ -4079,30 +2686,23 @@ async fn test_sqlite_orphaned_running_jobs_do_not_survive_clean_restart_in_memor
     let state = TensaServerState::new(models, JobManager::new(), store2, "0.0.0-restart");
     let app = build_platform_router(state);
 
-    let (s_jobs, _, jb) = send_req(&app, Method::GET, "/v1/jobs", &[], None).await;
+    let (s_jobs, jv) = get_json_val(&app, "/v1/jobs", &[]).await;
     assert_eq!(s_jobs, StatusCode::OK);
-    let jv: Value = serde_json::from_slice(&jb).expect("json");
     assert!(jv["jobs"].as_array().expect("jobs").is_empty());
 
-    let (s_old, _, _) = send_req(
+    expect_get(
         &app,
-        Method::GET,
         &format!("/v1/jobs/{orphan_job_id}"),
-        &[],
-        None,
+        StatusCode::NOT_FOUND,
     )
     .await;
-    assert_eq!(s_old, StatusCode::NOT_FOUND);
 
-    let (s_art, _, _) = send_req(
+    expect_get(
         &app,
-        Method::GET,
         &format!("/v1/artifacts/{saved_art_id}"),
-        &[],
-        None,
+        StatusCode::OK,
     )
     .await;
-    assert_eq!(s_art, StatusCode::OK);
 }
 
 #[tokio::test]
@@ -4144,13 +2744,7 @@ async fn test_sqlite_inspect_saved_conversation_count_handles_missing_valid_and_
 
 #[tokio::test]
 async fn test_isolation_failing_loader_on_model_a_leaves_healthy_model_b_unaffected() {
-    let h = build_chaos_harness(
-        ServerConfig::default(),
-        8,
-        ChaosActorBehavior::fast(2),
-        None,
-        None,
-    );
+    let h = chaos_fast(8, 2);
     let loader_a = Arc::new(ConfigurableLoader::new());
     loader_a.fail.store(true, Ordering::SeqCst);
     let loader_b = Arc::new(ConfigurableLoader::new());
@@ -4173,8 +2767,8 @@ async fn test_isolation_failing_loader_on_model_a_leaves_healthy_model_b_unaffec
     assert_eq!(ra.0, StatusCode::INTERNAL_SERVER_ERROR);
     assert_eq!(rb.0, StatusCode::OK);
 
-    let (_, _, mb) = send_req(&h.router, Method::GET, "/v1/runtime/models", &[], None).await;
-    let mv: Value = serde_json::from_slice(&mb).expect("json");
+    let (_, _, mb) = get_req(&h.router, "/v1/runtime/models").await;
+    let mv = parse_json(&mb);
     let models = mv["models"].as_array().expect("models");
     let snap_a = models
         .iter()
@@ -4190,40 +2784,29 @@ async fn test_isolation_failing_loader_on_model_a_leaves_healthy_model_b_unaffec
 
 #[tokio::test]
 async fn test_isolation_qwen4_actor_failure_leaves_gemma4_backend_100_percent_healthy() {
-    let h = build_chaos_harness(
-        ServerConfig::default(),
-        16,
-        ChaosActorBehavior::fast(3),
-        None,
-        None,
-    );
+    let h = chaos_fast(16, 3);
     h.actor_behavior.fail_all.store(true, Ordering::SeqCst);
 
-    let (sq, _, _) = post_json(
+    expect_post(
         &h.router,
         "/v1/chat/completions",
-        &json!({"model": "qwen4-instant", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 2}),
+        &chat_req("qwen4-instant", "hi", 2, false),
+        StatusCode::INTERNAL_SERVER_ERROR,
     )
     .await;
-    assert_eq!(sq, StatusCode::INTERNAL_SERVER_ERROR);
 
     // Gemma4 must remain 100% healthy across all 3 protocols!
-    let (sg1, _, _) = post_json(
-        &h.router,
-        "/v1/chat/completions",
-        &json!({"model": "gemma4-e2b", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 4}),
-    )
-    .await;
+    let (sg1, _, _) = post_chat(&h.router, &chat_req("gemma4-e2b", "hi", 4, false)).await;
     let (sg2, _, _) = post_json(
         &h.router,
         "/v1/messages",
-        &json!({"model": "gemma4-e2b", "max_tokens": 4, "messages": [{"role": "user", "content": "hi"}]}),
+        &msg_req("gemma4-e2b", "hi", 4, false),
     )
     .await;
     let (sg3, _, _) = post_json(
         &h.router,
         "/v1/responses",
-        &json!({"model": "gemma4-e2b", "input": "hi", "max_output_tokens": 4}),
+        &resp_req("gemma4-e2b", "hi", 4, false),
     )
     .await;
     assert_eq!(sg1, StatusCode::OK);
@@ -4235,40 +2818,29 @@ async fn test_isolation_qwen4_actor_failure_leaves_gemma4_backend_100_percent_he
 
 #[tokio::test]
 async fn test_isolation_gemma4_executor_failure_leaves_qwen4_backend_100_percent_healthy() {
-    let h = build_chaos_harness(
-        ServerConfig::default(),
-        16,
-        ChaosActorBehavior::fast(3),
-        None,
-        None,
-    );
+    let h = chaos_fast(16, 3);
     h.gemma_exec.fail.store(true, Ordering::SeqCst);
 
-    let (sg, _, _) = post_json(
+    expect_post(
         &h.router,
         "/v1/chat/completions",
-        &json!({"model": "gemma4-e2b", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 4}),
+        &chat_req("gemma4-e2b", "hi", 4, false),
+        StatusCode::INTERNAL_SERVER_ERROR,
     )
     .await;
-    assert_eq!(sg, StatusCode::INTERNAL_SERVER_ERROR);
 
     // Qwen4 must remain 100% healthy across all 3 protocols!
-    let (sq1, _, _) = post_json(
-        &h.router,
-        "/v1/chat/completions",
-        &json!({"model": "qwen4-instant", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 3}),
-    )
-    .await;
+    let (sq1, _, _) = post_chat(&h.router, &chat_req("qwen4-instant", "hi", 3, false)).await;
     let (sq2, _, _) = post_json(
         &h.router,
         "/v1/messages",
-        &json!({"model": "qwen4-instant", "max_tokens": 3, "messages": [{"role": "user", "content": "hi"}]}),
+        &msg_req("qwen4-instant", "hi", 3, false),
     )
     .await;
     let (sq3, _, _) = post_json(
         &h.router,
         "/v1/responses",
-        &json!({"model": "qwen4-instant", "input": "hi", "max_output_tokens": 3}),
+        &resp_req("qwen4-instant", "hi", 3, false),
     )
     .await;
     assert_eq!(sq1, StatusCode::OK);
@@ -4278,13 +2850,7 @@ async fn test_isolation_gemma4_executor_failure_leaves_qwen4_backend_100_percent
 
 #[tokio::test]
 async fn test_isolation_gemma4_and_qwen4_concurrent_32_way_cross_backend_routing_storm() {
-    let h = build_chaos_harness(
-        ServerConfig::default(),
-        64,
-        ChaosActorBehavior::fast(3),
-        None,
-        None,
-    );
+    let h = chaos_fast(64, 3);
     let mut set = JoinSet::new();
 
     for i in 0..32_usize {
@@ -4296,7 +2862,7 @@ async fn test_isolation_gemma4_and_qwen4_concurrent_32_way_cross_backend_routing
             } else {
                 "qwen4-instant"
             };
-            let (s, _, b) = post_json(
+            let v = post_ok_json(
                 &app,
                 "/v1/chat/completions",
                 &json!({
@@ -4306,8 +2872,6 @@ async fn test_isolation_gemma4_and_qwen4_concurrent_32_way_cross_backend_routing
                 }),
             )
             .await;
-            assert_eq!(s, StatusCode::OK);
-            let v: Value = serde_json::from_slice(&b).expect("json");
             assert_eq!(v["model"], model);
             let content = v["choices"][0]["message"]["content"].as_str().unwrap_or("");
             if is_gemma {
@@ -4323,22 +2887,14 @@ async fn test_isolation_gemma4_and_qwen4_concurrent_32_way_cross_backend_routing
             }
         });
     }
-    while let Some(r) = set.join_next().await {
-        r.expect("cross-backend storm");
-    }
+    drain_join_set(set).await;
     wait_in_flight_zero(&h.metrics).await;
     wait_gemma_in_flight_zero(&h.gemma_metrics).await;
 }
 
 #[tokio::test]
 async fn test_hotswap_runtime_load_unload_reload_10_cycles_reclaims_memory_every_cycle() {
-    let h = build_chaos_harness(
-        ServerConfig::default(),
-        8,
-        ChaosActorBehavior::fast(2),
-        None,
-        None,
-    );
+    let h = chaos_fast(8, 2);
     let loader = Arc::new(ConfigurableLoader::new());
     h.state.models.register_model(
         make_descriptor(
@@ -4365,7 +2921,7 @@ async fn test_hotswap_runtime_load_unload_reload_10_cycles_reclaims_memory_every
         )
         .await;
         assert_eq!(su, StatusCode::OK, "cycle {cycle} unload");
-        let vu: Value = serde_json::from_slice(&bu).expect("json");
+        let vu = parse_json(&bu);
         assert_eq!(vu["unloaded"], true);
     }
 
@@ -4376,13 +2932,7 @@ async fn test_hotswap_runtime_load_unload_reload_10_cycles_reclaims_memory_every
 
 #[tokio::test]
 async fn test_hotswap_concurrent_load_deduplication_single_flight_loads_once() {
-    let h = build_chaos_harness(
-        ServerConfig::default(),
-        8,
-        ChaosActorBehavior::fast(2),
-        None,
-        None,
-    );
+    let h = chaos_fast(8, 2);
     let loader = Arc::new(ConfigurableLoader::new());
     loader.delay_ms.store(35, Ordering::Relaxed);
     h.state.models.register_model(
@@ -4442,26 +2992,20 @@ async fn test_hotswap_lru_eviction_under_memory_budget_evicts_idle_model_for_new
     );
     let app = build_platform_router(state);
 
-    assert_eq!(
-        post_json(
-            &app,
-            "/v1/runtime/models/load",
-            &json!({"modelId": "lru-1"})
-        )
-        .await
-        .0,
-        StatusCode::OK
-    );
-    assert_eq!(
-        post_json(
-            &app,
-            "/v1/runtime/models/load",
-            &json!({"modelId": "lru-2"})
-        )
-        .await
-        .0,
-        StatusCode::OK
-    );
+    expect_post(
+        &app,
+        "/v1/runtime/models/load",
+        &json!({"modelId": "lru-1"}),
+        StatusCode::OK,
+    )
+    .await;
+    expect_post(
+        &app,
+        "/v1/runtime/models/load",
+        &json!({"modelId": "lru-2"}),
+        StatusCode::OK,
+    )
+    .await;
     assert_eq!(
         l1.drop_calls.load(Ordering::SeqCst),
         1,
@@ -4499,16 +3043,13 @@ async fn test_hotswap_pinned_model_resists_lru_eviction_returns_503_with_retry_a
     );
     let app = build_platform_router(state);
 
-    assert_eq!(
-        post_json(
-            &app,
-            "/v1/runtime/models/load",
-            &json!({"modelId": "pin-1", "pin": true})
-        )
-        .await
-        .0,
-        StatusCode::OK
-    );
+    expect_post(
+        &app,
+        "/v1/runtime/models/load",
+        &json!({"modelId": "pin-1", "pin": true}),
+        StatusCode::OK,
+    )
+    .await;
     let (s2, hdrs2, _) = post_json(
         &app,
         "/v1/runtime/models/load",
@@ -4526,13 +3067,7 @@ async fn test_hotswap_pinned_model_resists_lru_eviction_returns_503_with_retry_a
 
 #[tokio::test]
 async fn test_hotswap_unload_all_idle_preserves_busy_leased_model_and_evicts_idle_siblings() {
-    let h = build_chaos_harness(
-        ServerConfig::default(),
-        8,
-        ChaosActorBehavior::fast(2),
-        None,
-        None,
-    );
+    let h = chaos_fast(8, 2);
     let l1 = Arc::new(ConfigurableLoader::new());
     let l2 = Arc::new(ConfigurableLoader::new());
     let l3 = Arc::new(ConfigurableLoader::new());
@@ -4568,14 +3103,12 @@ async fn test_hotswap_unload_all_idle_preserves_busy_leased_model_and_evicts_idl
         .await
         .expect("preload m3");
 
-    let (s, _, b) = post_json(
+    let v = post_ok_json(
         &h.router,
         "/v1/runtime/models/unload",
         &json!({"all": true}),
     )
     .await;
-    assert_eq!(s, StatusCode::OK);
-    let v: Value = serde_json::from_slice(&b).expect("json");
     assert_eq!(v["unloadedCount"], 2);
     assert_eq!(
         l1.drop_calls.load(Ordering::SeqCst),
@@ -4588,13 +3121,7 @@ async fn test_hotswap_unload_all_idle_preserves_busy_leased_model_and_evicts_idl
 
 #[tokio::test]
 async fn test_hotswap_unload_busy_model_returns_409_conflict_then_succeeds_after_lease_drop() {
-    let h = build_chaos_harness(
-        ServerConfig::default(),
-        8,
-        ChaosActorBehavior::fast(2),
-        None,
-        None,
-    );
+    let h = chaos_fast(8, 2);
     h.state.models.register_model(
         make_descriptor("busy-m", "s", vec![ModelCapability::Tts], 1024),
         Arc::new(ConfigurableLoader::new()),
@@ -4613,34 +3140,24 @@ async fn test_hotswap_unload_busy_model_returns_409_conflict_then_succeeds_after
     )
     .await;
     assert_eq!(s_busy, StatusCode::CONFLICT);
-    let vb: Value = serde_json::from_slice(&b_busy).expect("json");
+    let vb = parse_json(&b_busy);
     assert_eq!(vb["code"], "model_busy");
 
     drop(lease);
-    let (s_ok, _, b_ok) = post_json(
+    let vo = post_ok_json(
         &h.router,
         "/v1/runtime/models/unload",
         &json!({"modelId": "busy-m"}),
     )
     .await;
-    assert_eq!(s_ok, StatusCode::OK);
-    let vo: Value = serde_json::from_slice(&b_ok).expect("json");
     assert_eq!(vo["unloaded"], true);
 }
 
 #[tokio::test]
 async fn test_hotswap_qwen4_alias_config_hot_reload_via_arcswap_routes_new_alias() {
-    let h = build_chaos_harness(
-        ServerConfig::default(),
-        8,
-        ChaosActorBehavior::fast(2),
-        None,
-        None,
-    );
+    let h = chaos_fast(8, 2);
 
-    let (s_before, _, _) =
-        send_req(&h.router, Method::GET, "/v1/models/qwen4-canary", &[], None).await;
-    assert_eq!(s_before, StatusCode::NOT_FOUND);
+    expect_get(&h.router, "/v1/models/qwen4-canary", StatusCode::NOT_FOUND).await;
 
     let mut new_cfg = ServerConfig::default();
     let mut canary_alias = new_cfg
@@ -4654,30 +3171,24 @@ async fn test_hotswap_qwen4_alias_config_hot_reload_via_arcswap_routes_new_alias
         .insert("qwen4-canary".to_owned(), canary_alias);
     h.qwen_state.config.store(Arc::new(new_cfg));
 
-    let (s_get, _, _) =
-        send_req(&h.router, Method::GET, "/v1/models/qwen4-canary", &[], None).await;
-    assert_eq!(s_get, StatusCode::OK);
+    expect_get(&h.router, "/v1/models/qwen4-canary", StatusCode::OK).await;
 
-    let (s_chat, _, b_chat) = post_json(
+    let vc = post_ok_json(
         &h.router,
         "/v1/chat/completions",
-        &json!({
-            "model": "qwen4-canary",
-            "messages": [{"role": "user", "content": "hello"}],
-            "max_tokens": 2
-        }),
+        &chat_req("qwen4-canary", "hello", 2, false),
     )
     .await;
-    assert_eq!(s_chat, StatusCode::OK);
-    let vc: Value = serde_json::from_slice(&b_chat).expect("json");
     assert_eq!(vc["model"], "qwen4-canary");
 }
 
 #[tokio::test]
 async fn test_hotswap_on_demand_chat_keep_alive_zero_unloads_immediately_after_request() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let driver = Arc::new(ChaosDriver::new(16 * 1024 * 1024 * 1024));
-    let models = ModelManager::new(driver, RuntimeConfig::default());
+    let (_dir, models, _jobs, _artifacts, base) = new_platform_bundle(
+        Arc::new(ChaosDriver::new(16 * 1024 * 1024 * 1024)),
+        RuntimeConfig::default(),
+        "0.0.0-zero",
+    );
     let metrics = Arc::new(ServerMetrics::new());
     let actor = spawn_chaos_chat_actor(Arc::clone(&metrics), ChaosActorBehavior::fast(2));
     let load_calls = Arc::new(AtomicUsize::new(0));
@@ -4689,29 +3200,20 @@ async fn test_hotswap_on_demand_chat_keep_alive_zero_unloads_immediately_after_r
         }),
     );
 
-    let qwen_state = AppState {
-        config: Arc::new(ArcSwap::from_pointee(ServerConfig::default())),
-        backend: ChatBackend::OnDemand {
+    let qwen_state = make_qwen4_app_state(
+        ServerConfig::default(),
+        ChatBackend::OnDemand {
             manager: models.clone(),
             model_id: "qwen4-zero-ttl".to_owned(),
         },
-        tokenizer: build_chaos_tokenizer().into(),
-        guidance: None.into(),
+        build_chaos_tokenizer(),
         metrics,
-        concurrency: Arc::new(Semaphore::new(4)),
-        rate_limiter: Arc::new(ArcSwap::from_pointee(None)),
-        store: None,
-    };
-    let state = TensaServerState::new(
-        models.clone(),
-        JobManager::new(),
-        ArtifactStore::open(dir.path()).expect("art"),
-        "0.0.0-zero",
-    )
-    .with_chat(qwen_state);
-    let app = build_platform_router(state);
+        4,
+        None,
+    );
+    let app = build_platform_router(base.with_chat(qwen_state));
 
-    let (s, _, _) = send_req(
+    expect_req(
         &app,
         Method::POST,
         "/v1/chat/completions",
@@ -4720,23 +3222,19 @@ async fn test_hotswap_on_demand_chat_keep_alive_zero_unloads_immediately_after_r
             ("x-tensa-keep-alive", "0"),
         ],
         Some(
-            json!({
-                "model": "qwen4-instant",
-                "messages": [{"role": "user", "content": "hello"}],
-                "max_tokens": 2
-            })
-            .to_string()
-            .into_bytes(),
+            chat_req("qwen4-instant", "hello", 2, false)
+                .to_string()
+                .into_bytes(),
         ),
+        StatusCode::OK,
     )
     .await;
-    assert_eq!(s, StatusCode::OK);
     assert_eq!(load_calls.load(Ordering::SeqCst), 1);
 
     // Trigger idle sweep (or wait briefly) so zero-TTL model evicts cleanly.
     let _ = models.sweep_expired().await;
-    let (_, _, rb) = send_req(&app, Method::GET, "/v1/runtime/models", &[], None).await;
-    let rv: Value = serde_json::from_slice(&rb).expect("json");
+    let (_, _, rb) = get_req(&app, "/v1/runtime/models").await;
+    let rv = parse_json(&rb);
     let snap = rv["models"]
         .as_array()
         .expect("models")
@@ -4748,13 +3246,7 @@ async fn test_hotswap_on_demand_chat_keep_alive_zero_unloads_immediately_after_r
 
 #[tokio::test]
 async fn test_hotswap_concurrent_load_and_unload_race_no_deadlock_or_panic() {
-    let h = build_chaos_harness(
-        ServerConfig::default(),
-        8,
-        ChaosActorBehavior::fast(2),
-        None,
-        None,
-    );
+    let h = chaos_fast(8, 2);
     for id in ["race-0", "race-1", "race-2"] {
         let l = Arc::new(ConfigurableLoader::new());
         l.delay_ms.store(3, Ordering::Relaxed);
@@ -4781,38 +3273,20 @@ async fn test_hotswap_concurrent_load_and_unload_race_no_deadlock_or_panic() {
                     assert!(s == StatusCode::OK || s == StatusCode::CONFLICT);
                 }
                 2 => {
-                    assert_eq!(
-                        send_req(&app, Method::GET, "/v1/runtime/status", &[], None)
-                            .await
-                            .0,
-                        StatusCode::OK
-                    );
+                    expect_get(&app, "/v1/runtime/status", StatusCode::OK).await;
                 }
                 _ => {
-                    assert_eq!(
-                        send_req(&app, Method::GET, "/v1/runtime/models", &[], None)
-                            .await
-                            .0,
-                        StatusCode::OK
-                    );
+                    expect_get(&app, "/v1/runtime/models", StatusCode::OK).await;
                 }
             }
         });
     }
-    while let Some(r) = set.join_next().await {
-        r.expect("race task must not panic");
-    }
+    drain_join_set(set).await;
 }
 
 #[tokio::test]
 async fn test_hotswap_loader_recovery_after_transient_failure_succeeds_on_retry() {
-    let h = build_chaos_harness(
-        ServerConfig::default(),
-        8,
-        ChaosActorBehavior::fast(2),
-        None,
-        None,
-    );
+    let h = chaos_fast(8, 2);
     let loader = Arc::new(ConfigurableLoader::new());
     loader.fail.store(true, Ordering::SeqCst);
     h.state.models.register_model(
@@ -4820,13 +3294,13 @@ async fn test_hotswap_loader_recovery_after_transient_failure_succeeds_on_retry(
         Arc::clone(&loader) as Arc<dyn ModelLoader>,
     );
 
-    let (s1, _, _) = post_json(
+    expect_post(
         &h.router,
         "/v1/runtime/models/load",
         &json!({"modelId": "flaky-m"}),
+        StatusCode::INTERNAL_SERVER_ERROR,
     )
     .await;
-    assert_eq!(s1, StatusCode::INTERNAL_SERVER_ERROR);
 
     loader.fail.store(false, Ordering::SeqCst);
     let (s2, _, _) = post_json(
@@ -4844,50 +3318,28 @@ async fn test_hotswap_loader_recovery_after_transient_failure_succeeds_on_retry(
 
 #[tokio::test]
 async fn test_hotswap_unregistered_model_load_unload_get_return_404_never_corrupt_catalog() {
-    let h = build_chaos_harness(
-        ServerConfig::default(),
-        8,
-        ChaosActorBehavior::fast(2),
-        None,
-        None,
-    );
+    let h = chaos_fast(8, 2);
     h.state.models.register_model(
         make_descriptor("real-m", "stub", vec![ModelCapability::Tts], 1024),
         Arc::new(ConfigurableLoader::new()),
     );
 
-    assert_eq!(
-        send_req(&h.router, Method::GET, "/v1/models/ghost-model", &[], None)
-            .await
-            .0,
-        StatusCode::NOT_FOUND
-    );
-    assert_eq!(
-        post_json(
-            &h.router,
-            "/v1/runtime/models/load",
-            &json!({"modelId": "ghost-model"})
-        )
-        .await
-        .0,
-        StatusCode::NOT_FOUND
-    );
-    assert_eq!(
-        post_json(
-            &h.router,
-            "/v1/runtime/models/unload",
-            &json!({"modelId": "ghost-model"})
-        )
-        .await
-        .0,
-        StatusCode::NOT_FOUND
-    );
-    assert_eq!(
-        send_req(&h.router, Method::GET, "/v1/models/real-m", &[], None)
-            .await
-            .0,
-        StatusCode::OK
-    );
+    expect_get(&h.router, "/v1/models/ghost-model", StatusCode::NOT_FOUND).await;
+    expect_post(
+        &h.router,
+        "/v1/runtime/models/load",
+        &json!({"modelId": "ghost-model"}),
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+    expect_post(
+        &h.router,
+        "/v1/runtime/models/unload",
+        &json!({"modelId": "ghost-model"}),
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+    expect_get(&h.router, "/v1/models/real-m", StatusCode::OK).await;
 }
 
 #[tokio::test]
@@ -4905,16 +3357,10 @@ async fn test_isolation_streaming_chat_failure_mid_generation_emits_clean_error_
     for (uri, payload) in [
         (
             "/v1/chat/completions",
-            json!({"model": "qwen4-instant", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 10, "stream": true}),
+            chat_req("qwen4-instant", "hi", 10, true),
         ),
-        (
-            "/v1/messages",
-            json!({"model": "qwen4-instant", "max_tokens": 10, "messages": [{"role": "user", "content": "hi"}], "stream": true}),
-        ),
-        (
-            "/v1/responses",
-            json!({"model": "qwen4-instant", "input": "hi", "max_output_tokens": 10, "stream": true}),
-        ),
+        ("/v1/messages", msg_req("qwen4-instant", "hi", 10, true)),
+        ("/v1/responses", resp_req("qwen4-instant", "hi", 10, true)),
     ] {
         let (s, _, b) = post_json(&h.router, uri, &payload).await;
         assert_eq!(s, StatusCode::OK, "SSE stream already started on {uri}");
@@ -4927,20 +3373,16 @@ async fn test_isolation_streaming_chat_failure_mid_generation_emits_clean_error_
 
     wait_in_flight_zero(&h.metrics).await;
     behavior.fail_mid_stream_after.store(0, Ordering::SeqCst);
-    let (s_ok, _, _) = post_json(
-        &h.router,
-        "/v1/chat/completions",
-        &json!({"model": "qwen4-instant", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 3}),
-    )
-    .await;
-    assert_eq!(s_ok, StatusCode::OK);
+    expect_chat_ok(&h.router, "qwen4-instant", "hi", 3).await;
 }
 
 #[tokio::test]
 async fn test_isolation_on_demand_wrong_loaded_model_type_returns_500_without_crashing_siblings() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let driver = Arc::new(ChaosDriver::new(16 * 1024 * 1024 * 1024));
-    let models = ModelManager::new(driver, RuntimeConfig::default());
+    let (_dir, models, _jobs, _artifacts, base) = new_platform_bundle(
+        Arc::new(ChaosDriver::new(16 * 1024 * 1024 * 1024)),
+        RuntimeConfig::default(),
+        "0.0.0-wrongtype",
+    );
     // Register a non-Qwen4 StubLoadedModel under the Qwen4 on-demand model ID.
     models.register_model(
         make_descriptor(
@@ -4952,53 +3394,31 @@ async fn test_isolation_on_demand_wrong_loaded_model_type_returns_500_without_cr
         Arc::new(ConfigurableLoader::new()),
     );
     let metrics = Arc::new(ServerMetrics::new());
-    let qwen_state = AppState {
-        config: Arc::new(ArcSwap::from_pointee(ServerConfig::default())),
-        backend: ChatBackend::OnDemand {
-            manager: models.clone(),
+    let qwen_state = make_qwen4_app_state(
+        ServerConfig::default(),
+        ChatBackend::OnDemand {
+            manager: models,
             model_id: "wrong-type-qwen".to_owned(),
         },
-        tokenizer: build_chaos_tokenizer().into(),
-        guidance: None.into(),
-        metrics: Arc::clone(&metrics),
-        concurrency: Arc::new(Semaphore::new(4)),
-        rate_limiter: Arc::new(ArcSwap::from_pointee(None)),
-        store: None,
-    };
-    let base = TensaServerState::new(
-        models,
-        JobManager::new(),
-        ArtifactStore::open(dir.path()).expect("art"),
-        "0.0.0-wrongtype",
+        build_chaos_tokenizer(),
+        Arc::clone(&metrics),
+        4,
+        None,
     );
     let shutdown = base.shutdown_signal();
     let gemma = Gemma4AppState::with_executor(
-        Arc::new(ChaosGemmaExecutor::new("gemma4-e2b")),
+        Arc::new(ChaosGemmaExecutor::chaos("gemma4-e2b")),
         Arc::new(Gemma4Metrics::new()),
         shutdown,
     );
     let app = build_platform_router(base.with_chat(qwen_state).with_gemma_chat(gemma));
 
-    let (sq, _, bq) = post_json(
-        &app,
-        "/v1/chat/completions",
-        &json!({"model": "qwen4-instant", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 2}),
-    )
-    .await;
+    let (sq, _, bq) = post_chat(&app, &chat_req("qwen4-instant", "hi", 2, false)).await;
     assert_eq!(sq, StatusCode::INTERNAL_SERVER_ERROR);
     assert!(String::from_utf8_lossy(&bq).contains("not a Qwen4 chat engine"));
     wait_in_flight_zero(&metrics).await;
 
     // Sibling Gemma4 & /health remain 100% healthy.
-    let (sg, _, _) = post_json(
-        &app,
-        "/v1/chat/completions",
-        &json!({"model": "gemma4-e2b", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 2}),
-    )
-    .await;
-    assert_eq!(sg, StatusCode::OK);
-    assert_eq!(
-        send_req(&app, Method::GET, "/health", &[], None).await.0,
-        StatusCode::OK
-    );
+    expect_chat_ok(&app, "gemma4-e2b", "hi", 2).await;
+    expect_get(&app, "/health", StatusCode::OK).await;
 }

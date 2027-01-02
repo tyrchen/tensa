@@ -15,12 +15,12 @@ use axum::{
 use serde::Deserialize;
 use serde_json::json;
 use tensa_qwen4::engine::validate_snapshot_name;
-use tokio::sync::oneshot;
 
 use crate::qwen4::{
     AppState,
     actor::{ActorCommand, ContextListResponse, ContextOpError},
     middleware::ApiError,
+    routes::{ask_actor, validate_ascii_id},
 };
 
 /// Maximum caller-requested pin TTL (`24` hours).
@@ -40,20 +40,6 @@ pub(crate) struct OffloadContextRequest {
     overwrite: bool,
 }
 
-fn validate_context_id(raw: &str) -> Result<String, ApiError> {
-    if raw.is_empty()
-        || raw.len() > 64
-        || !raw
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-    {
-        return Err(ApiError::bad_request(
-            "context id must be 1..=64 ASCII alphanumeric, '-' or '_' characters",
-        ));
-    }
-    Ok(raw.to_owned())
-}
-
 fn map_context_err(err: ContextOpError) -> ApiError {
     match err {
         ContextOpError::NotFound(msg) => ApiError::not_found(msg),
@@ -62,6 +48,22 @@ fn map_context_err(err: ContextOpError) -> ApiError {
         }
         ContextOpError::Internal(msg) => ApiError::internal(msg),
     }
+}
+
+fn resolve_context_actor(
+    state: &AppState,
+    context_id: &str,
+) -> Result<
+    (
+        crate::qwen4::actor::ActorHandle,
+        Option<tensa_runtime::ModelLease>,
+    ),
+    ApiError,
+> {
+    validate_ascii_id(context_id, "context id")?;
+    state
+        .try_actor_if_loaded()
+        .ok_or_else(|| ApiError::not_found(format!("context `{context_id}` not found")))
 }
 
 /// `GET /v1/contexts`: lists all resident prefix-cache contexts and pin budget usage.
@@ -78,14 +80,12 @@ pub(crate) async fn list_contexts(
             pin_max_frac: 0.5,
         }));
     };
-    let (reply_tx, reply_rx) = oneshot::channel();
-    actor
-        .send(ActorCommand::ListContexts { reply: reply_tx })
-        .await
-        .map_err(ApiError::internal)?;
-    let list = reply_rx
-        .await
-        .map_err(|_| ApiError::internal("actor dropped list contexts reply"))?;
+    let list = ask_actor(
+        &actor,
+        |reply| ActorCommand::ListContexts { reply },
+        "actor dropped list contexts reply",
+    )
+    .await?;
     Ok(Json(list))
 }
 
@@ -95,9 +95,8 @@ pub(crate) async fn pin_context(
     Path(raw_id): Path<String>,
     body: Option<Json<PinContextRequest>>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let context_id = validate_context_id(&raw_id)?;
-    let req = body.map(|Json(v)| v).unwrap_or_default();
-    let ttl = match req.ttl_seconds {
+    let (actor, _lease) = resolve_context_actor(&state, &raw_id)?;
+    let ttl = match body.map(|Json(v)| v).unwrap_or_default().ttl_seconds {
         Some(0) => {
             return Err(ApiError::bad_request(
                 "ttl_seconds must be within 1..=86400 (omit for indefinite pin)",
@@ -111,25 +110,17 @@ pub(crate) async fn pin_context(
         Some(secs) => Some(Duration::from_secs(secs)),
         None => None,
     };
-
-    let Some((actor, _lease)) = state.try_actor_if_loaded() else {
-        return Err(ApiError::not_found(format!(
-            "context `{context_id}` not found"
-        )));
-    };
-    let (reply_tx, reply_rx) = oneshot::channel();
-    actor
-        .send(ActorCommand::PinContext {
-            context_id,
+    let summary = ask_actor(
+        &actor,
+        |reply| ActorCommand::PinContext {
+            context_id: raw_id,
             ttl,
-            reply: reply_tx,
-        })
-        .await
-        .map_err(ApiError::internal)?;
-    let summary = reply_rx
-        .await
-        .map_err(|_| ApiError::internal("actor dropped pin context reply"))?
-        .map_err(map_context_err)?;
+            reply,
+        },
+        "actor dropped pin context reply",
+    )
+    .await?
+    .map_err(map_context_err)?;
     Ok(Json(summary))
 }
 
@@ -138,24 +129,17 @@ pub(crate) async fn unpin_context(
     State(state): State<AppState>,
     Path(raw_id): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let context_id = validate_context_id(&raw_id)?;
-    let Some((actor, _lease)) = state.try_actor_if_loaded() else {
-        return Err(ApiError::not_found(format!(
-            "context `{context_id}` not found"
-        )));
-    };
-    let (reply_tx, reply_rx) = oneshot::channel();
-    actor
-        .send(ActorCommand::UnpinContext {
-            context_id,
-            reply: reply_tx,
-        })
-        .await
-        .map_err(ApiError::internal)?;
-    let summary = reply_rx
-        .await
-        .map_err(|_| ApiError::internal("actor dropped unpin context reply"))?
-        .map_err(map_context_err)?;
+    let (actor, _lease) = resolve_context_actor(&state, &raw_id)?;
+    let summary = ask_actor(
+        &actor,
+        |reply| ActorCommand::UnpinContext {
+            context_id: raw_id,
+            reply,
+        },
+        "actor dropped unpin context reply",
+    )
+    .await?
+    .map_err(map_context_err)?;
     Ok(Json(summary))
 }
 
@@ -165,30 +149,22 @@ pub(crate) async fn offload_context(
     Path(raw_id): Path<String>,
     body: Option<Json<OffloadContextRequest>>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let context_id = validate_context_id(&raw_id)?;
+    let (actor, _lease) = resolve_context_actor(&state, &raw_id)?;
     let req = body.map(|Json(v)| v).unwrap_or_default();
-    let snap_name = req.name.unwrap_or_else(|| context_id.clone());
+    let snap_name = req.name.unwrap_or_else(|| raw_id.clone());
     validate_snapshot_name(&snap_name).map_err(|e| ApiError::bad_request(e.to_string()))?;
-
-    let Some((actor, _lease)) = state.try_actor_if_loaded() else {
-        return Err(ApiError::not_found(format!(
-            "context `{context_id}` not found"
-        )));
-    };
-    let (reply_tx, reply_rx) = oneshot::channel();
-    actor
-        .send(ActorCommand::OffloadContext {
-            context_id,
+    let res = ask_actor(
+        &actor,
+        |reply| ActorCommand::OffloadContext {
+            context_id: raw_id,
             name: snap_name,
             overwrite: req.overwrite,
-            reply: reply_tx,
-        })
-        .await
-        .map_err(ApiError::internal)?;
-    let res = reply_rx
-        .await
-        .map_err(|_| ApiError::internal("actor dropped offload context reply"))?
-        .map_err(map_context_err)?;
+            reply,
+        },
+        "actor dropped offload context reply",
+    )
+    .await?
+    .map_err(map_context_err)?;
     Ok(Json(res))
 }
 
@@ -197,28 +173,19 @@ pub(crate) async fn delete_context(
     State(state): State<AppState>,
     Path(raw_id): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let context_id = validate_context_id(&raw_id)?;
-    let Some((actor, _lease)) = state.try_actor_if_loaded() else {
-        return Err(ApiError::not_found(format!(
-            "context `{context_id}` not found"
-        )));
-    };
-    let (reply_tx, reply_rx) = oneshot::channel();
-    actor
-        .send(ActorCommand::DeleteContext {
-            context_id: context_id.clone(),
-            reply: reply_tx,
-        })
-        .await
-        .map_err(ApiError::internal)?;
-    let removed = reply_rx
-        .await
-        .map_err(|_| ApiError::internal("actor dropped delete context reply"))?;
+    let (actor, _lease) = resolve_context_actor(&state, &raw_id)?;
+    let removed = ask_actor(
+        &actor,
+        |reply| ActorCommand::DeleteContext {
+            context_id: raw_id.clone(),
+            reply,
+        },
+        "actor dropped delete context reply",
+    )
+    .await?;
     if removed {
-        Ok(Json(json!({ "deleted": true, "contextId": context_id })))
+        Ok(Json(json!({ "deleted": true, "contextId": raw_id })))
     } else {
-        Err(ApiError::not_found(format!(
-            "context `{context_id}` not found"
-        )))
+        Err(ApiError::not_found(format!("context `{raw_id}` not found")))
     }
 }

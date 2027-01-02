@@ -326,3 +326,22 @@ kernel void flash_sdpa_bf16_nax(
     }
 }
 #endif
+
+/// LTX-2.5 Gated Attention modulation: `x[l, h, d] *= 2.0 * sigmoid(gate_logits[l, h])`.
+kernel void apply_attn_gate_bf16(
+    device bfloat* x [[buffer(0)]],
+    device const bfloat* gate_logits [[buffer(1)]],
+    constant uint& seq_len [[buffer(2)]],
+    constant uint& num_heads [[buffer(3)]],
+    constant uint& head_dim [[buffer(4)]],
+    uint3 gid [[thread_position_in_grid]]
+) {
+    uint d = gid.x;
+    uint h = gid.y;
+    uint l = gid.z;
+    if (d >= head_dim || h >= num_heads || l >= seq_len) return;
+    float g = float(gate_logits[(ulong)l * (ulong)num_heads + (ulong)h]);
+    float mult = 2.0f / (1.0f + exp(-g));
+    ulong idx = ((ulong)l * (ulong)num_heads + (ulong)h) * (ulong)head_dim + (ulong)d;
+    x[idx] = bfloat(float(x[idx]) * mult);
+}

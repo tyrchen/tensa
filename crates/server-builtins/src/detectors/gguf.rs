@@ -112,6 +112,28 @@ pub(crate) fn is_mla_lm_gguf_dir(dir: &Path, require_all_shards: bool) -> bool {
     })
 }
 
+/// Lightweight header-only declarative Blueprint LM GGUF detector covering standard decoder
+/// architectures supported by [`tensa_model_kit::DecoderBlueprint`] (excluding specialized
+/// flagship families such as `qwen4`/`qwen4exp`, `gemma4`, and `deepseek2`).
+pub(crate) fn is_blueprint_gguf_dir(dir: &Path, require_all_shards: bool) -> bool {
+    is_gguf_arch_dir(dir, require_all_shards, |arch| {
+        matches!(
+            arch.trim().to_ascii_lowercase().as_str(),
+            "llama"
+                | "mistral"
+                | "qwen2"
+                | "qwen3"
+                | "qwen3moe"
+                | "qwen2moe"
+                | "mixtral"
+                | "glm4"
+                | "chatglm"
+                | "gemma2"
+                | "gemma3"
+        )
+    })
+}
+
 #[cfg(test)]
 #[allow(
     clippy::disallowed_methods,

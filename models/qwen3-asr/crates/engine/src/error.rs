@@ -1,6 +1,7 @@
 //! Error and result types for `tensa-qwen3-asr`.
 
 use tensa_core::BackendError;
+use tensa_model_kit::ModelKitError;
 use tensa_qwen3::Qwen3Error;
 use thiserror::Error;
 
@@ -10,6 +11,9 @@ pub enum AsrError {
     /// Underlying GPU backend allocation, compilation, or execution error.
     #[error("backend error: {0}")]
     Backend(#[from] BackendError),
+    /// Shared `tensa-model-kit` blueprint decoder error.
+    #[error("model-kit error: {0}")]
+    ModelKit(#[from] ModelKitError),
     /// Shared Qwen3 weight/LoRA loader error.
     #[error("{0}")]
     Qwen3(#[from] Qwen3Error),

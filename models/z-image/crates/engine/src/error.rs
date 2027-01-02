@@ -29,13 +29,9 @@ pub enum ZImageError {
     #[error("backend error: {0}")]
     Backend(#[from] tensa_core::BackendError),
 
-    /// Model-kit weight loading or scheduler error.
+    /// Model-kit weight loading, text conditioning, or scheduler error.
     #[error("model-kit error: {0}")]
     ModelKit(#[from] tensa_model_kit::ModelKitError),
-
-    /// Qwen3 text conditioner error.
-    #[error("qwen3 conditioner error: {0}")]
-    Qwen3(#[from] tensa_qwen3::Qwen3Error),
 
     /// Tokenizer loading or encoding error.
     #[error("tokenizer error: {0}")]

@@ -38,18 +38,14 @@
     clippy::cast_possible_truncation
 )]
 
+mod common;
+
 use std::{
-    any::Any,
-    io::Cursor,
     path::PathBuf,
-    sync::{
-        Arc, OnceLock,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Arc, atomic::Ordering},
     time::Duration,
 };
 
-use arc_swap::ArcSwap;
 use axum::{
     Router,
     body::{Body, to_bytes},
@@ -57,10 +53,20 @@ use axum::{
     routing::get,
 };
 use base64::Engine as _;
-use image::{ImageFormat, Rgb, RgbImage};
+use common::{
+    http::{
+        build_multipart_body, expect_get, expect_post, expect_req, get_hdr, get_req,
+        minimal_png_bytes, minimal_wav_pcm16_16k, parse_json, post_json_parsed as post_json,
+        send_req, shared_gpu_backend, spawn_loopback_server, stop_server,
+    },
+    mock_qwen4::{
+        MockQwenActorConfig, SIMPLE_CHAT_TEMPLATE, build_indexed_qwen4_tokenizer,
+        make_qwen4_app_state, spawn_default_qwen_actor,
+    },
+    runtime_stubs::{MockMemoryDriver, new_platform_bundle, register_stub_model},
+};
 use secrecy::SecretString;
 use serde_json::{Value, json};
-use tensa_core::{Backend, DeviceKind, MetalTier};
 use tensa_fish_realtime::{
     atd::TurnToken,
     duplex::{
@@ -68,39 +74,24 @@ use tensa_fish_realtime::{
         TalkerAudioChunk, WireAudioFormat, decode_wire_audio, encode_wire_audio_from_24k,
     },
 };
-use tensa_qwen4::{
-    core::{FinishReason, ServerConfig},
-    engine::StreamGenerationStats,
-    tokenizer::Qwen4Tokenizer,
-};
+use tensa_qwen4::{core::ServerConfig, tokenizer::Qwen4Tokenizer};
 use tensa_runtime::{
-    ArtifactStore, JobManager, JobState, LoadedModel, MemoryDriver, ModelCapability,
-    ModelDescriptor, ModelLoader, ModelManager, Result as RuntimeResult, RuntimeConfig,
+    ArtifactStore, JobManager, JobState, ModelCapability, ModelManager, RuntimeConfig,
 };
 use tensa_server::{
     CapabilityPlugin, PluginContext, PluginRegistration, PluginRegistry, ShutdownSignal,
-    TensaServerState,
     routes::{KEEP_ALIVE_HEADER, parse_keep_alive_header},
-    serve_listener_with_shutdown,
 };
 use tensa_server_builtins::{
     TensaServerStateExt as _, build_full_platform_router as build_unified_router_with_extensions,
     build_platform_router,
     decide::StrandsDeciderPlugin,
-    qwen4::{
-        AppState, ChatBackend,
-        actor::{ActorCommand, ActorHandle, EngineInfo, TokenEvent},
-        build_router,
-        metrics::ServerMetrics,
-        middleware,
-        store::ConversationStore,
-    },
+    qwen4::{ChatBackend, build_router, metrics::ServerMetrics, store::ConversationStore},
     realtime::FishRealtimePlugin,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, TcpStream},
-    sync::Semaphore,
+    net::TcpStream,
     task::JoinSet,
 };
 use tower::ServiceExt;
@@ -109,163 +100,43 @@ use tower::ServiceExt;
 // Shared Deterministic Infrastructure & Pure-Safe-Rust RFC 6455 WebSocket Client
 // ================================================================================================
 
-fn shared_gpu_backend() -> Option<Arc<tensa::DefaultBackend>> {
-    static BACKEND: OnceLock<Option<Arc<tensa::DefaultBackend>>> = OnceLock::new();
-    BACKEND
-        .get_or_init(|| tensa::DefaultBackend::open().ok().map(Arc::new))
-        .clone()
-}
-
-#[derive(Debug)]
-struct MockDriver {
-    allocated: Arc<AtomicU64>,
-}
-
-impl MemoryDriver for MockDriver {
-    fn device_name(&self) -> String {
-        "Tensa-E2E-MockGPU".to_owned()
-    }
-    fn device_kind(&self) -> DeviceKind {
-        DeviceKind::Metal
-    }
-    fn metal_tier(&self) -> Option<MetalTier> {
-        Some(MetalTier::Metal4)
-    }
-    fn current_allocated_bytes(&self) -> u64 {
-        self.allocated.load(Ordering::Relaxed)
-    }
-    fn recommended_max_working_set_bytes(&self) -> u64 {
-        32 * 1024 * 1024 * 1024
-    }
-    fn reclaim(&self, f: Box<dyn FnOnce() + Send>) {
-        f();
-    }
-}
-
-#[derive(Debug)]
-struct StubLoadedModel {
-    bytes: u64,
-    caps: Vec<ModelCapability>,
-}
-
-impl LoadedModel for StubLoadedModel {
-    fn memory_bytes(&self) -> u64 {
-        self.bytes
-    }
-    fn capabilities(&self) -> &[ModelCapability] {
-        &self.caps
-    }
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-}
-
-#[derive(Debug)]
-struct StubLoader;
-
-impl ModelLoader for StubLoader {
-    fn load(&self, desc: &ModelDescriptor) -> RuntimeResult<Box<dyn LoadedModel>> {
-        Ok(Box::new(StubLoadedModel {
-            bytes: desc.estimated_bytes,
-            caps: desc.capabilities.clone(),
-        }))
-    }
-}
-
 fn build_minimal_tokenizer() -> Qwen4Tokenizer {
-    let entries: &[(&str, u32)] = &[
-        ("<|endoftext|>", 0),
-        ("<|im_start|>", 1),
-        ("<|im_end|>", 2),
-        ("<think>", 3),
-        ("</think>", 4),
-        ("system", 5),
-        ("user", 6),
-        ("assistant", 7),
-        ("hello", 8),
-        ("world", 9),
-        ("ok", 10),
-        ("ping", 11),
-        ("pong", 12),
+    const WORDS: &[&str] = &[
+        "<|endoftext|>",
+        "<|im_start|>",
+        "<|im_end|>",
+        "<think>",
+        "</think>",
+        "system",
+        "user",
+        "assistant",
+        "hello",
+        "world",
+        "ok",
+        "ping",
+        "pong",
     ];
-    let mut vocab = serde_json::Map::new();
-    for &(tok, id) in entries {
-        vocab.insert(tok.to_owned(), json!(id));
-    }
-    let tok_json = json!({
-        "version": "1.0",
-        "truncation": null,
-        "padding": null,
-        "added_tokens": [],
-        "normalizer": null,
-        "pre_tokenizer": { "type": "WhitespaceSplit" },
-        "post_processor": null,
-        "decoder": null,
-        "model": {
-            "type": "WordLevel",
-            "vocab": vocab,
-            "unk_token": "<|endoftext|>"
-        }
-    });
-    let hf = tokenizers::Tokenizer::from_bytes(tok_json.to_string().as_bytes())
-        .expect("parse synthetic WordLevel tokenizer");
-    let tmpl = "{% for m in messages %}<|im_start|> {{ m.role }} {{ m.content }} <|im_end|> {% \
-                endfor %}<|im_start|> assistant <think></think> ";
-    Qwen4Tokenizer::from_parts(hf, tmpl).expect("build Qwen4Tokenizer")
+    build_indexed_qwen4_tokenizer(WORDS, "<|endoftext|>", SIMPLE_CHAT_TEMPLATE).0
 }
 
-fn spawn_minimal_chat_actor(metrics: Arc<ServerMetrics>) -> ActorHandle {
-    let (tx, rx) = flume::bounded::<ActorCommand>(64);
-    let info = EngineInfo {
-        chip_brand: "Tensa-E2E-MockGPU".to_owned(),
-        nax_verified: true,
-        mtp_available: false,
-        mtp_draft_depth: 0,
-        num_layers: 2,
-        vocab_size: 13,
-        supports_vision: false,
-        image_token_id: 99_999,
-        vision_config: None,
-    };
-    let handle = ActorHandle::from_parts(tx, info);
-    std::thread::spawn(move || {
-        while let Ok(cmd) = rx.recv() {
-            if let ActorCommand::Generate(req) = cmd {
-                let _ = req.tx.send(TokenEvent::Token(10));
-                let mut stats = StreamGenerationStats::default();
-                stats.prompt_tokens = req.prompt_ids.len();
-                stats.generated_tokens = 1;
-                stats.generated_ids = vec![10];
-                stats.ttft_secs = 0.001;
-                stats.decode_secs = 0.001;
-                stats.finish_reason = FinishReason::Stop;
-                metrics.record_generation(&stats);
-                let _ = req.tx.send(TokenEvent::Done {
-                    stats,
-                    saved_state_id: None,
-                });
-            }
-        }
-    });
-    handle
+fn build_minimal_qwen_state(cfg: ServerConfig) -> tensa_server_builtins::qwen4::AppState {
+    let metrics = Arc::new(ServerMetrics::new());
+    let mut acfg = MockQwenActorConfig::fixed(vec![10]);
+    acfg.mtp_used = false;
+    acfg.check_base_state = false;
+    let actor = spawn_default_qwen_actor(acfg, Arc::clone(&metrics));
+    make_qwen4_app_state(
+        cfg,
+        ChatBackend::Fixed(actor),
+        build_minimal_tokenizer(),
+        metrics,
+        32,
+        ConversationStore::open_in_memory().ok(),
+    )
 }
 
 fn build_qwen_router(cfg: ServerConfig) -> Router {
-    let tokenizer = build_minimal_tokenizer();
-    let metrics = Arc::new(ServerMetrics::new());
-    let actor = spawn_minimal_chat_actor(Arc::clone(&metrics));
-    let rate_limiter = Arc::new(ArcSwap::from_pointee(middleware::build_rate_limiter(&cfg)));
-    let state = AppState {
-        config: Arc::new(ArcSwap::from_pointee(cfg)),
-        backend: ChatBackend::Fixed(actor),
-        tokenizer: tokenizer.into(),
-        guidance: None.into(),
-        metrics,
-        concurrency: Arc::new(Semaphore::new(32)),
-        rate_limiter,
-        store: ConversationStore::open_in_memory().ok(),
-    };
-    build_router(state)
+    build_router(build_minimal_qwen_state(cfg))
 }
 
 struct BarePlatform {
@@ -278,23 +149,15 @@ struct BarePlatform {
 }
 
 fn build_bare_platform() -> BarePlatform {
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let driver = Arc::new(MockDriver {
-        allocated: Arc::new(AtomicU64::new(0)),
-    });
-    let models = ModelManager::new(driver, RuntimeConfig::default());
-    let jobs = JobManager::new();
-    let artifacts = ArtifactStore::open(tmp.path()).expect("artifact store");
-    let state = TensaServerState::new(
-        models.clone(),
-        jobs.clone(),
-        artifacts.clone(),
-        "0.10.0-e2e",
-    );
+    let driver = Arc::new(MockMemoryDriver::named(
+        "Tensa-E2E-MockGPU",
+        32 * 1024 * 1024 * 1024,
+    ));
+    let (tmp, models, jobs, artifacts, state) =
+        new_platform_bundle(driver, RuntimeConfig::default(), "0.10.0-e2e");
     let shutdown = state.shutdown_signal();
-    let router = build_platform_router(state);
     BarePlatform {
-        router,
+        router: build_platform_router(state),
         models,
         jobs,
         artifacts,
@@ -304,35 +167,14 @@ fn build_bare_platform() -> BarePlatform {
 }
 
 fn build_platform_with_plugins(plugins: PluginRegistry, with_chat: bool) -> BarePlatform {
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let driver = Arc::new(MockDriver {
-        allocated: Arc::new(AtomicU64::new(0)),
-    });
-    let models = ModelManager::new(driver, RuntimeConfig::default());
-    let jobs = JobManager::new();
-    let artifacts = ArtifactStore::open(tmp.path()).expect("artifact store");
-    let mut state = TensaServerState::new(
-        models.clone(),
-        jobs.clone(),
-        artifacts.clone(),
-        "0.10.0-e2e",
-    );
+    let driver = Arc::new(MockMemoryDriver::named(
+        "Tensa-E2E-MockGPU",
+        32 * 1024 * 1024 * 1024,
+    ));
+    let (tmp, models, jobs, artifacts, mut state) =
+        new_platform_bundle(driver, RuntimeConfig::default(), "0.10.0-e2e");
     if with_chat {
-        let cfg = ServerConfig::default();
-        let tokenizer = build_minimal_tokenizer();
-        let metrics = Arc::new(ServerMetrics::new());
-        let actor = spawn_minimal_chat_actor(Arc::clone(&metrics));
-        let rate_limiter = Arc::new(ArcSwap::from_pointee(middleware::build_rate_limiter(&cfg)));
-        state = state.with_chat(AppState {
-            config: Arc::new(ArcSwap::from_pointee(cfg)),
-            backend: ChatBackend::Fixed(actor),
-            tokenizer: tokenizer.into(),
-            guidance: None.into(),
-            metrics,
-            concurrency: Arc::new(Semaphore::new(32)),
-            rate_limiter,
-            store: ConversationStore::open_in_memory().ok(),
-        });
+        state = state.with_chat(build_minimal_qwen_state(ServerConfig::default()));
     }
     let applied = {
         let mut ctx = PluginContext {
@@ -355,102 +197,6 @@ fn build_platform_with_plugins(plugins: PluginRegistry, with_chat: bool) -> Bare
         shutdown,
         _tmp: tmp,
     }
-}
-
-async fn send_req(
-    app: &Router,
-    method: Method,
-    uri: &str,
-    headers: &[(&str, &str)],
-    body: Option<Vec<u8>>,
-) -> (StatusCode, HeaderMap, Vec<u8>) {
-    let mut builder = Request::builder().method(method).uri(uri);
-    for &(k, v) in headers {
-        builder = builder.header(k, v);
-    }
-    let req = builder
-        .body(match body {
-            Some(bytes) => Body::from(bytes),
-            None => Body::empty(),
-        })
-        .expect("build request");
-    let resp = app.clone().oneshot(req).await.expect("oneshot");
-    let status = resp.status();
-    let hdrs = resp.headers().clone();
-    let bytes = to_bytes(resp.into_body(), 4 * 1024 * 1024)
-        .await
-        .expect("read body")
-        .to_vec();
-    (status, hdrs, bytes)
-}
-
-async fn post_json(app: &Router, uri: &str, payload: &Value) -> (StatusCode, Value) {
-    let (status, _, bytes) = send_req(
-        app,
-        Method::POST,
-        uri,
-        &[("content-type", "application/json")],
-        Some(payload.to_string().into_bytes()),
-    )
-    .await;
-    let parsed = serde_json::from_slice(&bytes)
-        .unwrap_or_else(|_| json!({ "_raw": String::from_utf8_lossy(&bytes).to_string() }));
-    (status, parsed)
-}
-
-fn minimal_wav_pcm16_16k(num_samples: usize) -> Vec<u8> {
-    let data_len = (num_samples * 2) as u32;
-    let mut out = Vec::with_capacity(44 + data_len as usize);
-    out.extend_from_slice(b"RIFF");
-    out.extend_from_slice(&(36 + data_len).to_le_bytes());
-    out.extend_from_slice(b"WAVE");
-    out.extend_from_slice(b"fmt ");
-    out.extend_from_slice(&16_u32.to_le_bytes());
-    out.extend_from_slice(&1_u16.to_le_bytes()); // PCM
-    out.extend_from_slice(&1_u16.to_le_bytes()); // mono
-    out.extend_from_slice(&16_000_u32.to_le_bytes());
-    out.extend_from_slice(&32_000_u32.to_le_bytes());
-    out.extend_from_slice(&2_u16.to_le_bytes());
-    out.extend_from_slice(&16_u16.to_le_bytes());
-    out.extend_from_slice(b"data");
-    out.extend_from_slice(&data_len.to_le_bytes());
-    for i in 0..num_samples {
-        let s = ((i as f32 * 0.05).sin() * 4000.0) as i16;
-        out.extend_from_slice(&s.to_le_bytes());
-    }
-    out
-}
-
-fn minimal_png_bytes(w: u32, h: u32) -> Vec<u8> {
-    let img = RgbImage::from_pixel(w, h, Rgb([42, 128, 210]));
-    let mut buf = Cursor::new(Vec::new());
-    img.write_to(&mut buf, ImageFormat::Png)
-        .expect("encode png");
-    buf.into_inner()
-}
-
-fn build_multipart_body(boundary: &str, parts: &[(&str, Option<&str>, &[u8])]) -> Vec<u8> {
-    let mut body = Vec::new();
-    for &(name, filename, content) in parts {
-        body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
-        if let Some(fname) = filename {
-            body.extend_from_slice(
-                format!(
-                    "Content-Disposition: form-data; name=\"{name}\"; \
-                     filename=\"{fname}\"\r\nContent-Type: application/octet-stream\r\n\r\n"
-                )
-                .as_bytes(),
-            );
-        } else {
-            body.extend_from_slice(
-                format!("Content-Disposition: form-data; name=\"{name}\"\r\n\r\n").as_bytes(),
-            );
-        }
-        body.extend_from_slice(content);
-        body.extend_from_slice(b"\r\n");
-    }
-    body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
-    body
 }
 
 /// Pure safe Rust SHA-1 (RFC 3174) strictly for verifying RFC 6455 `Sec-WebSocket-Accept`
@@ -665,7 +411,7 @@ async fn test_ws_realtime_non_upgrade_http_get_rejected() {
     let Some((h, _m)) = build_realtime_harness().await else {
         return;
     };
-    let (status, _, _) = send_req(&h.router, Method::GET, "/v1/realtime", &[], None).await;
+    let (status, _, _) = get_req(&h.router, "/v1/realtime").await;
     assert!(
         status == StatusCode::BAD_REQUEST || status == StatusCode::UPGRADE_REQUIRED,
         "plain HTTP GET to /v1/realtime must fail WS upgrade, got {status}"
@@ -677,27 +423,14 @@ async fn test_ws_realtime_upgrade_handshake_and_model_unavailable_error_frame() 
     let Some((h, _m)) = build_realtime_harness().await else {
         return;
     };
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let addr = listener.local_addr().expect("addr");
-    let shutdown = h.shutdown.clone();
-    let server = tokio::spawn(async move {
-        serve_listener_with_shutdown(
-            listener,
-            h.router,
-            None,
-            Vec::new(),
-            "realtime-e2e".to_owned(),
-            shutdown,
-        )
-        .await
-    });
+    let (addr, server) = spawn_loopback_server(h.router, h.shutdown.clone(), "realtime-e2e").await;
 
     let (mut stream, mut pending, _head) = ws_connect_loopback(addr, "/v1/realtime").await;
     let (opcode, payload) = ws_read_frame(&mut stream, &mut pending)
         .await
         .expect("server must send JSON error frame when composite models cannot load");
     assert_eq!(opcode, 1, "expected RFC 6455 text frame (opcode=1)");
-    let ev: Value = serde_json::from_slice(&payload).expect("valid JSON ServerEvent");
+    let ev = parse_json(&payload);
     assert_eq!(ev["type"], "error");
     assert_eq!(ev["error"]["code"], "model_unavailable");
 
@@ -715,35 +448,21 @@ async fn test_ws_atd_session_upgrade_handshake_and_error_frame() {
     let Some((h, _m)) = build_realtime_harness().await else {
         return;
     };
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let addr = listener.local_addr().expect("addr");
-    let shutdown = h.shutdown.clone();
-    let server = tokio::spawn(async move {
-        serve_listener_with_shutdown(
-            listener,
-            h.router,
-            None,
-            Vec::new(),
-            "atd-e2e".to_owned(),
-            shutdown,
-        )
-        .await
-    });
+    let (addr, server) = spawn_loopback_server(h.router, h.shutdown.clone(), "atd-e2e").await;
 
     let (mut stream, mut pending, _head) = ws_connect_loopback(addr, "/v1/atd/session").await;
     let (opcode, payload) = ws_read_frame(&mut stream, &mut pending)
         .await
         .expect("ATD WS must emit error frame when weights unavailable");
     assert_eq!(opcode, 1);
-    let ev: Value = serde_json::from_slice(&payload).expect("valid JSON");
+    let ev = parse_json(&payload);
     assert!(
         ev["error"].as_str().is_some_and(|s| !s.is_empty()),
         "expected non-empty error string, got {ev}"
     );
 
     drop(stream);
-    h.shutdown.trigger();
-    let _ = tokio::time::timeout(Duration::from_secs(3), server).await;
+    stop_server(&h.shutdown, server).await;
 }
 
 #[tokio::test]
@@ -751,7 +470,7 @@ async fn test_ws_atd_session_non_upgrade_http_rejected() {
     let Some((h, _m)) = build_realtime_harness().await else {
         return;
     };
-    let (status, _, _) = send_req(&h.router, Method::GET, "/v1/atd/session", &[], None).await;
+    let (status, _, _) = get_req(&h.router, "/v1/atd/session").await;
     assert!(
         status == StatusCode::BAD_REQUEST || status == StatusCode::UPGRADE_REQUIRED,
         "plain HTTP GET to /v1/atd/session must fail WS upgrade, got {status}"
@@ -763,20 +482,8 @@ async fn test_ws_realtime_client_disconnect_before_complete_clean_shutdown() {
     let Some((h, _m)) = build_realtime_harness().await else {
         return;
     };
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let addr = listener.local_addr().expect("addr");
-    let shutdown = h.shutdown.clone();
-    let server = tokio::spawn(async move {
-        serve_listener_with_shutdown(
-            listener,
-            h.router,
-            None,
-            Vec::new(),
-            "disconnect-e2e".to_owned(),
-            shutdown,
-        )
-        .await
-    });
+    let (addr, server) =
+        spawn_loopback_server(h.router, h.shutdown.clone(), "disconnect-e2e").await;
 
     // Connect, immediately drop socket without reading or sending Close frame.
     let (stream, _, _) = ws_connect_loopback(addr, "/v1/realtime").await;
@@ -812,18 +519,23 @@ async fn test_realtime_chat_post_invalid_json_and_missing_messages_rejected() {
     let Some((h, _m)) = build_realtime_harness().await else {
         return;
     };
-    let (status_bad_json, _, _) = send_req(
+    expect_req(
         &h.router,
         Method::POST,
         "/v1/realtime/chat",
         &[("content-type", "application/json")],
         Some(b"{not valid json".to_vec()),
+        StatusCode::BAD_REQUEST,
     )
     .await;
-    assert_eq!(status_bad_json, StatusCode::BAD_REQUEST);
 
-    let (status_missing, _) = post_json(&h.router, "/v1/realtime/chat", &json!({})).await;
-    assert_eq!(status_missing, StatusCode::UNPROCESSABLE_ENTITY);
+    expect_post(
+        &h.router,
+        "/v1/realtime/chat",
+        &json!({}),
+        StatusCode::UNPROCESSABLE_ENTITY,
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -943,8 +655,7 @@ async fn test_realtime_plugin_skips_registration_when_no_model_dirs_exist() {
         h.models.list_models().is_empty(),
         "nonexistent model dirs must not register ghost models"
     );
-    let (status, _, _) = send_req(&h.router, Method::GET, "/v1/realtime", &[], None).await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
+    expect_get(&h.router, "/v1/realtime", StatusCode::NOT_FOUND).await;
 }
 
 // ================================================================================================
@@ -1014,44 +725,49 @@ async fn test_decide_missing_required_fields_and_invalid_schema_rejected() {
     };
 
     // Missing `questions`
-    let (s1, _) = post_json(&h.router, "/v1/decide", &json!({ "state": "hello" })).await;
-    assert_eq!(s1, StatusCode::UNPROCESSABLE_ENTITY);
+    expect_post(
+        &h.router,
+        "/v1/decide",
+        &json!({ "state": "hello" }),
+        StatusCode::UNPROCESSABLE_ENTITY,
+    )
+    .await;
 
     // Unknown question schema type
-    let (s2, _) = post_json(
+    expect_post(
         &h.router,
         "/v1/decide",
         &json!({
             "state": "hello",
             "questions": { "q": { "type": "unknown_kind", "instructions": "x" } }
         }),
+        StatusCode::UNPROCESSABLE_ENTITY,
     )
     .await;
-    assert_eq!(s2, StatusCode::UNPROCESSABLE_ENTITY);
 
     // Invalid `criteria` type (scalar integer instead of map/list)
-    let (s3, _) = post_json(
+    expect_post(
         &h.router,
         "/v1/decide",
         &json!({
             "state": "hello",
             "questions": { "q": { "type": "choice", "instructions": "x", "criteria": 42 } }
         }),
+        StatusCode::UNPROCESSABLE_ENTITY,
     )
     .await;
-    assert_eq!(s3, StatusCode::UNPROCESSABLE_ENTITY);
 
     // Missing `instructions` inside question
-    let (s4, _) = post_json(
+    expect_post(
         &h.router,
         "/v1/decide",
         &json!({
             "state": "hello",
             "questions": { "q": { "type": "noul" } }
         }),
+        StatusCode::UNPROCESSABLE_ENTITY,
     )
     .await;
-    assert_eq!(s4, StatusCode::UNPROCESSABLE_ENTITY);
 }
 
 #[tokio::test]
@@ -1060,16 +776,12 @@ async fn test_decide_non_decider_model_id_rejected_400() {
     let Some(h) = build_decide_harness(Some(tmp.path().to_path_buf())) else {
         return;
     };
-    h.models.register_model(
-        ModelDescriptor {
-            id: "fake-chat-model".to_owned(),
-            family: "qwen".to_owned(),
-            capabilities: vec![ModelCapability::Chat],
-            estimated_bytes: 1024,
-            source_path: None,
-            default_keep_alive_s: Some(60),
-        },
-        Arc::new(StubLoader),
+    register_stub_model(
+        &h.models,
+        "fake-chat-model",
+        "qwen",
+        ModelCapability::Chat,
+        1024,
     );
     let (status, body) = post_json(
         &h.router,
@@ -1121,10 +833,9 @@ async fn test_decide_adapters_valid_registration_appears_in_runtime_models_201()
     assert_eq!(body["baseModelId"], "strands-decider-e2b");
     assert_eq!(body["status"], "registered");
 
-    let (rt_status, _, rt_bytes) =
-        send_req(&h.router, Method::GET, "/v1/runtime/models", &[], None).await;
+    let (rt_status, _, rt_bytes) = get_req(&h.router, "/v1/runtime/models").await;
     assert_eq!(rt_status, StatusCode::OK);
-    let rt_json: Value = serde_json::from_slice(&rt_bytes).expect("json");
+    let rt_json = parse_json(&rt_bytes);
     let found = rt_json["models"]
         .as_array()
         .expect("models array")
@@ -1152,13 +863,13 @@ async fn test_decide_adapters_duplicate_and_reserved_ids_rejected() {
         return;
     };
 
-    let (s_ok, _) = post_json(
+    expect_post(
         &h.router,
         "/v1/decide/adapters",
         &json!({ "id": "dup-adapter", "adapterDir": dir_str }),
+        StatusCode::CREATED,
     )
     .await;
-    assert_eq!(s_ok, StatusCode::CREATED);
 
     let (s_dup, dup_body) = post_json(
         &h.router,
@@ -1193,43 +904,43 @@ async fn test_decide_adapters_path_traversal_and_missing_files_rejected_400() {
     };
 
     // Path traversal `..`
-    let (s_trav, _) = post_json(
+    expect_post(
         &h.router,
         "/v1/decide/adapters",
         &json!({
             "id": "trav-lora",
             "adapterDir": format!("{}/../etc", adapter_tmp.path().display()),
         }),
+        StatusCode::BAD_REQUEST,
     )
     .await;
-    assert_eq!(s_trav, StatusCode::BAD_REQUEST);
 
     // Missing adapter_config.json
-    let (s_no_cfg, _) = post_json(
+    expect_post(
         &h.router,
         "/v1/decide/adapters",
         &json!({
             "id": "no-cfg-lora",
             "adapterDir": adapter_tmp.path().display().to_string(),
         }),
+        StatusCode::BAD_REQUEST,
     )
     .await;
-    assert_eq!(s_no_cfg, StatusCode::BAD_REQUEST);
 
     // Has config but missing safetensors
     tokio::fs::write(adapter_tmp.path().join("adapter_config.json"), b"{}")
         .await
         .expect("cfg");
-    let (s_no_st, _) = post_json(
+    expect_post(
         &h.router,
         "/v1/decide/adapters",
         &json!({
             "id": "no-st-lora",
             "adapterDir": adapter_tmp.path().display().to_string(),
         }),
+        StatusCode::BAD_REQUEST,
     )
     .await;
-    assert_eq!(s_no_st, StatusCode::BAD_REQUEST);
 
     // Valid files but unknown baseModelId -> 404
     tokio::fs::write(adapter_tmp.path().join("adapter_model.safetensors"), b"ok")
@@ -1255,7 +966,7 @@ async fn test_decide_adapters_deny_unknown_fields_rejected_422() {
     let Some(h) = build_decide_harness(Some(base_tmp.path().to_path_buf())) else {
         return;
     };
-    let (status, _) = post_json(
+    expect_post(
         &h.router,
         "/v1/decide/adapters",
         &json!({
@@ -1263,9 +974,9 @@ async fn test_decide_adapters_deny_unknown_fields_rejected_422() {
             "adapterDir": base_tmp.path().display().to_string(),
             "unexpectedField": true,
         }),
+        StatusCode::UNPROCESSABLE_ENTITY,
     )
     .await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
 }
 
 // ================================================================================================
@@ -1363,17 +1074,7 @@ async fn test_tts_speech_no_registered_model_returns_503() {
 #[tokio::test]
 async fn test_tts_speech_wrong_model_type_returns_500() {
     let h = build_bare_platform();
-    h.models.register_model(
-        ModelDescriptor {
-            id: "stub-tts".to_owned(),
-            family: "stub".to_owned(),
-            capabilities: vec![ModelCapability::Tts],
-            estimated_bytes: 1024,
-            source_path: None,
-            default_keep_alive_s: Some(60),
-        },
-        Arc::new(StubLoader),
-    );
+    register_stub_model(&h.models, "stub-tts", "stub", ModelCapability::Tts, 1024);
     let (status, body) = post_json(
         &h.router,
         "/v1/audio/speech",
@@ -1416,30 +1117,28 @@ async fn test_tts_chunk_preview_splits_long_text_and_clamps_max_units() {
 #[tokio::test]
 async fn test_tts_voices_invalid_name_traversal_and_invalid_audio_kind_rejected_400() {
     let h = build_bare_platform();
-    let (s_trav, _, b_trav) =
-        send_req(&h.router, Method::GET, "/v1/audio/voices/..evil", &[], None).await;
+    let (s_trav, _, b_trav) = get_req(&h.router, "/v1/audio/voices/..evil").await;
     assert_eq!(s_trav, StatusCode::BAD_REQUEST);
-    let parsed: Value = serde_json::from_slice(&b_trav).expect("json");
+    let parsed = parse_json(&b_trav);
     assert_eq!(parsed["code"], "invalid_voice_name");
 
-    let (s_kind, _, b_kind) = send_req(
-        &h.router,
-        Method::GET,
-        "/v1/audio/voices/valid_voice/audio/invalid_kind",
-        &[],
-        None,
-    )
-    .await;
+    let (s_kind, _, b_kind) =
+        get_req(&h.router, "/v1/audio/voices/valid_voice/audio/invalid_kind").await;
     assert_eq!(s_kind, StatusCode::BAD_REQUEST);
-    let parsed_kind: Value = serde_json::from_slice(&b_kind).expect("json");
+    let parsed_kind = parse_json(&b_kind);
     assert_eq!(parsed_kind["code"], "invalid_audio_kind");
 }
 
 #[tokio::test]
 async fn test_tts_speech_missing_required_input_field_rejected_422() {
     let h = build_bare_platform();
-    let (status, _) = post_json(&h.router, "/v1/audio/speech", &json!({ "speed": 1.0 })).await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    expect_post(
+        &h.router,
+        "/v1/audio/speech",
+        &json!({ "speed": 1.0 }),
+        StatusCode::UNPROCESSABLE_ENTITY,
+    )
+    .await;
 }
 
 // ================================================================================================
@@ -1463,7 +1162,7 @@ async fn test_asr_transcriptions_missing_file_field_and_empty_file_rejected_400(
     )
     .await;
     assert_eq!(s1, StatusCode::BAD_REQUEST);
-    let j1: Value = serde_json::from_slice(&bytes1).expect("json");
+    let j1 = parse_json(&bytes1);
     assert_eq!(j1["code"], "missing_audio");
 
     // Empty 0-byte file field
@@ -1477,7 +1176,7 @@ async fn test_asr_transcriptions_missing_file_field_and_empty_file_rejected_400(
     )
     .await;
     assert_eq!(s2, StatusCode::BAD_REQUEST);
-    let j2: Value = serde_json::from_slice(&bytes2).expect("json");
+    let j2 = parse_json(&bytes2);
     assert_eq!(j2["code"], "missing_audio");
 }
 
@@ -1503,7 +1202,7 @@ async fn test_asr_transcriptions_invalid_language_code_rejected_400() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    let j: Value = serde_json::from_slice(&bytes).expect("json");
+    let j = parse_json(&bytes);
     assert_eq!(j["code"], "invalid_language");
 }
 
@@ -1529,7 +1228,7 @@ async fn test_asr_transcriptions_valid_wav_no_model_returns_503() {
     )
     .await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-    let j: Value = serde_json::from_slice(&bytes).expect("json");
+    let j = parse_json(&bytes);
     assert_eq!(j["code"], "asr_model_unavailable");
 }
 
@@ -1562,7 +1261,7 @@ async fn test_asr_transcribe_dual_invalid_json_and_invalid_base64_rejected_400()
     )
     .await;
     assert_eq!(s1, StatusCode::BAD_REQUEST);
-    let j1: Value = serde_json::from_slice(&bytes1).expect("json");
+    let j1 = parse_json(&bytes1);
     assert_eq!(j1["code"], "invalid_json");
 
     let (s2, b2) = post_json(
@@ -1707,17 +1406,7 @@ async fn test_videos_generations_empty_prompt_and_bad_fps_rejected_400() {
 async fn test_videos_generations_ltx_invalid_num_frames_stage1_dims_ctx_and_conditioning_rejected_400()
  {
     let h = build_bare_platform();
-    h.models.register_model(
-        ModelDescriptor {
-            id: "ltx-2.5".to_owned(),
-            family: "ltx".to_owned(),
-            capabilities: vec![ModelCapability::Video],
-            estimated_bytes: 1024,
-            source_path: None,
-            default_keep_alive_s: Some(60),
-        },
-        Arc::new(StubLoader),
-    );
+    register_stub_model(&h.models, "ltx-2.5", "ltx", ModelCapability::Video, 1024);
 
     let cases = [
         (
@@ -1759,17 +1448,7 @@ async fn test_videos_generations_ltx_invalid_num_frames_stage1_dims_ctx_and_cond
 #[tokio::test]
 async fn test_videos_generations_wan_invalid_frames_dims_steps_guidance_shift_rejected_400() {
     let h = build_bare_platform();
-    h.models.register_model(
-        ModelDescriptor {
-            id: "wan-2.2-5b".to_owned(),
-            family: "wan".to_owned(),
-            capabilities: vec![ModelCapability::Video],
-            estimated_bytes: 1024,
-            source_path: None,
-            default_keep_alive_s: Some(60),
-        },
-        Arc::new(StubLoader),
-    );
+    register_stub_model(&h.models, "wan-2.2-5b", "wan", ModelCapability::Video, 1024);
 
     let cases = [
         (
@@ -1822,10 +1501,9 @@ async fn test_music_presets_returns_nonempty_catalog_and_generations_validation(
     let h = build_bare_platform();
 
     // 1. GET /v1/music/presets works even with no music model registered
-    let (s_presets, _, bytes) =
-        send_req(&h.router, Method::GET, "/v1/music/presets", &[], None).await;
+    let (s_presets, _, bytes) = get_req(&h.router, "/v1/music/presets").await;
     assert_eq!(s_presets, StatusCode::OK);
-    let presets_json: Value = serde_json::from_slice(&bytes).expect("json");
+    let presets_json = parse_json(&bytes);
     assert!(
         !presets_json["presets"]
             .as_array()
@@ -1845,16 +1523,12 @@ async fn test_music_presets_returns_nonempty_catalog_and_generations_validation(
     assert_eq!(b_503["code"], "music_model_unavailable");
 
     // 3. Register dummy music model and validate request constraints
-    h.models.register_model(
-        ModelDescriptor {
-            id: "ace-music".to_owned(),
-            family: "ace-music".to_owned(),
-            capabilities: vec![ModelCapability::Music],
-            estimated_bytes: 1024,
-            source_path: None,
-            default_keep_alive_s: Some(60),
-        },
-        Arc::new(StubLoader),
+    register_stub_model(
+        &h.models,
+        "ace-music",
+        "ace-music",
+        ModelCapability::Music,
+        1024,
     );
     let cases = [
         (json!({ "preset": "no-such-preset" }), "unknown_preset"),
@@ -1889,7 +1563,7 @@ async fn test_svg_vectorize_json_invalid_base64_empty_and_bad_options_rejected_4
     )
     .await;
     assert_eq!(s_bad_json, StatusCode::BAD_REQUEST);
-    let j: Value = serde_json::from_slice(&bytes).expect("json");
+    let j = parse_json(&bytes);
     assert_eq!(j["code"], "invalid_json");
 
     let (s_b64, b_b64) = post_json(
@@ -1937,7 +1611,7 @@ async fn test_svg_vectorize_multipart_missing_file_and_valid_png_no_model_503() 
     )
     .await;
     assert_eq!(s1, StatusCode::BAD_REQUEST);
-    let j1: Value = serde_json::from_slice(&bytes1).expect("json");
+    let j1 = parse_json(&bytes1);
     assert_eq!(j1["code"], "missing_image");
 
     let png = minimal_png_bytes(16, 16);
@@ -1951,7 +1625,7 @@ async fn test_svg_vectorize_multipart_missing_file_and_valid_png_no_model_503() 
     )
     .await;
     assert_eq!(s2, StatusCode::SERVICE_UNAVAILABLE);
-    let j2: Value = serde_json::from_slice(&bytes2).expect("json");
+    let j2 = parse_json(&bytes2);
     assert_eq!(j2["code"], "svg_model_unavailable");
 }
 
@@ -1978,14 +1652,7 @@ async fn test_artifacts_get_byte_integrity_content_type_cache_control_and_delete
         .expect("store png artifact");
 
     // GET raw bytes + Content-Type + Content-Length + immutable Cache-Control
-    let (status, hdrs, body) = send_req(
-        &h.router,
-        Method::GET,
-        &format!("/v1/artifacts/{}", meta.id),
-        &[],
-        None,
-    )
-    .await;
+    let (status, hdrs, body) = get_req(&h.router, &format!("/v1/artifacts/{}", meta.id)).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
         body, png,
@@ -2007,49 +1674,40 @@ async fn test_artifacts_get_byte_integrity_content_type_cache_control_and_delete
     );
 
     // GET metadata
-    let (s_meta, _, meta_bytes) = send_req(
-        &h.router,
-        Method::GET,
-        &format!("/v1/artifacts/{}/meta", meta.id),
-        &[],
-        None,
-    )
-    .await;
+    let (s_meta, _, meta_bytes) =
+        get_req(&h.router, &format!("/v1/artifacts/{}/meta", meta.id)).await;
     assert_eq!(s_meta, StatusCode::OK);
-    let meta_json: Value = serde_json::from_slice(&meta_bytes).expect("json");
+    let meta_json = parse_json(&meta_bytes);
     assert_eq!(meta_json["url"], format!("/v1/artifacts/{}", meta.id));
     assert_eq!(meta_json["sizeBytes"], png.len());
 
     // DELETE symmetry: 204 -> subsequent GET, meta GET, and second DELETE all 404
-    let (s_del, _, _) = send_req(
+    expect_req(
         &h.router,
         Method::DELETE,
         &format!("/v1/artifacts/{}", meta.id),
         &[],
         None,
+        StatusCode::NO_CONTENT,
     )
     .await;
-    assert_eq!(s_del, StatusCode::NO_CONTENT);
 
-    let (s_after_get, _, _) = send_req(
+    expect_get(
         &h.router,
-        Method::GET,
         &format!("/v1/artifacts/{}", meta.id),
-        &[],
-        None,
+        StatusCode::NOT_FOUND,
     )
     .await;
-    assert_eq!(s_after_get, StatusCode::NOT_FOUND);
 
-    let (s_after_del, _, _) = send_req(
+    expect_req(
         &h.router,
         Method::DELETE,
         &format!("/v1/artifacts/{}", meta.id),
         &[],
         None,
+        StatusCode::NOT_FOUND,
     )
     .await;
-    assert_eq!(s_after_del, StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]
@@ -2057,15 +1715,12 @@ async fn test_jobs_sse_events_streams_initial_and_live_progress_until_terminal_a
     let h = build_bare_platform();
 
     // Unknown job events -> 404
-    let (s_404, _, _) = send_req(
+    expect_get(
         &h.router,
-        Method::GET,
         "/v1/jobs/does-not-exist/events",
-        &[],
-        None,
+        StatusCode::NOT_FOUND,
     )
     .await;
-    assert_eq!(s_404, StatusCode::NOT_FOUND);
 
     let (record, _cancel) = h.jobs.create(ModelCapability::Music, "ace-music");
     let job_id = record.id.clone();
@@ -2120,15 +1775,15 @@ async fn test_jobs_cancel_closes_sse_stream_with_cancelled_terminal_event() {
     let jid_cancel = job_id.clone();
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(30)).await;
-        let (status, _, _) = send_req(
+        expect_req(
             &router_cancel,
             Method::POST,
             &format!("/v1/jobs/{jid_cancel}/cancel"),
             &[],
             None,
+            StatusCode::OK,
         )
         .await;
-        assert_eq!(status, StatusCode::OK);
     });
 
     let req = Request::builder()
@@ -2156,27 +1811,19 @@ async fn test_jobs_cancel_closes_sse_stream_with_cancelled_terminal_event() {
 #[tokio::test]
 async fn test_runtime_status_models_load_pin_unload_and_unload_all_lifecycle() {
     let h = build_bare_platform();
-    h.models.register_model(
-        ModelDescriptor {
-            id: "demo-m1".to_owned(),
-            family: "demo".to_owned(),
-            capabilities: vec![ModelCapability::Tts],
-            estimated_bytes: 4 * 1024 * 1024,
-            source_path: None,
-            default_keep_alive_s: Some(120),
-        },
-        Arc::new(StubLoader),
+    register_stub_model(
+        &h.models,
+        "demo-m1",
+        "demo",
+        ModelCapability::Tts,
+        4 * 1024 * 1024,
     );
-    h.models.register_model(
-        ModelDescriptor {
-            id: "demo-m2".to_owned(),
-            family: "demo".to_owned(),
-            capabilities: vec![ModelCapability::Asr],
-            estimated_bytes: 4 * 1024 * 1024,
-            source_path: None,
-            default_keep_alive_s: Some(120),
-        },
-        Arc::new(StubLoader),
+    register_stub_model(
+        &h.models,
+        "demo-m2",
+        "demo",
+        ModelCapability::Asr,
+        4 * 1024 * 1024,
     );
 
     // Load m1 pinned, m2 unpinned
@@ -2189,32 +1836,36 @@ async fn test_runtime_status_models_load_pin_unload_and_unload_all_lifecycle() {
     assert_eq!(s1, StatusCode::OK, "body={b1}");
     assert_eq!(b1["pinned"], true);
 
-    let (s2, _) = post_json(
+    expect_post(
         &h.router,
         "/v1/runtime/models/load",
         &json!({ "modelId": "demo-m2", "pin": false }),
+        StatusCode::OK,
     )
     .await;
-    assert_eq!(s2, StatusCode::OK);
 
-    let (s_status, _, status_bytes) =
-        send_req(&h.router, Method::GET, "/v1/runtime/status", &[], None).await;
+    let (s_status, _, status_bytes) = get_req(&h.router, "/v1/runtime/status").await;
     assert_eq!(s_status, StatusCode::OK);
-    let st: Value = serde_json::from_slice(&status_bytes).expect("json");
+    let st = parse_json(&status_bytes);
     assert_eq!(st["loadedModels"], 2);
 
     // Invalid unload missing both modelId and all: true -> 400
-    let (s_bad, _) = post_json(&h.router, "/v1/runtime/models/unload", &json!({})).await;
-    assert_eq!(s_bad, StatusCode::BAD_REQUEST);
+    expect_post(
+        &h.router,
+        "/v1/runtime/models/unload",
+        &json!({}),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
 
     // Unknown model unload -> 404
-    let (s_unk, _) = post_json(
+    expect_post(
         &h.router,
         "/v1/runtime/models/unload",
         &json!({ "modelId": "ghost-model" }),
+        StatusCode::NOT_FOUND,
     )
     .await;
-    assert_eq!(s_unk, StatusCode::NOT_FOUND);
 
     // Explicit unload of m1
     let (s_u1, b_u1) = post_json(
@@ -2242,16 +1893,12 @@ async fn test_runtime_status_models_load_pin_unload_and_unload_all_lifecycle() {
 #[tokio::test]
 async fn test_runtime_events_sse_emits_snapshot_and_model_load_unload_events() {
     let h = build_bare_platform();
-    h.models.register_model(
-        ModelDescriptor {
-            id: "sse-model".to_owned(),
-            family: "demo".to_owned(),
-            capabilities: vec![ModelCapability::Image],
-            estimated_bytes: 2 * 1024 * 1024,
-            source_path: None,
-            default_keep_alive_s: Some(60),
-        },
-        Arc::new(StubLoader),
+    register_stub_model(
+        &h.models,
+        "sse-model",
+        "demo",
+        ModelCapability::Image,
+        2 * 1024 * 1024,
     );
 
     let models_bg = h.models.clone();
@@ -2339,11 +1986,11 @@ async fn test_plugin_registry_custom_v1_and_root_routes_and_body_limit_override(
     }
 
     let h = build_platform_with_plugins(PluginRegistry::new().with_plugin(EchoPlugin), false);
-    let (s1, _, b1) = send_req(&h.router, Method::GET, "/v1/custom/ping", &[], None).await;
+    let (s1, _, b1) = get_req(&h.router, "/v1/custom/ping").await;
     assert_eq!(s1, StatusCode::OK);
     assert_eq!(b1, b"v1-pong");
 
-    let (s2, _, b2) = send_req(&h.router, Method::GET, "/custom-root", &[], None).await;
+    let (s2, _, b2) = get_req(&h.router, "/custom-root").await;
     assert_eq!(s2, StatusCode::OK);
     assert_eq!(b2, b"root-ok");
 }
@@ -2359,10 +2006,8 @@ async fn test_auth_wrong_length_token_prefix_and_public_health_metrics_bypass() 
     let app = build_qwen_router(cfg);
 
     // Public endpoints /health and /metrics must succeed without any Authorization header
-    let (s_health, _, _) = send_req(&app, Method::GET, "/health", &[], None).await;
-    assert_eq!(s_health, StatusCode::OK);
-    let (s_metrics, _, _) = send_req(&app, Method::GET, "/metrics", &[], None).await;
-    assert_eq!(s_metrics, StatusCode::OK);
+    expect_get(&app, "/health", StatusCode::OK).await;
+    expect_get(&app, "/metrics", StatusCode::OK).await;
 
     // Protected route rejections: missing, shorter, longer, 1-byte flip, non-Bearer scheme
     let bad_headers: &[&[(&str, &str)]] = &[
@@ -2376,30 +2021,29 @@ async fn test_auth_wrong_length_token_prefix_and_public_health_metrics_bypass() 
     for hdrs in bad_headers {
         let (status, _, body) = send_req(&app, Method::GET, "/v1/models", hdrs, None).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "headers={hdrs:?}");
-        let j: Value = serde_json::from_slice(&body).expect("json");
+        let j = parse_json(&body);
         assert_eq!(j["error"]["type"], "authentication_error");
     }
 
     // Valid Bearer and x-api-key tokens must pass
-    let (s_bearer, _, _) = send_req(
-        &app,
-        Method::GET,
-        "/v1/models",
-        &[("authorization", "Bearer sk-tensa-secret-key-2026")],
-        None,
-    )
-    .await;
-    assert_eq!(s_bearer, StatusCode::OK);
+    assert_eq!(
+        get_hdr(
+            &app,
+            "/v1/models",
+            "authorization",
+            "Bearer sk-tensa-secret-key-2026",
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
 
-    let (s_xkey, _, _) = send_req(
-        &app,
-        Method::GET,
-        "/v1/models",
-        &[("x-api-key", "sk-tensa-secret-key-2026")],
-        None,
-    )
-    .await;
-    assert_eq!(s_xkey, StatusCode::OK);
+    assert_eq!(
+        get_hdr(&app, "/v1/models", "x-api-key", "sk-tensa-secret-key-2026")
+            .await
+            .0,
+        StatusCode::OK
+    );
 }
 
 #[tokio::test]
@@ -2409,18 +2053,18 @@ async fn test_rate_limiter_enforces_429_with_retry_after_header() {
     cfg.rate_limit_burst = Some(2);
     let app = build_qwen_router(cfg);
 
-    let (s1, _, _) = send_req(&app, Method::GET, "/v1/models", &[], None).await;
-    let (s2, _, _) = send_req(&app, Method::GET, "/v1/models", &[], None).await;
+    let (s1, _, _) = get_req(&app, "/v1/models").await;
+    let (s2, _, _) = get_req(&app, "/v1/models").await;
     assert_eq!(s1, StatusCode::OK);
     assert_eq!(s2, StatusCode::OK);
 
-    let (s3, hdrs3, bytes3) = send_req(&app, Method::GET, "/v1/models", &[], None).await;
+    let (s3, hdrs3, bytes3) = get_req(&app, "/v1/models").await;
     assert_eq!(s3, StatusCode::TOO_MANY_REQUESTS);
     assert!(
         hdrs3.get(header::RETRY_AFTER).is_some(),
         "429 response must include Retry-After header"
     );
-    let j: Value = serde_json::from_slice(&bytes3).expect("json");
+    let j = parse_json(&bytes3);
     assert_eq!(j["error"]["type"], "rate_limit_error");
 }
 
@@ -2491,8 +2135,7 @@ async fn test_host_validation_dns_rebinding_guard_blocks_external_host_allows_lo
         "127.0.0.1:8080",
         "[::1]:8080",
     ] {
-        let (status, _, _) =
-            send_req(&app, Method::GET, "/health", &[("host", ok_host)], None).await;
+        let (status, _, _) = get_hdr(&app, "/health", "host", ok_host).await;
         assert_eq!(
             status,
             StatusCode::OK,
@@ -2505,14 +2148,13 @@ async fn test_host_validation_dns_rebinding_guard_blocks_external_host_allows_lo
         "rebind.internal:8080",
         "192.168.1.50:8080",
     ] {
-        let (status, _, bytes) =
-            send_req(&app, Method::GET, "/health", &[("host", evil_host)], None).await;
+        let (status, _, bytes) = get_hdr(&app, "/health", "host", evil_host).await;
         assert_eq!(
             status,
             StatusCode::FORBIDDEN,
             "external host `{evil_host}` must be 403"
         );
-        let j: Value = serde_json::from_slice(&bytes).expect("json");
+        let j = parse_json(&bytes);
         assert_eq!(j["error"]["type"], "permission_error");
     }
 }
@@ -2634,39 +2276,31 @@ async fn test_concurrent_multi_request_burst_stability_across_endpoints() {
         set.spawn(async move {
             match i % 8 {
                 0 => {
-                    let (s, _, _) = send_req(&app, Method::GET, "/health", &[], None).await;
-                    assert_eq!(s, StatusCode::OK);
+                    expect_get(&app, "/health", StatusCode::OK).await;
                 }
                 1 => {
-                    let (s, _, _) = send_req(&app, Method::GET, "/v1/models", &[], None).await;
-                    assert_eq!(s, StatusCode::OK);
+                    expect_get(&app, "/v1/models", StatusCode::OK).await;
                 }
                 2 => {
-                    let (s, _, _) =
-                        send_req(&app, Method::GET, "/v1/runtime/status", &[], None).await;
-                    assert_eq!(s, StatusCode::OK);
+                    expect_get(&app, "/v1/runtime/status", StatusCode::OK).await;
                 }
                 3 => {
-                    let (s, _, _) =
-                        send_req(&app, Method::GET, "/v1/music/presets", &[], None).await;
-                    assert_eq!(s, StatusCode::OK);
+                    expect_get(&app, "/v1/music/presets", StatusCode::OK).await;
                 }
                 4 => {
-                    let (s, _) = post_json(
+                    expect_post(
                         &app,
                         "/v1/audio/chunk-preview",
                         &json!({ "text": format!("Burst sentence number {i}.") }),
+                        StatusCode::OK,
                     )
                     .await;
-                    assert_eq!(s, StatusCode::OK);
                 }
                 5 => {
-                    let (s, _, _) = send_req(&app, Method::GET, "/v1/jobs", &[], None).await;
-                    assert_eq!(s, StatusCode::OK);
+                    expect_get(&app, "/v1/jobs", StatusCode::OK).await;
                 }
                 6 => {
-                    let (s, _, _) = send_req(&app, Method::GET, "/v1/history", &[], None).await;
-                    assert_eq!(s, StatusCode::OK);
+                    expect_get(&app, "/v1/history", StatusCode::OK).await;
                 }
                 _ => {
                     let (s, body) = post_json(

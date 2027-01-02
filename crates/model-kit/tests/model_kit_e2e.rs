@@ -7,10 +7,15 @@
     clippy::unwrap_used
 )]
 
-use std::{collections::BTreeMap, sync::Arc};
+mod common;
 
-use half::{bf16, f16};
-use safetensors::{Dtype as StDtype, tensor::TensorView};
+use std::sync::Arc;
+
+#[cfg(feature = "cuda")]
+use common::try_cuda_context;
+use common::{TensorMap, bf16_to_le_bytes, f16_to_le_bytes, f32_to_le_bytes, u32_to_le_bytes};
+use half::bf16;
+use safetensors::Dtype as StDtype;
 use tensa_core::{Backend, DeviceBuffer, quantize_bf16_mlx_affine};
 use tensa_cpu::CpuContext;
 use tensa_model_kit::{
@@ -25,11 +30,6 @@ use tensa_ops::{
     ActivationDType, LoadTimeQuantBits, SharedInferOps, SharedLinearWeight,
     SpeculativeDecoderConfig, decode_graph_key,
 };
-
-#[cfg(feature = "cuda")]
-fn try_cuda_context() -> Option<Arc<tensa_cuda::CudaContext>> {
-    tensa_cuda::CudaContext::with_ordinal(0).ok().map(Arc::new)
-}
 
 // ============================================================================
 // 1. Sampler distributions, tie-breaking, penalties, and NaN/edge guards
@@ -280,92 +280,91 @@ fn verify_weight_loader_roundtrip<B: Backend>(dev: Arc<B>) {
     let f32_vals: Vec<f32> = (0..out_dim * in_dim)
         .map(|i| ((i % 19) as f32 - 9.0) * 0.05)
         .collect();
-    let bf16_bytes: Vec<u8> = f32_vals
-        .iter()
-        .flat_map(|&v| bf16::from_f32(v).to_le_bytes())
-        .collect();
-    let f16_bytes: Vec<u8> = (0..16)
-        .flat_map(|i| f16::from_f32(i as f32 * 0.25).to_le_bytes())
-        .collect();
-    let norm_bytes: Vec<u8> = (0..in_dim)
-        .flat_map(|i| bf16::from_f32(0.1 * (i as f32)).to_le_bytes())
-        .collect();
-    let bias_bytes: Vec<u8> = (0..out_dim)
-        .flat_map(|i| (i as f32 * -0.01).to_le_bytes())
-        .collect();
-    let u32_bytes: Vec<u8> = [1_u32, 2, 3, 4]
-        .iter()
-        .flat_map(|v| v.to_le_bytes())
-        .collect();
+    let bf16_bytes = bf16_to_le_bytes(&f32_vals);
+    let f16_vals: Vec<f32> = (0..16).map(|i| i as f32 * 0.25).collect();
+    let norm_vals: Vec<f32> = (0..in_dim).map(|i| 0.1 * (i as f32)).collect();
+    let bias_vals: Vec<f32> = (0..out_dim).map(|i| i as f32 * -0.01).collect();
 
     // Also synthesize a valid MLX affine Q4 triplet [64, 64] with group_size=64.
-    let (w_q, scales, biases) =
+    let (w_q_bytes, scales, biases) =
         quantize_bf16_mlx_affine(&bf16_bytes, out_dim, in_dim, 4, 64).expect("mlx quantize");
-    let w_q_bytes: Vec<u8> = w_q.iter().flat_map(|u| u.to_le_bytes()).collect();
     let s_bytes: Vec<u8> = scales.iter().flat_map(|s| s.to_le_bytes()).collect();
     let b_bytes: Vec<u8> = biases.iter().flat_map(|b| b.to_le_bytes()).collect();
 
-    // Synthesize 3D pre-stacked MLX affine Q4 triplet [2, 32, 64/8] (total out_dim = 64).
-    let raw_u8_bytes: Vec<u8> = (0..32_u8).collect();
-    let scalar_f32_bytes = 2.5_f32.to_le_bytes();
-
-    let mut tensors = BTreeMap::new();
-    tensors.insert(
-        "proj.weight".to_owned(),
-        TensorView::new(StDtype::BF16, vec![out_dim, in_dim], &bf16_bytes).expect("bf16 view"),
-    );
-    tensors.insert(
-        "small_f16".to_owned(),
-        TensorView::new(StDtype::F16, vec![4, 4], &f16_bytes).expect("f16 view"),
-    );
-    tensors.insert(
-        "norm.weight".to_owned(),
-        TensorView::new(StDtype::BF16, vec![in_dim], &norm_bytes).expect("norm view"),
-    );
-    tensors.insert(
-        "proj.bias".to_owned(),
-        TensorView::new(StDtype::F32, vec![out_dim], &bias_bytes).expect("bias view"),
-    );
-    tensors.insert(
-        "meta_u32".to_owned(),
-        TensorView::new(StDtype::U32, vec![4], &u32_bytes).expect("u32 view"),
-    );
-    tensors.insert(
-        "raw_u8".to_owned(),
-        TensorView::new(StDtype::U8, vec![2, 16], &raw_u8_bytes).expect("u8 view"),
-    );
-    tensors.insert(
-        "scalar_scale".to_owned(),
-        TensorView::new(StDtype::F32, vec![], &scalar_f32_bytes).expect("scalar view"),
-    );
-    tensors.insert(
-        "qproj.weight".to_owned(),
-        TensorView::new(StDtype::U32, vec![out_dim, in_dim / 8], &w_q_bytes).expect("wq view"),
-    );
-    tensors.insert(
-        "qproj.scales".to_owned(),
-        TensorView::new(StDtype::BF16, vec![out_dim, 1], &s_bytes).expect("s view"),
-    );
-    tensors.insert(
-        "qproj.biases".to_owned(),
-        TensorView::new(StDtype::BF16, vec![out_dim, 1], &b_bytes).expect("b view"),
-    );
-    tensors.insert(
-        "qmoe3d.weight".to_owned(),
-        TensorView::new(StDtype::U32, vec![2, out_dim / 2, in_dim / 8], &w_q_bytes)
-            .expect("wq3d view"),
-    );
-    tensors.insert(
-        "qmoe3d.scales".to_owned(),
-        TensorView::new(StDtype::BF16, vec![2, out_dim / 2, 1], &s_bytes).expect("s3d view"),
-    );
-    tensors.insert(
-        "qmoe3d.biases".to_owned(),
-        TensorView::new(StDtype::BF16, vec![2, out_dim / 2, 1], &b_bytes).expect("b3d view"),
-    );
-
-    let serialized = safetensors::serialize(&tensors, None).expect("serialize");
-    std::fs::write(&st_path, serialized).expect("write safetensors");
+    let mut st = TensorMap::new();
+    st.insert_bf16("norm.weight", vec![in_dim], &norm_vals);
+    for (name, dt, sh, bytes) in [
+        (
+            "proj.weight",
+            StDtype::BF16,
+            vec![out_dim, in_dim],
+            bf16_bytes,
+        ),
+        (
+            "small_f16",
+            StDtype::F16,
+            vec![4, 4],
+            f16_to_le_bytes(&f16_vals),
+        ),
+        (
+            "proj.bias",
+            StDtype::F32,
+            vec![out_dim],
+            f32_to_le_bytes(&bias_vals),
+        ),
+        (
+            "meta_u32",
+            StDtype::U32,
+            vec![4],
+            u32_to_le_bytes(&[1, 2, 3, 4]),
+        ),
+        ("raw_u8", StDtype::U8, vec![2, 16], (0..32_u8).collect()),
+        (
+            "scalar_scale",
+            StDtype::F32,
+            vec![],
+            2.5_f32.to_le_bytes().to_vec(),
+        ),
+        (
+            "qproj.weight",
+            StDtype::U32,
+            vec![out_dim, in_dim / 8],
+            w_q_bytes.clone(),
+        ),
+        (
+            "qproj.scales",
+            StDtype::BF16,
+            vec![out_dim, 1],
+            s_bytes.clone(),
+        ),
+        (
+            "qproj.biases",
+            StDtype::BF16,
+            vec![out_dim, 1],
+            b_bytes.clone(),
+        ),
+        (
+            "qmoe3d.weight",
+            StDtype::U32,
+            vec![2, out_dim / 2, in_dim / 8],
+            w_q_bytes.clone(),
+        ),
+        (
+            "qmoe3d.scales",
+            StDtype::BF16,
+            vec![2, out_dim / 2, 1],
+            s_bytes,
+        ),
+        (
+            "qmoe3d.biases",
+            StDtype::BF16,
+            vec![2, out_dim / 2, 1],
+            b_bytes,
+        ),
+    ] {
+        st.insert_raw(name, dt, sh, bytes);
+    }
+    st.write_to_file(&st_path);
 
     let loader = ModelWeightLoader::open(Arc::clone(&dev), dir.path()).expect("open loader");
 
@@ -645,14 +644,22 @@ fn verify_kv_cache_full_and_sliding<B: Backend>(dev: Arc<B>, d2d_ops: Option<&Sh
     assert_eq!(kv.layer_capacity(0).expect("cap0"), 12);
     assert_eq!(kv.layer_capacity(1).expect("cap1"), 4);
 
-    // Write 3 tokens into both layers (pre-wrap for sliding window).
-    for pos in 0..3_usize {
-        let k_row = vec![(pos as u8).wrapping_add(10); row_bytes];
-        let v_row = vec![(pos as u8).wrapping_add(100); row_bytes];
+    let write_both = |kv: &mut UnifiedKvCache<B>, pos: usize, k_val: u8, v_val: u8| {
+        let (k_row, v_row) = (vec![k_val; row_bytes], vec![v_val; row_bytes]);
         kv.write_row_bytes(dev.as_ref(), 0, pos, &k_row, &v_row)
             .expect("write L0");
         kv.write_row_bytes(dev.as_ref(), 1, pos, &k_row, &v_row)
             .expect("write L1");
+    };
+
+    // Write 3 tokens into both layers (pre-wrap for sliding window).
+    for pos in 0..3_usize {
+        write_both(
+            &mut kv,
+            pos,
+            (pos as u8).wrapping_add(10),
+            (pos as u8).wrapping_add(100),
+        );
         kv.advance(dev.as_ref(), &[1000 + pos as u32])
             .expect("advance");
     }
@@ -673,12 +680,12 @@ fn verify_kv_cache_full_and_sliding<B: Backend>(dev: Arc<B>, d2d_ops: Option<&Sh
 
     // Mutate and wrap sliding window past window_size=4 (advance up to seq_len == 6).
     for pos in 2..6_usize {
-        let k_row = vec![(pos as u8).wrapping_add(200); row_bytes];
-        let v_row = vec![(pos as u8).wrapping_add(50); row_bytes];
-        kv.write_row_bytes(dev.as_ref(), 0, pos, &k_row, &v_row)
-            .expect("write L0");
-        kv.write_row_bytes(dev.as_ref(), 1, pos, &k_row, &v_row)
-            .expect("write L1");
+        write_both(
+            &mut kv,
+            pos,
+            (pos as u8).wrapping_add(200),
+            (pos as u8).wrapping_add(50),
+        );
         kv.advance(dev.as_ref(), &[2000 + pos as u32])
             .expect("advance");
     }
@@ -706,11 +713,7 @@ fn verify_kv_cache_full_and_sliding<B: Backend>(dev: Arc<B>, d2d_ops: Option<&Sh
 
     // If GPU D2D snapshot was captured, overwrite and verify restore_d2d bit-exactness too!
     if let (Some(ops), Some(d2d)) = (d2d_ops, snap_d2d.as_ref()) {
-        let poison = vec![0xEE_u8; row_bytes];
-        kv.write_row_bytes(dev.as_ref(), 0, 1, &poison, &poison)
-            .expect("poison L0");
-        kv.write_row_bytes(dev.as_ref(), 1, 1, &poison, &poison)
-            .expect("poison L1");
+        write_both(&mut kv, 1, 0xEE, 0xEE);
         kv.clear(dev.as_ref()).expect("clear");
         assert_eq!(kv.seq_len(), 0);
 

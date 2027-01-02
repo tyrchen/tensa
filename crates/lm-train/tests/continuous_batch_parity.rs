@@ -591,3 +591,123 @@ fn test_should_support_top_p_and_deterministic_gumbel_max_sampling() {
     assert_eq!(g1[0].completion_ids.len(), 6);
     assert_eq!(g2[0].completion_ids.len(), 6);
 }
+
+#[test]
+fn test_should_route_fp8_kv_cold_prefill_through_fa2_single_and_varlen() {
+    let cpu = Arc::new(CpuContext::new());
+    let model = build_synthetic_model(
+        Arc::clone(&cpu),
+        CausalLmFamily::Qwen3,
+        BaseQuantMode::Bf16,
+        1444,
+    );
+
+    let mut bf16_engine = ContinuousBatchEngine::new(
+        Arc::clone(&model),
+        ContinuousBatchConfig {
+            max_num_seqs: 4,
+            max_num_batched_tokens: 128,
+            max_model_len: 128,
+            explicit_num_blocks: Some(32),
+            kv_dtype: KvCacheDType::Bf16,
+            enable_prefix_cache: true,
+            enable_cuda_graph_buckets: false,
+            ..ContinuousBatchConfig::default()
+        },
+    )
+    .expect("bf16 engine");
+
+    let mut fp8_engine = ContinuousBatchEngine::new(
+        Arc::clone(&model),
+        ContinuousBatchConfig {
+            max_num_seqs: 4,
+            max_num_batched_tokens: 128,
+            max_model_len: 128,
+            explicit_num_blocks: Some(32),
+            kv_dtype: KvCacheDType::Fp8E4M3,
+            enable_prefix_cache: true,
+            enable_cuda_graph_buckets: false,
+            ..ContinuousBatchConfig::default()
+        },
+    )
+    .expect("fp8 engine");
+
+    let greedy = SamplingParams {
+        max_new_tokens: 1,
+        temperature: 0.0,
+        top_k: 0,
+        top_p: 1.0,
+        stop_token_ids: vec![2],
+    };
+
+    // 1. Cold single-sequence prefill (q_len = 20 >= 8 -> ColdFa2Single): first sampled token must
+    //    match BF16 100% identically because cold prefill computes BF16 FA2 directly!
+    let single_prompt: Vec<u32> = (10..30).collect();
+    let bf16_single = bf16_engine
+        .run_all(vec![BatchRequest {
+            prompt_ids: single_prompt.clone(),
+            params: greedy.clone(),
+            seed: 1,
+        }])
+        .expect("bf16 single");
+    let fp8_single = fp8_engine
+        .run_all(vec![BatchRequest {
+            prompt_ids: single_prompt.clone(),
+            params: greedy.clone(),
+            seed: 1,
+        }])
+        .expect("fp8 single");
+    assert_eq!(
+        fp8_single[0].completion_ids, bf16_single[0].completion_ids,
+        "FP8 cold single prefill first token must match BF16 ColdFa2Single identically"
+    );
+
+    // 2. Cold multi-sequence varlen prefill (3 distinct cold prompts, total >= 8 -> ColdFa2Varlen):
+    //    first sampled tokens must match BF16 ColdFa2Varlen identically!
+    let cold_varlen_reqs: Vec<BatchRequest> = vec![
+        (40..52).collect::<Vec<u32>>(),
+        (55..73).collect::<Vec<u32>>(),
+        (80..95).collect::<Vec<u32>>(),
+    ]
+    .into_iter()
+    .map(|p| BatchRequest {
+        prompt_ids: p,
+        params: greedy.clone(),
+        seed: 2,
+    })
+    .collect();
+    let bf16_varlen = bf16_engine
+        .run_all(cold_varlen_reqs.clone())
+        .expect("bf16 varlen");
+    let fp8_varlen = fp8_engine.run_all(cold_varlen_reqs).expect("fp8 varlen");
+    for (i, (f, b)) in fp8_varlen.iter().zip(&bf16_varlen).enumerate() {
+        assert_eq!(
+            f.completion_ids, b.completion_ids,
+            "FP8 cold varlen prefill first token mismatch at seq {i}"
+        );
+    }
+
+    // 3. Warm prefix-cached prefill + multi-step FP8 decode (exercises warm PagedDecode fallback
+    //    and subsequent paged_gqa_decode_fp8 steps!).
+    let mut warm_prompt = single_prompt;
+    warm_prompt.extend_from_slice(&[35, 36, 37, 38]);
+    let warm_out = fp8_engine
+        .run_all(vec![BatchRequest {
+            prompt_ids: warm_prompt,
+            params: SamplingParams {
+                max_new_tokens: 6,
+                temperature: 0.0,
+                top_k: 0,
+                top_p: 1.0,
+                stop_token_ids: vec![2],
+            },
+            seed: 3,
+        }])
+        .expect("fp8 warm");
+    assert!(warm_out[0].cached_prompt_tokens >= 16);
+    assert!(!warm_out[0].completion_ids.is_empty());
+    fp8_engine
+        .kv_cache()
+        .assert_invariants()
+        .expect("fp8 invariants");
+}

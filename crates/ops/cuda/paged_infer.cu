@@ -254,6 +254,82 @@ TENSA_KERNEL_BOUNDS(32, 8) paged_kv_scatter_fp8(
         (static_cast<ulong>(blk) * p.n_kv_heads + kvh) * p.block_size + off;
     const ulong dst_base = scale_idx * static_cast<ulong>(p.head_dim);
 
+    if (p.head_dim == 128u) {
+        const uint2 kv = __ldg(reinterpret_cast<const uint2*>(k_src + src_base) + lane);
+        const uint2 vv = __ldg(reinterpret_cast<const uint2*>(v_src + src_base) + lane);
+        const float kf0 = bf16_to_f32(static_cast<ushort>(kv.x & 0xFFFFu));
+        const float kf1 = bf16_to_f32(static_cast<ushort>(kv.x >> 16));
+        const float kf2 = bf16_to_f32(static_cast<ushort>(kv.y & 0xFFFFu));
+        const float kf3 = bf16_to_f32(static_cast<ushort>(kv.y >> 16));
+        const float vf0 = bf16_to_f32(static_cast<ushort>(vv.x & 0xFFFFu));
+        const float vf1 = bf16_to_f32(static_cast<ushort>(vv.x >> 16));
+        const float vf2 = bf16_to_f32(static_cast<ushort>(vv.y & 0xFFFFu));
+        const float vf3 = bf16_to_f32(static_cast<ushort>(vv.y >> 16));
+
+        float k_max = fmaxf(0.0f, fmaxf(fmaxf(fabsf(kf0), fabsf(kf1)), fmaxf(fabsf(kf2), fabsf(kf3))));
+        float v_max = fmaxf(0.0f, fmaxf(fmaxf(fabsf(vf0), fabsf(vf1)), fmaxf(fabsf(vf2), fabsf(vf3))));
+        k_max = simd_max(k_max);
+        v_max = simd_max(v_max);
+
+        const float k_sc = fmaxf(k_max / 448.0f, 1e-12f);
+        const float v_sc = fmaxf(v_max / 448.0f, 1e-12f);
+        const float k_inv = 1.0f / k_sc;
+        const float v_inv = 1.0f / v_sc;
+
+        if (lane == 0u) {
+            k_scales[scale_idx] = k_sc;
+            v_scales[scale_idx] = v_sc;
+        }
+        const uint k_pack =
+            static_cast<uint>(tensa_paged_infer_detail::f32_to_e4m3(kf0 * k_inv))
+            | (static_cast<uint>(tensa_paged_infer_detail::f32_to_e4m3(kf1 * k_inv)) << 8)
+            | (static_cast<uint>(tensa_paged_infer_detail::f32_to_e4m3(kf2 * k_inv)) << 16)
+            | (static_cast<uint>(tensa_paged_infer_detail::f32_to_e4m3(kf3 * k_inv)) << 24);
+        const uint v_pack =
+            static_cast<uint>(tensa_paged_infer_detail::f32_to_e4m3(vf0 * v_inv))
+            | (static_cast<uint>(tensa_paged_infer_detail::f32_to_e4m3(vf1 * v_inv)) << 8)
+            | (static_cast<uint>(tensa_paged_infer_detail::f32_to_e4m3(vf2 * v_inv)) << 16)
+            | (static_cast<uint>(tensa_paged_infer_detail::f32_to_e4m3(vf3 * v_inv)) << 24);
+        reinterpret_cast<uint*>(k_pool + dst_base)[lane] = k_pack;
+        reinterpret_cast<uint*>(v_pool + dst_base)[lane] = v_pack;
+        return;
+    }
+
+    if (p.head_dim == 64u) {
+        const uint kv = __ldg(reinterpret_cast<const uint*>(k_src + src_base) + lane);
+        const uint vv = __ldg(reinterpret_cast<const uint*>(v_src + src_base) + lane);
+        const float kf0 = bf16_to_f32(static_cast<ushort>(kv & 0xFFFFu));
+        const float kf1 = bf16_to_f32(static_cast<ushort>(kv >> 16));
+        const float vf0 = bf16_to_f32(static_cast<ushort>(vv & 0xFFFFu));
+        const float vf1 = bf16_to_f32(static_cast<ushort>(vv >> 16));
+
+        float k_max = fmaxf(0.0f, fmaxf(fabsf(kf0), fabsf(kf1)));
+        float v_max = fmaxf(0.0f, fmaxf(fabsf(vf0), fabsf(vf1)));
+        k_max = simd_max(k_max);
+        v_max = simd_max(v_max);
+
+        const float k_sc = fmaxf(k_max / 448.0f, 1e-12f);
+        const float v_sc = fmaxf(v_max / 448.0f, 1e-12f);
+        const float k_inv = 1.0f / k_sc;
+        const float v_inv = 1.0f / v_sc;
+
+        if (lane == 0u) {
+            k_scales[scale_idx] = k_sc;
+            v_scales[scale_idx] = v_sc;
+        }
+        const ushort k_pack = static_cast<ushort>(
+            static_cast<uint>(tensa_paged_infer_detail::f32_to_e4m3(kf0 * k_inv))
+            | (static_cast<uint>(tensa_paged_infer_detail::f32_to_e4m3(kf1 * k_inv)) << 8)
+        );
+        const ushort v_pack = static_cast<ushort>(
+            static_cast<uint>(tensa_paged_infer_detail::f32_to_e4m3(vf0 * v_inv))
+            | (static_cast<uint>(tensa_paged_infer_detail::f32_to_e4m3(vf1 * v_inv)) << 8)
+        );
+        reinterpret_cast<ushort*>(k_pool + dst_base)[lane] = k_pack;
+        reinterpret_cast<ushort*>(v_pool + dst_base)[lane] = v_pack;
+        return;
+    }
+
     float k_max = 0.0f;
     float v_max = 0.0f;
     for (uint d = lane; d < p.head_dim; d += 32u) {
@@ -732,6 +808,12 @@ TENSA_KERNEL_BOUNDS(128, 4) paged_gqa_decode_fp8(
         return;
     }
 
+    __shared__ float e4m3_lut[256];
+    const uint tid = thread_index_in_threadgroup();
+    e4m3_lut[tid] = tensa_paged_infer_detail::e4m3_to_f32(static_cast<uchar>(tid));
+    e4m3_lut[tid + 128u] = tensa_paged_infer_detail::e4m3_to_f32(static_cast<uchar>(tid + 128u));
+    __syncthreads();
+
     const uint gqa = p.n_heads / p.n_kv_heads;
     const uint kvh = qh / gqa;
     const uint seq_idx = __ldg(query_seq_idx + qi);
@@ -741,8 +823,7 @@ TENSA_KERNEL_BOUNDS(128, 4) paged_gqa_decode_fp8(
     float acc[8];
 #pragma unroll
     for (uint r = 0u; r < 8u; ++r) {
-        uint d = lane + r * 32u;
-        q_reg[r] = (d < hd) ? bf16_to_f32(__ldg(q + q_base + d)) : 0.0f;
+        q_reg[r] = 0.0f;
         acc[r] = 0.0f;
     }
 
@@ -750,39 +831,113 @@ TENSA_KERNEL_BOUNDS(128, 4) paged_gqa_decode_fp8(
     float m_val = -INFINITY;
     float l_val = 0.0f;
 
-    for (uint t = sg; t < kv_len; t += 4u) {
-        const uint blk_idx = t / p.block_size;
-        const uint off = t - blk_idx * p.block_size;
-        const uint phys_blk = __ldg(btab + blk_idx);
-        const ulong scale_idx =
-            (static_cast<ulong>(phys_blk) * p.n_kv_heads + kvh) * p.block_size + off;
-        const ulong kv_base = scale_idx * static_cast<ulong>(hd);
-        const float k_sc = __ldg(k_scales + scale_idx);
-        const float v_sc = __ldg(v_scales + scale_idx);
+    if (hd == 128u) {
+        const uint2 qv = __ldg(reinterpret_cast<const uint2*>(q + q_base) + lane);
+        q_reg[0] = bf16_to_f32(static_cast<ushort>(qv.x & 0xFFFFu));
+        q_reg[1] = bf16_to_f32(static_cast<ushort>(qv.x >> 16));
+        q_reg[2] = bf16_to_f32(static_cast<ushort>(qv.y & 0xFFFFu));
+        q_reg[3] = bf16_to_f32(static_cast<ushort>(qv.y >> 16));
 
-        float dot = 0.0f;
-#pragma unroll
-        for (uint r = 0u; r < 8u; ++r) {
-            uint d = lane + r * 32u;
-            if (d < hd) {
-                const float kv =
-                    tensa_paged_infer_detail::e4m3_to_f32(__ldg(k_pool + kv_base + d)) * k_sc;
-                dot = fmaf(q_reg[r], kv, dot);
-            }
+        for (uint t = sg; t < kv_len; t += 4u) {
+            const uint blk_idx = t / p.block_size;
+            const uint off = t - blk_idx * p.block_size;
+            const uint phys_blk = __ldg(btab + blk_idx);
+            const ulong scale_idx =
+                (static_cast<ulong>(phys_blk) * p.n_kv_heads + kvh) * p.block_size + off;
+            const ulong kv_base = scale_idx * 128ull;
+            const float k_sc = __ldg(k_scales + scale_idx);
+            const float v_sc = __ldg(v_scales + scale_idx);
+
+            const uint kb = __ldg(reinterpret_cast<const uint*>(k_pool + kv_base) + lane);
+            const uint vb = __ldg(reinterpret_cast<const uint*>(v_pool + kv_base) + lane);
+
+            float dot = fmaf(q_reg[0], e4m3_lut[kb & 0xFFu], 0.0f);
+            dot = fmaf(q_reg[1], e4m3_lut[(kb >> 8) & 0xFFu], dot);
+            dot = fmaf(q_reg[2], e4m3_lut[(kb >> 16) & 0xFFu], dot);
+            dot = fmaf(q_reg[3], e4m3_lut[kb >> 24], dot);
+
+            const float score = simd_sum(dot) * (k_sc * scale_log2e);
+            const float m_new = fmaxf(m_val, score);
+            const float alpha = (m_val == -INFINITY) ? 0.0f : tensa_exp2f(m_val - m_new);
+            const float beta = tensa_exp2f(score - m_new);
+            l_val = fmaf(l_val, alpha, beta);
+            m_val = m_new;
+
+            const float bv = beta * v_sc;
+            acc[0] = fmaf(acc[0], alpha, bv * e4m3_lut[vb & 0xFFu]);
+            acc[1] = fmaf(acc[1], alpha, bv * e4m3_lut[(vb >> 8) & 0xFFu]);
+            acc[2] = fmaf(acc[2], alpha, bv * e4m3_lut[(vb >> 16) & 0xFFu]);
+            acc[3] = fmaf(acc[3], alpha, bv * e4m3_lut[vb >> 24]);
         }
-        const float score = simd_sum(dot) * scale_log2e;
-        const float m_new = fmaxf(m_val, score);
-        const float alpha = (m_val == -INFINITY) ? 0.0f : tensa_exp2f(m_val - m_new);
-        const float beta = tensa_exp2f(score - m_new);
-        l_val = fmaf(l_val, alpha, beta);
-        m_val = m_new;
+    } else if (hd == 64u) {
+        const uint qv = __ldg(reinterpret_cast<const uint*>(q + q_base) + lane);
+        q_reg[0] = bf16_to_f32(static_cast<ushort>(qv & 0xFFFFu));
+        q_reg[1] = bf16_to_f32(static_cast<ushort>(qv >> 16));
+
+        for (uint t = sg; t < kv_len; t += 4u) {
+            const uint blk_idx = t / p.block_size;
+            const uint off = t - blk_idx * p.block_size;
+            const uint phys_blk = __ldg(btab + blk_idx);
+            const ulong scale_idx =
+                (static_cast<ulong>(phys_blk) * p.n_kv_heads + kvh) * p.block_size + off;
+            const ulong kv_base = scale_idx * 64ull;
+            const float k_sc = __ldg(k_scales + scale_idx);
+            const float v_sc = __ldg(v_scales + scale_idx);
+
+            const ushort kb = __ldg(reinterpret_cast<const ushort*>(k_pool + kv_base) + lane);
+            const ushort vb = __ldg(reinterpret_cast<const ushort*>(v_pool + kv_base) + lane);
+
+            float dot = fmaf(q_reg[0], e4m3_lut[kb & 0xFFu], 0.0f);
+            dot = fmaf(q_reg[1], e4m3_lut[kb >> 8], dot);
+
+            const float score = simd_sum(dot) * (k_sc * scale_log2e);
+            const float m_new = fmaxf(m_val, score);
+            const float alpha = (m_val == -INFINITY) ? 0.0f : tensa_exp2f(m_val - m_new);
+            const float beta = tensa_exp2f(score - m_new);
+            l_val = fmaf(l_val, alpha, beta);
+            m_val = m_new;
+
+            const float bv = beta * v_sc;
+            acc[0] = fmaf(acc[0], alpha, bv * e4m3_lut[vb & 0xFFu]);
+            acc[1] = fmaf(acc[1], alpha, bv * e4m3_lut[vb >> 8]);
+        }
+    } else {
 #pragma unroll
         for (uint r = 0u; r < 8u; ++r) {
             uint d = lane + r * 32u;
-            if (d < hd) {
-                const float vv =
-                    tensa_paged_infer_detail::e4m3_to_f32(__ldg(v_pool + kv_base + d)) * v_sc;
-                acc[r] = fmaf(acc[r], alpha, beta * vv);
+            q_reg[r] = (d < hd) ? bf16_to_f32(__ldg(q + q_base + d)) : 0.0f;
+        }
+        for (uint t = sg; t < kv_len; t += 4u) {
+            const uint blk_idx = t / p.block_size;
+            const uint off = t - blk_idx * p.block_size;
+            const uint phys_blk = __ldg(btab + blk_idx);
+            const ulong scale_idx =
+                (static_cast<ulong>(phys_blk) * p.n_kv_heads + kvh) * p.block_size + off;
+            const ulong kv_base = scale_idx * static_cast<ulong>(hd);
+            const float k_sc = __ldg(k_scales + scale_idx);
+            const float v_sc = __ldg(v_scales + scale_idx);
+
+            float dot = 0.0f;
+#pragma unroll
+            for (uint r = 0u; r < 8u; ++r) {
+                uint d = lane + r * 32u;
+                if (d < hd) {
+                    dot = fmaf(q_reg[r], e4m3_lut[__ldg(k_pool + kv_base + d)], dot);
+                }
+            }
+            const float score = simd_sum(dot) * (k_sc * scale_log2e);
+            const float m_new = fmaxf(m_val, score);
+            const float alpha = (m_val == -INFINITY) ? 0.0f : tensa_exp2f(m_val - m_new);
+            const float beta = tensa_exp2f(score - m_new);
+            l_val = fmaf(l_val, alpha, beta);
+            m_val = m_new;
+            const float bv = beta * v_sc;
+#pragma unroll
+            for (uint r = 0u; r < 8u; ++r) {
+                uint d = lane + r * 32u;
+                if (d < hd) {
+                    acc[r] = fmaf(acc[r], alpha, bv * e4m3_lut[__ldg(v_pool + kv_base + d)]);
+                }
             }
         }
     }
@@ -795,11 +950,23 @@ TENSA_KERNEL_BOUNDS(128, 4) paged_gqa_decode_fp8(
         sg_m[sg] = m_val;
         sg_l[sg] = l_val;
     }
+    if (hd == 128u) {
+        const uint d0 = lane * 4u;
+        sg_o[sg][d0 + 0u] = acc[0];
+        sg_o[sg][d0 + 1u] = acc[1];
+        sg_o[sg][d0 + 2u] = acc[2];
+        sg_o[sg][d0 + 3u] = acc[3];
+    } else if (hd == 64u) {
+        const uint d0 = lane * 2u;
+        sg_o[sg][d0 + 0u] = acc[0];
+        sg_o[sg][d0 + 1u] = acc[1];
+    } else {
 #pragma unroll
-    for (uint r = 0u; r < 8u; ++r) {
-        uint d = lane + r * 32u;
-        if (d < hd) {
-            sg_o[sg][d] = acc[r];
+        for (uint r = 0u; r < 8u; ++r) {
+            uint d = lane + r * 32u;
+            if (d < hd) {
+                sg_o[sg][d] = acc[r];
+            }
         }
     }
     __syncthreads();
@@ -812,14 +979,55 @@ TENSA_KERNEL_BOUNDS(128, 4) paged_gqa_decode_fp8(
         const float w3 = (sg_m[3] == -INFINITY) ? 0.0f : tensa_exp2f(sg_m[3] - g_m);
         const float g_l = w0 * sg_l[0] + w1 * sg_l[1] + w2 * sg_l[2] + w3 * sg_l[3];
         const float inv_l = (g_l > 0.0f) ? (1.0f / g_l) : 0.0f;
+        if (hd == 128u) {
+            const uint d0 = lane * 4u;
+            const ushort o0 = f32_to_bf16(
+                (w0 * sg_o[0][d0 + 0u] + w1 * sg_o[1][d0 + 0u]
+                 + w2 * sg_o[2][d0 + 0u] + w3 * sg_o[3][d0 + 0u])
+                * inv_l
+            );
+            const ushort o1 = f32_to_bf16(
+                (w0 * sg_o[0][d0 + 1u] + w1 * sg_o[1][d0 + 1u]
+                 + w2 * sg_o[2][d0 + 1u] + w3 * sg_o[3][d0 + 1u])
+                * inv_l
+            );
+            const ushort o2 = f32_to_bf16(
+                (w0 * sg_o[0][d0 + 2u] + w1 * sg_o[1][d0 + 2u]
+                 + w2 * sg_o[2][d0 + 2u] + w3 * sg_o[3][d0 + 2u])
+                * inv_l
+            );
+            const ushort o3 = f32_to_bf16(
+                (w0 * sg_o[0][d0 + 3u] + w1 * sg_o[1][d0 + 3u]
+                 + w2 * sg_o[2][d0 + 3u] + w3 * sg_o[3][d0 + 3u])
+                * inv_l
+            );
+            reinterpret_cast<uint2*>(out + q_base)[lane] = make_uint2(
+                tensa_pack_bf16x2(o0, o1),
+                tensa_pack_bf16x2(o2, o3)
+            );
+        } else if (hd == 64u) {
+            const uint d0 = lane * 2u;
+            const ushort o0 = f32_to_bf16(
+                (w0 * sg_o[0][d0 + 0u] + w1 * sg_o[1][d0 + 0u]
+                 + w2 * sg_o[2][d0 + 0u] + w3 * sg_o[3][d0 + 0u])
+                * inv_l
+            );
+            const ushort o1 = f32_to_bf16(
+                (w0 * sg_o[0][d0 + 1u] + w1 * sg_o[1][d0 + 1u]
+                 + w2 * sg_o[2][d0 + 1u] + w3 * sg_o[3][d0 + 1u])
+                * inv_l
+            );
+            reinterpret_cast<uint*>(out + q_base)[lane] = tensa_pack_bf16x2(o0, o1);
+        } else {
 #pragma unroll
-        for (uint r = 0u; r < 8u; ++r) {
-            uint d = lane + r * 32u;
-            if (d < hd) {
-                const float v_out =
-                    (w0 * sg_o[0][d] + w1 * sg_o[1][d] + w2 * sg_o[2][d] + w3 * sg_o[3][d])
-                    * inv_l;
-                out[q_base + d] = f32_to_bf16(v_out);
+            for (uint r = 0u; r < 8u; ++r) {
+                uint d = lane + r * 32u;
+                if (d < hd) {
+                    const float v_out =
+                        (w0 * sg_o[0][d] + w1 * sg_o[1][d] + w2 * sg_o[2][d] + w3 * sg_o[3][d])
+                        * inv_l;
+                    out[q_base + d] = f32_to_bf16(v_out);
+                }
             }
         }
     }

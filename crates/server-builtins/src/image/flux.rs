@@ -2,7 +2,7 @@
 //! [`tensa_runtime::ModelManager`].
 #![forbid(unsafe_code)]
 
-use std::{any::Any, collections::BTreeMap, fmt, path::PathBuf, sync::Arc};
+use std::{collections::BTreeMap, fmt, path::PathBuf, sync::Arc};
 
 use tensa_core::Backend;
 use tensa_flux_schnell::{FluxPipeline, ImageGenConfig};
@@ -166,23 +166,7 @@ impl Drop for LoadedFlux {
     }
 }
 
-impl LoadedModel for LoadedFlux {
-    fn memory_bytes(&self) -> u64 {
-        self.memory_bytes
-    }
-
-    fn capabilities(&self) -> &[ModelCapability] {
-        &self.capabilities
-    }
-
-    fn runtime_metadata(&self) -> BTreeMap<String, String> {
-        self.runtime_metadata.clone()
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-}
+crate::impl_loaded_chat_model!(LoadedFlux);
 
 /// On-demand [`ModelLoader`] for image checkpoints sharing a single [`tensa::DefaultBackend`].
 ///

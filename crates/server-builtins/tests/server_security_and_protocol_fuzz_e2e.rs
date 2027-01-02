@@ -30,121 +30,53 @@
     clippy::significant_drop_tightening
 )]
 
-use std::{
-    any::Any,
-    collections::HashMap,
-    net::SocketAddr,
-    path::PathBuf,
-    sync::{Arc, Mutex},
-    time::Duration,
-};
+mod common;
 
-use arc_swap::ArcSwap;
+use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
+
 use axum::{
     Router,
-    body::{Body, to_bytes},
-    http::{HeaderMap, HeaderValue, Method, Request, StatusCode, header},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
+use common::{
+    http::{
+        anth_img_req, assert_tcp_health_ok, chat_img_req, chat_req, drain_join_set, expect_get,
+        expect_post, expect_req, get_hdr, get_json_val, get_req, msg_req, parse_json,
+        post_json_raw as post_json, post_raw_bytes as post_raw_json, put_conv, raw_tcp_request,
+        resp_img_req, send_raw_headers, send_req, spawn_loopback_server, stop_server,
+    },
+    mock_gemma4::MockGemma4Executor,
+    mock_qwen4::{
+        IMAGE_PAD_TOKEN_ID, MockQwenActorConfig, ReplyStrategy, SIMPLE_CHAT_TEMPLATE,
+        VISION_END_TOKEN_ID, VISION_START_TOKEN_ID, build_wordlevel_qwen4_tokenizer,
+        make_qwen4_app_state, spawn_default_qwen_actor,
+    },
+    runtime_stubs::{MockMemoryDriver, StubModelLoader, new_default_platform},
+};
 use secrecy::SecretString;
 use serde_json::{Value, json};
-use tensa_core::{DeviceKind, MetalTier};
-use tensa_gemma4::{ChatMessage, GenerationResult, StreamDelta, ToolDefinition};
-use tensa_qwen4::{
-    core::{FinishReason, ServerConfig, StateId},
-    engine::{StreamGenerationStats, VisionConfig},
-    tokenizer::Qwen4Tokenizer,
-};
+use tensa_qwen4::{core::ServerConfig, tokenizer::Qwen4Tokenizer};
 use tensa_runtime::{
-    ArtifactStore, JobManager, LoadedModel, MemoryDriver, ModelCapability, ModelDescriptor,
-    ModelLoader, ModelManager, Result as RuntimeResult, RuntimeConfig, RuntimeError,
+    ArtifactStore, ModelCapability, ModelDescriptor, ModelManager, RuntimeConfig, RuntimeError,
 };
-use tensa_server::{ShutdownSignal, TensaServerState, serve_listener_with_shutdown};
+use tensa_server::{ShutdownSignal, TensaServerState};
 use tensa_server_builtins::{
     TensaServerStateExt as _, build_platform_router,
     embed::EmbeddingsRequest,
-    gemma4::{
-        BoxFuture, Gemma4ApiError, Gemma4AppState, Gemma4ChatInput, Gemma4CompletionInput,
-        Gemma4Executor, Gemma4Metrics, Gemma4StreamEvent,
-    },
+    gemma4::{Gemma4AppState, Gemma4Executor, Gemma4Metrics},
     qwen4::{
-        AppState, ChatBackend,
-        actor::{
-            ActorCommand, ActorError, ActorHandle, ContextListResponse, ContextOpError, EngineInfo,
-            ForkResult, SnapshotResult, StateSummary, TokenEvent,
-        },
-        build_router,
-        metrics::ServerMetrics,
-        middleware,
-        store::ConversationStore,
+        AppState, ChatBackend, build_router, metrics::ServerMetrics, store::ConversationStore,
     },
 };
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, TcpStream},
-    sync::{Semaphore, mpsc},
-    task::JoinSet,
-};
-use tower::ServiceExt;
+use tokio::task::JoinSet;
 
 // ================================================================================================
 // Shared Pure-CPU Security & Fuzz Harness
 // ================================================================================================
 
-const IMAGE_PAD_TOKEN_ID: u32 = 248_056;
-const VISION_START_TOKEN_ID: u32 = 248_053;
-const VISION_END_TOKEN_ID: u32 = 248_054;
-
-#[derive(Debug)]
-struct MockDriver;
-
-impl MemoryDriver for MockDriver {
-    fn device_name(&self) -> String {
-        "Tensa-SecFuzz-CPU".to_owned()
-    }
-    fn device_kind(&self) -> DeviceKind {
-        DeviceKind::Metal
-    }
-    fn metal_tier(&self) -> Option<MetalTier> {
-        Some(MetalTier::Metal4)
-    }
-    fn recommended_max_working_set_bytes(&self) -> u64 {
-        16 * 1024 * 1024 * 1024
-    }
-    fn current_allocated_bytes(&self) -> u64 {
-        0
-    }
-    fn reclaim(&self, f: Box<dyn FnOnce() + Send + 'static>) {
-        f();
-    }
-}
-
-#[derive(Debug)]
-struct StubModel;
-
-impl LoadedModel for StubModel {
-    fn memory_bytes(&self) -> u64 {
-        1024
-    }
-    fn capabilities(&self) -> &[ModelCapability] {
-        &[ModelCapability::Chat]
-    }
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-}
-
-#[derive(Debug)]
-struct StubLoader;
-
-impl ModelLoader for StubLoader {
-    fn load(&self, _desc: &ModelDescriptor) -> RuntimeResult<Box<dyn LoadedModel>> {
-        Ok(Box::new(StubModel))
-    }
-}
-
 fn build_sec_tokenizer() -> Qwen4Tokenizer {
-    let entries: &[(&str, u32)] = &[
+    const ENTRIES: &[(&str, u32)] = &[
         ("<|endoftext|>", 0),
         ("<|im_start|>", 1),
         ("<|im_end|>", 2),
@@ -162,289 +94,7 @@ fn build_sec_tokenizer() -> Qwen4Tokenizer {
         ("<|vision_end|>", VISION_END_TOKEN_ID),
         ("<|image_pad|>", IMAGE_PAD_TOKEN_ID),
     ];
-    let mut vocab = serde_json::Map::new();
-    for &(tok, id) in entries {
-        vocab.insert(tok.to_owned(), json!(id));
-    }
-    let tok_json = json!({
-        "version": "1.0",
-        "truncation": null,
-        "padding": null,
-        "added_tokens": [],
-        "normalizer": null,
-        "pre_tokenizer": { "type": "WhitespaceSplit" },
-        "post_processor": null,
-        "decoder": null,
-        "model": {
-            "type": "WordLevel",
-            "vocab": vocab,
-            "unk_token": "<|endoftext|>"
-        }
-    });
-    let hf = tokenizers::Tokenizer::from_bytes(tok_json.to_string().as_bytes())
-        .expect("build sec tokenizer");
-    let tmpl = "{% for m in messages %}<|im_start|> {{ m.role }} {{ m.content }} <|im_end|> {% \
-                endfor %}<|im_start|> assistant <think></think> ";
-    Qwen4Tokenizer::from_parts(hf, tmpl).expect("build Qwen4Tokenizer")
-}
-
-fn spawn_sec_actor(metrics: Arc<ServerMetrics>, supports_vision: bool) -> ActorHandle {
-    let (tx, rx) = flume::bounded::<ActorCommand>(128);
-    let vision_config = if supports_vision {
-        Some(serde_json::from_str::<VisionConfig>("{}").expect("default VisionConfig"))
-    } else {
-        None
-    };
-    let info = EngineInfo {
-        chip_brand: "Tensa-SecFuzz-CPU".to_owned(),
-        nax_verified: true,
-        mtp_available: false,
-        mtp_draft_depth: 0,
-        num_layers: 2,
-        vocab_size: 250_000,
-        supports_vision,
-        image_token_id: IMAGE_PAD_TOKEN_ID,
-        vision_config,
-    };
-    let handle = ActorHandle::from_parts(tx, info);
-    std::thread::spawn(move || {
-        let mut states: HashMap<String, usize> = HashMap::new();
-        let mut next_id = 1_u64;
-        while let Ok(cmd) = rx.recv() {
-            match cmd {
-                ActorCommand::Generate(req) => {
-                    if let Some(ref base) = req.base_state_id
-                        && !states.contains_key(base.as_str())
-                    {
-                        let _ = req.tx.send(TokenEvent::Error(ActorError::not_found(format!(
-                            "state `{}` not found",
-                            base.as_str()
-                        ))));
-                        continue;
-                    }
-                    // Echo a deterministic token derived from prompt to verify zero cross-bleed.
-                    let echo_tok = if req.prompt_ids.contains(&11) {
-                        11
-                    } else if req.prompt_ids.contains(&12) {
-                        12
-                    } else {
-                        10
-                    };
-                    let _ = req.tx.send(TokenEvent::Token(echo_tok));
-                    let mut stats = StreamGenerationStats::default();
-                    stats.prompt_tokens = req.prompt_ids.len();
-                    stats.generated_tokens = 1;
-                    stats.generated_ids = vec![echo_tok];
-                    stats.ttft_secs = 0.001;
-                    stats.decode_secs = 0.001;
-                    stats.finish_reason = FinishReason::Stop;
-                    metrics.record_generation(&stats);
-                    let saved_state_id = if req.save_state {
-                        let sid = req.requested_state_id.unwrap_or_else(|| {
-                            let n = next_id;
-                            next_id += 1;
-                            StateId::try_from(format!("st_sec_{n}")).expect("state id")
-                        });
-                        states.insert(sid.as_str().to_owned(), req.prompt_ids.len() + 1);
-                        Some(sid)
-                    } else {
-                        None
-                    };
-                    let _ = req.tx.send(TokenEvent::Done {
-                        stats,
-                        saved_state_id,
-                    });
-                }
-                ActorCommand::Snapshot {
-                    requested_id,
-                    token_ids,
-                    reply,
-                    ..
-                } => {
-                    let id_str = requested_id.map_or_else(
-                        || {
-                            let n = next_id;
-                            next_id += 1;
-                            format!("st_sec_{n}")
-                        },
-                        |s| s.as_str().to_owned(),
-                    );
-                    let tokens = token_ids.len();
-                    states.insert(id_str.clone(), tokens);
-                    let state_id = StateId::try_from(id_str).expect("valid id");
-                    let _ = reply.send(Ok(SnapshotResult {
-                        state_id,
-                        tokens,
-                        prefill_ms: 0.2,
-                        saved: None,
-                    }));
-                }
-                ActorCommand::Fork {
-                    source_id,
-                    count,
-                    reply,
-                } => {
-                    if let Some(&tokens) = states.get(source_id.as_str()) {
-                        let mut forked = Vec::new();
-                        for _ in 0..count {
-                            let n = next_id;
-                            next_id += 1;
-                            let fid = format!("st_fork_{n}");
-                            states.insert(fid.clone(), tokens);
-                            forked.push(StateId::try_from(fid).expect("fid"));
-                        }
-                        let _ = reply.send(Ok(ForkResult {
-                            source_state_id: source_id,
-                            forked_state_ids: forked,
-                            tokens,
-                            fork_ms: 0.1,
-                        }));
-                    } else {
-                        let _ = reply.send(Err("unknown state".to_owned()));
-                    }
-                }
-                ActorCommand::ListStates { reply } => {
-                    let list = states
-                        .iter()
-                        .map(|(k, &tokens)| StateSummary {
-                            state_id: StateId::try_from(k.clone()).expect("id"),
-                            tokens,
-                            age_secs: 0,
-                        })
-                        .collect();
-                    let _ = reply.send(list);
-                }
-                ActorCommand::DeleteState { state_id, reply } => {
-                    let _ = reply.send(states.remove(state_id.as_str()).is_some());
-                }
-                ActorCommand::ListContexts { reply } => {
-                    let _ = reply.send(ContextListResponse {
-                        contexts: Vec::new(),
-                        total_tokens: 0,
-                        max_tokens: 4096,
-                        pinned_tokens: 0,
-                        max_pinned_tokens: 2048,
-                        pin_max_frac: 0.5,
-                    });
-                }
-                ActorCommand::PinContext { reply, .. }
-                | ActorCommand::UnpinContext { reply, .. } => {
-                    let _ = reply.send(Err(ContextOpError::NotFound("not found".to_owned())));
-                }
-                ActorCommand::OffloadContext { reply, .. } => {
-                    let _ = reply.send(Err(ContextOpError::NotFound("not found".to_owned())));
-                }
-                ActorCommand::DeleteContext { reply, .. } => {
-                    let _ = reply.send(false);
-                }
-                ActorCommand::SaveSnapshot { reply, .. } => {
-                    let _ = reply.send(Err("not found".to_owned()));
-                }
-                ActorCommand::LoadSnapshot { reply, .. } => {
-                    let _ = reply.send(Err("not found".to_owned()));
-                }
-                ActorCommand::ListSavedSnapshots { .. } => {}
-                ActorCommand::Shutdown => break,
-            }
-        }
-    });
-    handle
-}
-
-#[derive(Debug)]
-struct SecGemmaExecutor {
-    model_id: String,
-    seen_images: Arc<Mutex<Vec<String>>>,
-}
-
-impl SecGemmaExecutor {
-    fn new(model_id: &str) -> Self {
-        Self {
-            model_id: model_id.to_owned(),
-            seen_images: Arc::new(Mutex::new(Vec::new())),
-        }
-    }
-}
-
-impl Gemma4Executor for SecGemmaExecutor {
-    fn default_model_id(&self) -> &str {
-        &self.model_id
-    }
-    fn matches_model(&self, model_id: &str) -> bool {
-        model_id == self.model_id
-    }
-    fn count_chat_tokens(
-        &self,
-        _model_id: String,
-        _keep_alive: Option<Duration>,
-        messages: Vec<ChatMessage>,
-        _tools: Vec<ToolDefinition>,
-        _enable_thinking: bool,
-    ) -> BoxFuture<'_, Result<usize, Gemma4ApiError>> {
-        Box::pin(async move { Ok(messages.len().max(1) * 4) })
-    }
-    fn start_chat_stream(
-        &self,
-        input: Gemma4ChatInput,
-    ) -> BoxFuture<'_, Result<mpsc::Receiver<Gemma4StreamEvent>, Gemma4ApiError>> {
-        let seen = Arc::clone(&self.seen_images);
-        Box::pin(async move {
-            for msg in &input.messages {
-                seen.lock().unwrap().push(format!("{:?}", msg.content));
-            }
-            let (tx, rx) = mpsc::channel(8);
-            tokio::spawn(async move {
-                let _ = tx
-                    .send(Gemma4StreamEvent::Delta(StreamDelta::Text(
-                        "gemma-ok".to_owned(),
-                    )))
-                    .await;
-                let _ = tx
-                    .send(Gemma4StreamEvent::Finished(GenerationResult {
-                        text: "gemma-ok".to_owned(),
-                        thinking: String::new(),
-                        tool_calls: Vec::new(),
-                        prompt_tokens: 4,
-                        cached_prefix_tokens: 0,
-                        generated_tokens: 1,
-                        ttft_secs: 0.001,
-                        decode_secs: 0.001,
-                        finish_reason: "stop".to_owned(),
-                        matched_stop: None,
-                    }))
-                    .await;
-            });
-            Ok(rx)
-        })
-    }
-    fn start_completion_stream(
-        &self,
-        _input: Gemma4CompletionInput,
-    ) -> BoxFuture<'_, Result<mpsc::Receiver<Gemma4StreamEvent>, Gemma4ApiError>> {
-        Box::pin(async move {
-            let (tx, rx) = mpsc::channel(8);
-            tokio::spawn(async move {
-                let _ = tx
-                    .send(Gemma4StreamEvent::Delta(StreamDelta::Text("ok".to_owned())))
-                    .await;
-                let _ = tx
-                    .send(Gemma4StreamEvent::Finished(GenerationResult {
-                        text: "ok".to_owned(),
-                        thinking: String::new(),
-                        tool_calls: Vec::new(),
-                        prompt_tokens: 2,
-                        cached_prefix_tokens: 0,
-                        generated_tokens: 1,
-                        ttft_secs: 0.001,
-                        decode_secs: 0.001,
-                        finish_reason: "stop".to_owned(),
-                        matched_stop: None,
-                    }))
-                    .await;
-            });
-            Ok(rx)
-        })
-    }
+    build_wordlevel_qwen4_tokenizer(ENTRIES, "<|endoftext|>", SIMPLE_CHAT_TEMPLATE).0
 }
 
 struct SecHarness {
@@ -453,37 +103,79 @@ struct SecHarness {
     qwen_router: Router,
     state: TensaServerState,
     qwen_state: AppState,
-    gemma_exec: Arc<SecGemmaExecutor>,
+    gemma_exec: Arc<MockGemma4Executor>,
+}
+
+async fn put_user_json(
+    app: &Router,
+    uri: &str,
+    user: &str,
+    body: &Value,
+) -> (StatusCode, HeaderMap, Vec<u8>) {
+    send_req(
+        app,
+        Method::PUT,
+        uri,
+        &[("content-type", "application/json"), ("x-tensa-user", user)],
+        Some(body.to_string().into_bytes()),
+    )
+    .await
+}
+
+async fn post_chat(app: &Router, body: &Value) -> (StatusCode, HeaderMap, Vec<u8>) {
+    post_json(app, "/v1/chat/completions", body).await
+}
+
+async fn post_msg(app: &Router, body: &Value) -> (StatusCode, HeaderMap, Vec<u8>) {
+    post_json(app, "/v1/messages", body).await
+}
+
+async fn post_resp(app: &Router, body: &Value) -> (StatusCode, HeaderMap, Vec<u8>) {
+    post_json(app, "/v1/responses", body).await
+}
+
+fn sec_default() -> SecHarness {
+    build_sec_harness(ServerConfig::default(), false, false)
+}
+fn sec_store() -> SecHarness {
+    build_sec_harness(ServerConfig::default(), false, true)
+}
+fn sec_vision() -> SecHarness {
+    build_sec_harness(ServerConfig::default(), true, false)
 }
 
 fn build_sec_harness(cfg: ServerConfig, supports_vision: bool, with_store: bool) -> SecHarness {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let models = ModelManager::new(Arc::new(MockDriver), RuntimeConfig::default());
-    let jobs = JobManager::new();
-    let artifacts = ArtifactStore::open(dir.path()).expect("artifacts");
+    let (dir, _models, _jobs, _artifacts, base) = new_default_platform("0.0.0-sec");
     let metrics = Arc::new(ServerMetrics::new());
-    let actor = spawn_sec_actor(Arc::clone(&metrics), supports_vision);
-    let rate_limiter = Arc::new(ArcSwap::from_pointee(middleware::build_rate_limiter(&cfg)));
+    let acfg = MockQwenActorConfig {
+        reply: ReplyStrategy::EchoTenant {
+            tenant_a: 11,
+            tenant_b: 12,
+            default: 10,
+        },
+        supports_vision,
+        mtp_used: false,
+        cached_prefix_on_base: 0,
+        ..MockQwenActorConfig::default()
+    };
+    let actor = spawn_default_qwen_actor(acfg, Arc::clone(&metrics));
     let store = if with_store {
         Some(ConversationStore::open(dir.path().join("sec_studio.db")).expect("store"))
     } else {
         None
     };
 
-    let qwen_state = AppState {
-        config: Arc::new(ArcSwap::from_pointee(cfg)),
-        backend: ChatBackend::Fixed(actor),
-        tokenizer: build_sec_tokenizer().into(),
-        guidance: None.into(),
+    let qwen_state = make_qwen4_app_state(
+        cfg,
+        ChatBackend::Fixed(actor),
+        build_sec_tokenizer(),
         metrics,
-        concurrency: Arc::new(Semaphore::new(32)),
-        rate_limiter,
+        32,
         store,
-    };
+    );
 
-    let base = TensaServerState::new(models.clone(), jobs, artifacts, "0.0.0-sec");
     let shutdown = base.shutdown_signal();
-    let gemma_exec = Arc::new(SecGemmaExecutor::new("gemma4-e2b"));
+    let gemma_exec = Arc::new(MockGemma4Executor::static_ok("gemma4-e2b"));
     let gemma_state = Gemma4AppState::with_executor(
         Arc::clone(&gemma_exec) as Arc<dyn Gemma4Executor>,
         Arc::new(Gemma4Metrics::new()),
@@ -506,102 +198,15 @@ fn build_sec_harness(cfg: ServerConfig, supports_vision: bool, with_store: bool)
     }
 }
 
-async fn send_req(
-    app: &Router,
-    method: Method,
-    uri: &str,
-    headers: &[(&str, &str)],
-    body: Option<Vec<u8>>,
-) -> (StatusCode, HeaderMap, Vec<u8>) {
-    let mut builder = Request::builder().method(method).uri(uri);
-    for &(k, v) in headers {
-        builder = builder.header(k, v);
-    }
-    let req = builder
-        .body(body.map_or_else(Body::empty, Body::from))
-        .expect("build request");
-    let resp = app.clone().oneshot(req).await.expect("oneshot");
-    let status = resp.status();
-    let hdrs = resp.headers().clone();
-    let bytes = to_bytes(resp.into_body(), 16 * 1024 * 1024)
-        .await
-        .expect("read body")
-        .to_vec();
-    (status, hdrs, bytes)
-}
-
-async fn send_raw_headers(
-    app: &Router,
-    method: Method,
-    uri: &str,
-    headers: Vec<(header::HeaderName, HeaderValue)>,
-    body: Option<Vec<u8>>,
-) -> (StatusCode, HeaderMap, Vec<u8>) {
-    let mut builder = Request::builder().method(method).uri(uri);
-    for (k, v) in headers {
-        builder = builder.header(k, v);
-    }
-    let req = builder
-        .body(body.map_or_else(Body::empty, Body::from))
-        .expect("build request");
-    let resp = app.clone().oneshot(req).await.expect("oneshot");
-    let status = resp.status();
-    let hdrs = resp.headers().clone();
-    let bytes = to_bytes(resp.into_body(), 16 * 1024 * 1024)
-        .await
-        .expect("read body")
-        .to_vec();
-    (status, hdrs, bytes)
-}
-
-async fn post_json(app: &Router, uri: &str, payload: &Value) -> (StatusCode, HeaderMap, Vec<u8>) {
-    send_req(
-        app,
-        Method::POST,
-        uri,
-        &[("content-type", "application/json")],
-        Some(payload.to_string().into_bytes()),
-    )
-    .await
-}
-
-async fn post_raw_json(app: &Router, uri: &str, raw: &[u8]) -> (StatusCode, HeaderMap, Vec<u8>) {
-    send_req(
-        app,
-        Method::POST,
-        uri,
-        &[("content-type", "application/json")],
-        Some(raw.to_vec()),
-    )
-    .await
-}
-
 async fn spawn_loopback(
     router: Router,
     shutdown: ShutdownSignal,
 ) -> (SocketAddr, tokio::task::JoinHandle<std::io::Result<()>>) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let addr = listener.local_addr().expect("addr");
-    let handle = tokio::spawn(async move {
-        serve_listener_with_shutdown(
-            listener,
-            router,
-            None,
-            Vec::new(),
-            "sec".to_owned(),
-            shutdown,
-        )
-        .await
-    });
-    (addr, handle)
+    spawn_loopback_server(router, shutdown, "sec").await
 }
 
 async fn raw_tcp_exchange(addr: SocketAddr, req_bytes: &[u8]) -> String {
-    let mut stream = TcpStream::connect(addr).await.expect("connect");
-    let _ = stream.write_all(req_bytes).await;
-    let mut buf = Vec::new();
-    let _ = tokio::time::timeout(Duration::from_secs(2), stream.read_to_end(&mut buf)).await;
-    String::from_utf8_lossy(&buf).into_owned()
+    raw_tcp_request(addr, req_bytes, Duration::from_secs(2)).await
 }
 
 /// Constructs a syntactically valid PNG header claiming absurd 65535 x 65535 dimensions
@@ -632,7 +237,7 @@ fn craft_png_ihdr_pixel_bomb_b64() -> String {
 
 #[tokio::test]
 async fn test_fuzz_oversized_user_agent_and_x_request_id_headers_8kib_handled_safely() {
-    let h = build_sec_harness(ServerConfig::default(), false, true);
+    let h = sec_store();
     let giant_ua = "Mozilla/5.0 ".to_owned() + &"<html>evil</html>".repeat(600); // > 10 KiB
     let giant_rid = "rid-".to_owned() + &"A".repeat(8192);
     let giant_custom = "C".repeat(12_288);
@@ -658,7 +263,7 @@ async fn test_fuzz_oversized_user_agent_and_x_request_id_headers_8kib_handled_sa
         );
     }
 
-    let (s2, _, _) = send_req(
+    expect_req(
         &h.router,
         Method::POST,
         "/v1/chat/completions",
@@ -668,18 +273,18 @@ async fn test_fuzz_oversized_user_agent_and_x_request_id_headers_8kib_handled_sa
             ("x-request-id", &giant_rid),
         ],
         Some(
-            json!({"model": "qwen4-instant", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 1})
+            chat_req("qwen4-instant", "hi", 1, false)
                 .to_string()
                 .into_bytes(),
         ),
+        StatusCode::OK,
     )
     .await;
-    assert_eq!(s2, StatusCode::OK);
 }
 
 #[tokio::test]
 async fn test_fuzz_huge_header_exceeding_hyper_limit_rejected_431_or_400_over_tcp() {
-    let h = build_sec_harness(ServerConfig::default(), false, false);
+    let h = sec_default();
     let shutdown = h.state.shutdown_signal();
     let (addr, server) = spawn_loopback(h.router.clone(), shutdown.clone()).await;
 
@@ -696,19 +301,13 @@ async fn test_fuzz_huge_header_exceeding_hyper_limit_rejected_431_or_400_over_tc
     assert!(!resp.contains("200 OK"));
 
     // Verify server stays healthy on fresh connection.
-    let ok = raw_tcp_exchange(
-        addr,
-        b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
-    )
-    .await;
-    assert!(ok.starts_with("HTTP/1.1 200 OK"));
-    shutdown.trigger();
-    let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
+    assert_tcp_health_ok(addr).await;
+    stop_server(&shutdown, server).await;
 }
 
 #[tokio::test]
 async fn test_fuzz_crlf_and_control_char_injection_in_raw_http_headers_over_tcp() {
-    let h = build_sec_harness(ServerConfig::default(), false, false);
+    let h = sec_default();
     let shutdown = h.state.shutdown_signal();
     let (addr, server) = spawn_loopback(h.router.clone(), shutdown.clone()).await;
 
@@ -725,19 +324,13 @@ async fn test_fuzz_crlf_and_control_char_injection_in_raw_http_headers_over_tcp(
             "control char / CRLF injection must be rejected: {resp}"
         );
     }
-    let ok = raw_tcp_exchange(
-        addr,
-        b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
-    )
-    .await;
-    assert!(ok.starts_with("HTTP/1.1 200 OK"));
-    shutdown.trigger();
-    let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
+    assert_tcp_health_ok(addr).await;
+    stop_server(&shutdown, server).await;
 }
 
 #[tokio::test]
 async fn test_fuzz_control_chars_and_crlf_in_query_params_and_user_header() {
-    let h = build_sec_harness(ServerConfig::default(), false, true);
+    let h = sec_store();
 
     for bad_q in [
         "/v1/history?capability=chat%0d%0aX-Injected:%201",
@@ -746,7 +339,7 @@ async fn test_fuzz_control_chars_and_crlf_in_query_params_and_user_header() {
         "/v1/conversations?userId=alice%00bob",
         "/v1/conversations?userId=alice%E2%80%AEbob",
     ] {
-        let (s, hdrs, _) = send_req(&h.router, Method::GET, bad_q, &[], None).await;
+        let (s, hdrs, _) = get_req(&h.router, bad_q).await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "must reject query {bad_q}");
         assert!(hdrs.get("x-injected").is_none());
         assert!(hdrs.get(header::SET_COOKIE).is_none());
@@ -792,7 +385,7 @@ async fn test_fuzz_control_chars_and_crlf_in_query_params_and_user_header() {
 #[tokio::test]
 async fn test_fuzz_invalid_utf8_sequences_across_chat_anthropic_responses_conversations_and_runtime()
  {
-    let h = build_sec_harness(ServerConfig::default(), false, true);
+    let h = sec_store();
     let bad_payloads: &[&[u8]] = &[
         b"{\"model\":\"qwen4-instant\",\"messages\":[{\"role\":\"user\",\"content\":\"\xff\xfe\"}]}",
         b"{\"model\":\"\xc0\xaf\"}",                   // overlong UTF-8 '/'
@@ -827,7 +420,7 @@ async fn test_fuzz_invalid_utf8_sequences_across_chat_anthropic_responses_conver
 
 #[tokio::test]
 async fn test_fuzz_deeply_nested_json_130_and_512_levels_across_chat_and_control_routes() {
-    let h = build_sec_harness(ServerConfig::default(), false, true);
+    let h = sec_store();
 
     let make_nested_obj = |depth: usize| -> Vec<u8> {
         let mut s = String::with_capacity(depth * 7 + 4);
@@ -884,7 +477,7 @@ async fn test_fuzz_deeply_nested_json_130_and_512_levels_across_chat_and_control
 
 #[tokio::test]
 async fn test_fuzz_duplicate_json_keys_deterministic_handling_across_chat_and_settings() {
-    let h = build_sec_harness(ServerConfig::default(), false, true);
+    let h = sec_store();
 
     // Duplicate "model" key: last-wins in serde_json Value -> "unknown-evil" must not bypass
     // lookup!
@@ -898,31 +491,35 @@ async fn test_fuzz_duplicate_json_keys_deterministic_handling_across_chat_and_se
 
     // Duplicate "max_tokens" with extreme second value -> rejected cleanly.
     let dup_max = br#"{"model":"qwen4-instant","max_tokens":2,"max_tokens":999999999,"messages":[{"role":"user","content":"hi"}]}"#;
-    let (s2, _, _) = post_raw_json(&h.router, "/v1/chat/completions", dup_max).await;
-    assert_eq!(s2, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        post_raw_json(&h.router, "/v1/chat/completions", dup_max)
+            .await
+            .0,
+        StatusCode::BAD_REQUEST
+    );
 
     // Duplicate keys in studio settings must not panic and must strip apiKey.
     let dup_set = br#"{"theme":"light","theme":"dark","apiKey":"secret1","apiKey":"secret2"}"#;
-    let (s3, _, _) = send_req(
+    expect_req(
         &h.router,
         Method::PUT,
         "/v1/studio/settings",
         &[("content-type", "application/json")],
         Some(dup_set.to_vec()),
+        StatusCode::OK,
     )
     .await;
-    assert_eq!(s3, StatusCode::OK);
-    let (_, _, got) = send_req(&h.router, Method::GET, "/v1/studio/settings", &[], None).await;
+    let (_, _, got) = get_req(&h.router, "/v1/studio/settings").await;
     let body = String::from_utf8_lossy(&got);
     assert!(!body.contains("secret1") && !body.contains("secret2"));
 }
 
 #[tokio::test]
 async fn test_fuzz_unknown_extra_fields_strict_vs_tolerant_endpoints() {
-    let h = build_sec_harness(ServerConfig::default(), false, false);
+    let h = sec_default();
 
     // `/v1/sandbox/run` has `#[serde(deny_unknown_fields)]` -> must reject unknown fields with 422!
-    let (s_strict, _, _) = post_json(
+    expect_post(
         &h.router,
         "/v1/sandbox/run",
         &json!({
@@ -930,12 +527,12 @@ async fn test_fuzz_unknown_extra_fields_strict_vs_tolerant_endpoints() {
             "code": "echo hi",
             "unexpected_evil_field": true
         }),
+        StatusCode::UNPROCESSABLE_ENTITY,
     )
     .await;
-    assert_eq!(s_strict, StatusCode::UNPROCESSABLE_ENTITY);
 
     // OpenAI chat tolerates harmless extra SDK metadata fields without 500.
-    let (s_chat, _, _) = post_json(
+    expect_post(
         &h.router,
         "/v1/chat/completions",
         &json!({
@@ -945,14 +542,14 @@ async fn test_fuzz_unknown_extra_fields_strict_vs_tolerant_endpoints() {
             "user": "sdk-caller-123",
             "metadata": {"trace": "abc"}
         }),
+        StatusCode::OK,
     )
     .await;
-    assert_eq!(s_chat, StatusCode::OK);
 }
 
 #[tokio::test]
 async fn test_fuzz_wrong_content_types_across_chat_state_conversations_and_sandbox() {
-    let h = build_sec_harness(ServerConfig::default(), false, true);
+    let h = sec_store();
     let bad_cts = [
         "text/plain",
         "application/xml",
@@ -1000,7 +597,7 @@ async fn test_fuzz_wrong_content_types_across_chat_state_conversations_and_sandb
 
 #[tokio::test]
 async fn test_fuzz_multipart_missing_boundary_and_corrupt_boundary_on_asr_transcriptions() {
-    let h = build_sec_harness(ServerConfig::default(), false, false);
+    let h = sec_default();
     let cases: &[(&str, &[u8])] = &[
         ("multipart/form-data", b"--abc\r\n--abc--\r\n"),
         ("multipart/form-data; boundary=", b"--\r\n"),
@@ -1032,7 +629,7 @@ async fn test_fuzz_multipart_missing_boundary_and_corrupt_boundary_on_asr_transc
 
 #[tokio::test]
 async fn test_fuzz_trailing_garbage_bytes_after_valid_json_rejected_400() {
-    let h = build_sec_harness(ServerConfig::default(), false, true);
+    let h = sec_store();
     let suffixes: &[&[u8]] = &[b" trailing", b"{}", b"\x00", b"]", b",123"];
     let base = br#"{"model":"qwen4-instant","messages":[{"role":"user","content":"hi"}]}"#;
 
@@ -1052,7 +649,7 @@ async fn test_fuzz_trailing_garbage_bytes_after_valid_json_rejected_400() {
 
 #[tokio::test]
 async fn test_fuzz_empty_and_whitespace_only_json_bodies_rejected_400() {
-    let h = build_sec_harness(ServerConfig::default(), false, true);
+    let h = sec_store();
     for body in [b"".as_slice(), b"   ", b"\n\t\r  "] {
         for uri in [
             "/v1/chat/completions",
@@ -1072,7 +669,7 @@ async fn test_fuzz_empty_and_whitespace_only_json_bodies_rejected_400() {
 
 #[tokio::test]
 async fn test_fuzz_null_for_required_fields_rejected_400_or_422() {
-    let h = build_sec_harness(ServerConfig::default(), false, true);
+    let h = sec_store();
     let cases: &[(&str, Value)] = &[
         (
             "/v1/chat/completions",
@@ -1105,7 +702,7 @@ async fn test_fuzz_null_for_required_fields_rejected_400_or_422() {
 
 #[tokio::test]
 async fn test_fuzz_extreme_numeric_bounds_max_tokens_u64_max_and_negative_values() {
-    let h = build_sec_harness(ServerConfig::default(), false, false);
+    let h = sec_default();
     let raw_cases: &[(&str, &[u8])] = &[
         (
             "/v1/chat/completions",
@@ -1155,7 +752,7 @@ async fn test_fuzz_extreme_numeric_bounds_max_tokens_u64_max_and_negative_values
 
 #[tokio::test]
 async fn test_fuzz_extreme_float_sampling_params_neg_1e9_pos_1e308_and_nan_syntax() {
-    let h = build_sec_harness(ServerConfig::default(), false, false);
+    let h = sec_default();
     let raw_cases: &[&[u8]] = &[
         br#"{"model":"qwen4-instant","messages":[{"role":"user","content":"hi"}],"temperature":-1e9}"#,
         br#"{"model":"qwen4-instant","messages":[{"role":"user","content":"hi"}],"temperature":1e308}"#,
@@ -1181,7 +778,7 @@ async fn test_fuzz_extreme_float_sampling_params_neg_1e9_pos_1e308_and_nan_synta
 
 #[tokio::test]
 async fn test_fuzz_wrong_http_methods_return_405_not_500() {
-    let h = build_sec_harness(ServerConfig::default(), false, true);
+    let h = sec_store();
     let cases: &[(Method, &str)] = &[
         (Method::GET, "/v1/chat/completions"),
         (Method::GET, "/v1/messages"),
@@ -1204,7 +801,7 @@ async fn test_fuzz_wrong_http_methods_return_405_not_500() {
 
 #[tokio::test]
 async fn test_fuzz_json_wrong_root_types_array_string_number_bool_null() {
-    let h = build_sec_harness(ServerConfig::default(), false, true);
+    let h = sec_store();
     let roots: &[&[u8]] = &[b"[]", b"\"hello\"", b"42", b"true", b"null"];
     for root in roots {
         for (method, uri) in [
@@ -1233,7 +830,7 @@ async fn test_fuzz_json_wrong_root_types_array_string_number_bool_null() {
 
 #[tokio::test]
 async fn test_fuzz_unicode_confusables_homoglyphs_nul_and_bidi_in_ids_and_roles() {
-    let h = build_sec_harness(ServerConfig::default(), false, true);
+    let h = sec_store();
 
     // Cyrillic 'ѕ' (U+0455) homoglyph in role "uѕer", plus NUL and bidi override.
     for bad_role in [
@@ -1243,9 +840,8 @@ async fn test_fuzz_unicode_confusables_homoglyphs_nul_and_bidi_in_ids_and_roles(
         "user\u{200B}",
         "admin",
     ] {
-        let (s, _, _) = post_json(
+        let (s, _, _) = post_chat(
             &h.router,
-            "/v1/chat/completions",
             &json!({
                 "model": "qwen4-instant",
                 "messages": [{"role": bad_role, "content": "hi"}]
@@ -1277,7 +873,7 @@ async fn test_fuzz_unicode_confusables_homoglyphs_nul_and_bidi_in_ids_and_roles(
 
 #[tokio::test]
 async fn test_fuzz_sandbox_nul_byte_oversized_code_bad_language_and_timeout_bounds() {
-    let h = build_sec_harness(ServerConfig::default(), false, false);
+    let h = sec_default();
     let cases = [
         json!({"language": "sh", "code": "echo hi\0evil"}),
         json!({"language": "sh", "code": "   \n\t  "}),
@@ -1347,7 +943,7 @@ async fn test_fuzz_embeddings_request_deserialization_and_extreme_bounds() {
 
 #[tokio::test]
 async fn test_fuzz_malformed_http_request_lines_over_raw_tcp() {
-    let h = build_sec_harness(ServerConfig::default(), false, false);
+    let h = sec_default();
     let shutdown = h.state.shutdown_signal();
     let (addr, server) = spawn_loopback(h.router.clone(), shutdown.clone()).await;
 
@@ -1369,14 +965,8 @@ async fn test_fuzz_malformed_http_request_lines_over_raw_tcp() {
         );
     }
 
-    let ok = raw_tcp_exchange(
-        addr,
-        b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
-    )
-    .await;
-    assert!(ok.starts_with("HTTP/1.1 200 OK"));
-    shutdown.trigger();
-    let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
+    assert_tcp_health_ok(addr).await;
+    stop_server(&shutdown, server).await;
 }
 
 // ================================================================================================
@@ -1405,7 +995,7 @@ async fn test_auth_matrix_missing_empty_whitespace_and_malformed_bearer_headers(
     for hdrs in bad_sets {
         let (s, _, b) = send_req(&h.qwen_router, Method::GET, "/v1/models", hdrs, None).await;
         assert_eq!(s, StatusCode::UNAUTHORIZED, "must reject {hdrs:?}");
-        let v: Value = serde_json::from_slice(&b).expect("json");
+        let v = parse_json(&b);
         assert_eq!(v["error"]["type"], "authentication_error");
     }
 }
@@ -1424,38 +1014,31 @@ async fn test_auth_matrix_case_sensitivity_of_scheme_and_token_secret() {
         format!("Bearer {}", secret.to_uppercase()),
         format!("Bearer {}", secret.to_lowercase()),
     ] {
-        let (s, _, _) = send_req(
-            &h.qwen_router,
-            Method::GET,
-            "/v1/models",
-            &[("authorization", &bad_auth)],
-            None,
-        )
-        .await;
+        let (s, _, _) = get_hdr(&h.qwen_router, "/v1/models", "authorization", &bad_auth).await;
         assert_eq!(s, StatusCode::UNAUTHORIZED, "must reject {bad_auth}");
     }
 
     // Wrong case on x-api-key value -> 401.
-    let (s_bad_x, _, _) = send_req(
+    expect_req(
         &h.qwen_router,
         Method::GET,
         "/v1/models",
         &[("x-api-key", &secret.to_uppercase())],
         None,
+        StatusCode::UNAUTHORIZED,
     )
     .await;
-    assert_eq!(s_bad_x, StatusCode::UNAUTHORIZED);
 
     // Exact match with standard HTTP case-insensitive header name X-API-KEY -> 200.
-    let (s_ok_x, _, _) = send_req(
+    expect_req(
         &h.qwen_router,
         Method::GET,
         "/v1/models",
         &[("X-API-KEY", secret)],
         None,
+        StatusCode::OK,
     )
     .await;
-    assert_eq!(s_ok_x, StatusCode::OK);
 }
 
 #[tokio::test]
@@ -1472,27 +1055,20 @@ async fn test_auth_matrix_trailing_whitespace_and_prefix_suffix_padding_behavior
         "Bearer sk-pad test-key-2026".to_owned(),
         format!("Bearer {secret} extra"),
     ] {
-        let (s, _, _) = send_req(
-            &h.qwen_router,
-            Method::GET,
-            "/v1/models",
-            &[("authorization", &bad)],
-            None,
-        )
-        .await;
+        let (s, _, _) = get_hdr(&h.qwen_router, "/v1/models", "authorization", &bad).await;
         assert_eq!(s, StatusCode::UNAUTHORIZED, "must reject {bad}");
     }
 
     // Note: middleware::extract_api_key trims leading/trailing ASCII whitespace around token.
-    let (s_trim, _, _) = send_req(
+    expect_req(
         &h.qwen_router,
         Method::GET,
         "/v1/models",
         &[("authorization", &format!("Bearer  {secret} "))],
         None,
+        StatusCode::OK,
     )
     .await;
-    assert_eq!(s_trim, StatusCode::OK);
 }
 
 #[tokio::test]
@@ -1526,14 +1102,7 @@ async fn test_auth_matrix_same_length_vs_different_length_keys_every_byte_positi
         format!("{secret}0"),
         "A".repeat(1024),
     ] {
-        let (s, _, _) = send_req(
-            &h.qwen_router,
-            Method::GET,
-            "/v1/models",
-            &[("x-api-key", &diff)],
-            None,
-        )
-        .await;
+        let (s, _, _) = get_hdr(&h.qwen_router, "/v1/models", "x-api-key", &diff).await;
         assert_eq!(
             s,
             StatusCode::UNAUTHORIZED,
@@ -1551,18 +1120,18 @@ async fn test_auth_matrix_conflicting_bearer_and_x_api_key_headers_no_bypass() {
     let h = build_sec_harness(cfg, false, false);
 
     // Wrong Bearer + Valid x-api-key -> MUST be 401 (Bearer takes precedence, no fallback bypass).
-    let (s1, _, _) = send_req(
+    expect_req(
         &h.qwen_router,
         Method::GET,
         "/v1/models",
         &[("authorization", "Bearer sk-wrong"), ("x-api-key", secret)],
         None,
+        StatusCode::UNAUTHORIZED,
     )
     .await;
-    assert_eq!(s1, StatusCode::UNAUTHORIZED);
 
     // Valid Bearer + Wrong x-api-key -> 200 (Bearer matched first).
-    let (s2, _, _) = send_req(
+    expect_req(
         &h.qwen_router,
         Method::GET,
         "/v1/models",
@@ -1571,9 +1140,9 @@ async fn test_auth_matrix_conflicting_bearer_and_x_api_key_headers_no_bypass() {
             ("x-api-key", "sk-wrong"),
         ],
         None,
+        StatusCode::OK,
     )
     .await;
-    assert_eq!(s2, StatusCode::OK);
 }
 
 #[tokio::test]
@@ -1633,10 +1202,7 @@ async fn test_auth_matrix_unified_router_protects_chat_and_gemma4_routes_when_qw
             "/v1/responses",
             json!({"model": "gemma4-e2b", "input": "hi"}),
         ),
-        (
-            "/v1/messages",
-            json!({"model": "gemma4-e2b", "max_tokens": 4, "messages": [{"role": "user", "content": "hi"}]}),
-        ),
+        ("/v1/messages", msg_req("gemma4-e2b", "hi", 4, false)),
         (
             "/v1/messages/count_tokens",
             json!({"model": "gemma4-e2b", "messages": [{"role": "user", "content": "hi"}]}),
@@ -1781,7 +1347,7 @@ async fn test_auth_matrix_query_param_api_key_never_accepted_for_auth() {
         format!("/v1/models?key={secret}"),
         format!("/v1/models?token={secret}"),
     ] {
-        let (s, _, _) = send_req(&h.qwen_router, Method::GET, &uri, &[], None).await;
+        let (s, _, _) = get_req(&h.qwen_router, &uri).await;
         assert_eq!(
             s,
             StatusCode::UNAUTHORIZED,
@@ -1804,14 +1370,7 @@ async fn test_auth_matrix_host_guard_ipv6_loopback_uppercase_localhost_and_spoof
         "[::1]:8080",
         "127.0.0.1",
     ] {
-        let (s, _, _) = send_req(
-            &h.qwen_router,
-            Method::GET,
-            "/health",
-            &[("host", ok)],
-            None,
-        )
-        .await;
+        let (s, _, _) = get_hdr(&h.qwen_router, "/health", "host", ok).await;
         assert_eq!(s, StatusCode::OK, "loopback host {ok} must be allowed");
     }
 
@@ -1823,14 +1382,7 @@ async fn test_auth_matrix_host_guard_ipv6_loopback_uppercase_localhost_and_spoof
         "localhost@evil.com",
         "evil.com:8080",
     ] {
-        let (s, _, _) = send_req(
-            &h.qwen_router,
-            Method::GET,
-            "/health",
-            &[("host", evil)],
-            None,
-        )
-        .await;
+        let (s, _, _) = get_hdr(&h.qwen_router, "/health", "host", evil).await;
         assert_eq!(s, StatusCode::FORBIDDEN, "spoofed host {evil} must be 403");
     }
 }
@@ -1844,7 +1396,7 @@ async fn test_auth_matrix_host_guard_disabled_when_api_key_configured() {
     let h = build_sec_harness(cfg, false, false);
 
     // Custom proxy Host header succeeds once authenticated.
-    let (s_ok, _, _) = send_req(
+    expect_req(
         &h.qwen_router,
         Method::GET,
         "/v1/models",
@@ -1853,20 +1405,20 @@ async fn test_auth_matrix_host_guard_disabled_when_api_key_configured() {
             ("authorization", &format!("Bearer {secret}")),
         ],
         None,
+        StatusCode::OK,
     )
     .await;
-    assert_eq!(s_ok, StatusCode::OK);
 
     // Still 401 without auth.
-    let (s_no, _, _) = send_req(
+    expect_req(
         &h.qwen_router,
         Method::GET,
         "/v1/models",
         &[("host", "internal-proxy.corp.local:8080")],
         None,
+        StatusCode::UNAUTHORIZED,
     )
     .await;
-    assert_eq!(s_no, StatusCode::UNAUTHORIZED);
 }
 
 #[tokio::test]
@@ -1896,18 +1448,15 @@ async fn test_auth_matrix_key_rotation_via_arcswap_invalidates_old_key_immediate
     cfg.api_key = Some(SecretString::from("sk-rotate-v1".to_owned()));
     let h = build_sec_harness(cfg, false, false);
 
-    assert_eq!(
-        send_req(
-            &h.qwen_router,
-            Method::GET,
-            "/v1/models",
-            &[("authorization", "Bearer sk-rotate-v1")],
-            None
-        )
-        .await
-        .0,
-        StatusCode::OK
-    );
+    expect_req(
+        &h.qwen_router,
+        Method::GET,
+        "/v1/models",
+        &[("authorization", "Bearer sk-rotate-v1")],
+        None,
+        StatusCode::OK,
+    )
+    .await;
 
     // Rotate to v2 via ArcSwap.
     let mut cfg2 = ServerConfig::default();
@@ -1915,30 +1464,26 @@ async fn test_auth_matrix_key_rotation_via_arcswap_invalidates_old_key_immediate
     h.qwen_state.config.store(Arc::new(cfg2));
 
     assert_eq!(
-        send_req(
+        get_hdr(
             &h.qwen_router,
-            Method::GET,
             "/v1/models",
-            &[("authorization", "Bearer sk-rotate-v1")],
-            None
+            "authorization",
+            "Bearer sk-rotate-v1"
         )
         .await
         .0,
         StatusCode::UNAUTHORIZED,
         "old key must be invalidated immediately on rotation"
     );
-    assert_eq!(
-        send_req(
-            &h.qwen_router,
-            Method::GET,
-            "/v1/models",
-            &[("authorization", "Bearer sk-rotate-v2")],
-            None
-        )
-        .await
-        .0,
-        StatusCode::OK
-    );
+    expect_req(
+        &h.qwen_router,
+        Method::GET,
+        "/v1/models",
+        &[("authorization", "Bearer sk-rotate-v2")],
+        None,
+        StatusCode::OK,
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -1974,8 +1519,8 @@ async fn test_auth_matrix_cors_preflight_blocks_evil_origin_and_wildcard_spoofin
 
 #[tokio::test]
 async fn test_auth_matrix_studio_settings_api_key_variants_scrubbed_on_save() {
-    let h = build_sec_harness(ServerConfig::default(), false, true);
-    let (s, _, _) = send_req(
+    let h = sec_store();
+    expect_req(
         &h.router,
         Method::PUT,
         "/v1/studio/settings",
@@ -1990,12 +1535,12 @@ async fn test_auth_matrix_studio_settings_api_key_variants_scrubbed_on_save() {
             .to_string()
             .into_bytes(),
         ),
+        StatusCode::OK,
     )
     .await;
-    assert_eq!(s, StatusCode::OK);
 
-    let (_, _, got) = send_req(&h.router, Method::GET, "/v1/studio/settings", &[], None).await;
-    let v: Value = serde_json::from_slice(&got).expect("json");
+    let (_, _, got) = get_req(&h.router, "/v1/studio/settings").await;
+    let v = parse_json(&got);
     assert_eq!(v["settings"]["theme"], "dark");
     assert!(v["settings"].get("apiKey").is_none());
     assert!(v["settings"].get("api_key").is_none());
@@ -2073,7 +1618,7 @@ const TRAVERSAL_SEGMENTS: &[&str] = &[
 
 #[tokio::test]
 async fn test_cwe22_artifacts_get_meta_delete_traversal_and_nul_rejected_404() {
-    let h = build_sec_harness(ServerConfig::default(), false, false);
+    let h = sec_default();
     for seg in TRAVERSAL_SEGMENTS {
         for (method, path) in [
             (Method::GET, format!("/v1/artifacts/{seg}")),
@@ -2089,20 +1634,17 @@ async fn test_cwe22_artifacts_get_meta_delete_traversal_and_nul_rejected_404() {
         }
     }
     // Multi-segment traversal URI
-    let (s_multi, _, _) = send_req(
+    expect_get(
         &h.router,
-        Method::GET,
         "/v1/artifacts/../../etc/passwd",
-        &[],
-        None,
+        StatusCode::NOT_FOUND,
     )
     .await;
-    assert_eq!(s_multi, StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]
 async fn test_cwe22_models_get_and_runtime_load_unload_traversal_payloads() {
-    let h = build_sec_harness(ServerConfig::default(), false, false);
+    let h = sec_default();
     for raw_id in [
         "../../etc/passwd",
         "..\\windows\\win.ini",
@@ -2128,73 +1670,43 @@ async fn test_cwe22_models_get_and_runtime_load_unload_traversal_payloads() {
         assert_eq!(su, StatusCode::NOT_FOUND, "unload traversal {raw_id}");
     }
     for seg in TRAVERSAL_SEGMENTS {
-        let (sg, _, _) = send_req(
+        expect_get(
             &h.router,
-            Method::GET,
             &format!("/v1/models/{seg}"),
-            &[],
-            None,
+            StatusCode::NOT_FOUND,
         )
         .await;
-        assert_eq!(sg, StatusCode::NOT_FOUND);
     }
 }
 
 #[tokio::test]
 async fn test_cwe22_jobs_get_cancel_events_traversal_and_nul_rejected_404() {
-    let h = build_sec_harness(ServerConfig::default(), false, false);
+    let h = sec_default();
     for seg in TRAVERSAL_SEGMENTS {
-        assert_eq!(
-            send_req(
-                &h.router,
-                Method::GET,
-                &format!("/v1/jobs/{seg}"),
-                &[],
-                None
-            )
-            .await
-            .0,
-            StatusCode::NOT_FOUND
-        );
-        assert_eq!(
-            send_req(
-                &h.router,
-                Method::POST,
-                &format!("/v1/jobs/{seg}/cancel"),
-                &[],
-                None
-            )
-            .await
-            .0,
-            StatusCode::NOT_FOUND
-        );
-        assert_eq!(
-            send_req(
-                &h.router,
-                Method::GET,
-                &format!("/v1/jobs/{seg}/events"),
-                &[],
-                None
-            )
-            .await
-            .0,
-            StatusCode::NOT_FOUND
-        );
+        expect_get(&h.router, &format!("/v1/jobs/{seg}"), StatusCode::NOT_FOUND).await;
+        expect_req(
+            &h.router,
+            Method::POST,
+            &format!("/v1/jobs/{seg}/cancel"),
+            &[],
+            None,
+            StatusCode::NOT_FOUND,
+        )
+        .await;
+        expect_get(
+            &h.router,
+            &format!("/v1/jobs/{seg}/events"),
+            StatusCode::NOT_FOUND,
+        )
+        .await;
     }
 }
 
 #[tokio::test]
 async fn test_cwe22_tts_voices_get_delete_audio_and_save_traversal_matrix() {
-    let h = build_sec_harness(ServerConfig::default(), false, false);
+    let h = sec_default();
     for seg in TRAVERSAL_SEGMENTS {
-        let (s1, _, _) = send_req(
-            &h.router,
-            Method::GET,
-            &format!("/v1/audio/voices/{seg}"),
-            &[],
-            None,
-        )
-        .await;
+        let (s1, _, _) = get_req(&h.router, &format!("/v1/audio/voices/{seg}")).await;
         assert!(
             s1 == StatusCode::BAD_REQUEST || s1 == StatusCode::NOT_FOUND,
             "get voice {seg}: {s1}"
@@ -2213,14 +1725,7 @@ async fn test_cwe22_tts_voices_get_delete_audio_and_save_traversal_matrix() {
             "del voice {seg}: {s2}"
         );
 
-        let (s3, _, _) = send_req(
-            &h.router,
-            Method::GET,
-            &format!("/v1/audio/voices/{seg}/audio/prompt"),
-            &[],
-            None,
-        )
-        .await;
+        let (s3, _, _) = get_req(&h.router, &format!("/v1/audio/voices/{seg}/audio/prompt")).await;
         assert!(
             s3 == StatusCode::BAD_REQUEST || s3 == StatusCode::NOT_FOUND,
             "audio voice {seg}: {s3}"
@@ -2252,7 +1757,7 @@ async fn test_cwe22_tts_voices_get_delete_audio_and_save_traversal_matrix() {
 
 #[tokio::test]
 async fn test_cwe22_tts_datasets_and_clips_traversal_matrix() {
-    let h = build_sec_harness(ServerConfig::default(), false, false);
+    let h = sec_default();
     for seg in TRAVERSAL_SEGMENTS {
         for (method, path) in [
             (Method::GET, format!("/v1/audio/datasets/{seg}")),
@@ -2280,7 +1785,7 @@ async fn test_cwe22_tts_datasets_and_clips_traversal_matrix() {
 
 #[tokio::test]
 async fn test_cwe22_state_saved_load_save_delete_traversal_matrix() {
-    let h = build_sec_harness(ServerConfig::default(), false, false);
+    let h = sec_default();
     for bad_name in [
         "../../etc/passwd",
         "../escape",
@@ -2321,7 +1826,7 @@ async fn test_cwe22_state_saved_load_save_delete_traversal_matrix() {
 
 #[tokio::test]
 async fn test_cwe22_state_and_contexts_ids_traversal_and_invalid_chars() {
-    let h = build_sec_harness(ServerConfig::default(), false, false);
+    let h = sec_default();
     for seg in TRAVERSAL_SEGMENTS {
         let (s1, _, _) = send_req(
             &h.router,
@@ -2358,10 +1863,10 @@ async fn test_cwe22_state_and_contexts_ids_traversal_and_invalid_chars() {
 
 #[tokio::test]
 async fn test_cwe22_users_and_conversations_ids_traversal_sqli_and_nul_matrix() {
-    let h = build_sec_harness(ServerConfig::default(), false, true);
+    let h = sec_store();
 
     // Seed a legitimate conversation so we can verify SQLi never drops or alters the table.
-    let (s_seed, _, _) = send_req(
+    expect_req(
         &h.router,
         Method::PUT,
         "/v1/conversations/legit_conv",
@@ -2378,9 +1883,9 @@ async fn test_cwe22_users_and_conversations_ids_traversal_sqli_and_nul_matrix() 
             .to_string()
             .into_bytes(),
         ),
+        StatusCode::OK,
     )
     .await;
-    assert_eq!(s_seed, StatusCode::OK);
 
     let sqli_and_trav = [
         "../../etc/passwd",
@@ -2411,16 +1916,15 @@ async fn test_cwe22_users_and_conversations_ids_traversal_sqli_and_nul_matrix() 
     }
 
     // Verify legitimate table & record remain 100% intact.
-    let (s_check, _, body) = send_req(&h.router, Method::GET, "/v1/conversations", &[], None).await;
+    let (s_check, v) = get_json_val(&h.router, "/v1/conversations", &[]).await;
     assert_eq!(s_check, StatusCode::OK);
-    let v: Value = serde_json::from_slice(&body).expect("json");
     assert_eq!(v["conversations"].as_array().expect("arr").len(), 1);
     assert_eq!(v["conversations"][0]["id"], "legit_conv");
 }
 
 #[tokio::test]
 async fn test_cwe22_train_sessions_and_jobs_traversal_and_invalid_ids() {
-    let h = build_sec_harness(ServerConfig::default(), false, false);
+    let h = sec_default();
     for seg in TRAVERSAL_SEGMENTS {
         for (method, path) in [
             (Method::GET, format!("/v1/train/jobs/{seg}")),
@@ -2452,7 +1956,7 @@ async fn test_cwe22_train_sessions_and_jobs_traversal_and_invalid_ids() {
 
 #[tokio::test]
 async fn test_cwe22_decide_adapters_traversal_and_nul_rejected() {
-    let h = build_sec_harness(ServerConfig::default(), false, false);
+    let h = sec_default();
     for bad in [
         "../../etc/passwd",
         "..\\secret",
@@ -2480,7 +1984,7 @@ async fn test_cwe22_decide_adapters_traversal_and_nul_rejected() {
 
 #[tokio::test]
 async fn test_cwe22_music_library_delete_traversal_rejected() {
-    let h = build_sec_harness(ServerConfig::default(), false, false);
+    let h = sec_default();
     for seg in TRAVERSAL_SEGMENTS {
         let (s, _, _) = send_req(
             &h.router,
@@ -2540,7 +2044,7 @@ async fn test_cwe22_artifact_store_put_bytes_rejects_traversal_extensions() {
 
 #[tokio::test]
 async fn test_ssrf_openai_chat_image_url_rejects_file_loopback_imds_and_ftp() {
-    let h = build_sec_harness(ServerConfig::default(), true, false);
+    let h = sec_vision();
     let ssrf_urls = [
         "file:///etc/passwd",
         "FILE:///etc/passwd",
@@ -2552,21 +2056,7 @@ async fn test_ssrf_openai_chat_image_url_rejects_file_loopback_imds_and_ftp() {
         "ftp://127.0.0.1/secret",
     ];
     for url in ssrf_urls {
-        let (s, _, b) = post_json(
-            &h.router,
-            "/v1/chat/completions",
-            &json!({
-                "model": "qwen4-instant",
-                "messages": [{
-                    "role": "user",
-                    "content": [
-                        {"type": "text", "text": "describe"},
-                        {"type": "image_url", "image_url": {"url": url}}
-                    ]
-                }]
-            }),
-        )
-        .await;
+        let (s, _, b) = post_chat(&h.router, &chat_img_req("qwen4-instant", "describe", url)).await;
         assert_eq!(
             s,
             StatusCode::BAD_REQUEST,
@@ -2578,7 +2068,7 @@ async fn test_ssrf_openai_chat_image_url_rejects_file_loopback_imds_and_ftp() {
 
 #[tokio::test]
 async fn test_ssrf_responses_input_image_rejects_file_loopback_imds_and_ftp() {
-    let h = build_sec_harness(ServerConfig::default(), true, false);
+    let h = sec_vision();
     for url in [
         "file:///etc/passwd",
         "http://127.0.0.1/admin",
@@ -2586,21 +2076,7 @@ async fn test_ssrf_responses_input_image_rejects_file_loopback_imds_and_ftp() {
         "https://metadata.google.internal/computeMetadata/v1/",
         "ftp://internal.host/file",
     ] {
-        let (s, _, b) = post_json(
-            &h.router,
-            "/v1/responses",
-            &json!({
-                "model": "qwen4-instant",
-                "input": [{
-                    "role": "user",
-                    "content": [
-                        {"type": "input_text", "text": "describe"},
-                        {"type": "input_image", "image_url": url}
-                    ]
-                }]
-            }),
-        )
-        .await;
+        let (s, _, b) = post_resp(&h.router, &resp_img_req("qwen4-instant", "describe", url)).await;
         assert_eq!(
             s,
             StatusCode::BAD_REQUEST,
@@ -2613,7 +2089,10 @@ async fn test_ssrf_responses_input_image_rejects_file_loopback_imds_and_ftp() {
 #[tokio::test]
 async fn test_ssrf_embeddings_multimodal_rejects_file_loopback_imds_ftp_and_non_image_data_uri() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let models = ModelManager::new(Arc::new(MockDriver), RuntimeConfig::default());
+    let models = ModelManager::new(
+        Arc::new(MockMemoryDriver::default()),
+        RuntimeConfig::default(),
+    );
     models.register_model(
         ModelDescriptor {
             id: "embeddinggemma-2".to_owned(),
@@ -2623,11 +2102,11 @@ async fn test_ssrf_embeddings_multimodal_rejects_file_loopback_imds_ftp_and_non_
             source_path: Some(PathBuf::from("/virtual/embed")),
             default_keep_alive_s: Some(60),
         },
-        Arc::new(StubLoader),
+        Arc::new(StubModelLoader::new()),
     );
     let _ = dir;
 
-    let h = build_sec_harness(ServerConfig::default(), true, false);
+    let h = sec_vision();
     for url in [
         "file:///etc/passwd",
         "http://127.0.0.1:8080/health",
@@ -2643,45 +2122,17 @@ async fn test_ssrf_embeddings_multimodal_rejects_file_loopback_imds_ftp_and_non_
 
 #[tokio::test]
 async fn test_ssrf_gemma4_chat_and_responses_reject_http_https_urls() {
-    let h = build_sec_harness(ServerConfig::default(), true, false);
+    let h = sec_vision();
     for url in [
         "http://127.0.0.1:8080/health",
         "http://169.254.169.254/latest/meta-data/",
         "https://169.254.169.254/latest/meta-data/",
         "HTTP://127.0.0.1/secret",
     ] {
-        let (s1, _, _) = post_json(
-            &h.router,
-            "/v1/chat/completions",
-            &json!({
-                "model": "gemma4-e2b",
-                "messages": [{
-                    "role": "user",
-                    "content": [
-                        {"type": "text", "text": "see"},
-                        {"type": "image_url", "image_url": {"url": url}}
-                    ]
-                }]
-            }),
-        )
-        .await;
+        let (s1, _, _) = post_chat(&h.router, &chat_img_req("gemma4-e2b", "see", url)).await;
         assert_eq!(s1, StatusCode::BAD_REQUEST, "Gemma4 chat must reject {url}");
 
-        let (s2, _, _) = post_json(
-            &h.router,
-            "/v1/responses",
-            &json!({
-                "model": "gemma4-e2b",
-                "input": [{
-                    "role": "user",
-                    "content": [
-                        {"type": "input_text", "text": "see"},
-                        {"type": "input_image", "image_url": url}
-                    ]
-                }]
-            }),
-        )
-        .await;
+        let (s2, _, _) = post_resp(&h.router, &resp_img_req("gemma4-e2b", "see", url)).await;
         assert_eq!(
             s2,
             StatusCode::BAD_REQUEST,
@@ -2692,19 +2143,9 @@ async fn test_ssrf_gemma4_chat_and_responses_reject_http_https_urls() {
     // Probe: verify `gemma4/protocol.rs::validate_inline_image` behavior on `file:///etc/passwd`
     // (real production finding: `validate_inline_image` only checks `http://` and `https://`, not
     // `file://` or `ftp://`, unlike `qwen4/routes/multimodal.rs` and `embed.rs`).
-    let (s_file, _, _) = post_json(
+    let (s_file, _, _) = post_chat(
         &h.router,
-        "/v1/chat/completions",
-        &json!({
-            "model": "gemma4-e2b",
-            "messages": [{
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": "see"},
-                    {"type": "image_url", "image_url": {"url": "file:///etc/passwd"}}
-                ]
-            }]
-        }),
+        &chat_img_req("gemma4-e2b", "see", "file:///etc/passwd"),
     )
     .await;
     assert!(
@@ -2716,7 +2157,7 @@ async fn test_ssrf_gemma4_chat_and_responses_reject_http_https_urls() {
 
 #[tokio::test]
 async fn test_ssrf_anthropic_image_block_rejects_non_image_media_types_and_url_source() {
-    let h = build_sec_harness(ServerConfig::default(), true, false);
+    let h = sec_vision();
     for (source, label) in [
         (
             json!({"type": "url", "url": "http://169.254.169.254/latest/meta-data/"}),
@@ -2731,22 +2172,7 @@ async fn test_ssrf_anthropic_image_block_rejects_non_image_media_types_and_url_s
             "application/javascript",
         ),
     ] {
-        let (s, _, _) = post_json(
-            &h.router,
-            "/v1/messages",
-            &json!({
-                "model": "qwen4-instant",
-                "max_tokens": 4,
-                "messages": [{
-                    "role": "user",
-                    "content": [
-                        {"type": "text", "text": "hi"},
-                        {"type": "image", "source": source}
-                    ]
-                }]
-            }),
-        )
-        .await;
+        let (s, _, _) = post_msg(&h.router, &anth_img_req("qwen4-instant", "hi", source)).await;
         assert!(
             s == StatusCode::BAD_REQUEST || s == StatusCode::UNPROCESSABLE_ENTITY,
             "Anthropic image {label} must be rejected, got {s}"
@@ -2756,7 +2182,7 @@ async fn test_ssrf_anthropic_image_block_rejects_non_image_media_types_and_url_s
 
 #[tokio::test]
 async fn test_data_uri_bomb_corrupt_base64_and_non_image_data_uris_rejected_400() {
-    let h = build_sec_harness(ServerConfig::default(), true, false);
+    let h = sec_vision();
     let bombs = [
         "data:image/png;base64,!!!NOT_VALID_BASE64!!!",
         "data:image/png;base64,",
@@ -2765,21 +2191,7 @@ async fn test_data_uri_bomb_corrupt_base64_and_non_image_data_uris_rejected_400(
         "",
     ];
     for uri in bombs {
-        let (s, _, _) = post_json(
-            &h.router,
-            "/v1/chat/completions",
-            &json!({
-                "model": "qwen4-instant",
-                "messages": [{
-                    "role": "user",
-                    "content": [
-                        {"type": "text", "text": "hi"},
-                        {"type": "image_url", "image_url": {"url": uri}}
-                    ]
-                }]
-            }),
-        )
-        .await;
+        let (s, _, _) = post_chat(&h.router, &chat_img_req("qwen4-instant", "hi", uri)).await;
         assert_eq!(
             s,
             StatusCode::BAD_REQUEST,
@@ -2790,22 +2202,12 @@ async fn test_data_uri_bomb_corrupt_base64_and_non_image_data_uris_rejected_400(
 
 #[tokio::test]
 async fn test_data_uri_bomb_png_ihdr_pixel_bomb_rejected_without_oom() {
-    let h = build_sec_harness(ServerConfig::default(), true, false);
+    let h = sec_vision();
     let bomb = craft_png_ihdr_pixel_bomb_b64();
 
-    let (s_chat, _, _) = post_json(
+    let (s_chat, _, _) = post_chat(
         &h.router,
-        "/v1/chat/completions",
-        &json!({
-            "model": "qwen4-instant",
-            "messages": [{
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": "decode this bomb"},
-                    {"type": "image_url", "image_url": {"url": bomb}}
-                ]
-            }]
-        }),
+        &chat_img_req("qwen4-instant", "decode this bomb", &bomb),
     )
     .await;
     assert_eq!(
@@ -2824,7 +2226,7 @@ async fn test_data_uri_bomb_png_ihdr_pixel_bomb_rejected_without_oom() {
 
 #[tokio::test]
 async fn test_data_uri_bomb_svg_vectorize_invalid_payloads_rejected_400() {
-    let h = build_sec_harness(ServerConfig::default(), false, false);
+    let h = sec_default();
     for bad in [
         "",
         "   ",
@@ -2839,7 +2241,7 @@ async fn test_data_uri_bomb_svg_vectorize_invalid_payloads_rejected_400() {
 
 #[tokio::test]
 async fn test_cwe22_asr_multipart_malicious_filename_traversal_sanitized() {
-    let h = build_sec_harness(ServerConfig::default(), false, false);
+    let h = sec_default();
     let boundary = "----SecFuzzAsr";
     let body = format!(
         "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; \
@@ -2866,7 +2268,7 @@ async fn test_cwe22_asr_multipart_malicious_filename_traversal_sanitized() {
 
 #[tokio::test]
 async fn test_cwe22_double_encoded_and_mixed_slash_traversal_on_all_path_params() {
-    let h = build_sec_harness(ServerConfig::default(), false, true);
+    let h = sec_store();
     let double_enc = [
         "%252e%252e%252fetc%252fpasswd",
         "..%5c..%5cetc",
@@ -2897,7 +2299,7 @@ async fn test_cwe22_double_encoded_and_mixed_slash_traversal_on_all_path_params(
 
 #[tokio::test]
 async fn test_tenant_isolation_16_concurrent_users_conversations_never_cross_bleed() {
-    let h = build_sec_harness(ServerConfig::default(), false, true);
+    let h = sec_store();
     let mut set = JoinSet::new();
 
     for t in 0..16_usize {
@@ -2907,40 +2309,33 @@ async fn test_tenant_isolation_16_concurrent_users_conversations_never_cross_ble
             let cid = format!("conv_{t:02}");
             let secret_marker = format!("SECRET_MARKER_TENANT_{t:02}");
 
-            let (su, _, _) = post_json(&app, "/v1/users", &json!({"id": uid, "name": uid})).await;
-            assert_eq!(su, StatusCode::OK);
-
-            let (sp, _, _) = send_req(
+            expect_post(
                 &app,
-                Method::PUT,
+                "/v1/users",
+                &json!({"id": uid, "name": uid}),
+                StatusCode::OK,
+            )
+            .await;
+
+            let (sp, _, _) = put_user_json(
+                &app,
                 &format!("/v1/conversations/{cid}"),
-                &[("content-type", "application/json"), ("x-tensa-user", &uid)],
-                Some(
-                    json!({
-                        "id": cid,
-                        "title": secret_marker,
-                        "model": "qwen4-instant",
-                        "apiMode": "chat",
-                        "messages": [{"role": "user", "content": secret_marker}],
-                        "updatedAt": 1000 + t
-                    })
-                    .to_string()
-                    .into_bytes(),
-                ),
+                &uid,
+                &json!({
+                    "id": cid,
+                    "title": secret_marker,
+                    "model": "qwen4-instant",
+                    "apiMode": "chat",
+                    "messages": [{"role": "user", "content": secret_marker}],
+                    "updatedAt": 1000 + t
+                }),
             )
             .await;
             assert_eq!(sp, StatusCode::OK);
 
-            let (sg, _, body) = send_req(
-                &app,
-                Method::GET,
-                "/v1/conversations",
-                &[("x-tensa-user", &uid)],
-                None,
-            )
-            .await;
+            let (sg, _, body) = get_hdr(&app, "/v1/conversations", "x-tensa-user", &uid).await;
             assert_eq!(sg, StatusCode::OK);
-            let v: Value = serde_json::from_slice(&body).expect("json");
+            let v = parse_json(&body);
             let convs = v["conversations"].as_array().expect("convs");
             assert_eq!(
                 convs.len(),
@@ -2951,35 +2346,19 @@ async fn test_tenant_isolation_16_concurrent_users_conversations_never_cross_ble
             assert_eq!(convs[0]["title"], secret_marker);
         });
     }
-    while let Some(r) = set.join_next().await {
-        r.expect("tenant isolation task");
-    }
+    drain_join_set(set).await;
 }
 
 #[tokio::test]
 async fn test_tenant_isolation_idor_delete_other_users_conversation_fails_and_preserves_victim() {
-    let h = build_sec_harness(ServerConfig::default(), false, true);
+    let h = sec_store();
 
-    let _ = send_req(
+    let _ = put_conv(
         &h.router,
-        Method::PUT,
-        "/v1/conversations/victim_conv_1",
-        &[
-            ("content-type", "application/json"),
-            ("x-tensa-user", "victim_a"),
-        ],
-        Some(
-            json!({
-                "id": "victim_conv_1",
-                "title": "Victim Secret",
-                "model": "qwen4-instant",
-                "apiMode": "chat",
-                "messages": [],
-                "updatedAt": 100
-            })
-            .to_string()
-            .into_bytes(),
-        ),
+        Some("victim_a"),
+        "victim_conv_1",
+        "Victim Secret",
+        100,
     )
     .await;
 
@@ -2993,7 +2372,7 @@ async fn test_tenant_isolation_idor_delete_other_users_conversation_fails_and_pr
     )
     .await;
     assert_eq!(s1, StatusCode::OK);
-    let v1: Value = serde_json::from_slice(&b1).expect("json");
+    let v1 = parse_json(&b1);
     assert_eq!(
         v1["deleted"], false,
         "attacker must not delete victim's conversation"
@@ -3008,203 +2387,134 @@ async fn test_tenant_isolation_idor_delete_other_users_conversation_fails_and_pr
     )
     .await;
     assert_eq!(s2, StatusCode::OK);
-    let v2: Value = serde_json::from_slice(&b2).expect("json");
+    let v2 = parse_json(&b2);
     assert_eq!(v2["deleted"], false);
 
     // Victim's conversation is 100% intact.
-    let (_, _, bv) = send_req(
-        &h.router,
-        Method::GET,
-        "/v1/conversations",
-        &[("x-tensa-user", "victim_a")],
-        None,
-    )
-    .await;
-    let vv: Value = serde_json::from_slice(&bv).expect("json");
+    let (_, _, bv) = get_hdr(&h.router, "/v1/conversations", "x-tensa-user", "victim_a").await;
+    let vv = parse_json(&bv);
     assert_eq!(vv["conversations"].as_array().expect("arr").len(), 1);
     assert_eq!(vv["conversations"][0]["title"], "Victim Secret");
 }
 
 #[tokio::test]
 async fn test_tenant_isolation_idor_upsert_same_conv_id_cannot_overwrite_victim_record() {
-    let h = build_sec_harness(ServerConfig::default(), false, true);
+    let h = sec_store();
 
-    let _ = send_req(
+    let _ = put_user_json(
         &h.router,
-        Method::PUT,
         "/v1/conversations/shared_id_42",
-        &[
-            ("content-type", "application/json"),
-            ("x-tensa-user", "owner_a"),
-        ],
-        Some(
-            json!({
-                "id": "shared_id_42",
-                "title": "Owner Original Title",
-                "model": "qwen4-instant",
-                "apiMode": "chat",
-                "messages": [{"role": "user", "content": "private"}],
-                "updatedAt": 100
-            })
-            .to_string()
-            .into_bytes(),
-        ),
+        "owner_a",
+        &json!({
+            "id": "shared_id_42",
+            "title": "Owner Original Title",
+            "model": "qwen4-instant",
+            "apiMode": "chat",
+            "messages": [{"role": "user", "content": "private"}],
+            "updatedAt": 100
+        }),
     )
     .await;
 
     // Attacker attempts PUT to the same conversation ID under a different tenant.
-    let _ = send_req(
+    let _ = put_user_json(
         &h.router,
-        Method::PUT,
         "/v1/conversations/shared_id_42",
-        &[
-            ("content-type", "application/json"),
-            ("x-tensa-user", "attacker_b"),
-        ],
-        Some(
-            json!({
-                "id": "shared_id_42",
-                "title": "HIJACKED",
-                "model": "qwen4-instant",
-                "apiMode": "chat",
-                "messages": [{"role": "user", "content": "pwned"}],
-                "updatedAt": 999
-            })
-            .to_string()
-            .into_bytes(),
-        ),
+        "attacker_b",
+        &json!({
+            "id": "shared_id_42",
+            "title": "HIJACKED",
+            "model": "qwen4-instant",
+            "apiMode": "chat",
+            "messages": [{"role": "user", "content": "pwned"}],
+            "updatedAt": 999
+        }),
     )
     .await;
 
     // Owner's record MUST NOT be overwritten or hijacked!
-    let (_, _, bo) = send_req(
-        &h.router,
-        Method::GET,
-        "/v1/conversations",
-        &[("x-tensa-user", "owner_a")],
-        None,
-    )
-    .await;
-    let vo: Value = serde_json::from_slice(&bo).expect("json");
+    let (_, _, bo) = get_hdr(&h.router, "/v1/conversations", "x-tensa-user", "owner_a").await;
+    let vo = parse_json(&bo);
     assert_eq!(vo["conversations"][0]["title"], "Owner Original Title");
 
     // Attacker MUST NOT see owner's conversation.
-    let (_, _, ba) = send_req(
-        &h.router,
-        Method::GET,
-        "/v1/conversations",
-        &[("x-tensa-user", "attacker_b")],
-        None,
-    )
-    .await;
-    let va: Value = serde_json::from_slice(&ba).expect("json");
+    let (_, _, ba) = get_hdr(&h.router, "/v1/conversations", "x-tensa-user", "attacker_b").await;
+    let va = parse_json(&ba);
     assert!(va["conversations"].as_array().expect("arr").is_empty());
 }
 
 #[tokio::test]
 async fn test_tenant_isolation_studio_settings_16_concurrent_users_strict_isolation() {
-    let h = build_sec_harness(ServerConfig::default(), false, true);
+    let h = sec_store();
     let mut set = JoinSet::new();
 
     for t in 0..16_usize {
         let app = h.router.clone();
         set.spawn(async move {
             let uid = format!("set_u_{t:02}");
-            let (sp, _, _) = send_req(
+            let (sp, _, _) = put_user_json(
                 &app,
-                Method::PUT,
                 "/v1/studio/settings",
-                &[("content-type", "application/json"), ("x-tensa-user", &uid)],
-                Some(
-                    json!({"tenantIndex": t, "label": format!("L-{t}")})
-                        .to_string()
-                        .into_bytes(),
-                ),
+                &uid,
+                &json!({"tenantIndex": t, "label": format!("L-{t}")}),
             )
             .await;
             assert_eq!(sp, StatusCode::OK);
 
-            let (sg, _, body) = send_req(
-                &app,
-                Method::GET,
-                "/v1/studio/settings",
-                &[("x-tensa-user", &uid)],
-                None,
-            )
-            .await;
+            let (sg, _, body) = get_hdr(&app, "/v1/studio/settings", "x-tensa-user", &uid).await;
             assert_eq!(sg, StatusCode::OK);
-            let v: Value = serde_json::from_slice(&body).expect("json");
+            let v = parse_json(&body);
             assert_eq!(v["settings"]["tenantIndex"], t);
             assert_eq!(v["settings"]["label"], format!("L-{t}"));
         });
     }
-    while let Some(r) = set.join_next().await {
-        r.expect("settings isolation task");
-    }
+    drain_join_set(set).await;
 }
 
 #[tokio::test]
 async fn test_tenant_isolation_header_takes_precedence_over_query_param_user_id() {
-    let h = build_sec_harness(ServerConfig::default(), false, true);
+    let h = sec_store();
 
-    let _ = send_req(
+    let _ = put_user_json(
         &h.router,
-        Method::PUT,
         "/v1/studio/settings",
-        &[
-            ("content-type", "application/json"),
-            ("x-tensa-user", "tenant_header"),
-        ],
-        Some(json!({"who": "header"}).to_string().into_bytes()),
+        "tenant_header",
+        &json!({"who": "header"}),
     )
     .await;
-    let _ = send_req(
+    let _ = put_user_json(
         &h.router,
-        Method::PUT,
         "/v1/studio/settings",
-        &[
-            ("content-type", "application/json"),
-            ("x-tensa-user", "tenant_query"),
-        ],
-        Some(json!({"who": "query"}).to_string().into_bytes()),
+        "tenant_query",
+        &json!({"who": "query"}),
     )
     .await;
 
     // Supply BOTH header and conflicting query param -> header wins deterministically.
-    let (s, _, b) = send_req(
+    let (s, _, b) = get_hdr(
         &h.router,
-        Method::GET,
         "/v1/studio/settings?userId=tenant_query",
-        &[("x-tensa-user", "tenant_header")],
-        None,
+        "x-tensa-user",
+        "tenant_header",
     )
     .await;
     assert_eq!(s, StatusCode::OK);
-    let v: Value = serde_json::from_slice(&b).expect("json");
+    let v = parse_json(&b);
     assert_eq!(v["userId"], "tenant_header");
     assert_eq!(v["settings"]["who"], "header");
 }
 
 #[tokio::test]
 async fn test_tenant_isolation_concurrent_chat_streams_unique_response_ids_and_prompts() {
-    let h = build_sec_harness(ServerConfig::default(), false, false);
+    let h = sec_default();
     let mut set = JoinSet::new();
 
     for i in 0..16_usize {
         let app = h.router.clone();
         set.spawn(async move {
             let prompt_word = if i % 2 == 0 { "tenant_a" } else { "tenant_b" };
-            let (s, _, b) = post_json(
-                &app,
-                "/v1/chat/completions",
-                &json!({
-                    "model": "qwen4-instant",
-                    "messages": [{"role": "user", "content": prompt_word}],
-                    "max_tokens": 1,
-                    "stream": i % 4 < 2
-                }),
-            )
-            .await;
+            let (s, _, b) =
+                post_chat(&app, &chat_req("qwen4-instant", prompt_word, 1, i % 4 < 2)).await;
             assert_eq!(s, StatusCode::OK);
             let text = String::from_utf8(b).expect("utf8");
             assert!(
@@ -3218,14 +2528,12 @@ async fn test_tenant_isolation_concurrent_chat_streams_unique_response_ids_and_p
             );
         });
     }
-    while let Some(r) = set.join_next().await {
-        r.expect("concurrent chat tenant task");
-    }
+    drain_join_set(set).await;
 }
 
 #[tokio::test]
 async fn test_tenant_isolation_concurrent_responses_previous_response_id_state_handles() {
-    let h = build_sec_harness(ServerConfig::default(), false, false);
+    let h = sec_default();
 
     let (sa, _, ba) = post_json(
         &h.router,
@@ -3243,17 +2551,17 @@ async fn test_tenant_isolation_concurrent_responses_previous_response_id_state_h
     assert_eq!(sb, StatusCode::CREATED, "{}", String::from_utf8_lossy(&bb));
 
     // Deleting tenant A's state must leave tenant B's state usable.
-    let (sd, _, _) = send_req(
+    expect_req(
         &h.router,
         Method::DELETE,
         "/v1/state/st_tenant_a",
         &[],
         None,
+        StatusCode::OK,
     )
     .await;
-    assert_eq!(sd, StatusCode::OK);
 
-    let (s_a_gone, _, _) = post_json(
+    expect_post(
         &h.router,
         "/v1/chat/completions",
         &json!({
@@ -3262,11 +2570,11 @@ async fn test_tenant_isolation_concurrent_responses_previous_response_id_state_h
             "messages": [{"role": "user", "content": "hello"}],
             "max_tokens": 1
         }),
+        StatusCode::NOT_FOUND,
     )
     .await;
-    assert_eq!(s_a_gone, StatusCode::NOT_FOUND);
 
-    let (s_b_ok, _, _) = post_json(
+    expect_post(
         &h.router,
         "/v1/chat/completions",
         &json!({
@@ -3275,14 +2583,14 @@ async fn test_tenant_isolation_concurrent_responses_previous_response_id_state_h
             "messages": [{"role": "user", "content": "hello"}],
             "max_tokens": 1
         }),
+        StatusCode::OK,
     )
     .await;
-    assert_eq!(s_b_ok, StatusCode::OK);
 }
 
 #[tokio::test]
 async fn test_tenant_isolation_delete_tenant_never_affects_sibling_tenants_or_default() {
-    let h = build_sec_harness(ServerConfig::default(), false, true);
+    let h = sec_store();
 
     for (uid, cid) in [
         ("default", "c_def"),
@@ -3292,47 +2600,22 @@ async fn test_tenant_isolation_delete_tenant_never_affects_sibling_tenants_or_de
         if uid != "default" {
             let _ = post_json(&h.router, "/v1/users", &json!({"id": uid, "name": uid})).await;
         }
-        let _ = send_req(
-            &h.router,
-            Method::PUT,
-            &format!("/v1/conversations/{cid}"),
-            &[("content-type", "application/json"), ("x-tensa-user", uid)],
-            Some(
-                json!({
-                    "id": cid,
-                    "title": uid,
-                    "model": "qwen4-instant",
-                    "apiMode": "chat",
-                    "messages": [],
-                    "updatedAt": 1
-                })
-                .to_string()
-                .into_bytes(),
-            ),
-        )
-        .await;
+        let _ = put_conv(&h.router, Some(uid), cid, uid, 1).await;
     }
 
-    let (sd, _, _) = send_req(
+    expect_req(
         &h.router,
         Method::DELETE,
         "/v1/users/tenant_alpha",
         &[],
         None,
+        StatusCode::OK,
     )
     .await;
-    assert_eq!(sd, StatusCode::OK);
 
     for (uid, expected_cid) in [("default", "c_def"), ("tenant_beta", "c_beta")] {
-        let (_, _, b) = send_req(
-            &h.router,
-            Method::GET,
-            "/v1/conversations",
-            &[("x-tensa-user", uid)],
-            None,
-        )
-        .await;
-        let v: Value = serde_json::from_slice(&b).expect("json");
+        let (_, _, b) = get_hdr(&h.router, "/v1/conversations", "x-tensa-user", uid).await;
+        let v = parse_json(&b);
         assert_eq!(v["conversations"].as_array().expect("arr").len(), 1);
         assert_eq!(v["conversations"][0]["id"], expected_cid);
     }
@@ -3340,7 +2623,7 @@ async fn test_tenant_isolation_delete_tenant_never_affects_sibling_tenants_or_de
 
 #[tokio::test]
 async fn test_tenant_isolation_custom_request_headers_never_leak_between_concurrent_clients() {
-    let h = build_sec_harness(ServerConfig::default(), false, false);
+    let h = sec_default();
     let shutdown = h.state.shutdown_signal();
     let (addr, server) = spawn_loopback(h.router.clone(), shutdown.clone()).await;
 
@@ -3360,16 +2643,13 @@ async fn test_tenant_isolation_custom_request_headers_never_leak_between_concurr
             );
         });
     }
-    while let Some(r) = set.join_next().await {
-        r.expect("header isolation task");
-    }
-    shutdown.trigger();
-    let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
+    drain_join_set(set).await;
+    stop_server(&shutdown, server).await;
 }
 
 #[tokio::test]
 async fn test_tenant_isolation_error_responses_never_leak_other_tenants_data_or_internal_paths() {
-    let h = build_sec_harness(ServerConfig::default(), false, true);
+    let h = sec_store();
 
     let _ = post_json(
         &h.router,

@@ -17,6 +17,32 @@ use crate::{
     serve_args::{derive_model_ids, parse_model_arg, resolve_generic_model},
 };
 
+macro_rules! push_preloads {
+    ($ids:expr, $( $(#[$attr:meta])* ($opt:expr, $id:expr) ),* $(,)?) => {
+        $( $(#[$attr])* if $opt.is_some() { $ids.push($id.clone()); } )*
+    };
+}
+
+macro_rules! resolve_families {
+    (
+        models = $models:ident,
+        unshadowed = $push_u:ident;
+        $(
+            $(#[$attr:meta])*
+            $mode:ident ( $explicit:expr, $candidates:expr, |$dir:ident| $build:expr $(,)? )
+        ),* $(,)?
+    ) => {
+        $(
+            $(#[$attr])*
+            if let Some(spec) = resolve_explicit_or_discovered($explicit, $candidates, |$dir| $build)? {
+                resolve_families!(@push $mode, $models, $push_u, spec);
+            }
+        )*
+    };
+    (@push unshadowed, $models:ident, $push_u:ident, $spec:ident) => { $push_u(&mut $models, $spec); };
+    (@push always, $models:ident, $_push_u:ident, $spec:ident) => { $models.push($spec); };
+}
+
 /// Resolves the [`Preload`] policy for `tensa serve` so `--preload` loads only explicitly
 /// requested `ModelManager`-managed models (and never tries to preload eager `--lm-model`
 /// routes or unrelated auto-discovered checkpoints in `HF_HOME`, `clade:RES-312`).
@@ -24,90 +50,38 @@ pub fn resolve_serve_preload(args: &ServeArgs) -> Preload {
     if !args.preload {
         return Preload::None;
     }
-    let llm = &args.llm;
-    let media = &args.media;
-    let extra = &args.extra;
-    let mut managed_ids = Vec::new();
-    for raw in &args.models {
-        if let Ok(parsed) = parse_model_arg(raw) {
-            let (canonical_id, _) = derive_model_ids(&parsed);
-            managed_ids.push(canonical_id);
-        }
+    let (llm, media, extra) = (&args.llm, &args.media, &args.extra);
+    let mut managed_ids: Vec<String> = args
+        .models
+        .iter()
+        .filter_map(|raw| parse_model_arg(raw).ok())
+        .map(|parsed| derive_model_ids(&parsed).0)
+        .collect();
+
+    push_preloads! {
+        managed_ids,
+        #[cfg(feature = "qwen4")] (llm.qwen4_model_dir, llm.qwen4_model_id),
+        #[cfg(feature = "gemma4")] (llm.gemma4_model_dir, llm.gemma4_model_id),
+        #[cfg(feature = "inkling2")] (llm.inkling2_model_dir, llm.inkling2_model_id),
+        #[cfg(feature = "nemotron")] (llm.nemotron_model_dir, llm.nemotron_model_id),
+        #[cfg(feature = "asr")] (media.asr_model_dir, media.asr_model_id),
+        #[cfg(feature = "tts")] (media.tts_model, media.tts_model_id),
+        #[cfg(feature = "indextts")] (media.indextts_model_dir, media.indextts_model_id),
+        #[cfg(feature = "cosyvoice3")] (media.cosyvoice3_model_dir, media.cosyvoice3_model_id),
+        #[cfg(feature = "f5tts")] (media.f5tts_model_dir, media.f5tts_model_id),
+        #[cfg(feature = "music")] (media.music_model_dir, media.music_model_id),
+        #[cfg(feature = "video")] (media.video_model_dir, media.video_model_id),
+        #[cfg(feature = "video")] (media.wan_model_dir, media.wan_model_id),
+        #[cfg(feature = "image")] (media.image_model_dir, media.image_model_id),
+        #[cfg(feature = "svg")] (media.svg_model_dir, media.svg_model_id),
+        #[cfg(feature = "decide")] (extra.decider_model_dir, extra.decider_model_id),
+        #[cfg(feature = "embed")] (extra.embed_model_dir, extra.embed_model_id),
+        #[cfg(feature = "rerank")] (extra.rerank_model_dir, extra.rerank_model_id),
     }
-    #[cfg(feature = "qwen4")]
-    if llm.qwen4_model_dir.is_some() {
-        managed_ids.push(llm.qwen4_model_id.clone());
-    }
-    #[cfg(feature = "gemma4")]
-    if llm.gemma4_model_dir.is_some() {
-        managed_ids.push(llm.gemma4_model_id.clone());
-    }
-    #[cfg(feature = "inkling2")]
-    if llm.inkling2_model_dir.is_some() {
-        managed_ids.push(llm.inkling2_model_id.clone());
-    }
-    #[cfg(feature = "nemotron")]
-    if llm.nemotron_model_dir.is_some() {
-        managed_ids.push(llm.nemotron_model_id.clone());
-    }
-    #[cfg(feature = "asr")]
-    if media.asr_model_dir.is_some() {
-        managed_ids.push(media.asr_model_id.clone());
-    }
-    #[cfg(feature = "tts")]
-    if media.tts_model.is_some() {
-        managed_ids.push(media.tts_model_id.clone());
-    }
-    #[cfg(feature = "indextts")]
-    if media.indextts_model_dir.is_some() {
-        managed_ids.push(media.indextts_model_id.clone());
-    }
-    #[cfg(feature = "cosyvoice3")]
-    if media.cosyvoice3_model_dir.is_some() {
-        managed_ids.push(media.cosyvoice3_model_id.clone());
-    }
-    #[cfg(feature = "f5tts")]
-    if media.f5tts_model_dir.is_some() {
-        managed_ids.push(media.f5tts_model_id.clone());
-    }
-    #[cfg(feature = "music")]
-    if media.music_model_dir.is_some() {
-        managed_ids.push(media.music_model_id.clone());
-    }
-    #[cfg(feature = "video")]
-    if media.video_model_dir.is_some() {
-        managed_ids.push(media.video_model_id.clone());
-    }
-    #[cfg(feature = "video")]
-    if media.wan_model_dir.is_some() {
-        managed_ids.push(media.wan_model_id.clone());
-    }
-    #[cfg(feature = "image")]
-    if media.image_model_dir.is_some() {
-        managed_ids.push(media.image_model_id.clone());
-    }
-    #[cfg(feature = "svg")]
-    if media.svg_model_dir.is_some() {
-        managed_ids.push(media.svg_model_id.clone());
-    }
-    #[cfg(feature = "decide")]
-    if extra.decider_model_dir.is_some() {
-        managed_ids.push(extra.decider_model_id.clone());
-    }
-    #[cfg(feature = "embed")]
-    if extra.embed_model_dir.is_some() {
-        managed_ids.push(extra.embed_model_id.clone());
-    }
-    #[cfg(feature = "rerank")]
-    if extra.rerank_model_dir.is_some() {
-        managed_ids.push(extra.rerank_model_id.clone());
-    }
+
     if !managed_ids.is_empty() {
         Preload::Models(managed_ids)
     } else if extra.lm_model.is_some() {
-        // `--lm-model` is mounted as an eager CausalLmService outside `ModelManager`; do not
-        // pass it to `Preload::Models` (which would fail lookup) and do not fall back to
-        // `Preload::Recommended` (which would load unrelated auto-discovered models).
         Preload::None
     } else {
         Preload::Recommended
@@ -116,9 +90,7 @@ pub fn resolve_serve_preload(args: &ServeArgs) -> Preload {
 
 /// Resolve startup flags and offline cache candidates before opening the runtime.
 pub async fn resolve_serve_models(args: &ServeArgs) -> Result<Vec<ModelSpec>> {
-    let llm = &args.llm;
-    let media = &args.media;
-    let extra = &args.extra;
+    let (llm, media, extra) = (&args.llm, &args.media, &args.extra);
 
     #[cfg(feature = "decide")]
     let adapters = extra
@@ -145,25 +117,22 @@ pub async fn resolve_serve_models(args: &ServeArgs) -> Result<Vec<ModelSpec>> {
             models.push(spec);
         }
     }
-    let push_spec = |models: &mut Vec<ModelSpec>, spec: ModelSpec| {
-        if spec.is_auto_discovered() {
-            if let Some(id) = spec.id()
-                && explicit_ids.contains(id)
-            {
-                return;
-            }
-            if let Some(group) = spec.capability_group()
-                && explicit_groups.contains(&group)
-            {
-                return;
-            }
+    let push_if_unshadowed = |models: &mut Vec<ModelSpec>, spec: ModelSpec| {
+        if !(spec.is_auto_discovered()
+            && (spec.id().is_some_and(|id| explicit_ids.contains(id))
+                || spec
+                    .capability_group()
+                    .is_some_and(|g| explicit_groups.contains(&g))))
+        {
+            models.push(spec);
         }
-        models.push(spec);
     };
+
     #[cfg(feature = "qwen4")]
     let qwen_explicit = llm.qwen4_model_dir.is_some();
     #[cfg(feature = "qwen4")]
     let qwen = resolve_qwen4_paths(llm.qwen4_model_dir.clone(), llm.tokenizer.clone()).await;
+
     #[cfg(feature = "train")]
     if let Some(lm) = &extra.lm_model {
         models.push(resolve_lm(args, lm)?.into());
@@ -175,71 +144,26 @@ pub async fn resolve_serve_models(args: &ServeArgs) -> Result<Vec<ModelSpec>> {
 
     #[cfg(feature = "qwen4")]
     if let Some((model_dir, tok_path, chat_tmpl)) = qwen {
-        let mut spec = host::Qwen4::new(&llm.qwen4_model_id, model_dir)
-            .tokenizer(tok_path)
-            .bind(args.resolved_bind());
-        if let Some(path) = chat_tmpl {
-            spec = spec.chat_template(path);
-        }
-        if let Some(value) = &llm.config {
-            spec = spec.config(value);
-        }
-        if let Some(value) = &llm.dense_bits {
-            spec = spec.dense_bits(value.parse().map_err(anyhow::Error::msg)?);
-        }
-        if let Some(value) = &llm.qwen4_paged_kv {
-            spec = spec.paged_kv(value.parse().map_err(anyhow::Error::msg)?);
-        }
-        if let Some(value) = llm.qwen4_paged_kv_threshold {
-            spec = spec.paged_kv_threshold(value);
-        }
-        if let Some(value) = llm.qwen4_kv_hot_tokens {
-            spec = spec.kv_hot_tokens(value);
-        }
-        if let Some(value) = &llm.qwen4_kv_spill_dir {
-            spec = spec.kv_spill_dir(value);
-        }
-        if let Some(value) = &llm.qwen4_kv_snapshot_dir {
-            spec = spec.kv_snapshot_dir(value);
-        }
-        if let Some(value) = &llm.dflash2_dir {
-            spec = spec.dflash2_dir(value);
-        }
-        if let Some(value) = &llm.dflash2_format {
-            spec = spec.dflash2_format(value);
-        }
-        if llm.ple_disk {
-            spec = spec.ple_disk(true);
-        }
-        let model_spec: ModelSpec = spec.into();
+        let spec = build_qwen4_spec(args, model_dir, tok_path, chat_tmpl)?;
         if qwen_explicit {
-            models.push(model_spec);
-        } else if let Some(valid) = validate_autodiscovered_candidate(model_spec)? {
-            push_spec(&mut models, valid);
+            models.push(spec);
+        } else if let Some(valid) = validate_autodiscovered_candidate(spec)? {
+            push_if_unshadowed(&mut models, valid);
         }
     }
-    #[cfg(feature = "gemma4")]
-    if let Some(spec) = resolve_explicit_or_discovered(
-        llm.gemma4_model_dir.clone(),
-        GEMMA4_DISCOVERY_REPOS
-            .iter()
-            .filter_map(|repo| crate::hub::find_cached_hf_snapshot(repo)),
-        |dir| {
+
+    resolve_families! {
+        models = models,
+        unshadowed = push_if_unshadowed;
+        #[cfg(feature = "gemma4")]
+        unshadowed(llm.gemma4_model_dir.clone(), cached_hf_snapshots(GEMMA4_DISCOVERY_REPOS), |dir| {
             Ok(host::Gemma4::new(&llm.gemma4_model_id, dir)
                 .quant(llm.gemma4_quant.parse().map_err(anyhow::Error::msg)?)
                 .vision(!llm.gemma4_no_vision)
                 .into())
-        },
-    )? {
-        push_spec(&mut models, spec);
-    }
-    #[cfg(feature = "inkling2")]
-    if let Some(spec) = resolve_explicit_or_discovered(
-        llm.inkling2_model_dir.clone(),
-        INKLING2_DISCOVERY_REPOS
-            .iter()
-            .filter_map(|repo| crate::hub::find_cached_hf_snapshot(repo)),
-        |dir| {
+        }),
+        #[cfg(feature = "inkling2")]
+        unshadowed(llm.inkling2_model_dir.clone(), cached_hf_snapshots(INKLING2_DISCOVERY_REPOS), |dir| {
             Ok(host::Inkling2::new(&llm.inkling2_model_id, dir)
                 .kv_bits(llm.inkling2_kv_bits.parse().map_err(anyhow::Error::msg)?)
                 .max_context(llm.inkling2_max_context)
@@ -247,168 +171,100 @@ pub async fn resolve_serve_models(args: &ServeArgs) -> Result<Vec<ModelSpec>> {
                 .mtp(!llm.inkling2_no_mtp)
                 .vision(!llm.inkling2_no_vision)
                 .into())
-        },
-    )? {
-        push_spec(&mut models, spec);
-    }
-    #[cfg(feature = "nemotron")]
-    if let Some(spec) = resolve_explicit_or_discovered(
-        llm.nemotron_model_dir.clone(),
-        NEMOTRON_DISCOVERY_REPOS
-            .iter()
-            .filter_map(|repo| crate::hub::find_cached_hf_snapshot(repo)),
-        |dir| {
+        }),
+        #[cfg(feature = "nemotron")]
+        unshadowed(llm.nemotron_model_dir.clone(), cached_hf_snapshots(NEMOTRON_DISCOVERY_REPOS), |dir| {
             Ok(host::Nemotron::new(&llm.nemotron_model_id, dir)
                 .kv_bits(llm.nemotron_kv_bits.parse().map_err(anyhow::Error::msg)?)
                 .max_context(llm.nemotron_max_context)
                 .prefix_slots(llm.nemotron_prefix_slots)
                 .into())
-        },
-    )? {
-        push_spec(&mut models, spec);
-    }
-    #[cfg(feature = "asr")]
-    if let Some(spec) = resolve_explicit_or_discovered(
-        media.asr_model_dir.clone(),
-        [serve::NANO_MODEL, serve::FULL_MODEL]
-            .into_iter()
-            .filter_map(crate::hub::find_cached_hf_snapshot),
-        |dir| {
-            let mut spec = host::CohereAsr::new(&media.asr_model_id, dir);
-            if let Some(path) = &media.asr_lora {
-                spec = spec.lora(path);
-            }
-            Ok(spec.into())
-        },
-    )? {
-        models.push(spec);
-    }
-    #[cfg(feature = "tts")]
-    let has_voxcpm = if let Some(explicit) = media.tts_model.as_deref() {
-        let (source, cached) = resolve_voxcpm_explicit(explicit);
-        let mut spec = host::VoxCpm::for_serve(&media.tts_model_id, source, cached);
-        if let Some(path) = &media.tts_lora {
-            spec = spec.lora(path);
-        }
-        models.push(spec.into());
-        true
-    } else {
-        let mut found = false;
-        for &repo in VOXCPM_DISCOVERY_REPOS {
-            let Some(dir) = crate::hub::find_cached_hf_snapshot(repo) else {
-                continue;
+        }),
+        #[cfg(feature = "asr")]
+        always(media.asr_model_dir.clone(), cached_hf_snapshots(&[serve::NANO_MODEL, serve::FULL_MODEL]), |dir| {
+            let mut s = host::CohereAsr::new(&media.asr_model_id, dir);
+            if let Some(p) = &media.asr_lora { s = s.lora(p); }
+            Ok(s.into())
+        }),
+        #[cfg(feature = "indextts")]
+        always(media.indextts_model_dir.clone(), serve::index_tts_dir(), |dir| {
+            Ok(host::IndexTts::new(&media.indextts_model_id, dir).into())
+        }),
+        #[cfg(feature = "music")]
+        always(media.music_model_dir.clone(), resolve_music(), |dir| {
+            Ok(host::AceMusic::new(&media.music_model_id, dir).into())
+        }),
+        #[cfg(feature = "music")]
+        always(None, resolve_groova_music(), |dir| {
+            Ok(host::GroovaMusic::new("groova-music", dir).into())
+        }),
+        #[cfg(feature = "video")]
+        always(media.video_model_dir.clone(), resolve_ltx(), |dir| {
+            Ok(host::Ltx::new(&media.video_model_id, dir).into())
+        }),
+        #[cfg(feature = "image")]
+        always(
+            media.image_model_dir.clone(),
+            crate::hub::find_cached_hf_snapshot_with_files(serve::FLUX_REPO, &["flux1-schnell.safetensors"]),
+            |dir| Ok(host::FluxSchnell::new(&media.image_model_id, dir).into()),
+        ),
+        #[cfg(feature = "svg")]
+        always(media.svg_model_dir.clone(), crate::hub::find_cached_hf_snapshot(serve::SVG_REPO), |dir| {
+            let precision = match media.svg_precision.trim().to_ascii_lowercase().as_str() {
+                "bf16" => host::SvgPrecision::Bf16,
+                "q4" => host::SvgPrecision::Q4,
+                _ => host::SvgPrecision::Q8,
             };
-            let mut spec = host::VoxCpm::for_serve(&media.tts_model_id, repo.to_owned(), Some(dir));
-            if let Some(path) = &media.tts_lora {
-                spec = spec.lora(path);
-            }
-            if let Some(valid) = validate_autodiscovered_candidate(spec.into())? {
-                models.push(valid);
-                found = true;
-                break;
-            }
-        }
-        found
-    };
+            Ok(host::UnlimitedSvg::new(&media.svg_model_id, dir).precision(precision).into())
+        }),
+    }
+
+    #[cfg(feature = "tts")]
+    let has_voxcpm = resolve_voxcpm(media, &mut models)?;
     #[cfg(not(feature = "tts"))]
     let has_voxcpm = false;
-    #[cfg(feature = "indextts")]
-    if let Some(spec) = resolve_explicit_or_discovered(
-        media.indextts_model_dir.clone(),
-        serve::index_tts_dir(),
-        |dir| Ok(host::IndexTts::new(&media.indextts_model_id, dir).into()),
-    )? {
-        models.push(spec);
-    }
+
     #[cfg(feature = "cosyvoice3")]
-    let has_cosyvoice3 = if let Some(spec) = resolve_explicit_or_discovered(
+    let has_cosyvoice3 = match resolve_explicit_or_discovered(
         media.cosyvoice3_model_dir.clone(),
-        COSYVOICE3_DISCOVERY_REPOS
-            .iter()
-            .filter_map(|repo| crate::hub::find_cached_hf_snapshot(repo)),
+        cached_hf_snapshots(COSYVOICE3_DISCOVERY_REPOS),
         |dir| Ok(host::CosyVoice3::new(&media.cosyvoice3_model_id, dir).into()),
     )? {
-        models.push(spec);
-        true
-    } else {
-        false
+        Some(spec) => {
+            models.push(spec);
+            true
+        }
+        None => false,
     };
     #[cfg(not(feature = "cosyvoice3"))]
     let has_cosyvoice3 = false;
+
     #[cfg(feature = "f5tts")]
     if serve::f5_tts_vocos_file(media.f5tts_vocos_path.as_deref()).is_some()
         && let Some(spec) = resolve_explicit_or_discovered(
             media.f5tts_model_dir.clone(),
             serve::f5_tts_dir(),
             |dir| {
-                let mut spec = host::F5Tts::new(&media.f5tts_model_id, dir);
+                let mut s = host::F5Tts::new(&media.f5tts_model_id, dir);
                 if let Some(ref vp) = media.f5tts_vocos_path {
-                    spec = spec.vocos_path(vp);
+                    s = s.vocos_path(vp);
                 }
                 if let Some(ref lp) = media.f5tts_lora {
-                    spec = spec.lora(lp);
+                    s = s.lora(lp);
                 }
-                Ok(spec.into())
+                Ok(s.into())
             },
         )?
     {
         models.push(spec);
     }
-    #[cfg(feature = "music")]
-    {
-        if let Some(spec) =
-            resolve_explicit_or_discovered(media.music_model_dir.clone(), resolve_music(), |dir| {
-                Ok(host::AceMusic::new(&media.music_model_id, dir).into())
-            })?
-        {
-            models.push(spec);
-        }
-        if let Some(spec) = resolve_explicit_or_discovered(None, resolve_groova_music(), |dir| {
-            Ok(host::GroovaMusic::new("groova-music", dir).into())
-        })? {
-            models.push(spec);
-        }
-    }
+
     #[cfg(feature = "video")]
     {
-        if let Some(spec) =
-            resolve_explicit_or_discovered(media.video_model_dir.clone(), resolve_ltx(), |dir| {
-                Ok(host::Ltx::new(&media.video_model_id, dir).into())
-            })?
-        {
-            models.push(spec);
-        }
         models.extend(resolve_wan(args));
         models.extend(resolve_movieroll(args));
     }
-    #[cfg(feature = "image")]
-    if let Some(spec) = resolve_explicit_or_discovered(
-        media.image_model_dir.clone(),
-        crate::hub::find_cached_hf_snapshot_with_files(
-            serve::FLUX_REPO,
-            &["flux1-schnell.safetensors"],
-        ),
-        |dir| Ok(host::FluxSchnell::new(&media.image_model_id, dir).into()),
-    )? {
-        models.push(spec);
-    }
-    #[cfg(feature = "svg")]
-    if let Some(spec) = resolve_explicit_or_discovered(
-        media.svg_model_dir.clone(),
-        crate::hub::find_cached_hf_snapshot(serve::SVG_REPO),
-        |dir| {
-            let precision = match media.svg_precision.trim().to_ascii_lowercase().as_str() {
-                "bf16" => host::SvgPrecision::Bf16,
-                "q4" => host::SvgPrecision::Q4,
-                _ => host::SvgPrecision::Q8,
-            };
-            Ok(host::UnlimitedSvg::new(&media.svg_model_id, dir)
-                .precision(precision)
-                .into())
-        },
-    )? {
-        models.push(spec);
-    }
+
     #[cfg(feature = "realtime")]
     {
         let realtime_tts_id = media.realtime_tts_model_id.clone().unwrap_or_else(|| {
@@ -427,47 +283,129 @@ pub async fn resolve_serve_models(args: &ServeArgs) -> Result<Vec<ModelSpec>> {
             .into(),
         );
     }
+
+    #[cfg(any(feature = "decide", feature = "embed", feature = "rerank"))]
+    let push_daemon = |models: &mut Vec<ModelSpec>, group: &str, plugin: serve::DaemonPlugin| {
+        if !explicit_groups.iter().any(|g| g.as_str() == group) {
+            models.push(plugin.into());
+        }
+    };
     #[cfg(feature = "decide")]
-    if !explicit_groups
-        .iter()
-        .any(|g| g.as_str() == CapabilityGroup::DECIDE)
-    {
-        models.push(
-            serve::DaemonPlugin::Decide(
-                extra.decider_model_dir.clone(),
-                extra.decider_model_id.clone(),
-                adapters,
-            )
-            .into(),
-        );
-    }
+    push_daemon(
+        &mut models,
+        CapabilityGroup::DECIDE,
+        serve::DaemonPlugin::Decide(
+            extra.decider_model_dir.clone(),
+            extra.decider_model_id.clone(),
+            adapters,
+        ),
+    );
     #[cfg(feature = "embed")]
-    if !explicit_groups
-        .iter()
-        .any(|g| g.as_str() == CapabilityGroup::EMBED)
-    {
-        models.push(
-            serve::DaemonPlugin::Embed(
-                extra.embed_model_dir.clone(),
-                extra.embed_model_id.clone(),
-                !extra.embed_no_vision,
-            )
-            .into(),
-        );
-    }
+    push_daemon(
+        &mut models,
+        CapabilityGroup::EMBED,
+        serve::DaemonPlugin::Embed(
+            extra.embed_model_dir.clone(),
+            extra.embed_model_id.clone(),
+            !extra.embed_no_vision,
+        ),
+    );
     #[cfg(feature = "rerank")]
-    if !explicit_groups.iter().any(|g| g.as_str() == "rerank") {
-        models.push(
-            serve::DaemonPlugin::Rerank(
-                extra.rerank_model_dir.clone(),
-                extra.rerank_model_id.clone(),
-            )
-            .into(),
-        );
-    }
+    push_daemon(
+        &mut models,
+        "rerank",
+        serve::DaemonPlugin::Rerank(
+            extra.rerank_model_dir.clone(),
+            extra.rerank_model_id.clone(),
+        ),
+    );
+
     #[cfg(feature = "train")]
     models.push(host::Training::new().into());
     Ok(models)
+}
+
+#[cfg(feature = "qwen4")]
+fn build_qwen4_spec(
+    args: &ServeArgs,
+    model_dir: PathBuf,
+    tok_path: PathBuf,
+    chat_tmpl: Option<PathBuf>,
+) -> Result<ModelSpec> {
+    macro_rules! apply_opt {
+        ($spec:ident, $( $opt:expr => $m:ident ),* $(,)?) => {
+            $( if let Some(v) = $opt { $spec = $spec.$m(v); } )*
+        };
+    }
+    let llm = &args.llm;
+    let mut spec = host::Qwen4::new(&llm.qwen4_model_id, model_dir)
+        .tokenizer(tok_path)
+        .bind(args.resolved_bind());
+    apply_opt!(
+        spec,
+        chat_tmpl => chat_template,
+        llm.config.as_ref() => config,
+        llm.qwen4_paged_kv_threshold => paged_kv_threshold,
+        llm.qwen4_kv_hot_tokens => kv_hot_tokens,
+        llm.qwen4_kv_spill_dir.as_ref() => kv_spill_dir,
+        llm.qwen4_kv_snapshot_dir.as_ref() => kv_snapshot_dir,
+        llm.dflash2_dir.as_ref() => dflash2_dir,
+        llm.dflash2_format.as_ref() => dflash2_format,
+    );
+    if let Some(v) = &llm.dense_bits {
+        spec = spec.dense_bits(v.parse().map_err(anyhow::Error::msg)?);
+    }
+    if let Some(v) = &llm.qwen4_paged_kv {
+        spec = spec.paged_kv(v.parse().map_err(anyhow::Error::msg)?);
+    }
+    if llm.ple_disk {
+        spec = spec.ple_disk(true);
+    }
+    Ok(spec.into())
+}
+
+#[cfg(feature = "tts")]
+fn resolve_voxcpm(
+    media: &crate::serve_args::ServeMediaArgs,
+    models: &mut Vec<ModelSpec>,
+) -> Result<bool> {
+    let attach = |s: host::VoxCpm| match &media.tts_lora {
+        Some(p) => s.lora(p),
+        None => s,
+    };
+    if let Some(explicit) = media.tts_model.as_deref() {
+        let expanded = serve::expand_model_shorthand(explicit);
+        let path = PathBuf::from(&expanded);
+        let cached = if path.is_dir() {
+            Some(path)
+        } else {
+            crate::hub::find_cached_hf_snapshot(&expanded)
+        };
+        models.push(
+            attach(host::VoxCpm::for_serve(
+                &media.tts_model_id,
+                expanded,
+                cached,
+            ))
+            .into(),
+        );
+        return Ok(true);
+    }
+    for &repo in VOXCPM_DISCOVERY_REPOS {
+        let Some(dir) = crate::hub::find_cached_hf_snapshot(repo) else {
+            continue;
+        };
+        let spec = attach(host::VoxCpm::for_serve(
+            &media.tts_model_id,
+            repo.to_owned(),
+            Some(dir),
+        ));
+        if let Some(valid) = validate_autodiscovered_candidate(spec.into())? {
+            models.push(valid);
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 #[cfg(feature = "train")]
@@ -490,16 +428,16 @@ fn resolve_lm(args: &ServeArgs, lm: &str) -> Result<host::CausalLm> {
     let mut spec =
         host::CausalLm::new(extra.lm_model_id.as_deref().unwrap_or(lm), dir).quant(quant);
     for raw in &extra.lm_adapters {
-        let (name, path) = named_dir(raw, "--lm-adapter")?;
-        spec = spec.adapter(name, path);
+        let (n, p) = named_dir(raw, "--lm-adapter")?;
+        spec = spec.adapter(n, p);
     }
     for raw in &extra.lm_cartridges {
-        let (name, path) = named_dir(raw, "--lm-cartridge")?;
-        spec = spec.cartridge(name, path);
+        let (n, p) = named_dir(raw, "--lm-cartridge")?;
+        spec = spec.cartridge(n, p);
     }
     for raw in &extra.lm_routers {
-        let (name, path) = named_dir(raw, "--lm-router")?;
-        spec = spec.router(name, path);
+        let (n, p) = named_dir(raw, "--lm-router")?;
+        spec = spec.router(n, p);
     }
     Ok(spec)
 }
@@ -519,24 +457,17 @@ async fn resolve_qwen4_paths(
         return Some((dir, tok, tmpl_opt));
     }
     let hub_opts = HubOptions::from_env(None, true);
-    // Offline: try every Qwen4 preset in turn, so a machine that pulled the
-    // compact `4bit` checkpoint (and not the default `oq4e-mtp`) is found too.
     for preset in QWEN4_PRESET_ORDER {
-        if let Ok(resolved) =
+        if let Ok(r) =
             resolve_or_download_model(preset, explicit_tok.as_deref(), None, &hub_opts).await
-            && resolved.from_cache
+            && r.from_cache
         {
-            return Some((
-                resolved.model_dir,
-                resolved.tokenizer_path?,
-                resolved.chat_template_path,
-            ));
+            return Some((r.model_dir, r.tokenizer_path?, r.chat_template_path));
         }
     }
     None
 }
 
-/// The Qwen4 presets `serve` looks for offline, smallest first.
 #[cfg(any(feature = "qwen4", test))]
 const QWEN4_PRESET_ORDER: [&str; 3] = ["4bit", "oq4e-mtp", "oq6e-mtp"];
 
@@ -565,6 +496,40 @@ const NEMOTRON_DISCOVERY_REPOS: &[&str] = &[
     "vroomfondel/Nemotron-Labs-Cascade-3-30B-A3B-NVFP4-ModelOpt",
     "nvidia/Nemotron-Labs-Cascade-3-30B-A3B",
 ];
+
+#[cfg(feature = "tts")]
+const VOXCPM_DISCOVERY_REPOS: &[&str] = &[
+    "mlx-community/VoxCPM2-8bit",
+    "mlx-community/VoxCPM2-4bit",
+    "mlx-community/VoxCPM2-bf16",
+];
+
+#[cfg(feature = "cosyvoice3")]
+const COSYVOICE3_DISCOVERY_REPOS: &[&str] = &[
+    "mlx-community/Fun-CosyVoice3-0.5B-2512-8bit",
+    "mlx-community/Fun-CosyVoice3-0.5B-2512-4bit",
+    "mlx-community/Fun-CosyVoice3-0.5B-2512-fp16",
+];
+
+#[cfg(any(
+    feature = "gemma4",
+    feature = "inkling2",
+    feature = "nemotron",
+    feature = "asr",
+    feature = "cosyvoice3"
+))]
+fn cached_hf_snapshots<'a>(repos: &'a [&'a str]) -> impl Iterator<Item = PathBuf> + 'a {
+    repos
+        .iter()
+        .filter_map(|r| crate::hub::find_cached_hf_snapshot(r))
+}
+
+#[cfg(any(feature = "music", feature = "video"))]
+fn non_empty_env_path(var: &str) -> Option<PathBuf> {
+    std::env::var_os(var)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
 
 #[cfg(any(
     feature = "qwen4",
@@ -640,86 +605,67 @@ where
     Ok(None)
 }
 
-#[cfg(feature = "tts")]
-const VOXCPM_DISCOVERY_REPOS: &[&str] = &[
-    "mlx-community/VoxCPM2-8bit",
-    "mlx-community/VoxCPM2-4bit",
-    "mlx-community/VoxCPM2-bf16",
-];
-
-#[cfg(feature = "tts")]
-fn resolve_voxcpm_explicit(spec: &str) -> (String, Option<PathBuf>) {
-    let expanded = serve::expand_model_shorthand(spec);
-    let path = PathBuf::from(&expanded);
-    let cached = if path.is_dir() {
-        Some(path)
-    } else {
-        crate::hub::find_cached_hf_snapshot(&expanded)
-    };
-    (expanded, cached)
-}
-
-#[cfg(feature = "cosyvoice3")]
-const COSYVOICE3_DISCOVERY_REPOS: &[&str] = &[
-    "mlx-community/Fun-CosyVoice3-0.5B-2512-8bit",
-    "mlx-community/Fun-CosyVoice3-0.5B-2512-4bit",
-    "mlx-community/Fun-CosyVoice3-0.5B-2512-fp16",
-];
-
-#[cfg(feature = "music")]
-fn resolve_music() -> Option<PathBuf> {
-    if let Some(env_dir) = std::env::var_os("ACEMUSIC_MODELS_DIR").filter(|v| !v.is_empty()) {
-        let path = PathBuf::from(env_dir);
-        if path.join("config.json").is_file() {
-            return Some(path);
-        }
+#[cfg(any(feature = "music", feature = "video"))]
+fn discover_legacy_or_hf(
+    env_var: &str,
+    sentinel: &str,
+    repo: &str,
+    req_file_sets: &[&[&str]],
+    legacy_dirs: Vec<PathBuf>,
+) -> Option<PathBuf> {
+    if let Some(path) = non_empty_env_path(env_var)
+        && path.join(sentinel).is_file()
+    {
+        return Some(path);
     }
-    for req_files in [
-        crate::hub::ACE_MUSIC_REQUIRED_FILES,
-        crate::hub::ACE_MUSIC_BF16_REQUIRED_FILES,
-    ] {
-        if let Some(hf_dir) =
-            crate::hub::find_cached_hf_snapshot_with_files(serve::MUSIC_REPO, req_files)
-        {
+    for req_files in req_file_sets {
+        if let Some(hf_dir) = crate::hub::find_cached_hf_snapshot_with_files(repo, req_files) {
             return Some(hf_dir);
         }
     }
-    let mut legacy_candidates = vec![serve::music_dir()];
-    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
-        legacy_candidates.push(home.join(".acemusic/models/ACE-Music-V1-Flash"));
-        legacy_candidates.push(home.join("Library/Caches/ace-music/models/ace-music-v1-flash"));
-        legacy_candidates.push(home.join(".cache/ace-music/models/ace-music-v1-flash"));
-        legacy_candidates.push(home.join("models/ACE-Music-V1-Flash"));
-    }
-    for legacy in &legacy_candidates {
-        for req_files in [
-            crate::hub::ACE_MUSIC_REQUIRED_FILES,
-            crate::hub::ACE_MUSIC_BF16_REQUIRED_FILES,
-        ] {
-            if let Some(migrated) = crate::hub::migrate_legacy_model_dir_to_hf_cache(
-                legacy,
-                serve::MUSIC_REPO,
-                req_files,
-            ) {
+    for legacy in &legacy_dirs {
+        for req_files in req_file_sets {
+            if let Some(migrated) =
+                crate::hub::migrate_legacy_model_dir_to_hf_cache(legacy, repo, req_files)
+            {
                 return Some(migrated);
             }
         }
     }
-    legacy_candidates
-        .into_iter()
-        .find(|p| p.join("config.json").is_file())
+    legacy_dirs.into_iter().find(|p| p.join(sentinel).is_file())
+}
+
+#[cfg(feature = "music")]
+fn resolve_music() -> Option<PathBuf> {
+    let mut legacy = vec![serve::music_dir()];
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        legacy.extend([
+            home.join(".acemusic/models/ACE-Music-V1-Flash"),
+            home.join("Library/Caches/ace-music/models/ace-music-v1-flash"),
+            home.join(".cache/ace-music/models/ace-music-v1-flash"),
+            home.join("models/ACE-Music-V1-Flash"),
+        ]);
+    }
+    discover_legacy_or_hf(
+        "ACEMUSIC_MODELS_DIR",
+        "config.json",
+        serve::MUSIC_REPO,
+        &[
+            crate::hub::ACE_MUSIC_REQUIRED_FILES,
+            crate::hub::ACE_MUSIC_BF16_REQUIRED_FILES,
+        ],
+        legacy,
+    )
 }
 
 #[cfg(feature = "music")]
 fn resolve_groova_music() -> Option<PathBuf> {
-    if let Some(env_dir) = std::env::var_os("GROOVA_MODELS_DIR").filter(|v| !v.is_empty()) {
-        let path = PathBuf::from(env_dir);
-        if crate::hub::GROOVA_MUSIC_REQUIRED_FILES
+    if let Some(path) = non_empty_env_path("GROOVA_MODELS_DIR")
+        && crate::hub::GROOVA_MUSIC_REQUIRED_FILES
             .iter()
             .all(|rel| path.join(rel).is_file())
-        {
-            return Some(path);
-        }
+    {
+        return Some(path);
     }
     crate::hub::find_cached_hf_snapshot_with_files(
         crate::hub::GROOVA_MUSIC_HF_REPO,
@@ -734,164 +680,111 @@ fn resolve_ltx() -> Option<PathBuf> {
         serve::DIT_DISTILLED_REL,
         serve::VIDEO_VAE_CONV_REL,
     ];
-
-    if let Some(env_dir) = std::env::var_os("LTX_MODELS_DIR").filter(|v| !v.is_empty()) {
-        let path = PathBuf::from(env_dir);
-        if path.join(serve::DIT_DISTILLED_REL).is_file() {
-            return Some(path);
-        }
-    }
-    if let Some(hf_dir) =
-        crate::hub::find_cached_hf_snapshot_with_files(serve::LTX_REPO, &ltx_min_files)
-    {
-        return Some(hf_dir);
-    }
-    let legacy = serve::ltx_dir();
-    if let Some(migrated) =
-        crate::hub::migrate_legacy_model_dir_to_hf_cache(&legacy, serve::LTX_REPO, &ltx_min_files)
-    {
-        return Some(migrated);
-    }
-    if legacy.join(serve::DIT_DISTILLED_REL).is_file() {
-        Some(legacy)
-    } else {
-        None
-    }
+    discover_legacy_or_hf(
+        "LTX_MODELS_DIR",
+        serve::DIT_DISTILLED_REL,
+        serve::LTX_REPO,
+        &[&ltx_min_files],
+        vec![serve::ltx_dir()],
+    )
 }
 
 #[cfg(feature = "video")]
 fn resolve_wan(args: &ServeArgs) -> Vec<ModelSpec> {
+    const MIN_A14B: &[&str] = &[
+        "split_files/diffusion_models/wan2.2_i2v_high_noise_14B_fp8_scaled.safetensors",
+        "split_files/diffusion_models/wan2.2_i2v_low_noise_14B_fp8_scaled.safetensors",
+        "split_files/text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors",
+        "split_files/vae/wan_2.1_vae.safetensors",
+    ];
     let tok_fallback = crate::hub::find_cached_hf_snapshot_with_files(
         crate::hub::WAN_UMT5_TOKENIZER_REPO,
         &["tokenizer.json"],
     )
     .map(|d| d.join("tokenizer.json"));
-
-    let mut registered: Vec<ModelSpec> = Vec::new();
-    let resolve = |id: &str, dir: PathBuf, variant: host::WanVariant| {
-        let mut spec = host::Wan::new(id, dir).variant(variant);
-        if let Some(path) = &tok_fallback {
-            spec = spec.tokenizer_fallback(path);
+    let build = |id: &str, dir: PathBuf, variant: host::WanVariant| {
+        let mut s = host::Wan::new(id, dir).variant(variant);
+        if let Some(p) = &tok_fallback {
+            s = s.tokenizer_fallback(p);
         }
-        spec
+        s
     };
-
-    // 1. Explicit `--wan-model-dir` or `WAN_MODELS_DIR` override.
-    if let Some(dir) = args.media.wan_model_dir.clone().or_else(|| {
-        std::env::var_os("WAN_MODELS_DIR")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-    }) {
-        // An incomplete override has always fallen through to the cached variants.
-        let spec = resolve(&args.media.wan_model_id, dir, host::WanVariant::Auto);
-        if let Ok(spec) = spec.resolve_for_serve() {
-            registered.push(spec.into());
-        }
-    }
-
-    // 2. Auto-discover cached `wan-2.2-fp8` (I2V-A14B FP8) from Hugging Face Hub cache.
-    if !registered
-        .iter()
-        .any(|spec| spec.id() == Some("wan-2.2-fp8"))
+    let mut registered = Vec::new();
+    if let Some(dir) = args
+        .media
+        .wan_model_dir
+        .clone()
+        .or_else(|| non_empty_env_path("WAN_MODELS_DIR"))
+        && let Ok(spec) =
+            build(&args.media.wan_model_id, dir, host::WanVariant::Auto).resolve_for_serve()
     {
-        let min_a14b = [
-            "split_files/diffusion_models/wan2.2_i2v_high_noise_14B_fp8_scaled.safetensors",
-            "split_files/diffusion_models/wan2.2_i2v_low_noise_14B_fp8_scaled.safetensors",
-            "split_files/text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors",
-            "split_files/vae/wan_2.1_vae.safetensors",
-        ];
-        if let Some(hf_dir) =
-            crate::hub::find_cached_hf_snapshot_with_files(crate::hub::WAN_22_HF_REPO, &min_a14b)
+        registered.push(spec.into());
+    }
+    for (id, req_files, variant) in [
+        ("wan-2.2-fp8", MIN_A14B, host::WanVariant::I2vA14b),
+        (
+            "wan-2.2-5b",
+            crate::hub::WAN_22_5B_REQUIRED_FILES,
+            host::WanVariant::Ti2v5b,
+        ),
+    ] {
+        if !registered.iter().any(|s: &ModelSpec| s.id() == Some(id))
+            && let Some(hf_dir) = crate::hub::find_cached_hf_snapshot_with_files(
+                crate::hub::WAN_22_HF_REPO,
+                req_files,
+            )
             && (hf_dir.join("tokenizer.json").is_file() || tok_fallback.is_some())
         {
-            registered.push(
-                ModelSpec::from(resolve("wan-2.2-fp8", hf_dir, host::WanVariant::I2vA14b))
-                    .auto_discovered(),
-            );
+            registered.push(ModelSpec::from(build(id, hf_dir, variant)).auto_discovered());
         }
     }
-
-    // 3. Auto-discover cached `wan-2.2-5b` (TI2V-5B) from Hugging Face Hub cache.
-    if !registered
-        .iter()
-        .any(|spec| spec.id() == Some("wan-2.2-5b"))
-        && let Some(hf_dir) = crate::hub::find_cached_hf_snapshot_with_files(
-            crate::hub::WAN_22_HF_REPO,
-            crate::hub::WAN_22_5B_REQUIRED_FILES,
-        )
-        && (hf_dir.join("tokenizer.json").is_file() || tok_fallback.is_some())
-    {
-        registered.push(
-            ModelSpec::from(resolve("wan-2.2-5b", hf_dir, host::WanVariant::Ti2v5b))
-                .auto_discovered(),
-        );
-    }
-
     registered
 }
 
 #[cfg(feature = "video")]
 fn resolve_movieroll(args: &ServeArgs) -> Vec<ModelSpec> {
-    let shared_root = args.media.movieroll_shared_root.clone().or_else(|| {
-        std::env::var_os("MOVIEROLL_SHARED_ROOT")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-    });
-    let build_spec = |id: &str, dir: PathBuf| {
-        let mut spec = host::MovieRoll::new(id, dir);
+    let shared_root = args
+        .media
+        .movieroll_shared_root
+        .clone()
+        .or_else(|| non_empty_env_path("MOVIEROLL_SHARED_ROOT"));
+    let build = |id: &str, dir: PathBuf| {
+        let mut s = host::MovieRoll::new(id, dir);
         if let Some(ref root) = shared_root {
-            spec = spec.shared_root(root);
+            s = s.shared_root(root);
         }
-        spec
+        s
     };
-
-    let mut registered: Vec<ModelSpec> = Vec::new();
-
-    // 1. Explicit `--movieroll-model-dir` or `MOVIEROLL_MODELS_DIR` override.
-    if let Some(dir) = args.media.movieroll_model_dir.clone().or_else(|| {
-        std::env::var_os("MOVIEROLL_MODELS_DIR")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-    }) {
-        registered.push(build_spec(&args.media.movieroll_model_id, dir).into());
+    let mut registered = Vec::new();
+    if let Some(dir) = args
+        .media
+        .movieroll_model_dir
+        .clone()
+        .or_else(|| non_empty_env_path("MOVIEROLL_MODELS_DIR"))
+    {
+        registered.push(build(&args.media.movieroll_model_id, dir).into());
     }
-
-    // 2. Auto-discover cached `movieroll-t2v-int8` from Hugging Face Hub cache.
-    if !registered
-        .iter()
-        .any(|spec| spec.id() == Some("movieroll-t2v-int8"))
-        && let Some(hf_dir) = crate::hub::find_cached_hf_snapshot_with_files(
-            crate::hub::MOVIEROLL_HF_REPO,
+    for (id, req_files, subdir) in [
+        (
+            "movieroll-t2v-int8",
             crate::hub::MOVIEROLL_T2V_INT8_REQUIRED_FILES,
-        )
-    {
-        registered.push(
-            ModelSpec::from(build_spec(
-                "movieroll-t2v-int8",
-                hf_dir.join("distilled/t2v-int8"),
-            ))
-            .auto_discovered(),
-        );
-    }
-
-    // 3. Auto-discover cached `movieroll-i2v-int8` from Hugging Face Hub cache.
-    if !registered
-        .iter()
-        .any(|spec| spec.id() == Some("movieroll-i2v-int8"))
-        && let Some(hf_dir) = crate::hub::find_cached_hf_snapshot_with_files(
-            crate::hub::MOVIEROLL_HF_REPO,
+            "distilled/t2v-int8",
+        ),
+        (
+            "movieroll-i2v-int8",
             crate::hub::MOVIEROLL_I2V_INT8_REQUIRED_FILES,
-        )
-    {
-        registered.push(
-            ModelSpec::from(build_spec(
-                "movieroll-i2v-int8",
-                hf_dir.join("distilled/i2v-int8"),
-            ))
-            .auto_discovered(),
-        );
+            "distilled/i2v-int8",
+        ),
+    ] {
+        if !registered.iter().any(|s: &ModelSpec| s.id() == Some(id))
+            && let Some(hf_dir) = crate::hub::find_cached_hf_snapshot_with_files(
+                crate::hub::MOVIEROLL_HF_REPO,
+                req_files,
+            )
+        {
+            registered.push(ModelSpec::from(build(id, hf_dir.join(subdir))).auto_discovered());
+        }
     }
-
     registered
 }
 
@@ -923,7 +816,6 @@ mod tests {
         tokio::fs::write(complete.join("tokenizer.json"), "{}").await?;
         tokio::fs::write(complete.join("model.safetensors"), b"weights").await?;
 
-        // Auto-discovery skips the incomplete first candidate and picks the complete fallback.
         let discovered = super::resolve_explicit_or_discovered(
             None,
             [incomplete.clone(), complete.clone()],
@@ -934,7 +826,6 @@ mod tests {
         assert_eq!(discovered.path(), Some(complete.as_path()));
         assert_eq!(discovered.family(), Some("nemotron"));
 
-        // Explicit override is never marked auto-discovered and is not silently skipped.
         let explicit =
             super::resolve_explicit_or_discovered(Some(incomplete.clone()), [], |path| {
                 Ok(tensa_server_builtins::Nemotron::new("nemotron", path).into())
@@ -958,15 +849,12 @@ mod tests {
             other => panic!("expected Serve, got {other:?}"),
         };
 
-        // Bare `--preload` without explicit model flags preloads recommended models.
         let bare = parse_serve(&["tensa", "serve", "--preload"]);
         assert!(matches!(
             super::resolve_serve_preload(&bare),
             Preload::Recommended
         ));
 
-        // `--preload` with only `--lm-model` must NOT pass the eager LM ID to ModelManager
-        // and must NOT fall back to Preload::Recommended.
         let lm_only = parse_serve(&[
             "tensa",
             "serve",
@@ -981,7 +869,6 @@ mod tests {
             Preload::None
         ));
 
-        // `--preload` with both `--lm-model` and a managed model only preloads the managed model.
         let mixed = parse_serve(&[
             "tensa",
             "serve",
@@ -998,7 +885,6 @@ mod tests {
             other => panic!("expected Preload::Models([gemma4-e2b]), got {other:?}"),
         }
 
-        // Repeatable `--model path` and `--model path=alias` integrate with `--preload`.
         let generic = parse_serve(&[
             "tensa",
             "serve",

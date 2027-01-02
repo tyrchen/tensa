@@ -131,19 +131,19 @@ pub fn encode_dit_refiner_add_bf16(
         "delta",
     )?;
 
-    let pso = ctx.pipeline("dit_refiner_add_bf16")?;
-    let start_u32 = checked_u32(audio_start, "audio_start")?;
-    let frames_u32 = checked_u32(audio_frames, "audio_frames")?;
-    let d_u32 = checked_u32(dim, "dim")?;
-
-    batch.set_pipeline(&pso);
-    batch.set_slice(0, mixed);
-    batch.set_slice(1, delta);
-    batch.set_bytes(2, &start_u32);
-    batch.set_bytes(3, &frames_u32);
-    batch.set_bytes(4, &d_u32);
-    batch.set_bytes(5, &refiner_scale);
-    batch.dispatch_threads((dim, audio_frames, 1), (dim.min(256), 1, 1));
+    let count = audio_frames.saturating_mul(dim);
+    let audio_slice = mixed.subslice(
+        audio_start.saturating_mul(dim).saturating_mul(2),
+        count.saturating_mul(2),
+    )?;
+    ctx.shared_bf16().add_scaled_bf16(
+        batch,
+        audio_slice,
+        delta,
+        audio_slice,
+        refiner_scale,
+        count,
+    )?;
     Ok(())
 }
 

@@ -15,8 +15,13 @@
 #![forbid(unsafe_code)]
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
+mod common;
+
 use std::sync::Arc;
 
+use common::read_buf_bytes;
+#[cfg(feature = "cuda")]
+use common::try_cuda_context;
 use tensa_core::Backend;
 use tensa_cpu::CpuContext;
 use tensa_model_kit::{
@@ -68,70 +73,35 @@ fn write_all_5_layers<B: Backend>(
     seq_len: usize,
     seed: u8,
 ) {
-    // Layer 0: FullKv
-    {
-        let l0 = cache.kv_layer_mut(0).expect("layer 0 FullKv");
-        let row_bytes = l0.num_kv_heads * l0.head_dim * l0.dtype.byte_size();
-        let bytes = seq_len * row_bytes;
-        dev.write_device_bytes_at(l0.k, 0, &fill_pattern(bytes, seed))
-            .expect("write l0 k");
-        dev.write_device_bytes_at(l0.v, 0, &fill_pattern(bytes, seed.wrapping_add(1)))
-            .expect("write l0 v");
-    }
-    // Layer 1: SlidingWindowKv
-    {
-        let l1 = cache.kv_layer_mut(1).expect("layer 1 SlidingWindowKv");
-        let row_bytes = l1.num_kv_heads * l1.head_dim * l1.dtype.byte_size();
-        let active_rows = seq_len.min(l1.row_capacity);
-        let bytes = active_rows * row_bytes;
-        dev.write_device_bytes_at(l1.k, 0, &fill_pattern(bytes, seed.wrapping_add(2)))
-            .expect("write l1 k");
-        dev.write_device_bytes_at(l1.v, 0, &fill_pattern(bytes, seed.wrapping_add(3)))
-            .expect("write l1 v");
-    }
-    // Layer 2: LatentMlaKv
-    {
-        let l2 = cache.mla_layer_mut(2).expect("layer 2 LatentMlaKv");
-        let row_bytes = (l2.kv_lora_rank + l2.rope_dim) * l2.dtype.byte_size();
-        let bytes = seq_len * row_bytes;
-        dev.write_device_bytes_at(l2.kv_cache, 0, &fill_pattern(bytes, seed.wrapping_add(4)))
-            .expect("write l2 mla");
-    }
-    // Layer 3: RecurrentSsm (fixed-size conv + state)
-    {
-        let l3 = cache.ssm_layer_mut(3).expect("layer 3 RecurrentSsm");
-        let conv_bytes = l3.conv_bytes;
-        let ssm_bytes = l3.ssm_bytes;
-        dev.write_device_bytes_at(
-            l3.conv_state,
-            0,
-            &fill_pattern(conv_bytes, seed.wrapping_add(5)),
-        )
-        .expect("write l3 conv");
-        dev.write_device_bytes_at(
-            l3.ssm_state,
-            0,
-            &fill_pattern(ssm_bytes, seed.wrapping_add(6)),
-        )
-        .expect("write l3 ssm");
-    }
-    // Layer 4: BlockSparseKv (K/V + block_keys)
-    {
-        let l4 = cache.sparse_kv_layer_mut(4).expect("layer 4 BlockSparseKv");
-        let row_bytes = l4.num_kv_heads * l4.head_dim * l4.dtype.byte_size();
-        let kv_bytes = seq_len * row_bytes;
-        let blk_bytes = seq_len.div_ceil(l4.block_size) * row_bytes;
-        dev.write_device_bytes_at(l4.k, 0, &fill_pattern(kv_bytes, seed.wrapping_add(7)))
-            .expect("write l4 k");
-        dev.write_device_bytes_at(l4.v, 0, &fill_pattern(kv_bytes, seed.wrapping_add(8)))
-            .expect("write l4 v");
-        dev.write_device_bytes_at(
-            l4.block_keys,
-            0,
-            &fill_pattern(blk_bytes, seed.wrapping_add(9)),
-        )
-        .expect("write l4 block_keys");
-    }
+    let w = |buf: &mut B::Buffer, len: usize, off: u8| {
+        dev.write_device_bytes_at(buf, 0, &fill_pattern(len, seed.wrapping_add(off)))
+            .expect("write layer");
+    };
+    let l0 = cache.kv_layer_mut(0).expect("l0");
+    let n0 = seq_len * l0.num_kv_heads * l0.head_dim * l0.dtype.byte_size();
+    w(l0.k, n0, 0);
+    w(l0.v, n0, 1);
+
+    let l1 = cache.kv_layer_mut(1).expect("l1");
+    let n1 = seq_len.min(l1.row_capacity) * l1.num_kv_heads * l1.head_dim * l1.dtype.byte_size();
+    w(l1.k, n1, 2);
+    w(l1.v, n1, 3);
+
+    let l2 = cache.mla_layer_mut(2).expect("l2");
+    let n2 = seq_len * (l2.kv_lora_rank + l2.rope_dim) * l2.dtype.byte_size();
+    w(l2.kv_cache, n2, 4);
+
+    let l3 = cache.ssm_layer_mut(3).expect("l3");
+    let (cb, sb) = (l3.conv_bytes, l3.ssm_bytes);
+    w(l3.conv_state, cb, 5);
+    w(l3.ssm_state, sb, 6);
+
+    let l4 = cache.sparse_kv_layer_mut(4).expect("l4");
+    let rb = l4.num_kv_heads * l4.head_dim * l4.dtype.byte_size();
+    let (kv_b, blk_b) = (seq_len * rb, seq_len.div_ceil(l4.block_size) * rb);
+    w(l4.k, kv_b, 7);
+    w(l4.v, kv_b, 8);
+    w(l4.block_keys, blk_b, 9);
 }
 
 fn assert_all_5_layers<B: Backend>(
@@ -141,56 +111,36 @@ fn assert_all_5_layers<B: Backend>(
     seed: u8,
 ) {
     assert_eq!(cache.seq_len(), seq_len);
-    let mut buf = Vec::new();
+    let check = |buf: &B::Buffer, len: usize, offset: u8| {
+        assert_eq!(
+            &read_buf_bytes(dev, buf)[..len],
+            &fill_pattern(len, seed.wrapping_add(offset))
+        );
+    };
 
-    // Layer 0
     let l0 = cache.kv_layer(0).expect("l0");
     let n0 = seq_len * l0.row_bytes();
-    buf.resize(n0, 0);
-    dev.read_device_bytes_at(l0.k, 0, &mut buf).unwrap();
-    assert_eq!(buf, fill_pattern(n0, seed));
-    dev.read_device_bytes_at(l0.v, 0, &mut buf).unwrap();
-    assert_eq!(buf, fill_pattern(n0, seed.wrapping_add(1)));
+    check(l0.k, n0, 0);
+    check(l0.v, n0, 1);
 
-    // Layer 1
     let l1 = cache.kv_layer(1).expect("l1");
     let n1 = seq_len.min(l1.row_capacity) * l1.row_bytes();
-    buf.resize(n1, 0);
-    dev.read_device_bytes_at(l1.k, 0, &mut buf).unwrap();
-    assert_eq!(buf, fill_pattern(n1, seed.wrapping_add(2)));
-    dev.read_device_bytes_at(l1.v, 0, &mut buf).unwrap();
-    assert_eq!(buf, fill_pattern(n1, seed.wrapping_add(3)));
+    check(l1.k, n1, 2);
+    check(l1.v, n1, 3);
 
-    // Layer 2
     let l2 = cache.mla_layer(2).expect("l2");
-    let n2 = seq_len * l2.row_bytes();
-    buf.resize(n2, 0);
-    dev.read_device_bytes_at(l2.kv_cache, 0, &mut buf).unwrap();
-    assert_eq!(buf, fill_pattern(n2, seed.wrapping_add(4)));
+    check(l2.kv_cache, seq_len * l2.row_bytes(), 4);
 
-    // Layer 3
     let l3 = cache.ssm_layer(3).expect("l3");
-    buf.resize(l3.conv_bytes, 0);
-    dev.read_device_bytes_at(l3.conv_state, 0, &mut buf)
-        .unwrap();
-    assert_eq!(buf, fill_pattern(l3.conv_bytes, seed.wrapping_add(5)));
-    buf.resize(l3.ssm_bytes, 0);
-    dev.read_device_bytes_at(l3.ssm_state, 0, &mut buf).unwrap();
-    assert_eq!(buf, fill_pattern(l3.ssm_bytes, seed.wrapping_add(6)));
+    check(l3.conv_state, l3.conv_bytes, 5);
+    check(l3.ssm_state, l3.ssm_bytes, 6);
 
-    // Layer 4
     let l4 = cache.sparse_kv_layer(4).expect("l4");
     let n4_kv = seq_len * l4.row_bytes();
     let n4_blk = l4.active_blocks(seq_len) * l4.row_bytes();
-    buf.resize(n4_kv, 0);
-    dev.read_device_bytes_at(l4.k, 0, &mut buf).unwrap();
-    assert_eq!(buf, fill_pattern(n4_kv, seed.wrapping_add(7)));
-    dev.read_device_bytes_at(l4.v, 0, &mut buf).unwrap();
-    assert_eq!(buf, fill_pattern(n4_kv, seed.wrapping_add(8)));
-    buf.resize(n4_blk, 0);
-    dev.read_device_bytes_at(l4.block_keys, 0, &mut buf)
-        .unwrap();
-    assert_eq!(buf, fill_pattern(n4_blk, seed.wrapping_add(9)));
+    check(l4.k, n4_kv, 7);
+    check(l4.v, n4_kv, 8);
+    check(l4.block_keys, n4_blk, 9);
 }
 
 fn run_heterogeneous_state_cache_suite<B: Backend>(dev: &B, d2d_ops: Option<&SharedInferOps<B>>) {
@@ -509,10 +459,9 @@ fn hybrid_state_and_decoder_metal_e2e() {
 #[test]
 fn hybrid_state_and_decoder_cuda_e2e() {
     use tensa_ops::ActivationDType;
-    let Ok(ctx) = tensa_cuda::CudaContext::with_ordinal(0) else {
+    let Some(ctx) = try_cuda_context() else {
         return;
     };
-    let ctx = Arc::new(ctx);
     let lib =
         tensa_ops::cuda::SharedOpsLibrary::load(Arc::clone(&ctx)).expect("cuda SharedOpsLibrary");
     let infer_ops = SharedInferOps::<tensa_cuda::CudaContext>::from_library(

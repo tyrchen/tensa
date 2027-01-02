@@ -7,13 +7,16 @@
 
 mod cpu_exec;
 mod exec;
+mod gguf_spec;
 mod gpu_ops;
+mod lora;
 mod scratch;
 mod spec;
 mod weights;
 
 use std::{fmt, path::Path, sync::Arc};
 
+pub use lora::{BlueprintLoraOverlay, BlueprintLoraTarget};
 pub use spec::{
     ChannelMixerSpec, DecoderBlueprint, DecoderFamily, LayerBlueprint, MoeRouterSpec, NormSpec,
     PosEncodingSpec, TokenMixerSpec,
@@ -31,6 +34,36 @@ use crate::{
     sampler::{SamplerConfig, SamplingRng, sample_next_token},
     weight_loader::ModelWeightLoader,
 };
+
+#[derive(Clone, Copy)]
+pub(crate) enum BlueprintInput<'a> {
+    Tokens(&'a [u32]),
+    EmbedsBf16(&'a [half::bf16], usize),
+}
+
+impl BlueprintInput<'_> {
+    pub(crate) const fn len(self) -> usize {
+        match self {
+            Self::Tokens(t) => t.len(),
+            Self::EmbedsBf16(_, m) => m,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BlueprintReadout {
+    KvOnly,
+    LastLogits,
+    LastHidden,
+    AllHidden,
+    AllArgmax,
+}
+
+pub(crate) enum BlueprintOutput {
+    None,
+    Floats(Vec<f32>),
+    Tokens(Vec<u32>),
+}
 
 enum BlueprintExecMode<B: Backend> {
     Gpu(BlueprintGpuOps<B>),
@@ -53,6 +86,7 @@ pub struct BlueprintDecoderModel<B: Backend> {
     blueprint: DecoderBlueprint,
     weights: BlueprintWeights<B>,
     exec: BlueprintExecMode<B>,
+    lora: Option<Arc<BlueprintLoraOverlay<B>>>,
 }
 
 impl<B: Backend> fmt::Debug for BlueprintDecoderModel<B> {
@@ -85,6 +119,25 @@ impl<B: Backend> BlueprintDecoderModel<B> {
         let blueprint = DecoderBlueprint::from_dir(dir)?;
         let loader =
             ModelWeightLoader::open_auto(Arc::clone(&dev), dir)?.with_default_quant(default_quant);
+        Self::from_blueprint_and_loader(dev, lib, blueprint, loader, default_quant)
+    }
+
+    /// Loads a declarative decoder model from an explicit [`DecoderBlueprint`] and opened
+    /// [`ModelWeightLoader<B>`] (e.g. for custom `config.json` adapters or explicit `.safetensors`
+    /// files).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModelKitError`] on invalid blueprint geometry, missing/mismatched tensors, or
+    /// GPU kernel resolution errors.
+    pub fn from_blueprint_and_loader(
+        dev: Arc<B>,
+        lib: Option<&B::Library>,
+        blueprint: DecoderBlueprint,
+        loader: ModelWeightLoader<B>,
+        default_quant: LoadTimeQuantBits,
+    ) -> Result<Self> {
+        blueprint.validate()?;
         let weights = BlueprintWeights::load(&loader, &blueprint, default_quant)?;
         let exec = match lib {
             Some(library) => {
@@ -107,7 +160,26 @@ impl<B: Backend> BlueprintDecoderModel<B> {
             blueprint,
             weights,
             exec,
+            lora: None,
         })
+    }
+
+    /// Loads a declarative decoder model from an explicit [`DecoderBlueprint`] and
+    /// [`ModelWeightLoader<B>`] onto any backend implementing [`BlueprintOpsBackend`].
+    ///
+    /// # Errors
+    ///
+    /// Propagates library loading, blueprint validation, or weight loading errors.
+    pub fn load_with_spec(
+        dev: Arc<B>,
+        blueprint: DecoderBlueprint,
+        loader: ModelWeightLoader<B>,
+        default_quant: LoadTimeQuantBits,
+    ) -> Result<Self>
+    where
+        B: BlueprintOpsBackend,
+    {
+        B::load_blueprint_decoder_with_spec(dev, blueprint, loader, default_quant)
     }
 
     /// Loads a declarative decoder model from `dir` onto any backend implementing
@@ -141,6 +213,43 @@ impl<B: Backend> BlueprintDecoderModel<B> {
         self.weights.memory_bytes
     }
 
+    /// Mounts or clears an optional [`BlueprintLoraOverlay<B>`] on this model (zero cost when
+    /// `None`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModelKitError::InvalidInput`] if any LoRA adapter dimension mismatches its base
+    /// weight.
+    pub fn mount_lora_overlay(
+        &mut self,
+        overlay: Option<Arc<BlueprintLoraOverlay<B>>>,
+    ) -> Result<()> {
+        if let Some(ref ov) = overlay {
+            ov.validate_against_weights(&self.weights)?;
+        }
+        self.lora = overlay;
+        Ok(())
+    }
+
+    /// Builder-style variant of [`Self::mount_lora_overlay`].
+    ///
+    /// # Errors
+    ///
+    /// Propagates [`Self::mount_lora_overlay`] validation errors.
+    pub fn with_lora_overlay(
+        mut self,
+        overlay: Option<Arc<BlueprintLoraOverlay<B>>>,
+    ) -> Result<Self> {
+        self.mount_lora_overlay(overlay)?;
+        Ok(self)
+    }
+
+    /// Returns the currently mounted model-level [`BlueprintLoraOverlay<B>`], if any.
+    #[must_use]
+    pub fn lora_overlay(&self) -> Option<&Arc<BlueprintLoraOverlay<B>>> {
+        self.lora.as_ref()
+    }
+
     /// Creates an isolated stateful [`BlueprintSession<B>`] backed by pre-allocated scratch
     /// buffers, [`UnifiedKvCache<B>`], [`DecodeStepGraph<B>`], and [`SamplerConfig`].
     ///
@@ -165,6 +274,7 @@ pub struct BlueprintSession<B: Backend> {
     kv_cache: UnifiedKvCache<B>,
     step_graph: DecodeStepGraph<B>,
     scratch: Option<BlueprintScratch<B>>,
+    lora_overlay: Option<Arc<BlueprintLoraOverlay<B>>>,
     sampler_config: SamplerConfig,
     sampler_rng: SamplingRng,
     history: Vec<u32>,
@@ -198,12 +308,22 @@ impl<B: Backend> BlueprintSession<B> {
         let kv_cache = UnifiedKvCache::new(model.dev.as_ref(), kv_cfg)?;
         let step_graph = DecodeStepGraph::new(Arc::clone(&model.dev));
         let scratch = match &model.exec {
-            BlueprintExecMode::Gpu(_) => Some(BlueprintScratch::allocate(
-                model.dev.as_ref(),
-                &model.blueprint,
-                kv_cache.max_seq_len(),
-                16,
-            )?),
+            BlueprintExecMode::Gpu(_) => {
+                let mut sc = BlueprintScratch::allocate(
+                    model.dev.as_ref(),
+                    &model.blueprint,
+                    kv_cache.max_seq_len(),
+                    16,
+                )?;
+                if let Some(ref lo) = model.lora
+                    && !lo.is_empty()
+                {
+                    let need =
+                        tensa_ops::RuntimeLoraOverlay::<B>::scratch_bytes_fused(16, lo.max_rank());
+                    sc.ensure_lora_scratch(model.dev.as_ref(), need)?;
+                }
+                Some(sc)
+            }
             BlueprintExecMode::Cpu => None,
         };
         let sampler_rng = SamplingRng::new(sampler_config.seed);
@@ -212,11 +332,46 @@ impl<B: Backend> BlueprintSession<B> {
             kv_cache,
             step_graph,
             scratch,
+            lora_overlay: None,
             sampler_config,
             sampler_rng,
             history: Vec::new(),
             generated: Vec::new(),
         })
+    }
+
+    /// Mounts or clears a per-session [`BlueprintLoraOverlay<B>`] override (zero cost when
+    /// `None`; invalidates any previously captured decode graph).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModelKitError::InvalidInput`] on shape mismatch or GPU scratch allocation error.
+    pub fn set_lora_overlay(
+        &mut self,
+        overlay: Option<Arc<BlueprintLoraOverlay<B>>>,
+    ) -> Result<()> {
+        if let Some(ref ov) = overlay {
+            ov.validate_against_weights(&self.model.weights)?;
+            if !ov.is_empty()
+                && let Some(ref mut sc) = self.scratch
+            {
+                let need = tensa_ops::RuntimeLoraOverlay::<B>::scratch_bytes_fused(
+                    sc.cap_m,
+                    ov.max_rank(),
+                );
+                sc.ensure_lora_scratch(self.model.dev.as_ref(), need)?;
+            }
+        }
+        self.lora_overlay = overlay;
+        self.step_graph.invalidate();
+        Ok(())
+    }
+
+    /// Returns the active [`BlueprintLoraOverlay<B>`] for this session (session override takes
+    /// precedence over the model-level overlay).
+    #[must_use]
+    pub fn active_lora_overlay(&self) -> Option<&BlueprintLoraOverlay<B>> {
+        self.lora_overlay.as_deref().or(self.model.lora.as_deref())
     }
 
     /// Borrows the underlying [`UnifiedKvCache<B>`].
@@ -311,6 +466,62 @@ impl<B: Backend> BlueprintSession<B> {
         Ok(logits)
     }
 
+    /// Runs prompt prefill with $O(1)$ KV-cache prefix reuse when the model has full-attention
+    /// layers and `prompt_tokens` shares a leading prefix with the live KV cache.
+    ///
+    /// Returns `(final_logits, cached_prompt_tokens)`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates validation, capacity, or forward errors.
+    pub fn prefill_with_prefix_reuse_logits(
+        &mut self,
+        prompt_tokens: &[u32],
+    ) -> Result<(Vec<f32>, usize)> {
+        if prompt_tokens.is_empty() {
+            return Err(ModelKitError::InvalidInput(
+                "prompt_tokens must not be empty".to_owned(),
+            ));
+        }
+        if prompt_tokens.len() > self.kv_cache.max_seq_len() {
+            return Err(ModelKitError::CacheCapacityExceeded {
+                requested: prompt_tokens.len(),
+                capacity: self.kv_cache.max_seq_len(),
+            });
+        }
+        let has_sliding = self
+            .model
+            .blueprint
+            .layers
+            .iter()
+            .any(|l| l.token_mixer.window_size().is_some());
+        let common_prefix = self
+            .kv_cache
+            .tokens()
+            .iter()
+            .zip(prompt_tokens.iter())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let reuse_len = if has_sliding {
+            0
+        } else {
+            common_prefix.min(prompt_tokens.len().saturating_sub(1))
+        };
+        if reuse_len > 0 {
+            self.kv_cache.truncate(self.model.dev.as_ref(), reuse_len)?;
+            self.history.truncate(reuse_len);
+            self.generated.clear();
+            let suffix = &prompt_tokens[reuse_len..];
+            let logits = self.forward_tokens(suffix, reuse_len)?;
+            self.kv_cache.advance(self.model.dev.as_ref(), suffix)?;
+            self.history.extend_from_slice(suffix);
+            Ok((logits, reuse_len))
+        } else {
+            let logits = self.prefill_logits(prompt_tokens)?;
+            Ok((logits, 0))
+        }
+    }
+
     /// Runs prompt prefill and samples the first generated token ID according to `SamplerConfig`.
     ///
     /// # Errors
@@ -399,7 +610,218 @@ impl<B: Backend> BlueprintSession<B> {
         Ok(self.generated.clone())
     }
 
+    /// Runs causal prefill over `prompt_tokens` and returns row-major post-`final_norm` FP32
+    /// hidden states `[prompt_tokens.len(), hidden_size]`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates validation, capacity, or forward errors.
+    pub fn prefill_hidden_f32(&mut self, prompt_tokens: &[u32]) -> Result<Vec<f32>> {
+        self.reset()?;
+        self.forward_hidden_f32_at(prompt_tokens, 0, true, false)
+    }
+
+    /// Runs chunked causal forward over `tokens` starting at `start_pos` (KV-cache population
+    /// only).
+    ///
+    /// # Errors
+    /// Propagates validation, capacity, or forward errors.
+    pub fn forward_kv_only_at(&mut self, tokens: &[u32], start_pos: usize) -> Result<()> {
+        self.validate_span_len(tokens.len(), start_pos)?;
+        for (i, chunk) in tokens.chunks(64).enumerate() {
+            let _ = self.run_forward(
+                BlueprintInput::Tokens(chunk),
+                start_pos + i * 64,
+                BlueprintReadout::KvOnly,
+                false,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Runs chunked causal forward over precomputed BF16 embeddings `[seq_len, hidden_size]`
+    /// starting at `start_pos`, returning final-position FP32 logits if `return_logits` is `true`.
+    ///
+    /// # Errors
+    /// Propagates validation, shape, capacity, or forward errors.
+    pub fn forward_embeds_bf16_at(
+        &mut self,
+        embeds_bf16: &[half::bf16],
+        seq_len: usize,
+        start_pos: usize,
+        return_logits: bool,
+    ) -> Result<Vec<f32>> {
+        self.validate_span_len(seq_len, start_pos)?;
+        let d = self.model.blueprint.hidden_size;
+        if seq_len.checked_mul(d) != Some(embeds_bf16.len()) {
+            return Err(ModelKitError::InvalidInput(format!(
+                "embeds_bf16 len {} does not match [{seq_len}, {d}]",
+                embeds_bf16.len()
+            )));
+        }
+        let last_mode = if return_logits {
+            BlueprintReadout::LastLogits
+        } else {
+            BlueprintReadout::KvOnly
+        };
+        let mut off = 0;
+        while off < seq_len {
+            let len = (seq_len - off).min(64);
+            let mode = if off + len == seq_len {
+                last_mode
+            } else {
+                BlueprintReadout::KvOnly
+            };
+            let slice = &embeds_bf16[off * d..(off + len) * d];
+            if let BlueprintOutput::Floats(v) = self.run_forward(
+                BlueprintInput::EmbedsBf16(slice, len),
+                start_pos + off,
+                mode,
+                false,
+            )? {
+                return Ok(v);
+            }
+            off += len;
+        }
+        Ok(Vec::new())
+    }
+
+    /// Runs chunked causal forward over `tokens` starting at `start_pos`, returning last-token
+    /// FP32 vocabulary logits `[vocab_size]`.
+    ///
+    /// # Errors
+    /// Propagates validation, capacity, or forward errors.
+    pub fn forward_logits_at(&mut self, tokens: &[u32], start_pos: usize) -> Result<Vec<f32>> {
+        self.run_chunked_floats(tokens, start_pos, BlueprintReadout::LastLogits, false)
+    }
+
+    /// Runs causal (or unmasked bidirectional when `bidirectional == true`) forward over `tokens`
+    /// starting at `start_pos`, returning post-`final_norm` FP32 hidden states.
+    ///
+    /// # Errors
+    /// Propagates validation, capacity, or forward errors.
+    pub fn forward_hidden_f32_at(
+        &mut self,
+        tokens: &[u32],
+        start_pos: usize,
+        all_rows: bool,
+        bidirectional: bool,
+    ) -> Result<Vec<f32>> {
+        if tokens.is_empty() && bidirectional {
+            return Ok(Vec::new());
+        }
+        let mode = if all_rows {
+            BlueprintReadout::AllHidden
+        } else {
+            BlueprintReadout::LastHidden
+        };
+        if bidirectional {
+            self.validate_span_len(tokens.len(), start_pos)?;
+            return match self.run_forward(BlueprintInput::Tokens(tokens), start_pos, mode, true)? {
+                BlueprintOutput::Floats(v) => Ok(v),
+                _ => Err(ModelKitError::InvalidConfig("unexpected readout".into())),
+            };
+        }
+        self.run_chunked_floats(tokens, start_pos, mode, all_rows)
+    }
+
+    /// Runs causal forward over `tokens` starting at `start_pos` and returns per-position greedy
+    /// `argmax` token IDs.
+    ///
+    /// # Errors
+    /// Propagates validation, capacity, or forward errors.
+    pub fn forward_argmax_seq_at(&mut self, tokens: &[u32], start_pos: usize) -> Result<Vec<u32>> {
+        if tokens.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.validate_span_len(tokens.len(), start_pos)?;
+        let mut out = Vec::with_capacity(tokens.len());
+        for (i, chunk) in tokens.chunks(16).enumerate() {
+            if let BlueprintOutput::Tokens(ids) = self.run_forward(
+                BlueprintInput::Tokens(chunk),
+                start_pos + i * 16,
+                BlueprintReadout::AllArgmax,
+                false,
+            )? {
+                out.extend_from_slice(&ids);
+            }
+        }
+        Ok(out)
+    }
+
+    fn run_chunked_floats(
+        &mut self,
+        tokens: &[u32],
+        start_pos: usize,
+        final_mode: BlueprintReadout,
+        collect_all: bool,
+    ) -> Result<Vec<f32>> {
+        self.validate_span_len(tokens.len(), start_pos)?;
+        let mut out = Vec::new();
+        let mut off = 0;
+        while off < tokens.len() {
+            let len = (tokens.len() - off).min(64);
+            let mode = if collect_all || off + len == tokens.len() {
+                final_mode
+            } else {
+                BlueprintReadout::KvOnly
+            };
+            if let BlueprintOutput::Floats(v) = self.run_forward(
+                BlueprintInput::Tokens(&tokens[off..off + len]),
+                start_pos + off,
+                mode,
+                false,
+            )? {
+                if !collect_all {
+                    return Ok(v);
+                }
+                out.extend_from_slice(&v);
+            }
+            off += len;
+        }
+        Ok(out)
+    }
+
+    fn validate_span_len(&self, len: usize, start_pos: usize) -> Result<()> {
+        if len == 0 {
+            return Err(ModelKitError::InvalidInput(
+                "input span must not be empty".into(),
+            ));
+        }
+        let end_pos = start_pos
+            .checked_add(len)
+            .ok_or_else(|| ModelKitError::InvalidInput("start_pos + len overflowed".into()))?;
+        if end_pos > self.kv_cache.max_seq_len() {
+            return Err(ModelKitError::CacheCapacityExceeded {
+                requested: end_pos,
+                capacity: self.kv_cache.max_seq_len(),
+            });
+        }
+        Ok(())
+    }
+
     fn forward_tokens(&mut self, tokens: &[u32], start_pos: usize) -> Result<Vec<f32>> {
+        match self.run_forward(
+            BlueprintInput::Tokens(tokens),
+            start_pos,
+            BlueprintReadout::LastLogits,
+            false,
+        )? {
+            BlueprintOutput::Floats(v) => Ok(v),
+            _ => Err(ModelKitError::InvalidConfig(
+                "unexpected logits readout".to_owned(),
+            )),
+        }
+    }
+
+    fn run_forward(
+        &mut self,
+        input: BlueprintInput<'_>,
+        start_pos: usize,
+        readout: BlueprintReadout,
+        bidirectional: bool,
+    ) -> Result<BlueprintOutput> {
+        let active_lora = self.lora_overlay.as_deref().or(self.model.lora.as_deref());
         match &self.model.exec {
             BlueprintExecMode::Gpu(ops) => {
                 let scratch = self.scratch.as_mut().ok_or_else(|| {
@@ -410,27 +832,33 @@ impl<B: Backend> BlueprintSession<B> {
                     ops,
                     &self.model.blueprint,
                     &self.model.weights,
+                    active_lora,
                     &mut self.kv_cache,
                     &mut self.step_graph,
                     scratch,
-                    tokens,
+                    input,
                     start_pos,
+                    readout,
+                    bidirectional,
                 )
             }
             BlueprintExecMode::Cpu => forward_cpu(
                 self.model.dev.as_ref(),
                 &self.model.blueprint,
                 &self.model.weights,
+                active_lora,
                 &mut self.kv_cache,
-                tokens,
+                input,
                 start_pos,
+                readout,
+                bidirectional,
             ),
         }
     }
 }
 
 /// Backend extension resolving the shared `tensa-ops` kernel library for
-/// [`BlueprintDecoderModel::load_from_dir`].
+/// [`BlueprintDecoderModel::load_from_dir`] and [`BlueprintDecoderModel::load_with_spec`].
 pub trait BlueprintOpsBackend: Backend {
     /// Loads a [`BlueprintDecoderModel<Self>`] from `dir`.
     ///
@@ -440,6 +868,19 @@ pub trait BlueprintOpsBackend: Backend {
     fn load_blueprint_decoder(
         dev: Arc<Self>,
         dir: &Path,
+        default_quant: LoadTimeQuantBits,
+    ) -> Result<BlueprintDecoderModel<Self>>;
+
+    /// Loads a [`BlueprintDecoderModel<Self>`] from an explicit [`DecoderBlueprint`] and
+    /// [`ModelWeightLoader<Self>`].
+    ///
+    /// # Errors
+    ///
+    /// Propagates library loading, blueprint validation, or weight loading errors.
+    fn load_blueprint_decoder_with_spec(
+        dev: Arc<Self>,
+        blueprint: DecoderBlueprint,
+        loader: ModelWeightLoader<Self>,
         default_quant: LoadTimeQuantBits,
     ) -> Result<BlueprintDecoderModel<Self>>;
 }
@@ -459,6 +900,22 @@ impl BlueprintOpsBackend for tensa_metal::MetalContext {
             default_quant,
         )
     }
+
+    fn load_blueprint_decoder_with_spec(
+        dev: Arc<Self>,
+        blueprint: DecoderBlueprint,
+        loader: ModelWeightLoader<Self>,
+        default_quant: LoadTimeQuantBits,
+    ) -> Result<BlueprintDecoderModel<Self>> {
+        let lib = tensa_ops::metal::SharedOpsLibrary::load(Arc::clone(&dev))?;
+        BlueprintDecoderModel::from_blueprint_and_loader(
+            dev,
+            Some(lib.library()),
+            blueprint,
+            loader,
+            default_quant,
+        )
+    }
 }
 
 #[cfg(feature = "cuda")]
@@ -473,6 +930,22 @@ impl BlueprintOpsBackend for tensa_cuda::CudaContext {
             dev,
             Some(lib.library()),
             dir,
+            default_quant,
+        )
+    }
+
+    fn load_blueprint_decoder_with_spec(
+        dev: Arc<Self>,
+        blueprint: DecoderBlueprint,
+        loader: ModelWeightLoader<Self>,
+        default_quant: LoadTimeQuantBits,
+    ) -> Result<BlueprintDecoderModel<Self>> {
+        let lib = tensa_ops::cuda::SharedOpsLibrary::load(Arc::clone(&dev))?;
+        BlueprintDecoderModel::from_blueprint_and_loader(
+            dev,
+            Some(lib.library()),
+            blueprint,
+            loader,
             default_quant,
         )
     }

@@ -118,114 +118,6 @@ kernel void causal_depthwise_conv1d_silu_parallel_bf16(
     out[(ulong)t * (ulong)channels + (ulong)c] = bfloat(safe_silu_gdn(acc));
 }
 
-/// Gated Delta Net (GDN) recurrent scan in strict FP32 (`clade:RES-186`).
-/// - `mixed[T, conv_dim]` (BF16): post-conv1d+SiLU `[q (H_k*D_k) | k (H_k*D_k) | v (H_v*D_v)]`.
-/// - `b_raw[T, H_v]`, `a_raw[T, H_v]` (BF16): raw gate projections (already in scan order if reversed).
-/// - `a_log[H_v]`, `dt_bias[H_v]` (FP32): per-head decay parameters.
-/// - `state[H_v, D_k, D_v]` (FP32): recurrent state updated for the first `commit_len` steps.
-///   (Set `commit_len == seq_len` for normal decode/prefill; set `commit_len == 0` for
-///   non-destructive speculative verify!)
-/// - `out_f32[T, H_v, D_v]` (FP32): output in scan order (feeds `rmsnorm_gated_bf16`).
-/// Supports `D_k <= 128`, `D_v` multiple of 32, `H_v` multiple of `H_k`.
-/// Grid: `(D_v / 32, H_v, 1)` threadgroups, Threadgroup: `(32, 1, 1)`.
-kernel void gdn_recurrent_scan_f32(
-    device const bfloat* mixed [[buffer(0)]],
-    device const bfloat* b_raw [[buffer(1)]],
-    device const bfloat* a_raw [[buffer(2)]],
-    device const float* a_log [[buffer(3)]],
-    device const float* dt_bias [[buffer(4)]],
-    device float* state [[buffer(5)]],
-    device float* out_f32 [[buffer(6)]],
-    constant uint& seq_len [[buffer(7)]],
-    constant uint& commit_len [[buffer(8)]],
-    constant uint& num_k_heads [[buffer(9)]],
-    constant uint& num_v_heads [[buffer(10)]],
-    constant uint& head_k_dim [[buffer(11)]],
-    constant uint& head_v_dim [[buffer(12)]],
-    uint2 tgid [[threadgroup_position_in_grid]],
-    uint lane [[thread_index_in_simdgroup]]
-) {
-    uint v_tile = tgid.x;
-    uint hv = tgid.y;
-    if (hv >= num_v_heads) return;
-
-    uint dv = v_tile * 32u + lane;
-    if (dv >= head_v_dim) return;
-
-    uint hk = hv / (num_v_heads / num_k_heads);
-    uint q_total = num_k_heads * head_k_dim;
-    uint conv_dim = q_total * 2u + num_v_heads * head_v_dim;
-
-    float neg_exp_a = -exp(a_log[hv]);
-    float dt_b = dt_bias[hv];
-    float q_scale = 1.0f / sqrt(float(head_k_dim));
-
-    device float* s_head = state + (ulong)hv * (ulong)head_k_dim * (ulong)head_v_dim;
-    threadgroup float q_hat[128];
-    threadgroup float k_hat[128];
-
-    // Local shadow column in registers when `commit_len < seq_len` so non-destructive verify
-    // still computes exact outputs without mutating `state` past `commit_len`.
-    float s_col[128];
-    for (uint dk = 0u; dk < head_k_dim; ++dk) {
-        s_col[dk] = s_head[(ulong)dk * (ulong)head_v_dim + (ulong)dv];
-    }
-
-    for (uint t = 0u; t < seq_len; ++t) {
-        ulong row_base = (ulong)t * (ulong)conv_dim;
-        device const bfloat* q_ptr = mixed + row_base + (ulong)hk * (ulong)head_k_dim;
-        device const bfloat* k_ptr = mixed + row_base + (ulong)q_total + (ulong)hk * (ulong)head_k_dim;
-        device const bfloat* v_ptr = mixed + row_base + (ulong)(q_total * 2u) + (ulong)hv * (ulong)head_v_dim;
-
-        // IEEE float32 L2 normalization of q and k (exact 1/sqrt(sum + 1e-6), no approximate rsqrt).
-        float q_sq = 0.0f;
-        float k_sq = 0.0f;
-        for (uint dk = lane; dk < head_k_dim; dk += 32u) {
-            float qv = float(q_ptr[dk]);
-            float kv = float(k_ptr[dk]);
-            q_sq = fma(qv, qv, q_sq);
-            k_sq = fma(kv, kv, k_sq);
-        }
-        float inv_q = (1.0f / sqrt(simd_sum(q_sq) + 1e-6f)) * q_scale;
-        float inv_k = 1.0f / sqrt(simd_sum(k_sq) + 1e-6f);
-
-        for (uint dk = lane; dk < head_k_dim; dk += 32u) {
-            q_hat[dk] = float(q_ptr[dk]) * inv_q;
-            k_hat[dk] = float(k_ptr[dk]) * inv_k;
-        }
-        simdgroup_barrier(mem_flags::mem_threadgroup);
-
-        float b_val = float(b_raw[(ulong)t * (ulong)num_v_heads + (ulong)hv]);
-        float a_val = float(a_raw[(ulong)t * (ulong)num_v_heads + (ulong)hv]);
-        float beta = safe_sigmoid_gdn(b_val);
-        float sp_in = a_val + dt_b;
-        float softplus_val = (sp_in > 20.0f) ? sp_in : ((sp_in < -80.0f) ? 0.0f : log(1.0f + exp(sp_in)));
-        float gamma = exp(neg_exp_a * softplus_val);
-        float v_val = float(v_ptr[dv]);
-
-        float kv_dot = 0.0f;
-        for (uint dk = 0u; dk < head_k_dim; ++dk) {
-            kv_dot = fma(s_col[dk], k_hat[dk], kv_dot);
-        }
-        float delta = beta * (v_val - gamma * kv_dot);
-
-        float y_val = 0.0f;
-        for (uint dk = 0u; dk < head_k_dim; ++dk) {
-            float s_new = fma(k_hat[dk], delta, gamma * s_col[dk]);
-            s_col[dk] = s_new;
-            y_val = fma(s_new, q_hat[dk], y_val);
-        }
-
-        out_f32[((ulong)t * (ulong)num_v_heads + (ulong)hv) * (ulong)head_v_dim + (ulong)dv] = y_val;
-
-        if (t + 1u == commit_len) {
-            for (uint dk = 0u; dk < head_k_dim; ++dk) {
-                s_head[(ulong)dk * (ulong)head_v_dim + (ulong)dv] = s_col[dk];
-            }
-        }
-    }
-}
-
 static inline void partial_rope_bf16_core(
     device bfloat* x,
     uint seq_len,
@@ -286,38 +178,6 @@ kernel void partial_rope_devpos_bf16(
     partial_rope_bf16_core(x, seq_len, num_heads, head_dim, rotary_dim, pos_dev[0], rope_theta, gid);
 }
 
-static inline void kv_cache_write_bf16_core(
-    device const bfloat* src,
-    device bfloat* cache,
-    uint seq_len,
-    uint row_elems,
-    uint pos_offset,
-    uint max_seq,
-    uint2 gid
-) {
-    uint d = gid.x;
-    uint t = gid.y;
-    if (d >= row_elems || t >= seq_len) return;
-    uint dst_pos = pos_offset + t;
-    if (dst_pos >= max_seq) return;
-    cache[(ulong)dst_pos * (ulong)row_elems + (ulong)d] = src[(ulong)t * (ulong)row_elems + (ulong)d];
-}
-
-/// Copies `src[seq_len, num_kv_heads, head_dim]` into preallocated KV cache
-/// `cache[max_seq, num_kv_heads, head_dim]` starting at `pos_offset`.
-/// Grid: `(num_kv_heads * head_dim, seq_len, 1)`.
-kernel void kv_cache_write_bf16(
-    device const bfloat* src [[buffer(0)]],
-    device bfloat* cache [[buffer(1)]],
-    constant uint& seq_len [[buffer(2)]],
-    constant uint& row_elems [[buffer(3)]],
-    constant uint& pos_offset [[buffer(4)]],
-    constant uint& max_seq [[buffer(5)]],
-    uint2 gid [[thread_position_in_grid]]
-) {
-    kv_cache_write_bf16_core(src, cache, seq_len, row_elems, pos_offset, max_seq, gid);
-}
-
 /// Graph-invariant KV-cache write reading `pos_offset` from device buffer `pos_dev[0]`.
 kernel void kv_cache_write_devpos_bf16(
     device const bfloat* src [[buffer(0)]],
@@ -328,211 +188,12 @@ kernel void kv_cache_write_devpos_bf16(
     constant uint& max_seq [[buffer(5)]],
     uint2 gid [[thread_position_in_grid]]
 ) {
-    kv_cache_write_bf16_core(src, cache, seq_len, row_elems, pos_dev[0], max_seq, gid);
-}
-
-/// Online-softmax GQA FlashAttention (FP32 accumulation, `head_dim <= 256`) with optional
-/// Qwen3.5 sigmoid output gate (`out = sdpa(q, k, v) * sigmoid(gate)`).
-/// Supports causal LM decode/prefill (`is_causal = 1`, `q_offset = pos_offset`) and bidirectional
-/// DiT / Refiner attention (`is_causal = 0`).
-/// Grid: `(num_q_heads, l_q, 1)` threadgroups, Threadgroup: `(32, 1, 1)`.
-kernel void sdpa_gqa_gated_bf16(
-    device const bfloat* q [[buffer(0)]],
-    device const bfloat* k [[buffer(1)]],
-    device const bfloat* v [[buffer(2)]],
-    device const bfloat* gate [[buffer(3)]],
-    device bfloat* out [[buffer(4)]],
-    constant uint& l_q [[buffer(5)]],
-    constant uint& l_k [[buffer(6)]],
-    constant uint& num_q_heads [[buffer(7)]],
-    constant uint& num_kv_heads [[buffer(8)]],
-    constant uint& head_dim [[buffer(9)]],
-    constant float& scale [[buffer(10)]],
-    constant uint& is_causal [[buffer(11)]],
-    constant uint& q_offset [[buffer(12)]],
-    constant uint& has_gate [[buffer(13)]],
-    uint2 tgid [[threadgroup_position_in_grid]],
-    uint lane [[thread_index_in_simdgroup]]
-) {
-    uint head = tgid.x;
-    uint q_idx = tgid.y;
-    if (head >= num_q_heads || q_idx >= l_q) return;
-
-    uint kv_head = head / (num_q_heads / num_kv_heads);
-    uint k_limit = (is_causal != 0u) ? min(l_k, q_offset + q_idx + 1u) : l_k;
-    uint q_stride = num_q_heads * head_dim;
-    uint kv_stride = num_kv_heads * head_dim;
-
-    device const bfloat* q_ptr = q + (ulong)q_idx * (ulong)q_stride + (ulong)head * (ulong)head_dim;
-
-    float q_reg[8];
-    float acc[8];
-    uint n_iters = (head_dim + 31u) >> 5;
-    for (uint j = 0u; j < n_iters; ++j) {
-        uint d = (j << 5) + lane;
-        q_reg[j] = (d < head_dim) ? float(q_ptr[d]) : 0.0f;
-        acc[j] = 0.0f;
-    }
-
-    float max_score = -INFINITY;
-    float sum_exp = 0.0f;
-
-    for (uint kp = 0u; kp < k_limit; ++kp) {
-        ulong kv_base = (ulong)kp * (ulong)kv_stride + (ulong)kv_head * (ulong)head_dim;
-        device const bfloat* k_ptr = k + kv_base;
-        device const bfloat* v_ptr = v + kv_base;
-
-        float dot = 0.0f;
-        for (uint j = 0u; j < n_iters; ++j) {
-            uint d = (j << 5) + lane;
-            if (d < head_dim) {
-                dot = fma(q_reg[j], float(k_ptr[d]), dot);
-            }
-        }
-        float score = simd_sum(dot) * scale;
-
-        float new_max = max(max_score, score);
-        float alpha = (max_score == -INFINITY) ? 0.0f : exp(max_score - new_max);
-        float p = exp(score - new_max);
-        sum_exp = sum_exp * alpha + p;
-        max_score = new_max;
-
-        for (uint j = 0u; j < n_iters; ++j) {
-            uint d = (j << 5) + lane;
-            float vv = (d < head_dim) ? float(v_ptr[d]) : 0.0f;
-            acc[j] = fma(p, vv, acc[j] * alpha);
-        }
-    }
-
-    float inv_sum = (sum_exp > 0.0f) ? (1.0f / sum_exp) : 0.0f;
-    device bfloat* out_ptr = out + (ulong)q_idx * (ulong)q_stride + (ulong)head * (ulong)head_dim;
-    device const bfloat* gate_ptr = gate + (ulong)q_idx * (ulong)q_stride + (ulong)head * (ulong)head_dim;
-
-    for (uint j = 0u; j < n_iters; ++j) {
-        uint d = (j << 5) + lane;
-        if (d < head_dim) {
-            float val = acc[j] * inv_sum;
-            if (has_gate != 0u) {
-                float gv = float(gate_ptr[d]);
-                val *= safe_sigmoid_gdn(gv);
-            }
-            out_ptr[d] = bfloat(val);
-        }
-    }
-}
-
-/// Graph-invariant 4-warp Split-KV GQA FlashAttention with optional sigmoid gate reading `l_k`
-/// and `q_offset` from device buffers `kv_len_dev[0]` and `pos_dev[0]` (zero scalar param updates
-/// per decode step). Grid: `(num_q_heads, l_q, 1)`, Threadgroup: `(128, 1, 1)`.
-kernel void sdpa_gqa_gated_devlen_bf16(
-    device const bfloat* q [[buffer(0)]],
-    device const bfloat* k [[buffer(1)]],
-    device const bfloat* v [[buffer(2)]],
-    device const bfloat* gate [[buffer(3)]],
-    device bfloat* out [[buffer(4)]],
-    constant uint& l_q [[buffer(5)]],
-    device const uint* kv_len_dev [[buffer(6)]],
-    constant uint& num_q_heads [[buffer(7)]],
-    constant uint& num_kv_heads [[buffer(8)]],
-    constant uint& head_dim [[buffer(9)]],
-    constant float& scale [[buffer(10)]],
-    constant uint& is_causal [[buffer(11)]],
-    device const uint* pos_dev [[buffer(12)]],
-    constant uint& has_gate [[buffer(13)]],
-    uint2 tgid [[threadgroup_position_in_grid]],
-    uint sg [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]]
-) {
-    uint head = tgid.x;
-    uint q_idx = tgid.y;
-    if (head >= num_q_heads || q_idx >= l_q) return;
-
-    uint l_k = kv_len_dev[0];
-    uint q_offset = pos_dev[0];
-    uint kv_head = head / (num_q_heads / num_kv_heads);
-    uint k_limit = (is_causal != 0u) ? min(l_k, q_offset + q_idx + 1u) : l_k;
-    uint q_stride = num_q_heads * head_dim;
-    uint kv_stride = num_kv_heads * head_dim;
-
-    device const bfloat* q_ptr = q + (ulong)q_idx * (ulong)q_stride + (ulong)head * (ulong)head_dim;
-
-    float q_reg[8];
-    float acc[8];
-    uint n_iters = (head_dim + 31u) >> 5;
-    for (uint j = 0u; j < n_iters; ++j) {
-        uint d = (j << 5) + lane;
-        q_reg[j] = (d < head_dim) ? float(q_ptr[d]) : 0.0f;
-        acc[j] = 0.0f;
-    }
-
-    float max_score = -INFINITY;
-    float sum_exp = 0.0f;
-
-    for (uint kp = sg; kp < k_limit; kp += 4u) {
-        ulong kv_base = (ulong)kp * (ulong)kv_stride + (ulong)kv_head * (ulong)head_dim;
-        device const bfloat* k_ptr = k + kv_base;
-        device const bfloat* v_ptr = v + kv_base;
-
-        float dot = 0.0f;
-        for (uint j = 0u; j < n_iters; ++j) {
-            uint d = (j << 5) + lane;
-            if (d < head_dim) {
-                dot = fma(q_reg[j], float(k_ptr[d]), dot);
-            }
-        }
-        float score = simd_sum(dot) * scale;
-
-        float new_max = max(max_score, score);
-        float alpha = (max_score == -INFINITY) ? 0.0f : exp(max_score - new_max);
-        float p = exp(score - new_max);
-        sum_exp = sum_exp * alpha + p;
-        max_score = new_max;
-
-        for (uint j = 0u; j < n_iters; ++j) {
-            uint d = (j << 5) + lane;
-            float vv = (d < head_dim) ? float(v_ptr[d]) : 0.0f;
-            acc[j] = fma(p, vv, acc[j] * alpha);
-        }
-    }
-
-    threadgroup float s_m[4];
-    threadgroup float s_l[4];
-    threadgroup float s_acc[4 * 256];
-    if (lane == 0u) {
-        s_m[sg] = max_score;
-        s_l[sg] = sum_exp;
-    }
-    for (uint j = 0u; j < n_iters; ++j) {
-        uint d = (j << 5) + lane;
-        if (d < head_dim) s_acc[sg * 256u + d] = acc[j];
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    if (sg != 0u) return;
-    float gm = max(max(s_m[0], s_m[1]), max(s_m[2], s_m[3]));
-    float w0 = (s_l[0] > 0.0f) ? exp(s_m[0] - gm) : 0.0f;
-    float w1 = (s_l[1] > 0.0f) ? exp(s_m[1] - gm) : 0.0f;
-    float w2 = (s_l[2] > 0.0f) ? exp(s_m[2] - gm) : 0.0f;
-    float w3 = (s_l[3] > 0.0f) ? exp(s_m[3] - gm) : 0.0f;
-    float gl = w0 * s_l[0] + w1 * s_l[1] + w2 * s_l[2] + w3 * s_l[3];
-    float inv_sum = (gl > 0.0f) ? (1.0f / gl) : 0.0f;
-
-    device bfloat* out_ptr = out + (ulong)q_idx * (ulong)q_stride + (ulong)head * (ulong)head_dim;
-    device const bfloat* gate_ptr = gate + (ulong)q_idx * (ulong)q_stride + (ulong)head * (ulong)head_dim;
-    for (uint j = 0u; j < n_iters; ++j) {
-        uint d = (j << 5) + lane;
-        if (d < head_dim) {
-            float o = w0 * s_acc[0u * 256u + d]
-                    + w1 * s_acc[1u * 256u + d]
-                    + w2 * s_acc[2u * 256u + d]
-                    + w3 * s_acc[3u * 256u + d];
-            float val = o * inv_sum;
-            if (has_gate != 0u) {
-                val *= safe_sigmoid_gdn(float(gate_ptr[d]));
-            }
-            out_ptr[d] = bfloat(val);
-        }
-    }
+    uint d = gid.x;
+    uint t = gid.y;
+    if (d >= row_elems || t >= seq_len) return;
+    uint dst_pos = pos_dev[0] + t;
+    if (dst_pos >= max_seq) return;
+    cache[(ulong)dst_pos * (ulong)row_elems + (ulong)d] = src[(ulong)t * (ulong)row_elems + (ulong)d];
 }
 
 /// Splits interleaved `[seq_len, num_q_heads, 2 * head_dim]` (output of Qwen3.5 `q_proj`)
@@ -1029,27 +690,29 @@ kernel void gdn_wy_scan_f32(
     }
 }
 
-/// 4-warp Split-KV GQA Decode FlashAttention with optional sigmoid output gate (`l_q == 1`,
-/// `head_dim <= 256`, vectorized `bfloat4` loads for `head_dim == 256`).
-/// Grid: `(num_q_heads, l_q, 1)`, Threadgroup: `(128, 1, 1)`.
-kernel void sdpa_gqa_gated_decode_bf16(
-    device const bfloat* q [[buffer(0)]],
-    device const bfloat* k [[buffer(1)]],
-    device const bfloat* v [[buffer(2)]],
-    device const bfloat* gate [[buffer(3)]],
-    device bfloat* out [[buffer(4)]],
-    constant uint& l_q [[buffer(5)]],
-    constant uint& l_k [[buffer(6)]],
-    constant uint& num_q_heads [[buffer(7)]],
-    constant uint& num_kv_heads [[buffer(8)]],
-    constant uint& head_dim [[buffer(9)]],
-    constant float& scale [[buffer(10)]],
-    constant uint& is_causal [[buffer(11)]],
-    constant uint& q_offset [[buffer(12)]],
-    constant uint& has_gate [[buffer(13)]],
-    uint2 tgid [[threadgroup_position_in_grid]],
-    uint sg [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]]
+/// Shared 4-warp Split-KV GQA FlashAttention core with optional sigmoid output gate
+/// (`head_dim <= 256`, vectorized `bfloat4` loads when `head_dim == 256` and 8-byte aligned).
+static inline void sdpa_gqa_gated_4warp_core(
+    device const bfloat* q,
+    device const bfloat* k,
+    device const bfloat* v,
+    device const bfloat* gate,
+    device bfloat* out,
+    uint l_q,
+    uint l_k,
+    uint num_q_heads,
+    uint num_kv_heads,
+    uint head_dim,
+    float scale,
+    uint is_causal,
+    uint q_offset,
+    uint has_gate,
+    uint2 tgid,
+    uint sg,
+    uint lane,
+    threadgroup float* s_m,
+    threadgroup float* s_l,
+    threadgroup float* s_acc
 ) {
     uint head = tgid.x;
     uint q_idx = tgid.y;
@@ -1064,11 +727,15 @@ kernel void sdpa_gqa_gated_decode_bf16(
     device bfloat* out_ptr = out + (ulong)q_idx * (ulong)q_stride + (ulong)head * (ulong)head_dim;
     device const bfloat* gate_ptr = gate + (ulong)q_idx * (ulong)q_stride + (ulong)head * (ulong)head_dim;
 
-    float max_score = -1e30f;
+    bool use_vec4 = (head_dim == 256u)
+        && ((((ulong)q | (ulong)k | (ulong)v | (ulong)out
+              | (has_gate != 0u ? (ulong)gate : 0ul)) & 7ul) == 0ul);
+
+    float max_score = -INFINITY;
     float sum_exp = 0.0f;
     float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
 
-    if (head_dim == 256u) {
+    if (use_vec4) {
         float4 q0 = float4(*reinterpret_cast<device const bfloat4*>(q_ptr + lane * 8u));
         float4 q1 = float4(*reinterpret_cast<device const bfloat4*>(q_ptr + lane * 8u + 4u));
         float4 a0 = float4(0.0f), a1 = float4(0.0f);
@@ -1118,14 +785,11 @@ kernel void sdpa_gqa_gated_decode_bf16(
         }
     }
 
-    threadgroup float s_m[4];
-    threadgroup float s_l[4];
-    threadgroup float s_acc[4 * 256];
     if (lane == 0u) {
         s_m[sg] = max_score;
         s_l[sg] = sum_exp;
     }
-    if (head_dim == 256u) {
+    if (use_vec4) {
         *reinterpret_cast<threadgroup float4*>(s_acc + sg * 256u + lane * 8u) =
             float4(acc[0], acc[1], acc[2], acc[3]);
         *reinterpret_cast<threadgroup float4*>(s_acc + sg * 256u + lane * 8u + 4u) =
@@ -1146,9 +810,9 @@ kernel void sdpa_gqa_gated_decode_bf16(
     float w2 = (s_l[2] > 0.0f) ? exp(s_m[2] - gm) : 0.0f;
     float w3 = (s_l[3] > 0.0f) ? exp(s_m[3] - gm) : 0.0f;
     float gl = w0 * s_l[0] + w1 * s_l[1] + w2 * s_l[2] + w3 * s_l[3];
-    float inv_l = (gl > 1e-20f) ? (1.0f / gl) : 0.0f;
+    float inv_l = (gl > 0.0f) ? (1.0f / gl) : 0.0f;
 
-    if (head_dim == 256u) {
+    if (use_vec4) {
         float4 o0 = (w0 * (*reinterpret_cast<threadgroup float4*>(s_acc + 0u * 256u + lane * 8u))
                    + w1 * (*reinterpret_cast<threadgroup float4*>(s_acc + 1u * 256u + lane * 8u))
                    + w2 * (*reinterpret_cast<threadgroup float4*>(s_acc + 2u * 256u + lane * 8u))
@@ -1177,6 +841,66 @@ kernel void sdpa_gqa_gated_decode_bf16(
             }
         }
     }
+}
+
+/// 4-warp Split-KV GQA FlashAttention with optional sigmoid output gate (`head_dim <= 256`).
+/// Grid: `(num_q_heads, l_q, 1)`, Threadgroup: `(128, 1, 1)`.
+kernel void sdpa_gqa_gated_decode_bf16(
+    device const bfloat* q [[buffer(0)]],
+    device const bfloat* k [[buffer(1)]],
+    device const bfloat* v [[buffer(2)]],
+    device const bfloat* gate [[buffer(3)]],
+    device bfloat* out [[buffer(4)]],
+    constant uint& l_q [[buffer(5)]],
+    constant uint& l_k [[buffer(6)]],
+    constant uint& num_q_heads [[buffer(7)]],
+    constant uint& num_kv_heads [[buffer(8)]],
+    constant uint& head_dim [[buffer(9)]],
+    constant float& scale [[buffer(10)]],
+    constant uint& is_causal [[buffer(11)]],
+    constant uint& q_offset [[buffer(12)]],
+    constant uint& has_gate [[buffer(13)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    threadgroup float s_m[4];
+    threadgroup float s_l[4];
+    threadgroup float s_acc[4 * 256];
+    sdpa_gqa_gated_4warp_core(
+        q, k, v, gate, out, l_q, l_k, num_q_heads, num_kv_heads, head_dim,
+        scale, is_causal, q_offset, has_gate, tgid, sg, lane, s_m, s_l, s_acc
+    );
+}
+
+/// Graph-invariant 4-warp Split-KV GQA FlashAttention reading `l_k` and `q_offset` from device
+/// buffers `kv_len_dev[0]` and `pos_dev[0]`. Grid: `(num_q_heads, l_q, 1)`, TG: `(128, 1, 1)`.
+kernel void sdpa_gqa_gated_devlen_bf16(
+    device const bfloat* q [[buffer(0)]],
+    device const bfloat* k [[buffer(1)]],
+    device const bfloat* v [[buffer(2)]],
+    device const bfloat* gate [[buffer(3)]],
+    device bfloat* out [[buffer(4)]],
+    constant uint& l_q [[buffer(5)]],
+    device const uint* kv_len_dev [[buffer(6)]],
+    constant uint& num_q_heads [[buffer(7)]],
+    constant uint& num_kv_heads [[buffer(8)]],
+    constant uint& head_dim [[buffer(9)]],
+    constant float& scale [[buffer(10)]],
+    constant uint& is_causal [[buffer(11)]],
+    device const uint* pos_dev [[buffer(12)]],
+    constant uint& has_gate [[buffer(13)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    threadgroup float s_m[4];
+    threadgroup float s_l[4];
+    threadgroup float s_acc[4 * 256];
+    sdpa_gqa_gated_4warp_core(
+        q, k, v, gate, out, l_q, kv_len_dev[0], num_q_heads, num_kv_heads, head_dim,
+        scale, is_causal, pos_dev[0], has_gate, tgid, sg, lane, s_m, s_l, s_acc
+    );
 }
 
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
@@ -1367,3 +1091,319 @@ kernel void sdpa_gqa_gated_nax_d256_bf16(
     sdpa_gqa_gated_nax_impl<256u>(q, k, v, gate, out, l_q, l_k, num_q_heads, num_kv_heads, scale, is_causal, q_offset, has_gate, tgid, sg, lane, sS, sP, sAlpha, sInvSum);
 }
 #endif
+
+// ============================================================================
+// ACE-Music Unique Dense, Norm, Looped Injection & DiT Kernels (`clade:DES-438`)
+// ============================================================================
+
+/// Qwen3.5 zero-centered RMSNorm (`(1.0 + weight) * x / sqrt(mean(x^2) + eps)`), FP32 reduction.
+kernel void rmsnorm_offset_bf16(
+    device const bfloat* x [[buffer(0)]],
+    device const bfloat* weight [[buffer(1)]],
+    device bfloat* y [[buffer(2)]],
+    constant uint& num_rows [[buffer(3)]],
+    constant uint& dim [[buffer(4)]],
+    constant float& eps [[buffer(5)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint tg_size [[threads_per_threadgroup]]
+) {
+    if (tgid >= num_rows) return;
+    threadgroup float shared_sum[8];
+    ulong base = (ulong)tgid * (ulong)dim;
+    float partial = 0.0f;
+    for (uint d = tid; d < dim; d += tg_size) {
+        float v = float(x[base + d]);
+        partial = fma(v, v, partial);
+    }
+    uint simd_id = tid >> 5;
+    uint lane = tid & 31u;
+    float sg = simd_sum(partial);
+    if (lane == 0u) shared_sum[simd_id] = sg;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint num_sg = (tg_size + 31u) >> 5;
+    if (simd_id == 0u) {
+        float total = simd_sum((lane < num_sg) ? shared_sum[lane] : 0.0f);
+        if (lane == 0u) shared_sum[0] = 1.0f / sqrt(total / float(dim) + eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv_rms = shared_sum[0];
+    for (uint d = tid; d < dim; d += tg_size) {
+        y[base + d] = bfloat(float(x[base + d]) * inv_rms * (1.0f + float(weight[d])));
+    }
+}
+
+/// Fused residual add + Qwen3.5 zero-centered RMSNorm (`res_out = a + b`). Safe when `res_out == a`.
+kernel void add_rmsnorm_offset_bf16(
+    device const bfloat* a [[buffer(0)]],
+    device const bfloat* b [[buffer(1)]],
+    device const bfloat* weight [[buffer(2)]],
+    device bfloat* res_out [[buffer(3)]],
+    device bfloat* norm_out [[buffer(4)]],
+    constant uint& num_rows [[buffer(5)]],
+    constant uint& dim [[buffer(6)]],
+    constant float& eps [[buffer(7)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint tg_size [[threads_per_threadgroup]]
+) {
+    if (tgid >= num_rows) return;
+    threadgroup float shared_sum[8];
+    ulong base = (ulong)tgid * (ulong)dim;
+    float partial = 0.0f;
+    if ((dim & 3u) == 0u) {
+        uint d4 = dim >> 2;
+        for (uint i = tid; i < d4; i += tg_size) {
+            uint off = i << 2;
+            float4 av = float4(*reinterpret_cast<device const bfloat4*>(a + base + off));
+            float4 bv = float4(*reinterpret_cast<device const bfloat4*>(b + base + off));
+            bfloat4 rv_bf = bfloat4(av + bv);
+            *reinterpret_cast<device bfloat4*>(res_out + base + off) = rv_bf;
+            float4 rv = float4(rv_bf);
+            partial += dot(rv, rv);
+        }
+    } else {
+        for (uint d = tid; d < dim; d += tg_size) {
+            bfloat rv_bf = bfloat(float(a[base + d]) + float(b[base + d]));
+            res_out[base + d] = rv_bf;
+            float rv = float(rv_bf);
+            partial = fma(rv, rv, partial);
+        }
+    }
+    uint simd_id = tid >> 5;
+    uint lane = tid & 31u;
+    float sg = simd_sum(partial);
+    if (lane == 0u) shared_sum[simd_id] = sg;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint num_sg = (tg_size + 31u) >> 5;
+    if (simd_id == 0u) {
+        float total = simd_sum((lane < num_sg) ? shared_sum[lane] : 0.0f);
+        if (lane == 0u) shared_sum[0] = 1.0f / sqrt(total / float(dim) + eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv_rms = shared_sum[0];
+    if ((dim & 3u) == 0u) {
+        uint d4 = dim >> 2;
+        for (uint i = tid; i < d4; i += tg_size) {
+            uint off = i << 2;
+            float4 rv = float4(*reinterpret_cast<device const bfloat4*>(res_out + base + off));
+            float4 wv = float4(1.0f) + float4(*reinterpret_cast<device const bfloat4*>(weight + off));
+            *reinterpret_cast<device bfloat4*>(norm_out + base + off) = bfloat4(rv * inv_rms * wv);
+        }
+    } else {
+        for (uint d = tid; d < dim; d += tg_size) {
+            norm_out[base + d] = bfloat(float(res_out[base + d]) * inv_rms * (1.0f + float(weight[d])));
+        }
+    }
+}
+
+/// GDN gated output RMSNorm (plain `weight`, NO `+1`, multiplied by FP32 `SiLU(z)`).
+kernel void rmsnorm_gated_bf16(
+    device const float* x_f32 [[buffer(0)]],
+    device const bfloat* z_bf16 [[buffer(1)]],
+    device const bfloat* weight [[buffer(2)]],
+    device bfloat* y [[buffer(3)]],
+    constant uint& num_rows [[buffer(4)]],
+    constant uint& head_dim [[buffer(5)]],
+    constant float& eps [[buffer(6)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint tg_size [[threads_per_threadgroup]]
+) {
+    if (tgid >= num_rows) return;
+    threadgroup float shared_sum[4];
+    ulong base = (ulong)tgid * (ulong)head_dim;
+    float partial = 0.0f;
+    for (uint d = tid; d < head_dim; d += tg_size) {
+        float v = x_f32[base + d];
+        partial = fma(v, v, partial);
+    }
+    uint simd_id = tid >> 5;
+    uint lane = tid & 31u;
+    float sg = simd_sum(partial);
+    if (lane == 0u) shared_sum[simd_id] = sg;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint num_sg = (tg_size + 31u) >> 5;
+    if (simd_id == 0u) {
+        float total = simd_sum((lane < num_sg) ? shared_sum[lane] : 0.0f);
+        if (lane == 0u) shared_sum[0] = 1.0f / sqrt(total / float(head_dim) + eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv_rms = shared_sum[0];
+    for (uint d = tid; d < head_dim; d += tg_size) {
+        float normed = x_f32[base + d] * inv_rms * float(weight[d]);
+        y[base + d] = bfloat(normed * safe_silu_gdn(float(z_bf16[base + d])));
+    }
+}
+
+/// Per-column FP32 scaling of BF16 rows: `out[r, d] = bfloat(float(x[r, d]) * scale[d])`.
+kernel void scale_rows_bf16_by_f32(
+    device const bfloat* x [[buffer(0)]],
+    device const float* scale [[buffer(1)]],
+    device bfloat* out [[buffer(2)]],
+    constant uint& num_rows [[buffer(3)]],
+    constant uint& dim [[buffer(4)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= dim || gid.y >= num_rows) return;
+    ulong idx = (ulong)gid.y * (ulong)dim + (ulong)gid.x;
+    out[idx] = bfloat(float(x[idx]) * scale[gid.x]);
+}
+
+/// Scatters `src[num_rows, dim]` into `dst[num_rows, num_taps * dim]` at column `tap_slot * dim`.
+kernel void scatter_tap_bf16(
+    device const bfloat* src [[buffer(0)]],
+    device bfloat* dst [[buffer(1)]],
+    constant uint& num_rows [[buffer(2)]],
+    constant uint& dim [[buffer(3)]],
+    constant uint& tap_slot [[buffer(4)]],
+    constant uint& num_taps [[buffer(5)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= dim || gid.y >= num_rows) return;
+    ulong dst_stride = (ulong)num_taps * (ulong)dim;
+    dst[(ulong)gid.y * dst_stride + (ulong)tap_slot * (ulong)dim + (ulong)gid.x] =
+        src[(ulong)gid.y * (ulong)dim + (ulong)gid.x];
+}
+
+static inline void loop_ortho_inject_bf16_core(
+    device const bfloat* state_table,
+    device const bfloat* write_buf,
+    device const float* decay,
+    device bfloat* out,
+    uint pos_off,
+    uint num_rows,
+    uint dim,
+    float ortho_eps,
+    uint use_ortho,
+    uint tgid,
+    uint tid,
+    uint tg_size,
+    threadgroup float* sh_rw,
+    threadgroup float* sh_ww
+) {
+    if (tgid >= num_rows) return;
+    ulong st_base = (ulong)(pos_off + tgid) * (ulong)dim;
+    ulong base = (ulong)tgid * (ulong)dim;
+    float alpha = 0.0f;
+    if (use_ortho != 0u) {
+        float partial_rw = 0.0f, partial_ww = 0.0f;
+        for (uint d = tid; d < dim; d += tg_size) {
+            float r = float(state_table[st_base + d]) * decay[d];
+            float w = float(write_buf[base + d]);
+            partial_rw = fma(r, w, partial_rw);
+            partial_ww = fma(w, w, partial_ww);
+        }
+        uint simd_id = tid >> 5;
+        uint lane = tid & 31u;
+        float sg_rw = simd_sum(partial_rw);
+        float sg_ww = simd_sum(partial_ww);
+        if (lane == 0u) { sh_rw[simd_id] = sg_rw; sh_ww[simd_id] = sg_ww; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint num_sg = (tg_size + 31u) >> 5;
+        if (simd_id == 0u) {
+            float tot_rw = simd_sum((lane < num_sg) ? sh_rw[lane] : 0.0f);
+            float tot_ww = simd_sum((lane < num_sg) ? sh_ww[lane] : 0.0f);
+            if (lane == 0u) sh_rw[0] = tot_rw / (tot_ww + ortho_eps);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        alpha = sh_rw[0];
+    }
+    for (uint d = tid; d < dim; d += tg_size) {
+        float r = float(state_table[st_base + d]) * decay[d];
+        float w = float(write_buf[base + d]);
+        out[base + d] = bfloat(((use_ortho != 0u) ? (r - alpha * w) : r) + w);
+    }
+}
+
+kernel void loop_ortho_inject_bf16(
+    device const bfloat* state [[buffer(0)]],
+    device const bfloat* write_buf [[buffer(1)]],
+    device const float* decay [[buffer(2)]],
+    device bfloat* out [[buffer(3)]],
+    constant uint& num_rows [[buffer(4)]],
+    constant uint& dim [[buffer(5)]],
+    constant float& ortho_eps [[buffer(6)]],
+    constant uint& use_ortho [[buffer(7)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint tg_size [[threads_per_threadgroup]]
+) {
+    threadgroup float sh_rw[8], sh_ww[8];
+    loop_ortho_inject_bf16_core(state, write_buf, decay, out, 0u, num_rows, dim, ortho_eps, use_ortho, tgid, tid, tg_size, sh_rw, sh_ww);
+}
+
+kernel void loop_ortho_inject_devpos_bf16(
+    device const bfloat* state_table [[buffer(0)]],
+    device const bfloat* write_buf [[buffer(1)]],
+    device const float* decay [[buffer(2)]],
+    device bfloat* out [[buffer(3)]],
+    device const uint* pos_dev [[buffer(4)]],
+    constant uint& num_rows [[buffer(5)]],
+    constant uint& dim [[buffer(6)]],
+    constant float& ortho_eps [[buffer(7)]],
+    constant uint& use_ortho [[buffer(8)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint tg_size [[threads_per_threadgroup]]
+) {
+    threadgroup float sh_rw[8], sh_ww[8];
+    loop_ortho_inject_bf16_core(state_table, write_buf, decay, out, pos_dev[0], num_rows, dim, ortho_eps, use_ortho, tgid, tid, tg_size, sh_rw, sh_ww);
+}
+
+template <typename T>
+static inline void dit_reverse_rows_impl(
+    device const T* src, device T* dst, uint seq_len, uint dim, uint2 gid
+) {
+    if (gid.x >= dim || gid.y >= seq_len) return;
+    uint rev_t = seq_len - 1u - gid.y;
+    dst[(ulong)gid.y * (ulong)dim + (ulong)gid.x] = src[(ulong)rev_t * (ulong)dim + (ulong)gid.x];
+}
+
+kernel void dit_reverse_rows_bf16(
+    device const bfloat* src [[buffer(0)]], device bfloat* dst [[buffer(1)]],
+    constant uint& seq_len [[buffer(2)]], constant uint& dim [[buffer(3)]],
+    uint2 gid [[thread_position_in_grid]]
+) { dit_reverse_rows_impl(src, dst, seq_len, dim, gid); }
+
+kernel void dit_reverse_rows_f32(
+    device const float* src [[buffer(0)]], device float* dst [[buffer(1)]],
+    constant uint& seq_len [[buffer(2)]], constant uint& dim [[buffer(3)]],
+    uint2 gid [[thread_position_in_grid]]
+) { dit_reverse_rows_impl(src, dst, seq_len, dim, gid); }
+
+kernel void dit_extract_gdn_audio_q_bf16(
+    device const bfloat* mixed [[buffer(0)]],
+    device bfloat* audio_q [[buffer(1)]],
+    constant uint& seq_len [[buffer(2)]],
+    constant uint& conv_dim [[buffer(3)]],
+    constant uint& q_dim [[buffer(4)]],
+    constant uint& audio_start [[buffer(5)]],
+    constant uint& audio_frames [[buffer(6)]],
+    constant uint& reverse [[buffer(7)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= q_dim || gid.y >= audio_frames) return;
+    uint forward_row = audio_start + gid.y;
+    uint scan_row = (reverse != 0u) ? (seq_len - 1u - forward_row) : forward_row;
+    audio_q[(ulong)gid.y * (ulong)q_dim + (ulong)gid.x] = mixed[(ulong)scan_row * (ulong)conv_dim + (ulong)gid.x];
+}
+
+kernel void dit_concat4_bf16(
+    device const bfloat* a [[buffer(0)]],
+    device const bfloat* b [[buffer(1)]],
+    device const bfloat* c [[buffer(2)]],
+    device const bfloat* d_in [[buffer(3)]],
+    device bfloat* out [[buffer(4)]],
+    constant uint& frames [[buffer(5)]],
+    constant uint& hidden [[buffer(6)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= hidden || gid.y >= frames) return;
+    ulong src_idx = (ulong)gid.y * (ulong)hidden + (ulong)gid.x;
+    ulong dst_base = (ulong)gid.y * (ulong)(4u * hidden);
+    out[dst_base + gid.x] = a[src_idx];
+    out[dst_base + hidden + gid.x] = b[src_idx];
+    out[dst_base + 2u * hidden + gid.x] = c[src_idx];
+    out[dst_base + 3u * hidden + gid.x] = d_in[src_idx];
+}

@@ -180,7 +180,7 @@ impl Qwen25KvCache {
             k_layers.push(gpu.alloc_buffer(layer_bytes)?);
             v_layers.push(gpu.alloc_buffer(layer_bytes)?);
         }
-        let dev_pos = gpu.buffer_from_slice(&[0u32])?;
+        let dev_pos = gpu.buffer_from_slice(&[0u32, 1u32])?;
         Ok(Self {
             k_layers,
             v_layers,
@@ -196,7 +196,7 @@ impl Qwen25KvCache {
     /// Returns [`GroovaError::Gpu`] if resetting `dev_pos` fails.
     pub fn reset(&mut self, gpu: &GroovaGpu) -> Result<()> {
         self.seq_len = 0;
-        gpu.write_slice(&mut self.dev_pos, &[0u32])
+        gpu.write_slice(&mut self.dev_pos, &[0u32, 1u32])
     }
 
     /// Sets `dev_pos` and host mirror to `pos`.
@@ -212,7 +212,7 @@ impl Qwen25KvCache {
         }
         self.seq_len = pos;
         #[allow(clippy::cast_possible_truncation)]
-        gpu.write_slice(&mut self.dev_pos, &[pos as u32])
+        gpu.write_slice(&mut self.dev_pos, &[pos as u32, (pos + 1) as u32])
     }
 }
 

@@ -146,9 +146,27 @@ impl<B: Backend> BlueprintLayerWeights<B> {
     }
 }
 
+/// Device-resident token embedding table (dense BF16 or MLX-affine quantized).
+#[derive(Debug)]
+pub(crate) enum BlueprintEmbedWeights<B: Backend> {
+    /// Dense BF16 embedding matrix `[vocab_size, hidden_size]`.
+    Bf16(B::Buffer),
+    /// MLX-affine quantized embedding matrix `[vocab_size, hidden_size]` (`allow_marlin = false`).
+    MlxQuant(SharedLinearWeight<B>),
+}
+
+impl<B: Backend> BlueprintEmbedWeights<B> {
+    pub(crate) fn memory_bytes(&self) -> usize {
+        match self {
+            Self::Bf16(b) => b.len_bytes(),
+            Self::MlxQuant(w) => w.memory_bytes(),
+        }
+    }
+}
+
 /// Complete device-resident weights for [`super::BlueprintDecoderModel<B>`].
 pub(crate) struct BlueprintWeights<B: Backend> {
-    pub(crate) embed_tokens: B::Buffer,
+    pub(crate) embed_tokens: BlueprintEmbedWeights<B>,
     pub(crate) layers: Vec<BlueprintLayerWeights<B>>,
     pub(crate) final_norm: B::Buffer,
     /// `None` when `lm_head` is weight-tied to `embed_tokens`.
@@ -186,8 +204,10 @@ fn load_proj_any<B: Backend>(
 ) -> Result<ProjWeight<B>> {
     for p in prefixes {
         let w_key = format!("{p}.weight");
-        if loader.contains(&w_key) || loader.contains(p) {
-            let weight = loader.load_linear(p, out_dim, in_dim, Some(default_quant), None)?;
+        let qw_key = format!("{p}.qweight");
+        if loader.contains(&w_key) || loader.contains(&qw_key) || loader.contains(p) {
+            let weight =
+                loader.load_unified_linear(p, out_dim, in_dim, Some(default_quant), None)?;
             let b_key = format!("{p}.bias");
             let bias = loader.load_optional_bias_bf16(&b_key, out_dim)?;
             return Ok(ProjWeight { weight, bias });
@@ -260,13 +280,27 @@ impl<B: Backend> BlueprintWeights<B> {
             ""
         };
 
-        let embed_c0 = format!("{embed_prefix}embed_tokens.weight");
-        let embed_name = loader.resolve_candidate(&[
-            embed_c0.as_str(),
-            "token_embd.weight",
-            "transformer.embedding.word_embeddings.weight",
-        ])?;
-        let embed_tokens = loader.load_bf16(embed_name, &[v, d])?;
+        let embed_base = format!("{embed_prefix}embed_tokens");
+        let embed_tokens = if loader.contains(&format!("{embed_base}.weight"))
+            && loader.contains(&format!("{embed_base}.scales"))
+            && loader.contains(&format!("{embed_base}.biases"))
+        {
+            BlueprintEmbedWeights::MlxQuant(loader.load_linear(
+                &embed_base,
+                v,
+                d,
+                None,
+                Some(false),
+            )?)
+        } else {
+            let embed_c0 = format!("{embed_base}.weight");
+            let embed_name = loader.resolve_candidate(&[
+                embed_c0.as_str(),
+                "token_embd.weight",
+                "transformer.embedding.word_embeddings.weight",
+            ])?;
+            BlueprintEmbedWeights::Bf16(loader.load_bf16(embed_name, &[v, d])?)
+        };
 
         let final_norm = load_norm_any(
             loader,
@@ -286,8 +320,10 @@ impl<B: Backend> BlueprintWeights<B> {
         let mut lm_head = None;
         for p in &lm_head_candidates {
             let wk = format!("{p}.weight");
-            if loader.contains(&wk) || loader.contains(p) {
-                lm_head = Some(loader.load_linear(p, v, d, Some(default_quant), Some(false))?);
+            let qwk = format!("{p}.qweight");
+            if loader.contains(&wk) || loader.contains(&qwk) || loader.contains(p) {
+                lm_head =
+                    Some(loader.load_unified_linear(p, v, d, Some(default_quant), Some(false))?);
                 break;
             }
         }
@@ -308,7 +344,7 @@ impl<B: Backend> BlueprintWeights<B> {
             )?);
         }
 
-        let mut memory_bytes = embed_tokens.len_bytes()
+        let mut memory_bytes = embed_tokens.memory_bytes()
             + final_norm.len_bytes()
             + lm_head.as_ref().map_or(0, SharedLinearWeight::memory_bytes);
         for l in &layers {

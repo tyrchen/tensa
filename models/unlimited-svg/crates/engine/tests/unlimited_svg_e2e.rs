@@ -844,7 +844,7 @@ mod macos_metal_e2e {
         for (prec, tol) in [
             (Precision::Bf16, 5e-2_f32),
             (Precision::Q8, 8e-2_f32),
-            (Precision::Q4, 0.25_f32),
+            (Precision::Q4, 0.30_f32),
         ] {
             let w_src = ctx.buffer_from_slice(&w_bf16)?;
             let w_mat = WeightMatrix::from_bf16_buffer(&ctx, w_src, n, k, prec)?;

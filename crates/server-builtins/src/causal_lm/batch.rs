@@ -11,12 +11,11 @@ use tensa_lm_train::{
 use tokio::sync::{mpsc, oneshot};
 
 use super::{ActorCmd, GenerateResult, StreamTokenEvent};
+use crate::chat_runtime::OwnedIncrementalDecoder;
 
 struct ActiveServeRequest {
     prompt_tokens: usize,
-    completion_ids: Vec<u32>,
-    decode_anchor_idx: usize,
-    decode_anchor_text: String,
+    decoder: OwnedIncrementalDecoder,
     stream_tx: Option<mpsc::UnboundedSender<StreamTokenEvent>>,
     reply: oneshot::Sender<Result<GenerateResult, String>>,
 }
@@ -41,9 +40,7 @@ fn enqueue_serve_request(
                 req_id,
                 ActiveServeRequest {
                     prompt_tokens,
-                    completion_ids: Vec::new(),
-                    decode_anchor_idx: 0,
-                    decode_anchor_text: String::new(),
+                    decoder: OwnedIncrementalDecoder::new(),
                     stream_tx,
                     reply,
                 },
@@ -167,37 +164,23 @@ pub(super) fn run_serve_continuous_batch(
             let Some(state) = inflight.get_mut(&req_id) else {
                 return false;
             };
-            state.completion_ids.push(tok_id);
             if let Some(ref tx) = state.stream_tx {
-                let window = &state.completion_ids[state.decode_anchor_idx..];
-                let decoded_now = tokenizer.decode(window, true).unwrap_or_default();
-                if decoded_now.ends_with('\u{FFFD}') {
+                let delta = state
+                    .decoder
+                    .push(tok_id, |ids| tokenizer.decode(ids, true))
+                    .unwrap_or_default();
+                if delta.is_empty() {
                     return !tx.is_closed();
                 }
-                let delta = decoded_now
-                    .strip_prefix(&state.decode_anchor_text)
-                    .unwrap_or(&decoded_now);
-                let keep = if delta.is_empty() {
-                    !tx.is_closed()
-                } else {
-                    tx.send(StreamTokenEvent {
-                        delta: delta.to_owned(),
+                return tx
+                    .send(StreamTokenEvent {
+                        delta,
                         finished: false,
                         finish_reason: None,
                         prompt_tokens: state.prompt_tokens,
                         completion_tokens: 0,
                     })
-                    .is_ok()
-                };
-                // Slide anchor forward in O(1) so streaming detokenization never becomes O(L^2).
-                let single = tokenizer.decode(&[tok_id], true).unwrap_or_default();
-                if !single.is_empty() && !single.contains('\u{FFFD}') {
-                    state.decode_anchor_idx = state.completion_ids.len() - 1;
-                    state.decode_anchor_text = single;
-                } else {
-                    state.decode_anchor_text = decoded_now;
-                }
-                return keep;
+                    .is_ok();
             }
             true
         });

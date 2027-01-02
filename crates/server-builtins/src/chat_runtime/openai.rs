@@ -16,6 +16,11 @@ pub use self::sse::{
     ChatSseConfig, ChatSseUsageMode, TextCompletionSseConfig, build_chat_completion_sse,
     build_responses_sse, build_text_completion_sse, collect_chat_stream_output,
 };
+#[cfg(feature = "qwen4")]
+pub(crate) use self::sse::{
+    ChatSseExtras, TextCompletionSseExtras, build_chat_completion_sse_with_extras,
+    build_text_completion_sse_with_extras,
+};
 use super::{
     ChatApiError, ChatCompletionOutput, ChatToolCall, NormalizedToolDef, ResolvedToolChoice,
     new_wire_id,
@@ -118,6 +123,9 @@ pub struct OpenAiChatRequest {
     /// Reasoning effort (`"none"` disables thinking; `"low"|"medium"|"high"` enables it).
     #[serde(default)]
     pub reasoning_effort: Option<String>,
+    /// Optional explicit thinking token budget override.
+    #[serde(default)]
+    pub thinking_budget: Option<usize>,
     /// Optional vLLM-compatible `chat_template_kwargs` object.
     #[serde(default)]
     pub chat_template_kwargs: Option<Value>,
@@ -471,11 +479,19 @@ pub fn parse_openai_tool_choice(
         };
     }
     if let Some(obj) = val.as_object() {
+        if let Some(kind) = obj.get("type").and_then(Value::as_str)
+            && kind != "function"
+        {
+            return Err(ChatApiError::bad_request(format!(
+                "unsupported tool_choice.type `{kind}` (expected `function`)"
+            )));
+        }
         let name = obj
             .get("function")
             .and_then(|f| f.get("name"))
             .and_then(Value::as_str)
-            .or_else(|| obj.get("name").and_then(Value::as_str));
+            .or_else(|| obj.get("name").and_then(Value::as_str))
+            .filter(|n| !n.is_empty());
         if let Some(name) = name {
             if let Some(check) = validate_name
                 && !check(name)

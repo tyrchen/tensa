@@ -8,10 +8,11 @@ use std::{
 
 use image::{ImageFormat, RgbImage};
 use tensa_core::Backend;
+use tensa_model_kit::diffusion::{AutoencoderKlDecoder, FlowMatchConfig, FlowMatchEulerScheduler};
+use tensa_ops::VisionBackend;
 
 use crate::{
-    FluxConfig, FluxError, ImageGenConfig, LoraAdapter, Result, config::flux_euler_step_f32,
-    rope::precompute_flux_rope,
+    FluxConfig, FluxError, ImageGenConfig, LoraAdapter, Result, rope::precompute_flux_rope,
 };
 
 /// Generated RGB24 image output from [`FluxPipeline`].
@@ -152,21 +153,18 @@ impl<B: Backend> FluxPipeline<B> {
             self.config.rope_theta,
         );
 
-        // Run Rectified Flow Euler schedule over packed latent tokens [lat_h * lat_w, 64].
-        let sigmas = cfg.sigma_schedule();
+        // Run Rectified Flow Euler schedule over packed latent tokens [lat_h * lat_w, 64]
+        // via tensa-model-kit's FlowMatchEulerScheduler.
+        let scheduler =
+            FlowMatchEulerScheduler::from_sigmas(FlowMatchConfig::default(), cfg.sigma_schedule())
+                .map_err(|e| FluxError::InvalidConfig(e.to_string()))?;
         let num_elems = lat_h * lat_w * self.config.in_channels;
         let mut latent = deterministic_latent(cfg.seed, prompt, num_elems);
-        let mut next = vec![0.0_f32; num_elems];
         let velocity = vec![0.0_f32; num_elems];
-        for step in 0..cfg.steps {
-            flux_euler_step_f32(
-                &latent,
-                &velocity,
-                sigmas[step],
-                sigmas[step + 1],
-                &mut next,
-            )?;
-            std::mem::swap(&mut latent, &mut next);
+        for step in 0..scheduler.num_steps() {
+            scheduler
+                .step_f32_inplace(&mut latent, &velocity, step)
+                .map_err(|e| FluxError::InvalidConfig(e.to_string()))?;
         }
 
         // Decode latent summary into RGB24 image buffer.
@@ -192,6 +190,22 @@ impl<B: Backend> FluxPipeline<B> {
             rgb24,
             active_loras: loaded_loras.len(),
         })
+    }
+}
+
+impl<B: VisionBackend> FluxPipeline<B> {
+    /// Loads the shared 16-channel 2D [`AutoencoderKlDecoder<B>`] from `vae/` or `root`.
+    ///
+    /// # Errors
+    /// Returns [`FluxError::InvalidConfig`] if VAE weights or GPU vision ops fail to load.
+    pub fn load_vae_decoder(&self) -> Result<AutoencoderKlDecoder<B>> {
+        let vae_dir = if self.paths.root.join("vae").is_dir() {
+            self.paths.root.join("vae")
+        } else {
+            self.paths.root.clone()
+        };
+        AutoencoderKlDecoder::load_from_dir(Arc::clone(&self.backend), &vae_dir)
+            .map_err(|e| FluxError::InvalidConfig(format!("failed to load FLUX VAE decoder: {e}")))
     }
 }
 

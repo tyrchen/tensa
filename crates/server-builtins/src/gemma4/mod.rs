@@ -1,20 +1,13 @@
 //! Native Gemma 4 Dense (`E2B` / `E4B` / `12B` / `31B`) chat & multimodal server backend
 //! integrated with [`tensa_runtime::ModelManager`] (`clade:DES-479`).
-//!
-//! Exposes OpenAI (`/v1/chat/completions`, `/v1/completions`, `/v1/responses`) and Anthropic
-//! (`/v1/messages`, `/v1/messages/count_tokens`) protocol adapters backed by on-demand loading,
-//! RAII [`tensa_runtime::ModelLease`] protection, bounded concurrency, client-disconnect
-//! cancellation, and Prometheus telemetry.
 #![forbid(unsafe_code)]
 
 mod actor;
-pub mod anthropic;
 pub mod protocol;
 
 use std::{
-    any::Any,
+    collections::BTreeMap,
     fmt,
-    ops::Deref,
     path::PathBuf,
     sync::{
         Arc,
@@ -30,29 +23,21 @@ use tensa_gemma4::{
     ToolDefinition,
 };
 use tensa_runtime::{
-    AcquireOptions, LoadedModel, ModelCapability, ModelDescriptor, ModelLoader, ModelManager,
+    LoadedModel, ModelCapability, ModelDescriptor, ModelLoader, ModelManager,
     Result as RuntimeResult, RuntimeError,
 };
 use tensa_server::ShutdownSignal;
 use tokio::sync::mpsc;
 
-use crate::chat_runtime::{
-    ChatApiError, ChatBoxFuture, ChatEngineBackend, ChatMetricsCounters, QueueGuard,
-};
+use crate::chat_runtime::{ChatApiError, ChatBoxFuture, QueueGuard, service::acquire_loaded_with};
 
 /// Default maximum HTTP request body size for Gemma 4 multimodal requests (64 MiB).
 pub const DEFAULT_GEMMA4_MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
-
-/// Bounded event channel capacity between GPU generation worker and SSE responder.
 const STREAM_CHANNEL_CAP: usize = 64;
-
-/// Maximum number of requests allowed to wait in the continuous-batching queue before returning
-/// `429 Overloaded`.
 const MAX_QUEUED_REQUESTS: usize = 64;
 
 /// Boxed `Send` future returned by object-safe [`Gemma4Executor`] methods.
 pub type BoxFuture<'a, T> = ChatBoxFuture<'a, T>;
-
 /// Structured API error matching OpenAI and Anthropic JSON error envelopes.
 pub type Gemma4ApiError = ChatApiError;
 
@@ -72,72 +57,19 @@ fn map_gemma_err(err: Gemma4Error) -> Gemma4ApiError {
     }
 }
 
-/// Startup configuration for registering a Gemma 4 checkpoint in `tensa-server`.
-#[derive(Debug, Clone)]
-pub struct Gemma4Config {
-    /// Model ID advertised in `/v1/models` and matched against request `model`.
-    pub model_id: String,
-    /// Local HuggingFace or MLX Gemma 4 checkpoint directory.
-    pub model_dir: PathBuf,
-    /// Weight quantization mode (`Bf16`, `Q8`, or `Q4`).
-    pub quant_mode: BaseQuantMode,
-    /// Load vision tower when present in the checkpoint (`false` disables multimodal vision).
-    pub load_vision: bool,
-    /// Maximum HTTP request body size in bytes.
-    pub max_body_bytes: usize,
-}
-
-impl Gemma4Config {
-    /// Creates a new configuration with default vision enabled and 64 MiB max body size.
-    #[must_use]
-    pub fn new(model_id: impl Into<String>, model_dir: PathBuf, quant_mode: BaseQuantMode) -> Self {
-        Self {
-            model_id: model_id.into(),
-            model_dir,
-            quant_mode,
-            load_vision: true,
-            max_body_bytes: DEFAULT_GEMMA4_MAX_BODY_BYTES,
-        }
-    }
-}
-
-/// Lock-free Prometheus telemetry registry for Gemma 4 chat and multimodal inference.
-#[derive(Debug, Default)]
-pub struct Gemma4Metrics {
-    inner: ChatMetricsCounters,
-}
-
-impl Deref for Gemma4Metrics {
-    type Target = ChatMetricsCounters;
-
-    fn deref(&self) -> &Self::Target {
-        &self.inner
-    }
-}
+crate::define_family_metrics!(Gemma4Family, Gemma4Metrics, "gemma4");
 
 impl Gemma4Metrics {
-    /// Creates a zeroed Gemma 4 metrics registry.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
     /// Records telemetry from a completed generation run.
     pub fn record_generation(&self, res: &GenerationResult) {
-        self.inner.record_generation(
+        self.counters().record_generation(
             res.prompt_tokens,
-            res.cached_prefix_tokens,
+            res.cached_prefix_tokens.min(res.prompt_tokens),
             res.generated_tokens,
             res.ttft_secs,
             res.decode_secs,
             false,
         );
-    }
-
-    /// Renders all Gemma 4 metrics in Prometheus exposition text format (`0.0.4`).
-    #[must_use]
-    pub fn render_prometheus(&self) -> String {
-        self.inner.render_prometheus("gemma4")
     }
 }
 
@@ -150,7 +82,7 @@ pub struct LoadedGemma4Model {
     model_id: String,
     memory_bytes: u64,
     capabilities: Vec<ModelCapability>,
-    runtime_metadata: std::collections::BTreeMap<String, String>,
+    runtime_metadata: BTreeMap<String, String>,
 }
 
 impl fmt::Debug for LoadedGemma4Model {
@@ -169,10 +101,6 @@ impl LoadedGemma4Model {
     pub fn model(&self) -> Option<Arc<Gemma4ChatModel<tensa::DefaultBackend>>> {
         self.model.as_ref().map(Arc::clone)
     }
-
-    fn actor(&self) -> Option<Arc<actor::Gemma4BatchHandle>> {
-        self.actor.as_ref().map(Arc::clone)
-    }
 }
 
 impl Drop for LoadedGemma4Model {
@@ -186,23 +114,7 @@ impl Drop for LoadedGemma4Model {
     }
 }
 
-impl LoadedModel for LoadedGemma4Model {
-    fn capabilities(&self) -> &[ModelCapability] {
-        &self.capabilities
-    }
-
-    fn memory_bytes(&self) -> u64 {
-        self.memory_bytes
-    }
-
-    fn runtime_metadata(&self) -> std::collections::BTreeMap<String, String> {
-        self.runtime_metadata.clone()
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-}
+crate::impl_loaded_chat_model!(LoadedGemma4Model);
 
 /// On-demand [`ModelLoader`] loading a Gemma 4 Dense checkpoint into GPU memory.
 #[derive(Debug)]
@@ -260,7 +172,7 @@ impl ModelLoader for Gemma4ModelLoader {
             dir = %model_dir.display(),
             "loaded Gemma 4 chat model"
         );
-        let mut runtime_metadata = std::collections::BTreeMap::new();
+        let mut runtime_metadata = BTreeMap::new();
         runtime_metadata.insert(
             "quant".to_owned(),
             format!("{:?}", self.quant_mode).to_ascii_lowercase(),
@@ -344,9 +256,6 @@ pub struct Gemma4CompletionInput {
 }
 
 /// Object-safe execution backend for Gemma 4 chat and completion endpoints.
-///
-/// Production deployments use [`OnDemandGemma4Executor`] backed by [`ModelManager`]; integration
-/// tests can supply deterministic lightweight executors without loading multi-GB weights.
 pub trait Gemma4Executor: fmt::Debug + Send + Sync {
     /// Returns the default registered Gemma 4 model ID.
     fn default_model_id(&self) -> &str;
@@ -403,14 +312,6 @@ impl OnDemandGemma4Executor {
         }
     }
 
-    fn try_enter_queue(&self) -> Result<QueueGuard, Gemma4ApiError> {
-        QueueGuard::try_acquire(
-            &self.queued,
-            MAX_QUEUED_REQUESTS,
-            "Gemma 4 inference queue is full; retry shortly",
-        )
-    }
-
     async fn acquire_model(
         &self,
         model_id: &str,
@@ -423,31 +324,64 @@ impl OnDemandGemma4Executor {
         ),
         Gemma4ApiError,
     > {
-        let lease = self
-            .manager
-            .acquire(
-                model_id,
-                AcquireOptions {
-                    keep_alive,
-                    pin: false,
-                },
-            )
-            .await
-            .map_err(ChatApiError::from_runtime_error)?;
-        let loaded = lease.downcast_ref::<LoadedGemma4Model>().ok_or_else(|| {
-            Gemma4ApiError::internal(format!(
-                "loaded model `{model_id}` is not a Gemma 4 chat engine"
-            ))
-        })?;
-        let model = loaded
-            .model()
-            .ok_or_else(|| Gemma4ApiError::internal("Gemma 4 model already unloaded"))?;
-        let actor = loaded
-            .actor()
-            .ok_or_else(|| Gemma4ApiError::internal("Gemma 4 actor already shut down"))?;
+        let (lease, (model, actor)) = acquire_loaded_with::<LoadedGemma4Model, _>(
+            &self.manager,
+            model_id,
+            keep_alive,
+            || format!("loaded model `{model_id}` is not a Gemma 4 chat engine"),
+            |loaded| {
+                let model = loaded
+                    .model()
+                    .ok_or_else(|| Gemma4ApiError::internal("Gemma 4 model already unloaded"))?;
+                let actor =
+                    loaded.actor.as_ref().map(Arc::clone).ok_or_else(|| {
+                        Gemma4ApiError::internal("Gemma 4 actor already shut down")
+                    })?;
+                Ok((model, actor))
+            },
+        )
+        .await?;
         self.metrics
             .set_active_gpu_bytes(model.memory_bytes() as u64);
         Ok((model, actor, lease))
+    }
+
+    async fn submit_prepared(
+        &self,
+        model_id: &str,
+        keep_alive: Option<Duration>,
+        prep: impl FnOnce(
+            &Gemma4ChatModel<tensa::DefaultBackend>,
+        ) -> Result<
+            (
+                tensa_gemma4::PreparedPrompt,
+                GenerationOptions,
+                Option<Arc<dyn tensa_gemma4::CompiledGrammar>>,
+            ),
+            Gemma4Error,
+        > + Send
+        + 'static,
+    ) -> Result<mpsc::Receiver<Gemma4StreamEvent>, Gemma4ApiError> {
+        let queue_slot = QueueGuard::try_acquire(
+            &self.queued,
+            MAX_QUEUED_REQUESTS,
+            "Gemma 4 inference queue is full; retry shortly",
+        )?;
+        let (model, actor, lease) = self.acquire_model(model_id, keep_alive).await?;
+        let (lease, res) = tokio::task::spawn_blocking(move || (lease, prep(&model)))
+            .await
+            .map_err(|err| Gemma4ApiError::internal(format!("prompt prep task panicked: {err}")))?;
+        let (prepared, options, grammar) = res.map_err(map_gemma_err)?;
+        let (tx, rx) = mpsc::channel(STREAM_CHANNEL_CAP);
+        actor.submit(actor::Gemma4ActorRequest {
+            prepared,
+            options,
+            grammar,
+            tx,
+            _lease: lease,
+            _queue_slot: queue_slot,
+        })?;
+        Ok(rx)
     }
 }
 
@@ -493,41 +427,15 @@ impl Gemma4Executor for OnDemandGemma4Executor {
         input: Gemma4ChatInput,
     ) -> BoxFuture<'_, Result<mpsc::Receiver<Gemma4StreamEvent>, Gemma4ApiError>> {
         Box::pin(async move {
-            let queue_slot = self.try_enter_queue()?;
-            let (model, actor, lease) = self
-                .acquire_model(&input.model_id, input.keep_alive)
-                .await?;
             let options = input.options.with_response_format(input.response_format);
-            let (lease, prepared, options) = tokio::task::spawn_blocking({
-                let model = Arc::clone(&model);
-                let messages = input.messages;
-                let tools = input.tools;
-                let enable_thinking = input.enable_thinking;
-                move || {
-                    let res = model
-                        .prepare_chat(&messages, &tools, enable_thinking)
-                        .and_then(|prompt| {
-                            let prompt = prompt.with_controls(input.cancel, input.seed);
-                            let grammar = model.prepare_format(&prompt, &options)?;
-                            Ok((prompt, grammar))
-                        });
-                    (lease, res, options)
-                }
+            self.submit_prepared(&input.model_id, input.keep_alive, move |model| {
+                let prompt = model
+                    .prepare_chat(&input.messages, &input.tools, input.enable_thinking)?
+                    .with_controls(input.cancel, input.seed);
+                let grammar = model.prepare_format(&prompt, &options)?;
+                Ok((prompt, options.sampling, grammar))
             })
             .await
-            .map_err(|err| Gemma4ApiError::internal(format!("prompt prep task panicked: {err}")))?;
-            let (prepared, grammar) = prepared.map_err(map_gemma_err)?;
-
-            let (tx, rx) = mpsc::channel(STREAM_CHANNEL_CAP);
-            actor.submit(actor::Gemma4ActorRequest {
-                prepared,
-                options: options.sampling,
-                grammar,
-                tx,
-                _lease: lease,
-                _queue_slot: queue_slot,
-            })?;
-            Ok(rx)
         })
     }
 
@@ -536,38 +444,16 @@ impl Gemma4Executor for OnDemandGemma4Executor {
         input: Gemma4CompletionInput,
     ) -> BoxFuture<'_, Result<mpsc::Receiver<Gemma4StreamEvent>, Gemma4ApiError>> {
         Box::pin(async move {
-            let queue_slot = self.try_enter_queue()?;
-            let (model, actor, lease) = self
-                .acquire_model(&input.model_id, input.keep_alive)
-                .await?;
-            let (lease, prepared) = tokio::task::spawn_blocking({
-                let model = Arc::clone(&model);
-                let prompt = input.prompt;
-                move || {
-                    let res = model.prepare_completion(&prompt);
-                    (lease, res)
-                }
+            self.submit_prepared(&input.model_id, input.keep_alive, move |model| {
+                let prepared = model.prepare_completion(&input.prompt)?;
+                input.options.validate(prepared.token_count())?;
+                Ok((
+                    prepared.with_controls(input.cancel, input.seed),
+                    input.options,
+                    None,
+                ))
             })
             .await
-            .map_err(|err| Gemma4ApiError::internal(format!("prompt prep task panicked: {err}")))?;
-            let prepared = prepared.map_err(map_gemma_err)?;
-
-            input
-                .options
-                .validate(prepared.token_count())
-                .map_err(map_gemma_err)?;
-
-            let prepared = prepared.with_controls(Arc::clone(&input.cancel), input.seed);
-            let (tx, rx) = mpsc::channel(STREAM_CHANNEL_CAP);
-            actor.submit(actor::Gemma4ActorRequest {
-                prepared,
-                options: input.options,
-                grammar: None,
-                tx,
-                _lease: lease,
-                _queue_slot: queue_slot,
-            })?;
-            Ok(rx)
         })
     }
 }
@@ -585,27 +471,7 @@ pub struct Gemma4AppState {
     pub shutdown: ShutdownSignal,
 }
 
-impl ChatEngineBackend for Gemma4AppState {
-    fn family(&self) -> &'static str {
-        "gemma4"
-    }
-
-    fn default_model_id(&self) -> &str {
-        self.executor.default_model_id()
-    }
-
-    fn matches_model(&self, requested: &str) -> bool {
-        self.executor.matches_model(requested)
-    }
-
-    fn metrics(&self) -> &ChatMetricsCounters {
-        &self.metrics
-    }
-
-    fn shutdown_signal(&self) -> &ShutdownSignal {
-        &self.shutdown
-    }
-}
+crate::impl_chat_engine_backend!(Gemma4AppState, "gemma4", |s| s.executor.default_model_id());
 
 impl Gemma4AppState {
     /// Constructs a production [`Gemma4AppState`] backed by [`ModelManager`].
@@ -630,8 +496,7 @@ impl Gemma4AppState {
         }
     }
 
-    /// Constructs a [`Gemma4AppState`] from a custom [`Gemma4Executor`] (useful for tests or
-    /// custom embeddings).
+    /// Constructs a [`Gemma4AppState`] from a custom [`Gemma4Executor`].
     #[must_use]
     pub fn with_executor(
         executor: Arc<dyn Gemma4Executor>,
@@ -650,22 +515,6 @@ impl Gemma4AppState {
     #[must_use]
     pub fn matches_model(&self, model_id: &str) -> bool {
         self.executor.matches_model(model_id)
-    }
-
-    /// Resolves an optional requested model name into a registered Gemma 4 model ID.
-    ///
-    /// # Errors
-    ///
-    /// Returns `404 Not Found` when an explicit `requested` model ID does not match any registered
-    /// Gemma 4 model.
-    pub fn resolve_model_id(&self, requested: Option<&str>) -> Result<String, Gemma4ApiError> {
-        match requested.map(str::trim).filter(|s| !s.is_empty()) {
-            None => Ok(self.executor.default_model_id().to_owned()),
-            Some(id) if self.executor.matches_model(id) => Ok(id.to_owned()),
-            Some(id) => Err(Gemma4ApiError::not_found(format!(
-                "unknown Gemma 4 model `{id}`"
-            ))),
-        }
     }
 }
 
@@ -700,7 +549,7 @@ mod tests {
         assert_eq!(m.prefix_cache_hit_tokens(), 80);
         assert_eq!(m.speculative_draft_tokens(), 9);
         assert_eq!(m.speculative_accepted_tokens(), 6);
-        let snapshot = m.counters.snapshot();
+        let snapshot = m.counters().snapshot();
         assert_eq!(snapshot.ttft_micros_total, 50_000);
         assert_eq!(snapshot.decode_micros_total, 500_000);
         assert_eq!(snapshot.decode_tokens_per_second, 80.0);

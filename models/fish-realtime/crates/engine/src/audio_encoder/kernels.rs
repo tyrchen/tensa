@@ -6,16 +6,19 @@
 use half::bf16;
 use safetensors::Dtype as StDtype;
 use tensa_core::{
-    Backend, BackendError, CommandList, DeviceBuffer, KernelEncoder, KernelLibrary, Placement,
-    QuantWeight, Result as CoreResult, SafetensorsRepo,
+    Backend, BackendError, CommandList, DeviceBuffer, DeviceView, KernelEncoder, KernelLibrary,
+    Placement, QuantWeight, Result as CoreResult, SafetensorsRepo,
+};
+use tensa_ops::{
+    ActivationDType, AudioInferBiasActParams, AudioInferNormParams, GatherRowsParams,
+    SharedAudioInferOps, SharedDenseBf16Ops,
 };
 use tensa_qwen4_backend::{Qwen4Backend, Qwen4Kernels};
 
 use crate::audio_encoder::{
     error::{FishAudioError, Result},
     params::{
-        AudioRopeParams, AudioSdpaParams, Conv2dParams, ConvPackParams, ElemParams,
-        LayerNormParams, LinearParams,
+        AudioRopeParams, AudioSdpaParams, Conv2dParams, ConvPackParams, ElemParams, LinearParams,
     },
 };
 
@@ -27,6 +30,13 @@ pub trait FishAudioBackend: Qwen4Backend {
     ///
     /// Propagates backend library load/compile errors.
     fn load_fish_audio_library(&self) -> CoreResult<Self::Library>;
+
+    /// Loads the shared `tensa-ops` kernel library on this GPU device.
+    ///
+    /// # Errors
+    ///
+    /// Propagates backend library load/compile errors.
+    fn load_shared_ops_library(&self) -> CoreResult<Self::Library>;
 }
 
 #[cfg(target_os = "macos")]
@@ -41,6 +51,10 @@ mod metal_impl {
     impl FishAudioBackend for MetalContext {
         fn load_fish_audio_library(&self) -> Result<MetalLibrary> {
             self.load_tiered_library(&FISH_AUDIO_METALLIB)
+        }
+
+        fn load_shared_ops_library(&self) -> Result<MetalLibrary> {
+            self.load_tiered_library(&tensa_ops::TENSA_OPS_METALLIB)
         }
     }
 }
@@ -64,6 +78,10 @@ mod cuda_impl {
     impl FishAudioBackend for CudaContext {
         fn load_fish_audio_library(&self) -> Result<CudaLibrary> {
             self.load_source_bundle(&FISH_AUDIO_CUDA_BUNDLE)
+        }
+
+        fn load_shared_ops_library(&self) -> Result<CudaLibrary> {
+            self.load_source_bundle(&tensa_ops::TENSA_OPS_CUDA_BUNDLE)
         }
     }
 }
@@ -386,26 +404,27 @@ fn load_concat_bf16_tensors<B: Backend>(
     Ok(dev.buffer_from_slice(&out)?)
 }
 
+/// Maximum feature width supported by the zero-bias buffer when `apply_gelu` runs without bias.
+const ZERO_BIAS_BF16_ELEMS: usize = 32_768;
+
 /// Compiled GPU kernel handles for `fish-audio-encoder` and shared BF16 ops.
 #[derive(Debug)]
 pub struct FishAudioKernels<B: Backend> {
     _library: B::Library,
+    _shared_ops_library: B::Library,
+    dense_ops: SharedDenseBf16Ops<B>,
+    audio_ops: SharedAudioInferOps<B>,
+    paged_gather_rows_bf16: B::Kernel,
     conv2d_3x3_s2_gelu_bf16: B::Kernel,
     im2col_3x3_s2_bf16: B::Kernel,
     col2chw_bf16: B::Kernel,
     conv2d_permute_pack_bf16: B::Kernel,
-    bf16_linear_bias: B::Kernel,
-    bf16_gemm_bias_sg: B::Kernel,
     bf16_gemm_m16n16_splitk_tc: Option<B::Kernel>,
-    layernorm_bf16: B::Kernel,
     audio_rope_interleaved_bf16: B::Kernel,
     audio_window_sdpa_bf16: B::Kernel,
-    bias_gelu_bf16: B::Kernel,
-    residual_add_bf16: B::Kernel,
-    gather_rows_bf16: B::Kernel,
     splice_rows_bf16: B::Kernel,
-    /// Shared dummy 4-byte buffer bound when `has_bias == 0`.
-    dummy_bias: B::Buffer,
+    /// Shared zeroed BF16 buffer bound when bias is absent on fused bias+GELU ops.
+    zero_bias: B::Buffer,
 }
 
 impl<B: FishAudioBackend> FishAudioKernels<B> {
@@ -416,24 +435,26 @@ impl<B: FishAudioBackend> FishAudioKernels<B> {
     /// Propagates shader compilation or pipeline lookup errors.
     pub fn load(dev: &B) -> CoreResult<Self> {
         let lib = dev.load_fish_audio_library()?;
-        let dummy_bias = dev.alloc_zeroed_buffer(4, Placement::Device)?;
+        let shared_lib = dev.load_shared_ops_library()?;
+        let dense_ops = SharedDenseBf16Ops::from_library(dev, &shared_lib)?;
+        let audio_ops = SharedAudioInferOps::from_library(&shared_lib, ActivationDType::Bf16)?;
+        let paged_gather_rows_bf16 = shared_lib.kernel("paged_gather_rows_bf16")?;
+        let zero_bias = dev.alloc_zeroed_buffer(ZERO_BIAS_BF16_ELEMS * 2, Placement::Device)?;
         Ok(Self {
+            dense_ops,
+            audio_ops,
+            paged_gather_rows_bf16,
             conv2d_3x3_s2_gelu_bf16: lib.kernel("conv2d_3x3_s2_gelu_bf16")?,
             im2col_3x3_s2_bf16: lib.kernel("im2col_3x3_s2_bf16")?,
             col2chw_bf16: lib.kernel("col2chw_bf16")?,
             conv2d_permute_pack_bf16: lib.kernel("conv2d_permute_pack_bf16")?,
-            bf16_linear_bias: lib.kernel("bf16_linear_bias")?,
-            bf16_gemm_bias_sg: lib.kernel("bf16_gemm_bias_sg")?,
             bf16_gemm_m16n16_splitk_tc: lib.kernel("bf16_gemm_m16n16_splitk_tc").ok(),
-            layernorm_bf16: lib.kernel("layernorm_bf16")?,
             audio_rope_interleaved_bf16: lib.kernel("audio_rope_interleaved_bf16")?,
             audio_window_sdpa_bf16: lib.kernel("audio_window_sdpa_bf16")?,
-            bias_gelu_bf16: lib.kernel("bias_gelu_bf16")?,
-            residual_add_bf16: lib.kernel("residual_add_bf16")?,
-            gather_rows_bf16: lib.kernel("gather_rows_bf16")?,
             splice_rows_bf16: lib.kernel("splice_rows_bf16")?,
             _library: lib,
-            dummy_bias,
+            _shared_ops_library: shared_lib,
+            zero_bias,
         })
     }
 
@@ -569,7 +590,7 @@ impl<B: FishAudioBackend> FishAudioKernels<B> {
             } => {
                 let (bias_view, has_bias) = match bias {
                     Some(b) => (b.view(), 1_u32),
-                    None => (self.dummy_bias.view(), 0_u32),
+                    None => (self.zero_bias.view(), 0_u32),
                 };
                 self.bf16_linear_raw(
                     batch,
@@ -593,7 +614,7 @@ impl<B: FishAudioBackend> FishAudioKernels<B> {
                     self.bias_gelu(batch, out, b.view(), m, weight.out_dim, apply_gelu)?;
                 } else if apply_gelu {
                     batch.barrier()?;
-                    self.bias_gelu(batch, out, self.dummy_bias.view(), m, weight.out_dim, true)?;
+                    self.bias_gelu(batch, out, self.zero_bias.view(), m, weight.out_dim, true)?;
                 }
                 Ok(())
             }
@@ -615,6 +636,9 @@ impl<B: FishAudioBackend> FishAudioKernels<B> {
         out: B::View<'_>,
         params: LinearParams,
     ) -> CoreResult<()> {
+        if params.m == 0 || params.n == 0 || params.k == 0 {
+            return Ok(());
+        }
         if params.m <= 64
             && params.m >= 2
             && params.n >= 32
@@ -631,29 +655,44 @@ impl<B: FishAudioBackend> FishAudioKernels<B> {
             let tg_y = (params.m as usize).div_ceil(16);
             return batch.dispatch_threadgroups((tg_x, tg_y, 1), (128, 1, 1));
         }
-        if params.m >= 16 && params.n >= 32 && params.k >= 32 {
-            batch.set_kernel(&self.bf16_gemm_bias_sg)?;
-            batch.set_buffer(0, x)?;
-            batch.set_buffer(1, w)?;
-            batch.set_buffer(2, bias)?;
-            batch.set_buffer(3, out)?;
-            batch.set_bytes(4, &params)?;
-            let tg_x = (params.n as usize).div_ceil(32);
-            let tg_y = (params.m as usize).div_ceil(32);
-            return batch.dispatch_threadgroups((tg_x, tg_y, 1), (128, 1, 1));
+        let apply_gelu = params.apply_gelu != 0;
+        let linear_bias = if !apply_gelu && params.has_bias != 0 {
+            Some(bias)
+        } else {
+            None
+        };
+        self.dense_ops.linear_bf16(
+            batch,
+            x,
+            w,
+            linear_bias,
+            out,
+            params.m as usize,
+            params.k as usize,
+            params.n as usize,
+            true,
+        )?;
+        if apply_gelu {
+            batch.barrier()?;
+            if params.has_bias != 0 {
+                self.bias_gelu(batch, out, bias, params.m, params.n, true)?;
+            } else {
+                if (params.n as usize) > ZERO_BIAS_BF16_ELEMS {
+                    return Err(BackendError::InvalidArgs {
+                        kernel: "FishAudioKernels::bf16_linear_raw",
+                        reason: format!(
+                            "n={} exceeds zero_bias capacity {ZERO_BIAS_BF16_ELEMS}",
+                            params.n
+                        ),
+                    });
+                }
+                self.bias_gelu(batch, out, self.zero_bias.view(), params.m, params.n, true)?;
+            }
         }
-        batch.set_kernel(&self.bf16_linear_bias)?;
-        batch.set_buffer(0, x)?;
-        batch.set_buffer(1, w)?;
-        batch.set_buffer(2, bias)?;
-        batch.set_buffer(3, out)?;
-        batch.set_bytes(4, &params)?;
-        let tg_x = (params.n as usize).div_ceil(4);
-        let tg_y = (params.m as usize).div_ceil(8);
-        batch.dispatch_threadgroups((tg_x, tg_y, 1), (32, 4, 1))
+        Ok(())
     }
 
-    /// Encodes standard LayerNorm (`eps = 1e-5`).
+    /// Encodes standard LayerNorm (`eps = 1e-5`) via `tensa-ops` `audio_infer_layer_norm_bf16`.
     ///
     /// # Errors
     ///
@@ -670,14 +709,8 @@ impl<B: FishAudioBackend> FishAudioKernels<B> {
         d: u32,
         eps: f32,
     ) -> CoreResult<()> {
-        let params = LayerNormParams { s, d, eps };
-        batch.set_kernel(&self.layernorm_bf16)?;
-        batch.set_buffer(0, x)?;
-        batch.set_buffer(1, w)?;
-        batch.set_buffer(2, b)?;
-        batch.set_buffer(3, out)?;
-        batch.set_bytes(4, &params)?;
-        batch.dispatch_threadgroups((1, s as usize, 1), (256, 1, 1))
+        self.audio_ops
+            .layer_norm(batch, x, w, b, out, AudioInferNormParams { m: s, d, eps })
     }
 
     /// Encodes in-place interleaved complex RoPE on `q` and `k`.
@@ -734,7 +767,8 @@ impl<B: FishAudioBackend> FishAudioKernels<B> {
         )
     }
 
-    /// Encodes in-place bias add with optional exact GELU.
+    /// Encodes in-place bias add with optional exact GELU via `tensa-ops`
+    /// `audio_infer_add_bias_act_bf16`.
     ///
     /// # Errors
     ///
@@ -748,19 +782,20 @@ impl<B: FishAudioBackend> FishAudioKernels<B> {
         d: u32,
         apply_gelu: bool,
     ) -> CoreResult<()> {
-        let params = ElemParams {
-            s,
-            d,
-            apply_gelu: u32::from(apply_gelu),
-        };
-        batch.set_kernel(&self.bias_gelu_bf16)?;
-        batch.set_buffer(0, x)?;
-        batch.set_buffer(1, bias)?;
-        batch.set_bytes(2, &params)?;
-        batch.dispatch_threads((d as usize, s as usize, 1), (64, 1, 1))
+        self.audio_ops.add_bias_act(
+            batch,
+            x,
+            bias,
+            self.zero_bias.view(),
+            AudioInferBiasActParams {
+                m: s,
+                n: d,
+                mode: u32::from(apply_gelu),
+            },
+        )
     }
 
-    /// Encodes in-place `dst += src` over `[s, d]` BF16 tensors.
+    /// Encodes in-place `dst += src` over `[s, d]` BF16 tensors via `tensa-ops` `add_scaled_bf16`.
     ///
     /// # Errors
     ///
@@ -773,19 +808,19 @@ impl<B: FishAudioBackend> FishAudioKernels<B> {
         s: u32,
         d: u32,
     ) -> CoreResult<()> {
-        let params = ElemParams {
-            s,
-            d,
-            apply_gelu: 0,
-        };
-        batch.set_kernel(&self.residual_add_bf16)?;
-        batch.set_buffer(0, dst)?;
-        batch.set_buffer(1, src)?;
-        batch.set_bytes(2, &params)?;
-        batch.dispatch_threads((d as usize, s as usize, 1), (64, 1, 1))
+        let count =
+            (s as usize)
+                .checked_mul(d as usize)
+                .ok_or_else(|| BackendError::InvalidArgs {
+                    kernel: "FishAudioKernels::residual_add",
+                    reason: "s * d overflow".to_owned(),
+                })?;
+        self.dense_ops
+            .add_scaled_bf16(batch, dst, src, dst, 1.0, count)
     }
 
-    /// Gathers `row_ids[0..s]` from `table[*, d]` into `out[s, d]`.
+    /// Gathers `row_ids[0..s]` from `table[*, d]` into `out[s, d]` via `tensa-ops`
+    /// `paged_gather_rows_bf16`.
     ///
     /// # Errors
     ///
@@ -799,17 +834,33 @@ impl<B: FishAudioBackend> FishAudioKernels<B> {
         s: u32,
         d: u32,
     ) -> CoreResult<()> {
-        let params = ElemParams {
-            s,
-            d,
-            apply_gelu: 0,
+        if s == 0 || d == 0 {
+            return Ok(());
+        }
+        let row_bytes = (d as usize)
+            .checked_mul(2)
+            .ok_or_else(|| BackendError::InvalidArgs {
+                kernel: "FishAudioKernels::gather_rows",
+                reason: "row byte length overflow".to_owned(),
+            })?;
+        let total_rows = u32::try_from(table.len_bytes() / row_bytes).map_err(|_| {
+            BackendError::InvalidArgs {
+                kernel: "FishAudioKernels::gather_rows",
+                reason: "total_rows overflows u32".to_owned(),
+            }
+        })?;
+        let params = GatherRowsParams {
+            total_rows,
+            out_rows: s,
+            cols: d,
+            _pad: 0,
         };
-        batch.set_kernel(&self.gather_rows_bf16)?;
+        batch.set_kernel(&self.paged_gather_rows_bf16)?;
         batch.set_buffer(0, table)?;
         batch.set_buffer(1, row_ids)?;
         batch.set_buffer(2, out)?;
         batch.set_bytes(3, &params)?;
-        batch.dispatch_threads((d as usize, s as usize, 1), (64, 1, 1))
+        batch.dispatch_threads((d as usize, s as usize, 1), ((d as usize).min(64), 1, 1))
     }
 
     /// Splices `src[src_rows[i], :]` into `dst[dst_rows[i], :]` for `i in 0..count`.

@@ -260,7 +260,7 @@ impl HostStaging {
     }
 
     /// Selects the optimal BF16/FP8 prefill attention path (Cold single-seq FA2, Cold multi-seq
-    /// Varlen FA2, Warm SM80+ Paged FA2, or fallback PagedDecode).
+    /// Varlen FA2, Warm SM80+ BF16 Paged FA2, or fallback PagedDecode).
     #[must_use]
     pub(super) fn select_prefill_attention_mode<B: Backend>(
         &self,
@@ -271,9 +271,6 @@ impl HostStaging {
         s_total: usize,
         max_seqlen: usize,
     ) -> LayerAttentionMode<'_> {
-        if kv_dtype != KvCacheDType::Bf16 {
-            return LayerAttentionMode::PagedDecode;
-        }
         if all_cold && s_total >= 8 {
             if self.prefill_spans.len() == 1 {
                 LayerAttentionMode::ColdFa2Single { q_len: s_total }
@@ -284,7 +281,8 @@ impl HostStaging {
                     max_seqlen,
                 }
             }
-        } else if !all_cold
+        } else if kv_dtype == KvCacheDType::Bf16
+            && !all_cold
             && paged_ops.has_prefill_fa2_bf16()
             && head_dim <= 128
             && self.prefill_spans.iter().all(|sp| sp.q_len >= 8)

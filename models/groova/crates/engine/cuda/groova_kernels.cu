@@ -86,101 +86,6 @@ TENSA_KERNEL groova_split_qkv_rope_kv_bf16(
     }
 }
 
-TENSA_KERNEL groova_sdpa_causal_gqa_bf16(
-    TENSA_GRID_PARAM,
-    const bf16_t* __restrict__ q,
-    const bf16_t* __restrict__ k_cache,
-    const bf16_t* __restrict__ v_cache,
-    bf16_t* __restrict__ out,
-    const uint* __restrict__ dev_pos,
-    uint q_len,
-    uint num_q_heads,
-    uint num_kv_heads,
-    uint head_dim,
-    uint host_pos,
-    uint use_dev_pos,
-    float scale
-) {
-    const uint3 blk = threadgroup_position_in_grid();
-    const uint hq = blk.x;
-    const uint qi = blk.y;
-    if (hq >= num_q_heads || qi >= q_len) return;
-
-    const uint warp = threadIdx.x >> 5;
-    const uint lane = threadIdx.x & 31u;
-    const uint base_pos = (use_dev_pos != 0u) ? dev_pos[0] : host_pos;
-    const uint kv_len = base_pos + qi + 1u;
-    const uint hkv = hq / (num_q_heads / num_kv_heads);
-
-    const bf16_t* q_row = q + (static_cast<ulong>(qi) * num_q_heads + hq) * head_dim;
-    float q_reg[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    const uint d_iters = (head_dim + 31u) / 32u;
-    for (uint i = 0u; i < d_iters; ++i) {
-        const uint d = lane + i * 32u;
-        if (d < head_dim) q_reg[i] = bf16_to_f32(q_row[d]) * scale;
-    }
-
-    float m_local = -INFINITY;
-    float l_local = 0.0f;
-    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-
-    for (uint ki = warp; ki < kv_len; ki += 4u) {
-        const ulong kv_off = (static_cast<ulong>(ki) * num_kv_heads + hkv) * head_dim;
-        const bf16_t* k_row = k_cache + kv_off;
-        const bf16_t* v_row = v_cache + kv_off;
-
-        float dot_val = 0.0f;
-        for (uint i = 0u; i < d_iters; ++i) {
-            const uint d = lane + i * 32u;
-            if (d < head_dim) dot_val = fmaf(q_reg[i], bf16_to_f32(k_row[d]), dot_val);
-        }
-        const float score = simd_sum(dot_val);
-        const float m_new = fmaxf(m_local, score);
-        const float alpha = (l_local == 0.0f) ? 0.0f : expf(m_local - m_new);
-        const float p = expf(score - m_new);
-        l_local = l_local * alpha + p;
-        for (uint i = 0u; i < d_iters; ++i) {
-            const uint d = lane + i * 32u;
-            const float vv = (d < head_dim) ? bf16_to_f32(v_row[d]) : 0.0f;
-            acc[i] = fmaf(acc[i], alpha, p * vv);
-        }
-        m_local = m_new;
-    }
-
-    __shared__ float s_m[4];
-    __shared__ float s_l[4];
-    __shared__ float s_o[4][128];
-    if (lane == 0u) {
-        s_m[warp] = m_local;
-        s_l[warp] = l_local;
-    }
-    for (uint i = 0u; i < d_iters; ++i) {
-        const uint d = lane + i * 32u;
-        if (d < head_dim) s_o[warp][d] = acc[i];
-    }
-    __syncthreads();
-
-    if (warp == 0u) {
-        const float m_g = fmaxf(fmaxf(s_m[0], s_m[1]), fmaxf(s_m[2], s_m[3]));
-        float l_g = 0.0f;
-        float w_sg[4];
-        for (uint g = 0u; g < 4u; ++g) {
-            w_sg[g] = (s_l[g] > 0.0f) ? expf(s_m[g] - m_g) : 0.0f;
-            l_g += s_l[g] * w_sg[g];
-        }
-        const float inv_l = (l_g > 0.0f) ? (1.0f / l_g) : 0.0f;
-        bf16_t* o_row = out + (static_cast<ulong>(qi) * num_q_heads + hq) * head_dim;
-        for (uint i = 0u; i < d_iters; ++i) {
-            const uint d = lane + i * 32u;
-            if (d < head_dim) {
-                const float sum_o = s_o[0][d] * w_sg[0] + s_o[1][d] * w_sg[1]
-                                  + s_o[2][d] * w_sg[2] + s_o[3][d] * w_sg[3];
-                o_row[d] = f32_to_bf16(sum_o * inv_l);
-            }
-        }
-    }
-}
-
 TENSA_KERNEL groova_dit_sdpa_bf16(
     TENSA_GRID_PARAM,
     const bf16_t* __restrict__ q,
@@ -476,6 +381,11 @@ TENSA_KERNEL groova_cfm_step_f32(
     __shared__ float red_b[8];
     __shared__ float red_c[8];
 
+    float st_star = 1.0f;
+    float clip_scale = 1.0f;
+    float inv_cond = 0.0f;
+    float tot_proj = 0.0f;
+
     if (mode == 0u) {
         float dot_acc = 0.0f;
         float norm2_acc = 0.0f;
@@ -498,19 +408,7 @@ TENSA_KERNEL groova_cfm_step_f32(
             tot_dot += red_a[g];
             tot_norm2 += red_b[g];
         }
-        const float st_star = tot_dot / (tot_norm2 + 1e-8f);
-        for (uint i = tid; i < n_elem; i += 256u) {
-            const float c = bf16_to_f32(pred_both[i]);
-            const float u = bf16_to_f32(pred_both[n_elem + i]) * st_star;
-            const float dphi = u + cfg_scale * (c - u);
-            const float v_eff = (ab2_coef > 0.0f)
-                ? fmaf(1.0f + ab2_coef, dphi, -ab2_coef * prev_v[i])
-                : dphi;
-            prev_v[i] = dphi;
-            const float xn = x_f32[i] - dt * v_eff;
-            x_f32[i] = xn;
-            x_bf16[i] = f32_to_bf16(xn);
-        }
+        st_star = tot_dot / (tot_norm2 + 1e-8f);
     } else if (mode == 1u) {
         float diff_norm2 = 0.0f;
         float cond_norm2 = 0.0f;
@@ -535,10 +433,10 @@ TENSA_KERNEL groova_cfm_step_f32(
             tot_diff2 += red_a[g];
             tot_cond2 += red_b[g];
         }
-        const float clip_scale = (apg_norm_threshold > 0.0f)
-            ? fminf(1.0f, apg_norm_threshold / (sqrtf(tot_diff2) + 1e-8f))
-            : 1.0f;
-        const float inv_cond = 1.0f / (sqrtf(tot_cond2) + 1e-8f);
+        if (apg_norm_threshold > 0.0f) {
+            clip_scale = fminf(1.0f, apg_norm_threshold / (sqrtf(tot_diff2) + 1e-8f));
+        }
+        inv_cond = 1.0f / (sqrtf(tot_cond2) + 1e-8f);
         float proj_acc = 0.0f;
         for (uint i = tid; i < n_elem; i += 256u) {
             proj_acc = fmaf(apg_mom[i] * clip_scale, bf16_to_f32(pred_both[i]) * inv_cond, proj_acc);
@@ -547,46 +445,27 @@ TENSA_KERNEL groova_cfm_step_f32(
         // Separate shared buffer `red_c` avoids WAR race with warps still reading `red_a`.
         if (lane == 0u) red_c[warp] = proj_acc;
         __syncthreads();
-        float tot_proj = 0.0f;
         for (uint g = 0u; g < 8u; ++g) tot_proj += red_c[g];
-        for (uint i = tid; i < n_elem; i += 256u) {
-            const float c = bf16_to_f32(pred_both[i]);
+    }
+
+    for (uint i = tid; i < n_elem; i += 256u) {
+        const float c = bf16_to_f32(pred_both[i]);
+        float dphi = c;
+        if (mode == 0u || mode == 2u) {
+            const float u = bf16_to_f32(pred_both[n_elem + i]) * st_star;
+            dphi = u + cfg_scale * (c - u);
+        } else if (mode == 1u) {
             const float g_val = apg_mom[i] * clip_scale;
-            const float c_dir = c * inv_cond;
-            const float g_par = tot_proj * c_dir;
-            const float dphi = c + (cfg_scale - 1.0f) * ((g_val - g_par) + apg_eta * g_par);
-            const float v_eff = (ab2_coef > 0.0f)
-                ? fmaf(1.0f + ab2_coef, dphi, -ab2_coef * prev_v[i])
-                : dphi;
-            prev_v[i] = dphi;
-            const float xn = x_f32[i] - dt * v_eff;
-            x_f32[i] = xn;
-            x_bf16[i] = f32_to_bf16(xn);
+            const float g_par = tot_proj * (c * inv_cond);
+            dphi = c + (cfg_scale - 1.0f) * ((g_val - g_par) + apg_eta * g_par);
         }
-    } else if (mode == 2u) {
-        for (uint i = tid; i < n_elem; i += 256u) {
-            const float c = bf16_to_f32(pred_both[i]);
-            const float u = bf16_to_f32(pred_both[n_elem + i]);
-            const float dphi = u + cfg_scale * (c - u);
-            const float v_eff = (ab2_coef > 0.0f)
-                ? fmaf(1.0f + ab2_coef, dphi, -ab2_coef * prev_v[i])
-                : dphi;
-            prev_v[i] = dphi;
-            const float xn = x_f32[i] - dt * v_eff;
-            x_f32[i] = xn;
-            x_bf16[i] = f32_to_bf16(xn);
-        }
-    } else {
-        for (uint i = tid; i < n_elem; i += 256u) {
-            const float dphi = bf16_to_f32(pred_both[i]);
-            const float v_eff = (ab2_coef > 0.0f)
-                ? fmaf(1.0f + ab2_coef, dphi, -ab2_coef * prev_v[i])
-                : dphi;
-            prev_v[i] = dphi;
-            const float xn = x_f32[i] - dt * v_eff;
-            x_f32[i] = xn;
-            x_bf16[i] = f32_to_bf16(xn);
-        }
+        const float v_eff = (ab2_coef > 0.0f)
+            ? fmaf(1.0f + ab2_coef, dphi, -ab2_coef * prev_v[i])
+            : dphi;
+        prev_v[i] = dphi;
+        const float xn = x_f32[i] - dt * v_eff;
+        x_f32[i] = xn;
+        x_bf16[i] = f32_to_bf16(xn);
     }
 }
 
@@ -600,38 +479,6 @@ TENSA_KERNEL groova_fsq_tanh_round_bf16(
     if (gid >= n_elem) return;
     const float v = tanhf(bf16_to_f32(data[gid]));
     data[gid] = f32_to_bf16(rintf(v * scale) / scale);
-}
-
-TENSA_KERNEL groova_concat_last_bf16(
-    TENSA_GRID_PARAM,
-    const bf16_t* __restrict__ a,
-    const bf16_t* __restrict__ b,
-    bf16_t* __restrict__ out,
-    uint rows,
-    uint d_a,
-    uint d_b
-) {
-    const uint gid = thread_position_in_grid().x;
-    const uint d_tot = d_a + d_b;
-    if (gid >= rows * d_tot) return;
-    const uint r = gid / d_tot;
-    const uint c = gid % d_tot;
-    out[gid] = (c < d_a)
-        ? a[static_cast<ulong>(r) * d_a + c]
-        : b[static_cast<ulong>(r) * d_b + (c - d_a)];
-}
-
-TENSA_KERNEL groova_prepend_cls_bf16(
-    TENSA_GRID_PARAM,
-    const bf16_t* __restrict__ cls_tok,
-    const bf16_t* __restrict__ patch_emb,
-    bf16_t* __restrict__ out,
-    uint patch_size,
-    uint hidden
-) {
-    const uint gid = thread_position_in_grid().x;
-    if (gid >= (patch_size + 1u) * hidden) return;
-    out[gid] = (gid < hidden) ? cls_tok[gid] : patch_emb[gid - hidden];
 }
 
 TENSA_KERNEL groova_shift_history_f32(
@@ -672,16 +519,10 @@ TENSA_KERNEL groova_devpos_add_u32(
     uint delta
 ) {
     const uint3 gid = thread_position_in_grid();
-    if (gid.x == 0u && gid.y == 0u && gid.z == 0u) dev_pos[0] += delta;
-}
-
-TENSA_KERNEL groova_zero_f32(
-    TENSA_GRID_PARAM,
-    float* dst,
-    uint n_elem
-) {
-    const uint gid = thread_position_in_grid().x;
-    if (gid < n_elem) dst[gid] = 0.0f;
+    if (gid.x == 0u && gid.y == 0u && gid.z == 0u) {
+        dev_pos[0] += delta;
+        dev_pos[1] += delta;
+    }
 }
 
 TENSA_KERNEL groova_im2col_1d_f32(
@@ -908,17 +749,6 @@ TENSA_KERNEL groova_kaiser_act1d_f32(
             y[static_cast<ulong>(to) * channels + c] = acc;
         }
     }
-}
-
-TENSA_KERNEL groova_add_scaled_f32(
-    TENSA_GRID_PARAM,
-    float* __restrict__ dst,
-    const float* __restrict__ src,
-    uint n_elem,
-    float scale
-) {
-    const uint gid = thread_position_in_grid().x;
-    if (gid < n_elem) dst[gid] = fmaf(src[gid], scale, dst[gid]);
 }
 
 TENSA_KERNEL groova_final_bound_f32(

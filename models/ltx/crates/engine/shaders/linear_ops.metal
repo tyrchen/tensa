@@ -16,11 +16,55 @@ using namespace mpp::tensor_ops;
 //   H_G = (H_4 \otimes ... \otimes H_4) / sqrt(G)  for G = 4^k (G = 256 -> 4 radix-4 stages)
 // ============================================================================
 
+static inline void fwht_shared_inplace(
+    threadgroup float* buf,
+    uint group_size,
+    uint tid,
+    uint tg_size
+) {
+    bool is_pow4 = (group_size >= 4u)
+        && ((group_size & (group_size - 1u)) == 0u)
+        && ((group_size & 0x55555555u) != 0u);
+    if (is_pow4) {
+        uint quad_g = group_size >> 2;
+        for (uint stride = 1u; stride < group_size; stride <<= 2) {
+            uint mask = stride - 1u;
+            for (uint p = tid; p < quad_g; p += tg_size) {
+                uint b_idx = p / stride;
+                uint off = p & mask;
+                uint i0 = (b_idx * (stride << 2)) + off;
+                uint i1 = i0 + stride;
+                uint i2 = i1 + stride;
+                uint i3 = i2 + stride;
+                float a = buf[i0], b = buf[i1], c = buf[i2], d = buf[i3];
+                float s = (a + b) + (c + d);
+                buf[i0] = s - 2.0f * d;
+                buf[i1] = s - 2.0f * c;
+                buf[i2] = s - 2.0f * b;
+                buf[i3] = s - 2.0f * a;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    } else {
+        uint half_g = group_size >> 1;
+        for (uint stride = 1u; stride < group_size; stride <<= 1) {
+            uint mask = stride - 1u;
+            for (uint p = tid; p < half_g; p += tg_size) {
+                uint b_idx = p / stride;
+                uint off = p & mask;
+                uint i0 = (b_idx * (stride << 1)) + off;
+                uint i1 = i0 + stride;
+                float a = buf[i0], b = buf[i1];
+                buf[i0] = a + b;
+                buf[i1] = a - b;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+}
+
 /// Applies normalized block-wise Regular Hadamard transform (`H_4^{\otimes k} / sqrt(group_size)`)
 /// along the K dimension of `x[M, K]` (BF16) -> `y[M, K]` (BF16). Safe for in-place (`x == y`).
-/// Supports power-of-4 `group_size` in `{4, 16, 64, 256, 1024}` dividing `k_dim`.
-/// Grid: `(k_dim / group_size, m_dim, 1)` threadgroups.
-/// Threadgroup: `(min(group_size / 4, 256), 1, 1)` (or at least 1).
 kernel void fwht_block_bf16(
     device const bfloat* x [[buffer(0)]],
     device bfloat* y [[buffer(1)]],
@@ -45,48 +89,7 @@ kernel void fwht_block_bf16(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // Check if group_size is an exact power of 4 (4, 16, 64, 256, 1024).
-    bool is_pow4 = (group_size >= 4u) && ((group_size & (group_size - 1u)) == 0u) && ((group_size & 0x55555555u) != 0u);
-    if (is_pow4) {
-        uint quad_g = group_size >> 2;
-        for (uint stride = 1; stride < group_size; stride <<= 2) {
-            uint mask = stride - 1;
-            for (uint p = tid; p < quad_g; p += tg_size) {
-                uint b_idx = p / stride;
-                uint off = p & mask;
-                uint i0 = (b_idx * (stride << 2)) + off;
-                uint i1 = i0 + stride;
-                uint i2 = i1 + stride;
-                uint i3 = i2 + stride;
-                float a = buf[i0];
-                float b = buf[i1];
-                float c = buf[i2];
-                float d = buf[i3];
-                float s = (a + b) + (c + d);
-                buf[i0] = s - 2.0f * d;
-                buf[i1] = s - 2.0f * c;
-                buf[i2] = s - 2.0f * b;
-                buf[i3] = s - 2.0f * a;
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
-    } else {
-        uint half_g = group_size >> 1;
-        for (uint stride = 1; stride < group_size; stride <<= 1) {
-            uint mask = stride - 1;
-            for (uint p = tid; p < half_g; p += tg_size) {
-                uint b_idx = p / stride;
-                uint off = p & mask;
-                uint i0 = (b_idx * (stride << 1)) + off;
-                uint i1 = i0 + stride;
-                float a = buf[i0];
-                float b = buf[i1];
-                buf[i0] = a + b;
-                buf[i1] = a - b;
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
-    }
+    fwht_shared_inplace(buf, group_size, tid, tg_size);
 
     float inv_sqrt = rsqrt(float(group_size));
     for (uint i = tid; i < group_size; i += tg_size) {
@@ -94,9 +97,7 @@ kernel void fwht_block_bf16(
     }
 }
 
-/// P1.2 Fused `gelu_approx` + Block-wise Normalized Regular Hadamard Transform (`H_4^{\otimes k}`):
-/// Eliminates the intermediate `[M, 16384]` DRAM round-trip between FFN GELU and `ff_out` ConvRot.
-/// Grid: `(k_dim / group_size, m_dim, 1)` threadgroups.
+/// Fused `gelu_approx` + Block-wise Normalized Regular Hadamard Transform (`H_4^{\otimes k}`).
 kernel void gelu_fwht_block_bf16(
     device const bfloat* x [[buffer(0)]],
     device bfloat* y [[buffer(1)]],
@@ -124,51 +125,178 @@ kernel void gelu_fwht_block_bf16(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    bool is_pow4 = (group_size >= 4u) && ((group_size & (group_size - 1u)) == 0u) && ((group_size & 0x55555555u) != 0u);
-    if (is_pow4) {
-        uint quad_g = group_size >> 2;
-        for (uint stride = 1; stride < group_size; stride <<= 2) {
-            uint mask = stride - 1;
-            for (uint p = tid; p < quad_g; p += tg_size) {
-                uint b_idx = p / stride;
-                uint off = p & mask;
-                uint i0 = (b_idx * (stride << 2)) + off;
-                uint i1 = i0 + stride;
-                uint i2 = i1 + stride;
-                uint i3 = i2 + stride;
-                float a = buf[i0];
-                float b = buf[i1];
-                float c = buf[i2];
-                float d = buf[i3];
-                float s = (a + b) + (c + d);
-                buf[i0] = s - 2.0f * d;
-                buf[i1] = s - 2.0f * c;
-                buf[i2] = s - 2.0f * b;
-                buf[i3] = s - 2.0f * a;
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
-    } else {
-        uint half_g = group_size >> 1;
-        for (uint stride = 1; stride < group_size; stride <<= 1) {
-            uint mask = stride - 1;
-            for (uint p = tid; p < half_g; p += tg_size) {
-                uint b_idx = p / stride;
-                uint off = p & mask;
-                uint i0 = (b_idx * (stride << 1)) + off;
-                uint i1 = i0 + stride;
-                float a = buf[i0];
-                float b = buf[i1];
-                buf[i0] = a + b;
-                buf[i1] = a - b;
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
-    }
+    fwht_shared_inplace(buf, group_size, tid, tg_size);
 
     float inv_sqrt = rsqrt(float(group_size));
     for (uint i = tid; i < group_size; i += tg_size) {
         y[base + i] = bfloat(buf[i] * inv_sqrt);
+    }
+}
+
+/// Fused RMSNorm + AdaLN modulation + Block-wise Regular Hadamard Transform (`H_4^{\otimes k}`).
+kernel void rmsnorm_adaln_fwht_bf16(
+    device const bfloat* x [[buffer(0)]],
+    device const bfloat* scale [[buffer(1)]],
+    device const bfloat* shift [[buffer(2)]],
+    device bfloat* y_rot [[buffer(3)]],
+    device bfloat* y_norm [[buffer(4)]],
+    constant uint& dim [[buffer(5)]],
+    constant float& eps [[buffer(6)]],
+    constant uint& group_size [[buffer(7)]],
+    constant uint& per_row_mod [[buffer(8)]],
+    constant uint& write_norm [[buffer(9)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sgitg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    device const bfloat* x_row = x + (ulong)row * (ulong)dim;
+    device bfloat* yr_row = y_rot + (ulong)row * (ulong)dim;
+    device bfloat* yn_row = y_norm + (ulong)row * (ulong)dim;
+    ulong mod_base = (per_row_mod != 0u) ? (ulong)row * (ulong)dim : 0ul;
+    device const bfloat* sc = scale + mod_base;
+    device const bfloat* sh = shift + mod_base;
+
+    float sum_sq = 0.0f;
+    for (uint d = tid; d < dim; d += 256u) {
+        float v = float(x_row[d]);
+        sum_sq = fma(v, v, sum_sq);
+    }
+    sum_sq = simd_sum(sum_sq);
+
+    threadgroup float sg_sums[8];
+    threadgroup float buf[1024];
+    if (lane == 0u) sg_sums[sgitg] = sum_sq;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sgitg == 0u) {
+        float v = (lane < 8u) ? sg_sums[lane] : 0.0f;
+        float total = simd_sum(v);
+        if (lane == 0u) sg_sums[0] = rsqrt(total / float(dim) + eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv_rms = sg_sums[0];
+
+    float inv_sqrt = rsqrt(float(group_size));
+    uint num_blocks = dim / group_size;
+
+    for (uint blk = 0u; blk < num_blocks; ++blk) {
+        uint base = blk * group_size;
+        for (uint i = tid; i < group_size; i += 256u) {
+            uint d = base + i;
+            float out_v = fma(float(x_row[d]) * inv_rms, 1.0f + float(sc[d]), float(sh[d]));
+            bfloat bf_v = bfloat(out_v);
+            if (write_norm != 0u) yn_row[d] = bf_v;
+            buf[i] = float(bf_v);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        fwht_shared_inplace(buf, group_size, tid, 256u);
+
+        for (uint i = tid; i < group_size; i += 256u) {
+            yr_row[base + i] = bfloat(buf[i] * inv_sqrt);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+/// Pure affine AdaLN modulation WITHOUT normalization: `y[r, d] = x[r, d] * (1.0 + scale[d]) + shift[d]`.
+kernel void affine_mod_bf16(
+    device const bfloat* x [[buffer(0)]],
+    device const bfloat* scale [[buffer(1)]],
+    device const bfloat* shift [[buffer(2)]],
+    device bfloat* y [[buffer(3)]],
+    constant uint& num_rows [[buffer(4)]],
+    constant uint& dim [[buffer(5)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint d = gid.x;
+    uint r = gid.y;
+    if (d >= dim || r >= num_rows) return;
+    ulong idx = (ulong)r * (ulong)dim + (ulong)d;
+    y[idx] = bfloat(fma(float(x[idx]), 1.0f + float(scale[d]), float(shift[d])));
+}
+
+/// Approximate GELU (tanh approximation matching PyTorch `gelu-approximate`).
+kernel void gelu_approx_bf16(
+    device const bfloat* x [[buffer(0)]],
+    device bfloat* y [[buffer(1)]],
+    constant uint& n [[buffer(2)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= n) return;
+    float v = float(x[gid]);
+    constexpr float SQRT_2_OVER_PI = 0.7978845608028654f;
+    float inner = clamp(SQRT_2_OVER_PI * (v + 0.044715f * v * v * v), -15.0f, 15.0f);
+    y[gid] = bfloat(0.5f * v * (1.0f + tanh(inner)));
+}
+
+/// Embedding table lookup with scaling and zero-fill for out-of-range token IDs.
+kernel void embed_lookup_bf16(
+    device const uint* token_ids [[buffer(0)]],
+    device const bfloat* table [[buffer(1)]],
+    device bfloat* out [[buffer(2)]],
+    constant uint& seq_len [[buffer(3)]],
+    constant uint& dim [[buffer(4)]],
+    constant uint& vocab_size [[buffer(5)]],
+    constant float& scale [[buffer(6)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint d = gid.x;
+    uint t = gid.y;
+    if (d >= dim || t >= seq_len) return;
+    uint tok = token_ids[t];
+    float v = (tok < vocab_size) ? float(table[(ulong)tok * (ulong)dim + (ulong)d]) * scale : 0.0f;
+    out[(ulong)t * (ulong)dim + (ulong)d] = bfloat(v);
+}
+
+/// FeatureExtractorV2 scatter: RMSNorms per token, zeros masked rows, scatters to `[seq_len, dim * num_layers]`.
+kernel void scatter_layer_rms_bf16(
+    device const bfloat* x [[buffer(0)]],
+    device const uint* mask [[buffer(1)]],
+    device bfloat* out [[buffer(2)]],
+    constant uint& dim [[buffer(3)]],
+    constant uint& num_layers [[buffer(4)]],
+    constant uint& layer_idx [[buffer(5)]],
+    constant float& eps [[buffer(6)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sgitg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    uint valid = mask[row];
+    device const bfloat* x_row = x + (ulong)row * (ulong)dim;
+    ulong out_row_base = (ulong)row * (ulong)dim * (ulong)num_layers;
+
+    if (valid == 0) {
+        for (uint d = tid; d < dim; d += 256) {
+            out[out_row_base + (ulong)d * (ulong)num_layers + (ulong)layer_idx] = bfloat(0.0f);
+        }
+        return;
+    }
+
+    float sum_sq = 0.0f;
+    for (uint d = tid; d < dim; d += 256) {
+        float v = float(x_row[d]);
+        sum_sq = fma(v, v, sum_sq);
+    }
+    sum_sq = simd_sum(sum_sq);
+
+    threadgroup float sg_sums[8];
+    if (lane == 0) sg_sums[sgitg] = sum_sq;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sgitg == 0) {
+        float v = (lane < 8) ? sg_sums[lane] : 0.0f;
+        float total = simd_sum(v);
+        if (lane == 0) sg_sums[0] = rsqrt(total / float(dim) + eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv_rms = sg_sums[0];
+
+    for (uint d = tid; d < dim; d += 256) {
+        float v = float(x_row[d]) * inv_rms;
+        out[out_row_base + (ulong)d * (ulong)num_layers + (ulong)layer_idx] = bfloat(v);
     }
 }
 

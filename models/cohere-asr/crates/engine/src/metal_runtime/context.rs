@@ -86,18 +86,12 @@ mod tests {
         let ctx = MetalContext::from_shared(shared).expect("load Metal 3 metallib");
         assert!(ctx.aot_metallib_kb() > 0);
         for kernel in [
-            "add_bias_rows_bf16",
-            "requantize_bf16_q8",
             "subsampler_conv0_bf16",
-            "ctc_head_bf16_to_f32",
             "ctc_head_tiled_f32",
             "enc_qkv_split_norm_rope_bf16",
             "dec_qkv_split_norm_rope_kv_bf16",
-            "decoder_causal_gqa_batched_bf16",
-            "decoder_cross_attn_fast_bf16",
-            "argmax_pass1_batched_bf16",
-            "argmax_pass2_batched",
-            "gather_last_rows_bf16",
+            "dec_qkv_split_norm_rope_kv_devpos_bf16",
+            "decoder_causal_gqa_batched_devpos_bf16",
             "boundary_enc_proj_f32",
             "boundary_projector_preproj_f32",
             "boundary_dilated_conv_gelu_v4_f32",
@@ -215,7 +209,7 @@ mod tests {
             assert!((g - r).abs() < 2e-2, "gqa mismatch at {i}: got={g} ref={r}");
         }
 
-        // 3. Accelerated CTC Head (NAX/Tiled FP32) vs scalar ctc_head_bf16_to_f32
+        // 3. Accelerated CTC Head (NAX/Tiled FP32) vs CPU reference
         let (t_enc, d_enc, vocab) = (37usize, 128usize, 133usize);
         let h_bf: Vec<u16> = (0..t_enc * d_enc)
             .map(|i| bf16::from_f32(((i % 13) as f32 - 6.0) * 0.06).to_bits())
@@ -230,34 +224,28 @@ mod tests {
         let w_buf = ctx.buffer_from_slice(&w_bf).expect("w");
         let b_buf = ctx.buffer_from_slice(&b_bf).expect("b");
         let ctc_fast = ctx.alloc_buffer(t_enc * vocab * 4).expect("ctc_fast");
-        let ctc_ref = ctx.alloc_buffer(t_enc * vocab * 4).expect("ctc_ref");
 
         let batch = ctx.begin_batch().expect("batch ctc");
         ops.ctc_head(
             &batch, &h_buf, 0, &w_buf, &b_buf, &ctc_fast, t_enc, d_enc, vocab,
         )
         .expect("ctc fast");
-        let pso_ctc = ctx.pipeline("ctc_head_bf16_to_f32").expect("scalar ctc");
-        batch.set_pipeline(&pso_ctc);
-        batch.set_buffer(0, &h_buf, 0);
-        batch.set_buffer(1, &w_buf, 0);
-        batch.set_buffer(2, &b_buf, 0);
-        batch.set_buffer(3, &ctc_ref, 0);
-        batch.set_bytes(4, &(t_enc as u32));
-        batch.set_bytes(5, &(d_enc as u32));
-        batch.set_bytes(6, &(vocab as u32));
-        batch.dispatch_threads((vocab, t_enc, 1), (16, 16, 1));
         batch.commit_and_wait().expect("commit ctc");
 
         let cf: Vec<f32> = ctc_fast.read_vec(0, t_enc * vocab).expect("cf");
-        let cr: Vec<f32> = ctc_ref.read_vec(0, t_enc * vocab).expect("cr");
-        for i in 0..t_enc * vocab {
-            assert!(
-                (cf[i] - cr[i]).abs() < 1e-2,
-                "ctc_head mismatch at {i}: got={} ref={}",
-                cf[i],
-                cr[i]
-            );
+        for t in 0..t_enc {
+            for v in 0..vocab {
+                let mut acc = bf16::from_bits(b_bf[v]).to_f32();
+                for d in 0..d_enc {
+                    acc += bf16::from_bits(h_bf[t * d_enc + d]).to_f32()
+                        * bf16::from_bits(w_bf[v * d_enc + d]).to_f32();
+                }
+                let got = cf[t * vocab + v];
+                assert!(
+                    (got - acc).abs() < 1e-2,
+                    "ctc_head mismatch at ({t},{v}): got={got} ref={acc}"
+                );
+            }
         }
     }
 }
@@ -271,40 +259,23 @@ mod cuda_tests {
         let tu = COHERE_TRANSCRIBE_CUDA_BUNDLE.translation_unit();
         assert!(!tu.is_empty());
         for kernel in [
-            "add_bias_rows_bf16",
-            "requantize_bf16_q8",
-            "requantize_bf16_q4",
             "subsampler_conv0_bf16",
             "subsampler_dw_conv2d_bf16",
             "subsampler_pw_conv2d_silu_bf16",
             "subsampler_flatten_bf16",
             "conformer_glu_mask_bf16",
             "conformer_dw_conv1d_silu_bf16",
-            "qk_norm_rope_bf16",
             "enc_qkv_split_norm_rope_bf16",
             "encoder_flash_attn_bf16",
             "encoder_flash_attn_fa2_bf16",
-            "qk_norm_only_bf16",
-            "kv_cache_write_bf16",
             "dec_qkv_split_norm_rope_kv_bf16",
-            "decoder_causal_gqa_bf16",
-            "decoder_causal_gqa_batched_bf16",
-            "decoder_cross_attn_bf16",
-            "decoder_cross_attn_fast_bf16",
-            "argmax_pass1_bf16",
-            "argmax_pass2",
-            "argmax_pass1_batched_bf16",
-            "argmax_pass2_batched",
-            "gather_last_rows_bf16",
-            "ctc_head_bf16_to_f32",
+            "dec_qkv_split_norm_rope_kv_devpos_bf16",
+            "decoder_causal_gqa_batched_devpos_bf16",
             "ctc_head_tiled_f32",
-            "boundary_projector_f32",
             "boundary_enc_proj_f32",
             "boundary_projector_preproj_f32",
             "masked_groupnorm1_f32",
-            "boundary_dilated_conv_gelu_f32",
             "boundary_dilated_conv_gelu_v4_f32",
-            "boundary_pw_conv_f32",
             "boundary_pw_conv_v4_f32",
         ] {
             assert!(

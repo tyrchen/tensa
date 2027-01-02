@@ -3,6 +3,8 @@
 
 use std::sync::Arc;
 
+use tensa_ops::AudioInferSnakeBetaParams;
+
 use crate::metal_runtime::{
     MetalError,
     context::{BufferSlice, CommandBatch, ComputePipeline, MetalBuffer, MetalContext},
@@ -10,21 +12,67 @@ use crate::metal_runtime::{
 
 type Pso = ComputePipeline;
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct GroupNormParams {
+    batch: u32,
+    channels: u32,
+    hw: u32,
+    num_groups: u32,
+    eps: f32,
+    has_affine: u32,
+    act_mode: u32,
+    _pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ElemwiseActParams {
+    count: u32,
+    act_mode: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct AddScaledF32Params {
+    count: u32,
+    alpha: f32,
+    beta: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Resize2dParams {
+    bc_count: u32,
+    h_in: u32,
+    w_in: u32,
+    h_out: u32,
+    w_out: u32,
+    clamp_01: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct LayoutPermuteParams {
+    batch: u32,
+    channels: u32,
+    hw: u32,
+    act_mode: u32,
+}
+
 /// Pre-compiled FP32 Metal pipelines for 3D Video VAE, 2D Audio VAE, and 1D Vocoder.
 pub struct VaeMetalOps {
     ctx: Arc<MetalContext>,
     dummy_buf: MetalBuffer,
     conv3d_f32: Pso,
-    conv2d_f32: Pso,
     conv2d_tiled_f32: Pso,
-    conv1d_f32: Pso,
     conv1d_tiled_f32: Pso,
     transpose_conv1d_f32: Pso,
     pixel_norm_f32: Pso,
     group_norm_f32: Pso,
-    silu_f32: Pso,
-    add_f32: Pso,
-    snake_beta_f32: Pso,
+    vision_act_f32: Pso,
+    add_scaled_f32: Pso,
+    audio_infer_snake_beta_f32: Pso,
     depth_to_space_3d_f32: Pso,
     im2col_3d_nhwc_bf16: Pso,
     pixel_norm_silu_nhwc_bf16: Pso,
@@ -32,11 +80,9 @@ pub struct VaeMetalOps {
     space_to_depth_3d_nhwc_bf16: Pso,
     dup_first_frame_nhwc_bf16: Pso,
     channel_group_mean_add_nhwc_bf16: Pso,
-    upsample_nearest_2x_f32: Pso,
+    upsample_nearest_f32: Pso,
     reshape_stereo_mel_f32: Pso,
-    copy_f32: Pso,
-    add_scaled_f32: Pso,
-    cthw_f32_to_thwc_bf16: Pso,
+    nchw_f32_to_nhwc_bf16: Pso,
 }
 
 impl std::fmt::Debug for VaeMetalOps {
@@ -54,18 +100,17 @@ impl VaeMetalOps {
     /// Returns [`MetalError`] if any shader pipeline fails to compile.
     pub fn new(ctx: Arc<MetalContext>) -> Result<Self, MetalError> {
         let dummy_buf = ctx.alloc_buffer(64)?;
+        let shared_ops = ctx.load_shared_ops_library()?;
         Ok(Self {
             conv3d_f32: ctx.pipeline("conv3d_f32")?,
-            conv2d_f32: ctx.pipeline("conv2d_f32")?,
             conv2d_tiled_f32: ctx.pipeline("conv2d_tiled_f32")?,
-            conv1d_f32: ctx.pipeline("conv1d_f32")?,
             conv1d_tiled_f32: ctx.pipeline("conv1d_tiled_f32")?,
             transpose_conv1d_f32: ctx.pipeline("transpose_conv1d_f32")?,
             pixel_norm_f32: ctx.pipeline("pixel_norm_f32")?,
-            group_norm_f32: ctx.pipeline("group_norm_f32")?,
-            silu_f32: ctx.pipeline("silu_f32")?,
-            add_f32: ctx.pipeline("add_f32")?,
-            snake_beta_f32: ctx.pipeline("snake_beta_f32")?,
+            group_norm_f32: shared_ops.pipeline("group_norm_f32")?,
+            vision_act_f32: shared_ops.pipeline("vision_act_f32")?,
+            add_scaled_f32: shared_ops.pipeline("add_scaled_f32")?,
+            audio_infer_snake_beta_f32: shared_ops.pipeline("audio_infer_snake_beta_f32")?,
             depth_to_space_3d_f32: ctx.pipeline("depth_to_space_3d_f32")?,
             im2col_3d_nhwc_bf16: ctx.pipeline("im2col_3d_nhwc_bf16")?,
             pixel_norm_silu_nhwc_bf16: ctx.pipeline("pixel_norm_silu_nhwc_bf16")?,
@@ -73,11 +118,9 @@ impl VaeMetalOps {
             space_to_depth_3d_nhwc_bf16: ctx.pipeline("space_to_depth_3d_nhwc_bf16")?,
             dup_first_frame_nhwc_bf16: ctx.pipeline("dup_first_frame_nhwc_bf16")?,
             channel_group_mean_add_nhwc_bf16: ctx.pipeline("channel_group_mean_add_nhwc_bf16")?,
-            upsample_nearest_2x_f32: ctx.pipeline("upsample_nearest_2x_f32")?,
+            upsample_nearest_f32: shared_ops.pipeline("upsample_nearest_f32")?,
             reshape_stereo_mel_f32: ctx.pipeline("reshape_stereo_mel_f32")?,
-            copy_f32: ctx.pipeline("copy_f32")?,
-            add_scaled_f32: ctx.pipeline("add_scaled_f32")?,
-            cthw_f32_to_thwc_bf16: ctx.pipeline("cthw_f32_to_thwc_bf16")?,
+            nchw_f32_to_nhwc_bf16: shared_ops.pipeline("nchw_f32_to_nhwc_bf16")?,
             ctx,
             dummy_buf,
         })
@@ -213,29 +256,10 @@ impl VaeMetalOps {
         let kw_u = u32::try_from(kernel.1).map_err(|_| MetalError::Shape("kw".to_owned()))?;
         let ch_u = u32::from(causal_h);
 
-        if c_in >= 16 && c_out >= 16 {
-            batch.set_pipeline(&self.conv2d_tiled_f32);
-            batch.set_slice(0, x);
-            batch.set_buffer(1, w, 0);
-            batch.set_buffer(2, b_buf, 0);
-            batch.set_slice(3, y);
-            batch.set_bytes(4, &b_u);
-            batch.set_bytes(5, &ci_u);
-            batch.set_bytes(6, &co_u);
-            batch.set_bytes(7, &h_u);
-            batch.set_bytes(8, &w_u);
-            batch.set_bytes(9, &kh_u);
-            batch.set_bytes(10, &kw_u);
-            batch.set_bytes(11, &ch_u);
-            batch.set_bytes(12, &has_bias);
-            batch.dispatch_threadgroups(
-                ((h * width).div_ceil(32), c_out.div_ceil(16), batch_size),
-                (128, 1, 1),
-            );
+        if batch_size == 0 || c_out == 0 || h == 0 || width == 0 {
             return Ok(());
         }
-
-        batch.set_pipeline(&self.conv2d_f32);
+        batch.set_pipeline(&self.conv2d_tiled_f32);
         batch.set_slice(0, x);
         batch.set_buffer(1, w, 0);
         batch.set_buffer(2, b_buf, 0);
@@ -249,9 +273,9 @@ impl VaeMetalOps {
         batch.set_bytes(10, &kw_u);
         batch.set_bytes(11, &ch_u);
         batch.set_bytes(12, &has_bias);
-        batch.dispatch_threads(
-            (width, h, batch_size * c_out),
-            (width.min(16), h.min(16), 1),
+        batch.dispatch_threadgroups(
+            ((h * width).div_ceil(32), c_out.div_ceil(16), batch_size),
+            (128, 1, 1),
         );
         Ok(())
     }
@@ -284,23 +308,10 @@ impl VaeMetalOps {
         let k_u = u32::try_from(k_size).map_err(|_| MetalError::Shape("k".to_owned()))?;
         let d_u = u32::try_from(dilation).map_err(|_| MetalError::Shape("d".to_owned()))?;
 
-        if c_in >= 16 && c_out >= 16 {
-            batch.set_pipeline(&self.conv1d_tiled_f32);
-            batch.set_slice(0, x);
-            batch.set_buffer(1, w, 0);
-            batch.set_buffer(2, b_buf, 0);
-            batch.set_slice(3, y);
-            batch.set_bytes(4, &ci_u);
-            batch.set_bytes(5, &co_u);
-            batch.set_bytes(6, &l_u);
-            batch.set_bytes(7, &k_u);
-            batch.set_bytes(8, &d_u);
-            batch.set_bytes(9, &has_bias);
-            batch.dispatch_threadgroups((len.div_ceil(32), c_out.div_ceil(16), 1), (128, 1, 1));
+        if c_out == 0 || len == 0 {
             return Ok(());
         }
-
-        batch.set_pipeline(&self.conv1d_f32);
+        batch.set_pipeline(&self.conv1d_tiled_f32);
         batch.set_slice(0, x);
         batch.set_buffer(1, w, 0);
         batch.set_buffer(2, b_buf, 0);
@@ -311,7 +322,7 @@ impl VaeMetalOps {
         batch.set_bytes(7, &k_u);
         batch.set_bytes(8, &d_u);
         batch.set_bytes(9, &has_bias);
-        batch.dispatch_threads((len, c_out, 1), (len.min(64), c_out.min(4), 1));
+        batch.dispatch_threadgroups((len.div_ceil(32), c_out.div_ceil(16), 1), (128, 1, 1));
         Ok(())
     }
 
@@ -406,19 +417,23 @@ impl VaeMetalOps {
         num_groups: usize,
         eps: f32,
     ) -> Result<(), MetalError> {
-        let c_u = u32::try_from(channels).map_err(|_| MetalError::Shape("c".to_owned()))?;
-        let s_u = u32::try_from(spatial).map_err(|_| MetalError::Shape("s".to_owned()))?;
-        let g_u = u32::try_from(num_groups).map_err(|_| MetalError::Shape("g".to_owned()))?;
+        let params = GroupNormParams {
+            batch: 1,
+            channels: u32::try_from(channels).map_err(|_| MetalError::Shape("c".to_owned()))?,
+            hw: u32::try_from(spatial).map_err(|_| MetalError::Shape("s".to_owned()))?,
+            num_groups: u32::try_from(num_groups).map_err(|_| MetalError::Shape("g".to_owned()))?,
+            eps,
+            has_affine: 1,
+            act_mode: 0,
+            _pad: 0,
+        };
         batch.set_pipeline(&self.group_norm_f32);
         batch.set_slice(0, x);
         batch.set_buffer(1, weight, 0);
         batch.set_buffer(2, bias, 0);
         batch.set_slice(3, y);
-        batch.set_bytes(4, &c_u);
-        batch.set_bytes(5, &s_u);
-        batch.set_bytes(6, &g_u);
-        batch.set_bytes(7, &eps);
-        batch.dispatch_threadgroups((num_groups, 1, 1), (256, 1, 1));
+        batch.set_bytes(4, &params);
+        batch.dispatch_threadgroups((num_groups, 1, 1), (128, 1, 1));
         Ok(())
     }
 
@@ -433,11 +448,17 @@ impl VaeMetalOps {
         y: BufferSlice<'_>,
         n: usize,
     ) -> Result<(), MetalError> {
-        let n_u = u32::try_from(n).map_err(|_| MetalError::Shape("n".to_owned()))?;
-        batch.set_pipeline(&self.silu_f32);
+        if n == 0 {
+            return Ok(());
+        }
+        let params = ElemwiseActParams {
+            count: u32::try_from(n).map_err(|_| MetalError::Shape("n".to_owned()))?,
+            act_mode: 1,
+        };
+        batch.set_pipeline(&self.vision_act_f32);
         batch.set_slice(0, x);
         batch.set_slice(1, y);
-        batch.set_bytes(2, &n_u);
+        batch.set_bytes(2, &params);
         batch.dispatch_threads((n, 1, 1), (n.min(256), 1, 1));
         Ok(())
     }
@@ -454,12 +475,19 @@ impl VaeMetalOps {
         out: BufferSlice<'_>,
         n: usize,
     ) -> Result<(), MetalError> {
-        let n_u = u32::try_from(n).map_err(|_| MetalError::Shape("n".to_owned()))?;
-        batch.set_pipeline(&self.add_f32);
+        if n == 0 {
+            return Ok(());
+        }
+        let params = AddScaledF32Params {
+            count: u32::try_from(n).map_err(|_| MetalError::Shape("n".to_owned()))?,
+            alpha: 1.0,
+            beta: 1.0,
+        };
+        batch.set_pipeline(&self.add_scaled_f32);
         batch.set_slice(0, a);
         batch.set_slice(1, b);
         batch.set_slice(2, out);
-        batch.set_bytes(3, &n_u);
+        batch.set_bytes(3, &params);
         batch.dispatch_threads((n, 1, 1), (n.min(256), 1, 1));
         Ok(())
     }
@@ -479,15 +507,21 @@ impl VaeMetalOps {
         channels: usize,
         len: usize,
     ) -> Result<(), MetalError> {
-        let c_u = u32::try_from(channels).map_err(|_| MetalError::Shape("c".to_owned()))?;
-        let l_u = u32::try_from(len).map_err(|_| MetalError::Shape("l".to_owned()))?;
-        batch.set_pipeline(&self.snake_beta_f32);
+        if channels == 0 || len == 0 {
+            return Ok(());
+        }
+        let params = AudioInferSnakeBetaParams {
+            channels: u32::try_from(channels).map_err(|_| MetalError::Shape("c".to_owned()))?,
+            seq_len: u32::try_from(len).map_err(|_| MetalError::Shape("l".to_owned()))?,
+            log_scale: 1,
+            pad0: 0,
+        };
+        batch.set_pipeline(&self.audio_infer_snake_beta_f32);
         batch.set_slice(0, x);
         batch.set_buffer(1, alpha, 0);
         batch.set_buffer(2, beta, 0);
         batch.set_slice(3, y);
-        batch.set_bytes(4, &c_u);
-        batch.set_bytes(5, &l_u);
+        batch.set_bytes(4, &params);
         batch.dispatch_threads((len, channels, 1), (len.min(64), channels.min(4), 1));
         Ok(())
     }
@@ -803,19 +837,29 @@ impl VaeMetalOps {
         if channels == 0 || h_in == 0 || w_in == 0 {
             return Ok(());
         }
-        let c_u = u32::try_from(channels).map_err(|_| MetalError::Shape("c".to_owned()))?;
-        let h_u = u32::try_from(h_in).map_err(|_| MetalError::Shape("h_in".to_owned()))?;
-        let w_u = u32::try_from(w_in).map_err(|_| MetalError::Shape("w_in".to_owned()))?;
-        batch.set_pipeline(&self.upsample_nearest_2x_f32);
+        let h_out = h_in
+            .checked_mul(2)
+            .ok_or_else(|| MetalError::Shape("h_out".to_owned()))?;
+        let w_out = w_in
+            .checked_mul(2)
+            .ok_or_else(|| MetalError::Shape("w_out".to_owned()))?;
+        let total = channels
+            .checked_mul(h_out)
+            .and_then(|v| v.checked_mul(w_out))
+            .ok_or_else(|| MetalError::Shape("upsample total".to_owned()))?;
+        let params = Resize2dParams {
+            bc_count: u32::try_from(channels).map_err(|_| MetalError::Shape("c".to_owned()))?,
+            h_in: u32::try_from(h_in).map_err(|_| MetalError::Shape("h_in".to_owned()))?,
+            w_in: u32::try_from(w_in).map_err(|_| MetalError::Shape("w_in".to_owned()))?,
+            h_out: u32::try_from(h_out).map_err(|_| MetalError::Shape("h_out".to_owned()))?,
+            w_out: u32::try_from(w_out).map_err(|_| MetalError::Shape("w_out".to_owned()))?,
+            clamp_01: 0,
+        };
+        batch.set_pipeline(&self.upsample_nearest_f32);
         batch.set_slice(0, x);
         batch.set_slice(1, y);
-        batch.set_bytes(2, &c_u);
-        batch.set_bytes(3, &h_u);
-        batch.set_bytes(4, &w_u);
-        batch.dispatch_threads(
-            (w_in * 2, h_in * 2, channels),
-            ((w_in * 2).min(16), (h_in * 2).min(16), 1),
-        );
+        batch.set_bytes(2, &params);
+        batch.dispatch_threads((total, 1, 1), (total.min(256), 1, 1));
         Ok(())
     }
 
@@ -866,11 +910,14 @@ impl VaeMetalOps {
         if n == 0 {
             return Ok(());
         }
-        let n_u = u32::try_from(n).map_err(|_| MetalError::Shape("n".to_owned()))?;
-        batch.set_pipeline(&self.copy_f32);
+        let params = ElemwiseActParams {
+            count: u32::try_from(n).map_err(|_| MetalError::Shape("n".to_owned()))?,
+            act_mode: 0,
+        };
+        batch.set_pipeline(&self.vision_act_f32);
         batch.set_slice(0, src);
         batch.set_slice(1, dst);
-        batch.set_bytes(2, &n_u);
+        batch.set_bytes(2, &params);
         batch.dispatch_threads((n, 1, 1), (n.min(256), 1, 1));
         Ok(())
     }
@@ -891,13 +938,17 @@ impl VaeMetalOps {
         if n == 0 {
             return Ok(());
         }
-        let n_u = u32::try_from(n).map_err(|_| MetalError::Shape("n".to_owned()))?;
+        let params = AddScaledF32Params {
+            count: u32::try_from(n).map_err(|_| MetalError::Shape("n".to_owned()))?,
+            alpha: src_scale,
+            beta: dst_scale,
+        };
         batch.set_pipeline(&self.add_scaled_f32);
         batch.set_slice(0, src);
-        batch.set_slice(1, dst);
-        batch.set_bytes(2, &n_u);
-        batch.set_bytes(3, &src_scale);
-        batch.set_bytes(4, &dst_scale);
+        // When `dst_scale == 0.0`, avoid reading potentially NaN-initialized `dst`.
+        batch.set_slice(1, if dst_scale == 0.0 { src } else { dst });
+        batch.set_slice(2, dst);
+        batch.set_bytes(3, &params);
         batch.dispatch_threads((n, 1, 1), (n.min(256), 1, 1));
         Ok(())
     }
@@ -917,17 +968,21 @@ impl VaeMetalOps {
         if channels == 0 || spatial == 0 {
             return Ok(());
         }
-        let c_u = u32::try_from(channels).map_err(|_| MetalError::Shape("channels".to_owned()))?;
-        let s_u = u32::try_from(spatial).map_err(|_| MetalError::Shape("spatial".to_owned()))?;
-        batch.set_pipeline(&self.cthw_f32_to_thwc_bf16);
+        let total = channels
+            .checked_mul(spatial)
+            .ok_or_else(|| MetalError::Shape("cthw total".to_owned()))?;
+        let params = LayoutPermuteParams {
+            batch: 1,
+            channels: u32::try_from(channels)
+                .map_err(|_| MetalError::Shape("channels".to_owned()))?,
+            hw: u32::try_from(spatial).map_err(|_| MetalError::Shape("spatial".to_owned()))?,
+            act_mode: 0,
+        };
+        batch.set_pipeline(&self.nchw_f32_to_nhwc_bf16);
         batch.set_slice(0, src);
         batch.set_slice(1, dst);
-        batch.set_bytes(2, &c_u);
-        batch.set_bytes(3, &s_u);
-        batch.dispatch_threads(
-            (channels, spatial, 1),
-            (channels.min(32), spatial.min(8), 1),
-        );
+        batch.set_bytes(2, &params);
+        batch.dispatch_threads((total, 1, 1), (total.min(256), 1, 1));
         Ok(())
     }
 }

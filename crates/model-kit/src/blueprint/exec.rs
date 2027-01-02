@@ -12,7 +12,10 @@ use tensa_ops::{
 };
 
 use super::{
-    gpu_ops::BlueprintGpuOps,
+    BlueprintInput, BlueprintOutput, BlueprintReadout,
+    cpu_exec::host_softmax_topk,
+    gpu_ops::{BlueprintGpuOps, read_blueprint_output},
+    lora::{BlueprintLoraOverlay, LayerLoraOverlay},
     scratch::BlueprintScratch,
     spec::{ChannelMixerSpec, DecoderBlueprint, LayerBlueprint, MoeRouterSpec, PosEncodingSpec},
     weights::{BlueprintLayerWeights, BlueprintWeights, ChannelWeights, SparseMoeWeights},
@@ -53,25 +56,44 @@ fn can_use_constant_decode_graph<B: Backend>(
     all_fused_kv && softmax_moe_on_gpu
 }
 
-/// Runs a single-token (`tokens.len() == 1`) or multi-token prefill forward pass on GPU via
+/// Runs a single-token (`input.len() == 1`) or multi-token prefill forward pass on GPU via
 /// `tensa-ops`, writing new KV rows into `kv_cache` at `start_pos..start_pos + m` and returning
-/// the final-position FP32 vocabulary logits `[vocab_size]`.
+/// the requested [`BlueprintOutput`].
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn forward_gpu<B: Backend>(
     dev: &B,
     ops: &BlueprintGpuOps<B>,
     bp: &DecoderBlueprint,
     weights: &BlueprintWeights<B>,
+    lora: Option<&BlueprintLoraOverlay<B>>,
     kv_cache: &mut UnifiedKvCache<B>,
     step_graph: &mut DecodeStepGraph<B>,
     scratch: &mut BlueprintScratch<B>,
-    tokens: &[u32],
+    input: BlueprintInput<'_>,
     start_pos: usize,
-) -> Result<Vec<f32>> {
-    let m = tokens.len();
-    scratch.ensure_batch_cap(dev, bp, m)?;
+    readout: BlueprintReadout,
+    bidirectional: bool,
+) -> Result<BlueprintOutput> {
+    let m = input.len();
+    let is_tokens = matches!(input, BlueprintInput::Tokens(_));
+    let mut reallocated = scratch.ensure_batch_cap(dev, bp, m)?;
+    if let Some(lo) = lora
+        && !lo.is_empty()
+    {
+        let need = tensa_ops::RuntimeLoraOverlay::<B>::scratch_bytes_fused(m, lo.max_rank());
+        reallocated |= scratch.ensure_lora_scratch(dev, need)?;
+    }
+    if readout == BlueprintReadout::AllArgmax {
+        scratch.ensure_argmax_scratch(dev, bp.vocab_size, m)?;
+    }
+    if reallocated {
+        step_graph.invalidate();
+    }
 
-    dev.write_device_slice(&mut scratch.token_ids, tokens)?;
+    match input {
+        BlueprintInput::Tokens(tokens) => dev.write_device_slice(&mut scratch.token_ids, tokens)?,
+        BlueprintInput::EmbedsBf16(embeds, _) => dev.write_device_slice(&mut scratch.h, embeds)?,
+    }
     let mut pos_u32 = Vec::with_capacity(m);
     let mut pos3 = Vec::with_capacity(m * 3);
     for t in 0..m {
@@ -99,18 +121,23 @@ pub(crate) fn forward_gpu<B: Backend>(
     }
 
     if m > 1 {
-        let stride = start_pos + m;
-        let mut table = vec![0_u32; m * stride];
-        let mut lens = Vec::with_capacity(m);
-        for t in 0..m {
-            let cnt = start_pos + t + 1;
-            lens.push(u32::try_from(cnt).unwrap_or(0));
-            for s in 0..cnt {
-                table[t * stride + s] = u32::try_from(s).unwrap_or(0);
+        if bidirectional {
+            let lens = vec![u32::try_from(m).unwrap_or(0); m];
+            dev.write_device_slice(&mut scratch.prefill_lens, &lens)?;
+        } else {
+            let stride = start_pos + m;
+            let mut table = vec![0_u32; m * stride];
+            let mut lens = Vec::with_capacity(m);
+            for t in 0..m {
+                let cnt = start_pos + t + 1;
+                lens.push(u32::try_from(cnt).unwrap_or(0));
+                for s in 0..cnt {
+                    table[t * stride + s] = u32::try_from(s).unwrap_or(0);
+                }
             }
+            dev.write_device_slice(&mut scratch.prefill_slot_table, &table)?;
+            dev.write_device_slice(&mut scratch.prefill_lens, &lens)?;
         }
-        dev.write_device_slice(&mut scratch.prefill_slot_table, &table)?;
-        dev.write_device_slice(&mut scratch.prefill_lens, &lens)?;
     }
 
     let needs_host_moe_router = bp.layers.iter().any(|l| {
@@ -123,7 +150,12 @@ pub(crate) fn forward_gpu<B: Backend>(
         )
     }) && ops.moe_router_softmax.is_none();
 
-    if m == 1 && !needs_host_moe_router {
+    if m == 1
+        && is_tokens
+        && !needs_host_moe_router
+        && !bidirectional
+        && readout == BlueprintReadout::LastLogits
+    {
         let gkey = if can_use_constant_decode_graph(bp, ops) {
             decode_graph_key(&[0, 1])
         } else {
@@ -131,21 +163,43 @@ pub(crate) fn forward_gpu<B: Backend>(
             decode_graph_key(&[slot0 as u64, 1])
         };
         step_graph.run_or_capture_sync(gkey, || {
-            encode_and_submit_single_batch(dev, ops, bp, weights, kv_cache, scratch, m, start_pos)
+            encode_and_submit_single_batch(
+                dev, ops, bp, weights, lora, kv_cache, scratch, m, start_pos, readout, false, true,
+            )
         })?;
     } else if !needs_host_moe_router {
-        encode_and_submit_single_batch(dev, ops, bp, weights, kv_cache, scratch, m, start_pos)?;
+        encode_and_submit_single_batch(
+            dev,
+            ops,
+            bp,
+            weights,
+            lora,
+            kv_cache,
+            scratch,
+            m,
+            start_pos,
+            readout,
+            bidirectional,
+            is_tokens,
+        )?;
     } else {
-        run_with_host_softmax_moe_fallback(dev, ops, bp, weights, kv_cache, scratch, m, start_pos)?;
+        run_with_host_softmax_moe_fallback(
+            dev,
+            ops,
+            bp,
+            weights,
+            lora,
+            kv_cache,
+            scratch,
+            m,
+            start_pos,
+            readout,
+            bidirectional,
+            is_tokens,
+        )?;
     }
 
-    let mut logits = vec![0.0_f32; bp.vocab_size];
-    let mut raw = vec![0_u8; bp.vocab_size.saturating_mul(4)];
-    dev.read_device_bytes_at(&scratch.logits_f32, 0, &mut raw)?;
-    for (dst, &chunk) in logits.iter_mut().zip(raw.as_chunks::<4>().0.iter()) {
-        *dst = f32::from_le_bytes(chunk);
-    }
-    Ok(logits)
+    read_blueprint_output(dev, bp, scratch, m, readout)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -154,34 +208,40 @@ fn encode_and_submit_single_batch<B: Backend>(
     ops: &BlueprintGpuOps<B>,
     bp: &DecoderBlueprint,
     weights: &BlueprintWeights<B>,
+    lora: Option<&BlueprintLoraOverlay<B>>,
     kv_cache: &UnifiedKvCache<B>,
     scratch: &BlueprintScratch<B>,
     m: usize,
     start_pos: usize,
+    readout: BlueprintReadout,
+    bidirectional: bool,
+    run_embed: bool,
 ) -> Result<()> {
-    let d = bp.hidden_size;
-    let h_bytes = m.saturating_mul(d).saturating_mul(2);
     let mut batch = dev.begin(BatchOptions::default())?;
-
-    ops.dense.embed_lookup_bf16(
-        &mut batch,
-        scratch.token_ids.slice(0, m * 4)?,
-        weights.embed_tokens.view(),
-        scratch.h.slice(0, h_bytes)?,
-        m,
-        d,
-        bp.vocab_size,
-        bp.embed_scale,
-    )?;
-
-    for (l_idx, (layer_bp, lw)) in bp.layers.iter().zip(&weights.layers).enumerate() {
-        encode_attn_and_pre_ffn_gpu(
-            &mut batch, ops, bp, layer_bp, lw, kv_cache, scratch, l_idx, m, start_pos,
-        )?;
-        encode_channel_and_residual_gpu(&mut batch, ops, bp, layer_bp, lw, scratch, m)?;
+    if run_embed {
+        ops.encode_embed(&mut batch, bp, weights, scratch, m)?;
     }
 
-    encode_readout_gpu(&mut batch, ops, bp, weights, scratch, m)?;
+    for (l_idx, (layer_bp, lw)) in bp.layers.iter().zip(&weights.layers).enumerate() {
+        let layer_lora = lora.and_then(|lo| lo.layer(l_idx));
+        encode_attn_and_pre_ffn_gpu(
+            &mut batch,
+            ops,
+            bp,
+            layer_bp,
+            lw,
+            layer_lora,
+            kv_cache,
+            scratch,
+            l_idx,
+            m,
+            start_pos,
+            bidirectional,
+        )?;
+        encode_channel_and_residual_gpu(&mut batch, ops, bp, layer_bp, lw, layer_lora, scratch, m)?;
+    }
+
+    ops.encode_readout(&mut batch, bp, weights, scratch, m, readout)?;
     batch.commit_and_wait()?;
     Ok(())
 }
@@ -193,12 +253,19 @@ fn encode_attn_and_pre_ffn_gpu<B: Backend>(
     bp: &DecoderBlueprint,
     layer_bp: &LayerBlueprint,
     lw: &BlueprintLayerWeights<B>,
+    layer_lora: Option<&LayerLoraOverlay<B>>,
     kv_cache: &UnifiedKvCache<B>,
     scratch: &BlueprintScratch<B>,
     l_idx: usize,
     m: usize,
     start_pos: usize,
+    bidirectional: bool,
 ) -> Result<()> {
+    let lora_sv = scratch.lora_scratch.as_ref().map(DeviceBuffer::view);
+    let q_lora = layer_lora.and_then(|l| l.q_proj.as_ref());
+    let k_lora = layer_lora.and_then(|l| l.k_proj.as_ref());
+    let v_lora = layer_lora.and_then(|l| l.v_proj.as_ref());
+    let o_lora = layer_lora.and_then(|l| l.o_proj.as_ref());
     let d = bp.hidden_size;
     let h_bytes = m.saturating_mul(d).saturating_mul(2);
     let h_elems = m.saturating_mul(d);
@@ -234,6 +301,8 @@ fn encode_attn_and_pre_ffn_gpu<B: Backend>(
             scratch.qkv.slice(0, q_bytes)?,
             scratch.ones.view(),
             1,
+            q_lora,
+            lora_sv.map(B::reborrow),
         )?;
         ops.linear_proj(
             batch,
@@ -242,6 +311,8 @@ fn encode_attn_and_pre_ffn_gpu<B: Backend>(
             scratch.qkv.slice(q_bytes, kv_bytes)?,
             scratch.ones.view(),
             1,
+            k_lora,
+            lora_sv.map(B::reborrow),
         )?;
         ops.linear_proj(
             batch,
@@ -250,6 +321,8 @@ fn encode_attn_and_pre_ffn_gpu<B: Backend>(
             scratch.qkv.slice(q_bytes + kv_bytes, kv_bytes)?,
             scratch.ones.view(),
             1,
+            v_lora,
+            lora_sv.map(B::reborrow),
         )?;
         let PosEncodingSpec::Rope { theta, .. } = layer_bp.pos_encoding;
         let q_norm_v = lw
@@ -290,6 +363,8 @@ fn encode_attn_and_pre_ffn_gpu<B: Backend>(
             scratch.q.slice(0, q_bytes)?,
             scratch.ones.view(),
             m,
+            q_lora,
+            lora_sv.map(B::reborrow),
         )?;
         ops.linear_proj(
             batch,
@@ -298,6 +373,8 @@ fn encode_attn_and_pre_ffn_gpu<B: Backend>(
             scratch.k.slice(0, kv_bytes)?,
             scratch.ones.view(),
             m,
+            k_lora,
+            lora_sv.map(B::reborrow),
         )?;
         ops.linear_proj(
             batch,
@@ -306,6 +383,8 @@ fn encode_attn_and_pre_ffn_gpu<B: Backend>(
             scratch.v.slice(0, kv_bytes)?,
             scratch.ones.view(),
             m,
+            v_lora,
+            lora_sv.map(B::reborrow),
         )?;
         if let (Some(qn), Some(kn)) = (&lw.attn.q_norm, &lw.attn.k_norm) {
             ops.dense.rmsnorm_bf16(
@@ -381,6 +460,12 @@ fn encode_attn_and_pre_ffn_gpu<B: Backend>(
             None => scratch.static_full_slots.view(),
         };
         (slots, scratch.layer_kv_lens[l_idx].slice(0, 4)?, 0_u32)
+    } else if bidirectional {
+        (
+            scratch.static_full_slots.view(),
+            scratch.prefill_lens.slice(0, m * 4)?,
+            0_u32,
+        )
     } else {
         let stride = start_pos + m;
         (
@@ -414,6 +499,8 @@ fn encode_attn_and_pre_ffn_gpu<B: Backend>(
         scratch.proj_out.slice(0, h_bytes)?,
         scratch.ones.view(),
         m,
+        o_lora,
+        lora_sv,
     )?;
     if layer_bp.norm_placement == NormPlacement::PreAndPostNorm
         && let Some(ref pan) = lw.post_attn_norm
@@ -502,6 +589,8 @@ fn encode_moe_experts_and_residual<B: Backend>(
                 m,
                 sh_inter,
                 false,
+                None,
+                None,
             )?;
             Some(sh_o.slice(0, h_bytes)?)
         } else {
@@ -570,17 +659,20 @@ fn finish_ffn_residual_gpu<B: Backend>(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn encode_channel_and_residual_gpu<B: Backend>(
     batch: &mut B::Batch,
     ops: &BlueprintGpuOps<B>,
     bp: &DecoderBlueprint,
     layer_bp: &LayerBlueprint,
     lw: &BlueprintLayerWeights<B>,
+    layer_lora: Option<&LayerLoraOverlay<B>>,
     scratch: &BlueprintScratch<B>,
     m: usize,
 ) -> Result<()> {
     let d = bp.hidden_size;
     let h_bytes = m.saturating_mul(d).saturating_mul(2);
+    let lora_sv = scratch.lora_scratch.as_ref().map(DeviceBuffer::view);
     match (&layer_bp.channel_mixer, &lw.channel) {
         (ChannelMixerSpec::DenseSwiGlu { intermediate_size }, ChannelWeights::Dense(ffn)) => {
             let ib = m * intermediate_size * 2;
@@ -595,6 +687,8 @@ fn encode_channel_and_residual_gpu<B: Backend>(
                 m,
                 *intermediate_size,
                 false,
+                layer_lora,
+                lora_sv,
             )?;
             finish_ffn_residual_gpu(batch, ops, bp, layer_bp, lw, scratch, m)
         }
@@ -611,6 +705,8 @@ fn encode_channel_and_residual_gpu<B: Backend>(
                 m,
                 *intermediate_size,
                 true,
+                layer_lora,
+                lora_sv,
             )?;
             finish_ffn_residual_gpu(batch, ops, bp, layer_bp, lw, scratch, m)
         }
@@ -768,72 +864,6 @@ fn encode_channel_and_residual_gpu<B: Backend>(
     }
 }
 
-fn encode_readout_gpu<B: Backend>(
-    batch: &mut B::Batch,
-    ops: &BlueprintGpuOps<B>,
-    bp: &DecoderBlueprint,
-    weights: &BlueprintWeights<B>,
-    scratch: &BlueprintScratch<B>,
-    m: usize,
-) -> Result<()> {
-    let d = bp.hidden_size;
-    let v = bp.vocab_size;
-    let last_off = (m - 1).saturating_mul(d).saturating_mul(2);
-    ops.dense.rmsnorm_bf16(
-        batch,
-        scratch.h.slice(last_off, d * 2)?,
-        weights.final_norm.view(),
-        scratch.last_h.slice(0, d * 2)?,
-        1,
-        d,
-        bp.final_norm.eps(),
-    )?;
-    match &weights.lm_head {
-        Some(lm_w) => {
-            lm_w.linear_bf16_with(
-                batch,
-                &ops.quant,
-                scratch.last_h.slice(0, d * 2)?,
-                scratch.logits_bf16.slice(0, v * 2)?,
-                1,
-                |enc, xv, wv, yv, mm, kk, nn| {
-                    ops.dense
-                        .linear_bf16(enc, xv, wv, None, yv, mm, kk, nn, true)
-                },
-            )?;
-        }
-        None => {
-            ops.dense.linear_bf16(
-                batch,
-                scratch.last_h.slice(0, d * 2)?,
-                weights.embed_tokens.view(),
-                None,
-                scratch.logits_bf16.slice(0, v * 2)?,
-                1,
-                d,
-                v,
-                true,
-            )?;
-        }
-    }
-    if let Some(cap) = bp.final_logit_softcap {
-        ops.softcap_dispatch(
-            batch,
-            scratch.logits_bf16.slice(0, v * 2)?,
-            scratch.logits_bf16.slice(0, v * 2)?,
-            v,
-            cap,
-        )?;
-    }
-    ops.dense.bf16_to_f32(
-        batch,
-        scratch.logits_bf16.slice(0, v * 2)?,
-        scratch.logits_f32.slice(0, v * 4)?,
-        v,
-    )?;
-    Ok(())
-}
-
 /// Fallback used ONLY on standalone Metal builds where `tensa-ops/train` (and therefore
 /// `moe_router_topk_softmax_fwd_f32`) was not compiled into the metallib. On CUDA and full
 /// workspace builds, `moe_router_topk_softmax_fwd_f32` is always present and the single-batch
@@ -844,29 +874,38 @@ fn run_with_host_softmax_moe_fallback<B: Backend>(
     ops: &BlueprintGpuOps<B>,
     bp: &DecoderBlueprint,
     weights: &BlueprintWeights<B>,
+    lora: Option<&BlueprintLoraOverlay<B>>,
     kv_cache: &UnifiedKvCache<B>,
     scratch: &mut BlueprintScratch<B>,
     m: usize,
     start_pos: usize,
+    readout: BlueprintReadout,
+    bidirectional: bool,
+    run_embed: bool,
 ) -> Result<()> {
     let d = bp.hidden_size;
     let h_bytes = m.saturating_mul(d).saturating_mul(2);
 
     let mut batch = dev.begin(BatchOptions::default())?;
-    ops.dense.embed_lookup_bf16(
-        &mut batch,
-        scratch.token_ids.slice(0, m * 4)?,
-        weights.embed_tokens.view(),
-        scratch.h.slice(0, h_bytes)?,
-        m,
-        d,
-        bp.vocab_size,
-        bp.embed_scale,
-    )?;
+    if run_embed {
+        ops.encode_embed(&mut batch, bp, weights, scratch, m)?;
+    }
 
     for (l_idx, (layer_bp, lw)) in bp.layers.iter().zip(&weights.layers).enumerate() {
+        let layer_lora = lora.and_then(|lo| lo.layer(l_idx));
         encode_attn_and_pre_ffn_gpu(
-            &mut batch, ops, bp, layer_bp, lw, kv_cache, scratch, l_idx, m, start_pos,
+            &mut batch,
+            ops,
+            bp,
+            layer_bp,
+            lw,
+            layer_lora,
+            kv_cache,
+            scratch,
+            l_idx,
+            m,
+            start_pos,
+            bidirectional,
         )?;
 
         if let (
@@ -931,49 +970,13 @@ fn run_with_host_softmax_moe_fallback<B: Backend>(
                 *shared_expert_intermediate_size,
             )?;
         } else {
-            encode_channel_and_residual_gpu(&mut batch, ops, bp, layer_bp, lw, scratch, m)?;
+            encode_channel_and_residual_gpu(
+                &mut batch, ops, bp, layer_bp, lw, layer_lora, scratch, m,
+            )?;
         }
     }
 
-    encode_readout_gpu(&mut batch, ops, bp, weights, scratch, m)?;
+    ops.encode_readout(&mut batch, bp, weights, scratch, m, readout)?;
     batch.commit_and_wait()?;
     Ok(())
-}
-
-pub(crate) fn host_softmax_topk(
-    logits: &[f32],
-    m: usize,
-    num_experts: usize,
-    top_k: usize,
-    norm_topk_prob: bool,
-) -> (Vec<u32>, Vec<f32>) {
-    let mut idxs = Vec::with_capacity(m * top_k);
-    let mut ws = Vec::with_capacity(m * top_k);
-    for t in 0..m {
-        let row = &logits[t * num_experts..(t + 1) * num_experts];
-        let max_v = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-        let mut probs: Vec<(usize, f32)> = row
-            .iter()
-            .enumerate()
-            .map(|(e, &v)| (e, (v - max_v).exp()))
-            .collect();
-        let sum: f32 = probs.iter().map(|(_, p)| *p).sum();
-        let inv = if sum > 0.0 { 1.0 / sum } else { 0.0 };
-        for (_, p) in &mut probs {
-            *p *= inv;
-        }
-        probs.sort_by(|(ea, pa), (eb, pb)| pb.total_cmp(pa).then_with(|| ea.cmp(eb)));
-        let top = &probs[..top_k.min(probs.len())];
-        let top_sum: f32 = top.iter().map(|(_, p)| *p).sum();
-        let scale = if norm_topk_prob && top_sum > 0.0 {
-            1.0 / top_sum
-        } else {
-            1.0
-        };
-        for &(e, p) in top {
-            idxs.push(u32::try_from(e).unwrap_or(0));
-            ws.push(p * scale);
-        }
-    }
-    (idxs, ws)
 }

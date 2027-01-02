@@ -19,6 +19,8 @@ pub use error::{FluxError, Result};
 pub use lora::{LoraAdapter, LoraLayer, merge_loras_into_bf16};
 pub use pipeline::{FluxCheckpointPaths, FluxPipeline, GeneratedImage};
 pub use rope::{FluxRopeTable, precompute_flux_rope};
+pub use tensa_model_kit::diffusion::{AutoencoderKlConfig, AutoencoderKlDecoder, VaeTileConfig};
+pub use tensa_ops::RuntimeLoraOverlay;
 pub use vae::{
     FLUX_VAE_SCALING_FACTOR, FLUX_VAE_SHIFT_FACTOR, FluxVaeSummary, group_norm_silu_chw,
     inspect_flux_vae, unpatchify_and_unscale_latent, upsample_nearest_2x_chw,

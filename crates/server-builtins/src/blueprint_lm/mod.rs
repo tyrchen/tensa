@@ -1,0 +1,144 @@
+//! Native declarative CausalLM (`llama`, `mistral`, `qwen2`, `qwen3`, `qwen3_moe`, `mixtral`,
+//! `glm4`, `chatglm`, `gemma2`, `gemma3`) chat server backend powered by
+//! [`tensa_model_kit::BlueprintDecoderModel`] and [`crate::chat_runtime`].
+#![forbid(unsafe_code)]
+
+pub mod engine;
+
+use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::Duration};
+
+use tensa::ops::LoadTimeQuantBits;
+use tensa_core::Backend;
+use tensa_runtime::{
+    LoadedModel, ModelDescriptor, ModelLoader, Result as RuntimeResult, RuntimeError,
+};
+
+pub use self::engine::{
+    BlueprintLmDelta, BlueprintLmEngine, BlueprintLmGenerationOptions, BlueprintLmGenerationResult,
+    BlueprintLmMessage, BlueprintLmRole, BlueprintPromptEncoder,
+};
+pub use crate::chat_runtime::token_lm::TokenLmExecutor as BlueprintLmExecutor;
+use crate::chat_runtime::{
+    ChatApiError, ChatBoxFuture,
+    token_lm::{
+        DirectTokenLmExecutor, LoadedTokenLmModel, TokenLmAppState, TokenLmChatInput,
+        TokenLmCompletionInput, TokenLmFamily, TokenLmStreamEvent, record_token_lm_generation,
+    },
+};
+
+/// Default maximum HTTP request body size for Blueprint LM chat requests (16 MiB).
+pub const DEFAULT_BLUEPRINT_MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
+/// Default maximum logical context window when not explicitly configured.
+pub const DEFAULT_BLUEPRINT_MAX_CONTEXT: usize = 32_768;
+
+/// Boxed `Send` future returned by object-safe [`BlueprintLmExecutor`] methods.
+pub type BoxFuture<'a, T> = ChatBoxFuture<'a, T>;
+/// Structured API error matching OpenAI and Anthropic JSON error envelopes.
+pub type BlueprintLmApiError = ChatApiError;
+/// Chat generation request payload passed to [`BlueprintLmExecutor`].
+pub type BlueprintLmChatInput = TokenLmChatInput;
+/// Raw text completion request payload passed to [`BlueprintLmExecutor`].
+pub type BlueprintLmCompletionInput = TokenLmCompletionInput;
+/// Streaming event sent from the inference worker to the HTTP SSE responder.
+pub type BlueprintLmStreamEvent = TokenLmStreamEvent;
+
+crate::define_family_metrics!(BlueprintLmFamily, BlueprintLmMetrics, "blueprint_lm");
+
+impl TokenLmFamily for BlueprintLmFamily {
+    const FAMILY_SLUG: &'static str = "blueprint-lm";
+    const LABEL: &'static str = "Blueprint LM";
+    type GpuEngine = BlueprintLmEngine<tensa::DefaultBackend>;
+
+    fn matches_model(model_id: &str, requested: &str) -> bool {
+        let trimmed = requested.trim();
+        trimmed == model_id || trimmed.eq_ignore_ascii_case("blueprint-lm")
+    }
+}
+
+impl BlueprintLmMetrics {
+    /// Records telemetry from a completed generation run.
+    pub fn record_generation(&self, res: &BlueprintLmGenerationResult, elapsed: Duration) {
+        record_token_lm_generation(self, res, elapsed);
+    }
+}
+
+/// GPU-resident Blueprint LM chat model managed by [`tensa_runtime::ModelManager`].
+pub type LoadedBlueprintLmModel = LoadedTokenLmModel<BlueprintLmFamily>;
+
+/// Direct backend-generic [`BlueprintLmExecutor`] wrapping a resident [`BlueprintLmEngine<B>`].
+pub type DirectBlueprintLmExecutor<B> =
+    DirectTokenLmExecutor<BlueprintLmEngine<B>, BlueprintLmFamily>;
+
+/// Shared application state attached to `tensa-server` for Blueprint LM chat endpoints.
+pub type BlueprintLmAppState = TokenLmAppState<BlueprintLmFamily>;
+
+/// On-demand [`ModelLoader`] loading a declarative Blueprint LM checkpoint onto
+/// [`tensa::DefaultBackend`].
+#[derive(Debug)]
+pub struct BlueprintLmModelLoader {
+    backend: Arc<tensa::DefaultBackend>,
+    model_dir: PathBuf,
+    max_context: usize,
+    default_quant: LoadTimeQuantBits,
+    metrics: Arc<BlueprintLmMetrics>,
+}
+
+impl BlueprintLmModelLoader {
+    /// Creates an on-demand loader for `model_dir`.
+    #[must_use]
+    pub fn new(
+        backend: Arc<tensa::DefaultBackend>,
+        model_dir: PathBuf,
+        max_context: usize,
+        default_quant: LoadTimeQuantBits,
+        metrics: Arc<BlueprintLmMetrics>,
+    ) -> Self {
+        Self {
+            backend,
+            model_dir,
+            max_context,
+            default_quant,
+            metrics,
+        }
+    }
+}
+
+impl ModelLoader for BlueprintLmModelLoader {
+    fn load(&self, desc: &ModelDescriptor) -> RuntimeResult<Box<dyn LoadedModel>> {
+        let model_id = desc.id.clone();
+        let model_dir = desc
+            .source_path
+            .clone()
+            .unwrap_or_else(|| self.model_dir.clone());
+        let engine = self
+            .backend
+            .with_autoreleasepool(|| {
+                BlueprintLmEngine::load_gpu(
+                    Arc::clone(&self.backend),
+                    &model_dir,
+                    self.max_context,
+                    self.default_quant,
+                )
+            })
+            .map_err(|reason| RuntimeError::LoadFailed {
+                id: model_id.clone(),
+                reason,
+            })?;
+        let memory_bytes = engine.resident_bytes();
+        let bp = engine.blueprint();
+        let mut runtime_metadata = BTreeMap::new();
+        runtime_metadata.insert("engine".to_owned(), "tensa-model-kit-blueprint".to_owned());
+        runtime_metadata.insert("model_type".to_owned(), bp.model_type.clone());
+        runtime_metadata.insert("family".to_owned(), format!("{:?}", bp.family));
+        runtime_metadata.insert("layers".to_owned(), bp.num_layers().to_string());
+        runtime_metadata.insert("max_ctx".to_owned(), engine.max_context().to_string());
+        Ok(Box::new(LoadedBlueprintLmModel::new(
+            engine,
+            Arc::clone(&self.backend),
+            Arc::clone(&self.metrics),
+            model_id,
+            memory_bytes,
+            runtime_metadata,
+        )))
+    }
+}

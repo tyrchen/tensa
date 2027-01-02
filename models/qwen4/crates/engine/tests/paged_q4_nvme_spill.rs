@@ -3,66 +3,55 @@
 //! zero temp-file leak verification (`clade:DES-458`).
 #![forbid(unsafe_code)]
 
+mod common;
+
 #[cfg(target_os = "macos")]
 mod metal_tests {
+    use std::path::PathBuf;
+
     use anyhow::Result;
     use half::bf16;
     use qwen4_rs_conformance::support::bf16_buffer;
     use qwen4_rs_reference::Rng;
     use tensa_metal::MetalContext;
     use tensa_qwen4::engine::{
-        DEFAULT_MAX_SPILL_BYTES, GdnStateDtype, LayerCache, ModelCache, NvmeColdStore, PAGE_MASK,
-        PAGE_SHIFT, PAGE_TOKENS, PageTable, PagedKvConfig, QsaKvMode, TextConfig,
-        default_spill_dir, partition_indices_by_hot_pages, q4_page_bytes,
+        DEFAULT_MAX_SPILL_BYTES, EvictedPage, GdnStateDtype, LayerCache, ModelCache, NvmeColdStore,
+        PAGE_MASK, PAGE_SHIFT, PAGE_TOKENS, PageTable, PagedKvConfig, QsaKvMode, default_spill_dir,
+        partition_indices_by_hot_pages, q4_page_bytes,
     };
     use tensa_qwen4_backend::{
         Backend, CommandList, DeviceBuffer, IndexerParams, Placement, QsaParams, QsaRemapParams,
         Qwen4Kernels,
     };
 
-    fn qwen4_35b_text_config() -> Result<TextConfig> {
-        let mut layer_types = Vec::with_capacity(40);
-        for i in 0..40 {
-            layer_types.push(if (i + 1) % 4 == 0 {
-                "full_attention"
-            } else {
-                "linear_attention"
-            });
-        }
-        let json = serde_json::json!({
-            "hidden_size": 2048,
-            "num_hidden_layers": 40,
-            "num_attention_heads": 16,
-            "num_key_value_heads": 2,
-            "head_dim": 256,
-            "vocab_size": 248320,
-            "rms_norm_eps": 1e-6,
-            "layer_types": layer_types,
-            "linear_conv_kernel_dim": 4,
-            "linear_key_head_dim": 128,
-            "linear_value_head_dim": 128,
-            "linear_num_key_heads": 16,
-            "linear_num_value_heads": 32,
-            "num_experts": 256,
-            "num_experts_per_tok": 8,
-            "moe_intermediate_size": 512,
-            "shared_expert_intermediate_size": 512,
-            "hc_count": 4,
-            "hc_lowrank_dim": 128,
-            "ngram_size": 3,
-            "heads_per_ngram": 8,
-            "ple_conv_kernel_size": 3,
-            "ple_layer_ids": [1],
-            "indexer_n_heads": 4,
-            "indexer_head_dim": 128,
-            "indexer_compress_ratio": 4,
-            "indexer_budget": 2048,
-            "rope_parameters": {
-                "partial_rotary_factor": 0.25,
-                "rope_theta": 1000000.0
+    use super::common::config::qwen4_35b_text_config;
+
+    fn flush_dirty_evictions(
+        evicted: &[EvictedPage],
+        kv_buf: &<MetalContext as Backend>::Buffer,
+        page_bytes: usize,
+        cold_store: &mut NvmeColdStore,
+    ) -> Result<()> {
+        if evicted.iter().any(|e| e.dirty) {
+            let bytes = kv_buf.as_bytes()?;
+            for ev in evicted {
+                if ev.dirty {
+                    let off = (ev.phys_page as usize) * page_bytes;
+                    cold_store.write_page(ev.logical_page, &bytes[off..off + page_bytes])?;
+                }
             }
-        });
-        Ok(serde_json::from_value(json)?)
+        }
+        Ok(())
+    }
+
+    fn first_spill_path(cache: &ModelCache<MetalContext>) -> Option<PathBuf> {
+        cache.layers.iter().find_map(|l| match l {
+            LayerCache::QsaPagedQ4 {
+                cold_store: Some(cs),
+                ..
+            } => cs.spill_path(),
+            _ => None,
+        })
     }
 
     #[test]
@@ -137,15 +126,7 @@ mod metal_tests {
 
             pt_nvme.unpin_all();
             let (slots_nvme, ev_nvme) = pt_nvme.prepare_write_slots(offset, s)?;
-            if ev_nvme.iter().any(|e| e.dirty) {
-                let bytes = kv_nvme.as_bytes()?;
-                for ev in &ev_nvme {
-                    if ev.dirty {
-                        let off = (ev.phys_page as usize) * page_bytes;
-                        cold_store.write_page(ev.logical_page, &bytes[off..off + page_bytes])?;
-                    }
-                }
-            }
+            flush_dirty_evictions(&ev_nvme, &kv_nvme, page_bytes, &mut cold_store)?;
             let slots_nvme_buf = ctx.buffer_from_slice(&slots_nvme)?;
 
             let q_tmp = ctx.alloc_buffer((s * hq * d) as usize * 2, Placement::DeviceUntracked)?;
@@ -244,15 +225,7 @@ mod metal_tests {
 
             pt_nvme.unpin_all();
             let (slots_nvme, ev_nvme) = pt_nvme.prepare_write_slots(offset, s)?;
-            if ev_nvme.iter().any(|e| e.dirty) {
-                let bytes = kv_nvme.as_bytes()?;
-                for ev in &ev_nvme {
-                    if ev.dirty {
-                        let off = (ev.phys_page as usize) * page_bytes;
-                        cold_store.write_page(ev.logical_page, &bytes[off..off + page_bytes])?;
-                    }
-                }
-            }
+            flush_dirty_evictions(&ev_nvme, &kv_nvme, page_bytes, &mut cold_store)?;
             let slots_nvme_buf = ctx.buffer_from_slice(&slots_nvme)?;
 
             let q_buf = ctx.alloc_buffer((hq * d) as usize * 2, Placement::DeviceUntracked)?;
@@ -402,16 +375,7 @@ mod metal_tests {
             for (p_idx, pass_indices) in passes.iter_mut().enumerate() {
                 pt_nvme.unpin_all();
                 let outcome = pt_nvme.remap_token_indices(pass_indices)?;
-                if outcome.evicted.iter().any(|e| e.dirty) {
-                    let bytes = kv_nvme.as_bytes()?;
-                    for ev in &outcome.evicted {
-                        if ev.dirty {
-                            let off = (ev.phys_page as usize) * page_bytes;
-                            cold_store
-                                .write_page(ev.logical_page, &bytes[off..off + page_bytes])?;
-                        }
-                    }
-                }
+                flush_dirty_evictions(&outcome.evicted, &kv_nvme, page_bytes, &mut cold_store)?;
                 if !outcome.faulted.is_empty() {
                     let bytes = kv_nvme.as_mut_bytes()?;
                     for flt in &outcome.faulted {
@@ -477,13 +441,7 @@ mod metal_tests {
 
         // Lazy spill file guarantee: allocating a 1M PagedQ4Nvme cache creates ZERO files on disk
         // until an eviction actually occurs!
-        let initial_spill_path = cache.layers.iter().find_map(|l| match l {
-            LayerCache::QsaPagedQ4 {
-                cold_store: Some(cs),
-                ..
-            } => cs.spill_path(),
-            _ => None,
-        });
+        let initial_spill_path = first_spill_path(&cache);
         assert!(
             initial_spill_path.is_none(),
             "1M PagedQ4Nvme allocation must not create spill files before first eviction"
@@ -512,29 +470,11 @@ mod metal_tests {
         {
             cs.write_page(0, &vec![0x5A_u8; *page_bytes])?;
         }
-        let spill_path = cache
-            .layers
-            .iter()
-            .find_map(|l| match l {
-                LayerCache::QsaPagedQ4 {
-                    cold_store: Some(cs),
-                    ..
-                } => cs.spill_path(),
-                _ => None,
-            })
-            .expect("spill file created lazily on first write");
+        let spill_path =
+            first_spill_path(&cache).expect("spill file created lazily on first write");
         assert!(spill_path.exists());
-        let fork_spill_path = forked
-            .layers
-            .iter()
-            .find_map(|l| match l {
-                LayerCache::QsaPagedQ4 {
-                    cold_store: Some(cs),
-                    ..
-                } => cs.spill_path(),
-                _ => None,
-            })
-            .expect("fork shares lazily created cold store");
+        let fork_spill_path =
+            first_spill_path(&forked).expect("fork shares lazily created cold store");
         assert_eq!(fork_spill_path, spill_path);
 
         drop(cache);

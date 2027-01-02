@@ -775,6 +775,10 @@ impl DeepEncoder {
         let slot_cx = arena.reserve(CLIP_SEQ * CLIP_DIM * 2)?;
         let slot_cnorm = arena.reserve(CLIP_SEQ * CLIP_DIM * 2)?;
         let slot_cqkv = arena.reserve(CLIP_SEQ * (3 * CLIP_DIM) * 2)?;
+        let slot_cq = arena.reserve(CLIP_SEQ * CLIP_DIM * 2)?;
+        let slot_ck = arena.reserve(CLIP_SEQ * CLIP_DIM * 2)?;
+        let slot_cv = arena.reserve(CLIP_SEQ * CLIP_DIM * 2)?;
+        let slot_clse = arena.reserve(CLIP_HEADS * CLIP_SEQ * 4)?;
         let slot_cattn = arena.reserve(CLIP_SEQ * CLIP_DIM * 2)?;
         let slot_cmlp = arena.reserve(CLIP_SEQ * CLIP_MLP_DIM * 2)?;
         let slot_concat = arena.reserve(CLIP_PATCHES * 2048 * 2)?;
@@ -827,10 +831,14 @@ impl DeepEncoder {
                     3 * CLIP_DIM,
                     CLIP_DIM,
                 )?;
-                ops::clip_flash_attn(
+                ops::clip_flash_attn_fa2(
                     ctx,
                     &mut batch,
                     arena.view(slot_cqkv)?,
+                    arena.view(slot_cq)?,
+                    arena.view(slot_ck)?,
+                    arena.view(slot_cv)?,
+                    arena.view(slot_clse)?,
                     arena.view(slot_cattn)?,
                     CLIP_SEQ,
                     CLIP_HEADS,

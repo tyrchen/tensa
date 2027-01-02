@@ -14,7 +14,7 @@ categories = ["science", "multimedia::audio"]
 
 [features]
 default = []
-cuda = ["dep:tensa-cuda", "tensa-ops/cuda", "tensa-qwen3/cuda"]
+cuda = ["dep:tensa-cuda", "tensa-model-kit/cuda", "tensa-ops/cuda", "tensa-qwen3/cuda"]
 
 [dependencies]
 half.workspace = true
@@ -22,7 +22,8 @@ serde.workspace = true
 serde_json.workspace = true
 tensa-core.workspace = true
 tensa-cuda = { workspace = true, optional = true }
-tensa-ops = { workspace = true, default-features = false, features = ["infer-f16", "infer-audio"] }
+tensa-model-kit.workspace = true
+tensa-ops = { workspace = true, default-features = false, features = ["infer-bf16", "infer-f16", "infer-audio"] }
 tensa-qwen3.workspace = true
 thiserror.workspace = true
 

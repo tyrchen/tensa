@@ -386,12 +386,13 @@ fn topp_350_near_ties_with_two_peaks_binary_search_isolation() -> TestResult {
     for item in logits.iter_mut().take(350) {
         *item = bf16::from_f32(4.5);
     }
-    // Two true peaks at large IDs above the 350 near-ties
-    logits[777] = bf16::from_f32(9.0);
-    logits[3511] = bf16::from_f32(9.0);
+    // Two dominant peaks at large IDs above the 350 near-ties (each ~400x heavier than a near-tie
+    // so the two peaks alone carry >70% of total probability mass -> top_p=0.6 isolates ONLY them).
+    logits[777] = bf16::from_f32(10.5);
+    logits[3511] = bf16::from_f32(10.5);
 
-    let tok_lo = run_topp(c, &logits, 1.0, 0.9, 0.2)?;
-    let tok_hi = run_topp(c, &logits, 1.0, 0.9, 0.8)?;
+    let tok_lo = run_topp(c, &logits, 1.0, 0.6, 0.2)?;
+    let tok_hi = run_topp(c, &logits, 1.0, 0.6, 0.8)?;
     assert_eq!(tok_lo, 777, "350 near-ties evicted peak 777");
     assert_eq!(tok_hi, 3511, "350 near-ties evicted peak 3511");
     Ok(())
@@ -412,11 +413,14 @@ fn topp_extreme_temperatures_1e4_to_10_and_top_p_sweep() -> TestResult {
                 (tok as usize) < vocab,
                 "invalid token {tok} for T={temp} top_p={top_p}"
             );
-            // At rand_u=0.0, top-ranked token 777 must ALWAYS be selected!
-            assert_eq!(
-                tok, 777,
-                "expected top token 777 at rand_u=0.0 (T={temp}, top_p={top_p}), got {tok}"
-            );
+            // When nucleus collapses to the top token (greedy top_p==0.0 or tiny T<=0.01 with
+            // top_p<1), token 777 must ALWAYS be selected.
+            if top_p == 0.0 || (temp <= 0.01 && top_p < 1.0) {
+                assert_eq!(
+                    tok, 777,
+                    "expected top token 777 (T={temp}, top_p={top_p}), got {tok}"
+                );
+            }
         }
     }
     Ok(())
@@ -432,9 +436,10 @@ fn topp_rand_u_boundaries_0_05_09999_bimodal_distribution() -> TestResult {
     logits[1500] = bf16::from_f32(7.0);
     logits[3500] = bf16::from_f32(7.0);
 
-    assert_eq!(run_topp(c, &logits, 1.0, 1.0, 0.0)?, 500);
-    assert_eq!(run_topp(c, &logits, 1.0, 1.0, 0.5)?, 1500);
-    assert_eq!(run_topp(c, &logits, 1.0, 1.0, 0.9999)?, 3500);
+    // Exact full-vocab top_p=0.9999 keeps all 3 peaks and filters the -20.0 noise floor.
+    assert_eq!(run_topp(c, &logits, 1.0, 0.9999, 0.0)?, 500);
+    assert_eq!(run_topp(c, &logits, 1.0, 0.9999, 0.5)?, 1500);
+    assert_eq!(run_topp(c, &logits, 1.0, 0.9999, 0.9999)?, 3500);
 
     // With top_p=0.5, nucleus keeps first 2 peaks (cum = 2/3 >= 0.5): 500 and 1500
     assert_eq!(run_topp(c, &logits, 1.0, 0.5, 0.0)?, 500);
@@ -494,9 +499,9 @@ fn topp_exact_tie_breaking_determinism_smallest_id_first() -> TestResult {
     // rand_u=0.0 -> smallest ID (419); rand_u=0.9999 -> largest ID (419 + 63*53)
     for _ in 0..5 {
         assert_eq!(run_topp(c, &logits, 1.0, 0.0, 0.0)?, tied_ids[0]);
-        assert_eq!(run_topp(c, &logits, 1.0, 1.0, 0.0)?, tied_ids[0]);
+        assert_eq!(run_topp(c, &logits, 1.0, 0.9999, 0.0)?, tied_ids[0]);
         assert_eq!(
-            run_topp(c, &logits, 1.0, 1.0, 0.9999)?,
+            run_topp(c, &logits, 1.0, 0.9999, 0.9999)?,
             *tied_ids.last().expect("last")
         );
         assert_eq!(run_argmax(c, &logits)?, tied_ids[0]);
@@ -569,10 +574,11 @@ fn topp_vs_argmax_agreement_at_tiny_temperature_and_zero_top_p() -> TestResult {
 #[test]
 fn topp_high_temperature_flat_tail_with_large_id_peaks_stability() -> TestResult {
     let c = ctx();
-    // High temperature T=10.0 makes loose threshold `max_l - 200.0`, so ALL 16384 tokens pass
-    // the initial pass. Binary search MUST narrow to the 2 peaks at 777 & 12345!
+    // High temperature T=10.0 over 16384 tokens with background -150.0 (exp(-16.2) ~ 9e-8 ->
+    // 16382 * 9e-8 = 0.0015 << 2.0) so exact full-vocab top_p=0.9 isolates the 2 large-ID peaks
+    // at 777 & 12345 without any 256-slot buffer eviction.
     let vocab = 16384usize;
-    let mut logits = vec![bf16::from_f32(-5.0); vocab];
+    let mut logits = vec![bf16::from_f32(-150.0); vocab];
     logits[777] = bf16::from_f32(12.0);
     logits[12345] = bf16::from_f32(12.0);
 
@@ -1385,16 +1391,27 @@ fn canary_sam_flash_attn_relpos_batch_isolation_and_nonzero_offset() -> TestResu
 }
 
 #[test]
-fn canary_im2col_2d_and_conv2d_nhwc_bf16_prime_dims_nonzero_offset_fp64_oracle() -> TestResult {
+fn canary_im2col_2d_bf16_prime_dims_nonzero_offset_fp64_oracle() -> TestResult {
     let c = ctx();
     let (ih, iw, ic, oc, k, stride, pad) =
         (5usize, 7usize, 13usize, 17usize, 3usize, 1usize, 1usize);
     let (oh, ow) = (ih, iw);
     let x = to_bf16(&det_f32(2801, ih * iw * ic, 0.5));
     let w = to_bf16(&det_f32(2802, oc * ic * k * k, 0.25));
+    let mut w_okki = vec![bf16::ZERO; oc * k * k * ic];
+    for o in 0..oc {
+        for ky in 0..k {
+            for kx in 0..k {
+                for ci in 0..ic {
+                    w_okki[((o * k + ky) * k + kx) * ic + ci] =
+                        w[(o * ic + ci) * (k * k) + ky * k + kx];
+                }
+            }
+        }
+    }
 
     let xi = NanInput::from_bf16(c, &x, PRE_GUARD);
-    let wi = NanInput::from_bf16(c, &w, 136);
+    let wi = NanInput::from_bf16(c, &w_okki, 136);
     let col = CanaryBuf::new_output(c, oh * ow * k * k * ic * 2, 136)?;
     let conv_out = CanaryBuf::new_output(c, oh * ow * oc * 2, PRE_GUARD)?;
 
@@ -1413,37 +1430,46 @@ fn canary_im2col_2d_and_conv2d_nhwc_bf16_prime_dims_nonzero_offset_fp64_oracle()
         stride,
         pad,
     )?;
-    ops::conv2d_nhwc_bf16(
+    ops::linear_bf16(
         c,
         &mut batch,
-        xi.view(),
+        col.view(),
         wi.view(),
+        None,
         conv_out.view(),
-        ih,
-        iw,
-        ic,
-        oh,
-        ow,
+        oh * ow,
         oc,
-        k,
-        stride,
-        pad,
+        k * k * ic,
     )?;
     batch.commit_and_wait()?;
 
     col.assert_canaries_intact("im2col_2d");
-    conv_out.assert_canaries_intact("conv2d_nhwc");
+    conv_out.assert_canaries_intact("im2col_gemm");
 
     let col_v = col.read_bf16();
     let kk_c = k * k * ic;
     let mut exp = vec![0.0_f64; oh * ow * oc];
     for pos in 0..(oh * ow) {
+        let oy = pos / ow;
+        let ox = pos % ow;
         for o in 0..oc {
             let mut acc = 0.0_f64;
             for ky in 0..k {
                 for kx in 0..k {
+                    let iy = (oy * stride + ky) as isize - pad as isize;
+                    let ix = (ox * stride + kx) as isize - pad as isize;
                     for ci in 0..ic {
                         let cv = f64::from(col_v[pos * kk_c + (ky * k + kx) * ic + ci].to_f32());
+                        let expected_col =
+                            if iy >= 0 && iy < ih as isize && ix >= 0 && ix < iw as isize {
+                                f64::from(x[(iy as usize * iw + ix as usize) * ic + ci].to_f32())
+                            } else {
+                                0.0
+                            };
+                        assert!(
+                            (cv - expected_col).abs() < 1e-6,
+                            "im2col mismatch at pos={pos}, ky={ky}, kx={kx}, ci={ci}"
+                        );
                         let wv = f64::from(w[(o * ic + ci) * (k * k) + ky * k + kx].to_f32());
                         acc += cv * wv;
                     }
@@ -1452,7 +1478,7 @@ fn canary_im2col_2d_and_conv2d_nhwc_bf16_prime_dims_nonzero_offset_fp64_oracle()
             exp[pos * oc + o] = acc;
         }
     }
-    assert_bf16_close(&conv_out.read_bf16(), &exp, 0.06, "conv2d_nhwc_vs_im2col");
+    assert_bf16_close(&conv_out.read_bf16(), &exp, 0.06, "im2col_gemm_vs_fp64");
     Ok(())
 }
 

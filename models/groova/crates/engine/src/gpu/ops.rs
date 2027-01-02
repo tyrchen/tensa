@@ -7,10 +7,33 @@
     reason = "GPU kernel dispatchers pass u32/i32 dimensions and flat buffer slices"
 )]
 
+use tensa_ops::NopeAttnParams;
+
 use crate::{
     core::error::Result,
-    gpu::{BufferSlice, GroovaGpu, ScopedBatch},
+    gpu::{BufferSlice, GroovaGpu, SPLITKV_NUM_SPLITS, ScopedBatch},
 };
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Vbf16ConcatParams {
+    batch: u32,
+    c_a: u32,
+    c_b: u32,
+    hw: u32,
+    beta_a: f32,
+    beta_b: f32,
+    _pad0: u32,
+    _pad1: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct AddScaledF32Params {
+    count: u32,
+    alpha: f32,
+    beta: f32,
+}
 
 /// Mode selector for [`GroovaGpu::cfm_step_f32`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,7 +100,9 @@ impl GroovaGpu {
         batch.dispatch_threads((total, 1, 1), (total.min(256), 1, 1));
     }
 
-    /// Causal GQA FlashAttention reading KV cache `[max_len, Hkv, D]` up to `pos + qi + 1`.
+    /// Causal GQA FlashAttention reading KV cache `[max_len, Hkv, D]` up to `pos + qi + 1` via
+    /// `tensa-ops` (`nope_gqa_decode_splitkv_devlen_pass{1,2}_bf16` for graph-invariant `dev_pos`
+    /// decode, `nope_gqa_attn[_fa2_tc]_bf16` for host-position prefill/decode).
     pub fn sdpa_causal_gqa_bf16(
         &self,
         batch: &ScopedBatch,
@@ -92,27 +117,87 @@ impl GroovaGpu {
         head_dim: usize,
         host_pos: usize,
     ) {
-        if q_len == 0 || num_q_heads == 0 {
+        if q_len == 0 || num_q_heads == 0 || num_kv_heads == 0 {
             return;
         }
-        let use_dev = u32::from(dev_pos.is_some());
-        let dev_slice = dev_pos.unwrap_or_else(|| self.dummy_buf.as_slice());
         let scale = 1.0_f32 / (head_dim as f32).sqrt();
 
-        batch.set_pipeline(&self.sdpa_causal_gqa_bf16);
+        if let Some(dev_slice) = dev_pos {
+            debug_assert_eq!(
+                q_len, 1,
+                "dev_pos GQA decode expects q_len == 1, got {q_len}"
+            );
+            let params = NopeAttnParams {
+                q_len: 1,
+                kv_len: 1,
+                start_pos: 0,
+                n_heads: num_q_heads as u32,
+                n_kv_heads: num_kv_heads as u32,
+                head_dim: head_dim as u32,
+                num_splits: SPLITKV_NUM_SPLITS as u32,
+                group_size: 0,
+                scale,
+                pad0: 0,
+                pad1: 0,
+                pad2: 0,
+            };
+            batch.set_pipeline(&self.nope_splitkv_devlen_pass1_bf16);
+            batch.set_slice(0, q);
+            batch.set_slice(1, k_cache);
+            batch.set_slice(2, v_cache);
+            batch.set_buffer(3, &self.splitkv_partial_o, 0);
+            batch.set_buffer(4, &self.splitkv_partial_lse, 0);
+            // `dev_pos` stores `[pos, pos + 1]`; offset +4 holds `kv_len = pos + 1`.
+            batch.set_buffer(5, dev_slice.buffer(), dev_slice.offset() + 4);
+            batch.set_bytes(6, &params);
+            batch.dispatch_threadgroups((num_q_heads, SPLITKV_NUM_SPLITS, 1), (32, 1, 1));
+
+            batch.set_pipeline(&self.nope_splitkv_pass2_bf16);
+            batch.set_buffer(0, &self.splitkv_partial_o, 0);
+            batch.set_buffer(1, &self.splitkv_partial_lse, 0);
+            batch.set_slice(2, out);
+            batch.set_bytes(3, &params);
+            batch.dispatch_threadgroups((num_q_heads, 1, 1), (32, 1, 1));
+            return;
+        }
+
+        let kv_len = host_pos + q_len;
+        let params = NopeAttnParams {
+            q_len: q_len as u32,
+            kv_len: kv_len as u32,
+            start_pos: host_pos as u32,
+            n_heads: num_q_heads as u32,
+            n_kv_heads: num_kv_heads as u32,
+            head_dim: head_dim as u32,
+            num_splits: 1,
+            group_size: 0,
+            scale,
+            pad0: 0,
+            pad1: 0,
+            pad2: 0,
+        };
+        if (q_len >= 16 || (q_len >= 2 && kv_len >= 128))
+            && head_dim <= 128
+            && let Some(ref fa2_tc) = self.nope_gqa_attn_fa2_tc_bf16
+        {
+            batch.set_pipeline(fa2_tc);
+            batch.set_slice(0, q);
+            batch.set_slice(1, k_cache);
+            batch.set_slice(2, v_cache);
+            batch.set_slice(3, out);
+            batch.set_bytes(4, &params);
+            batch.dispatch_threadgroups((1, q_len.div_ceil(64), num_q_heads), (128, 1, 1));
+            return;
+        }
+        let gqa = num_q_heads / num_kv_heads;
+        let g_blocks = gqa.div_ceil(16);
+        batch.set_pipeline(&self.nope_gqa_attn_bf16);
         batch.set_slice(0, q);
         batch.set_slice(1, k_cache);
         batch.set_slice(2, v_cache);
         batch.set_slice(3, out);
-        batch.set_slice(4, dev_slice);
-        batch.set_bytes(5, &(q_len as u32));
-        batch.set_bytes(6, &(num_q_heads as u32));
-        batch.set_bytes(7, &(num_kv_heads as u32));
-        batch.set_bytes(8, &(head_dim as u32));
-        batch.set_bytes(9, &(host_pos as u32));
-        batch.set_bytes(10, &use_dev);
-        batch.set_bytes(11, &scale);
-        batch.dispatch_threadgroups((num_q_heads, q_len, 1), (128, 1, 1));
+        batch.set_bytes(4, &params);
+        batch.dispatch_threadgroups((num_kv_heads * g_blocks, q_len, 1), (128, 1, 1));
     }
 
     /// Bidirectional MHA SDPA for `FlowHead` DiT (`B=2, S=23, H=16, D=96`) and
@@ -351,7 +436,7 @@ impl GroovaGpu {
     }
 
     /// Concatenates `a[rows, d_a]` and `b[rows, d_b]` along the last axis into `out[rows, d_a +
-    /// d_b]`.
+    /// d_b]` via `tensa-ops` `vbf16_concat_channels_nhwc`.
     pub fn concat_last_bf16(
         &self,
         batch: &ScopedBatch,
@@ -362,21 +447,30 @@ impl GroovaGpu {
         d_a: usize,
         d_b: usize,
     ) {
-        let total = rows * (d_a + d_b);
-        if total == 0 {
+        let total_cols = d_a + d_b;
+        if rows == 0 || total_cols == 0 {
             return;
         }
-        batch.set_pipeline(&self.concat_last_bf16);
+        let params = Vbf16ConcatParams {
+            batch: 1,
+            c_a: d_a as u32,
+            c_b: d_b as u32,
+            hw: rows as u32,
+            beta_a: 0.0,
+            beta_b: 0.0,
+            _pad0: 0,
+            _pad1: 0,
+        };
+        batch.set_pipeline(&self.concat_channels_bf16);
         batch.set_slice(0, a);
         batch.set_slice(1, b);
         batch.set_slice(2, out);
-        batch.set_bytes(3, &(rows as u32));
-        batch.set_bytes(4, &(d_a as u32));
-        batch.set_bytes(5, &(d_b as u32));
-        batch.dispatch_threads((total, 1, 1), (total.min(256), 1, 1));
+        batch.set_bytes(3, &params);
+        batch.dispatch_threads((total_cols, rows, 1), (total_cols.min(64), rows.min(4), 1));
     }
 
-    /// Prepends `cls_tok[1, hidden]` ahead of `patch_emb[patch_size, hidden]`.
+    /// Prepends `cls_tok[1, hidden]` ahead of `patch_emb[patch_size, hidden]` via `tensa-ops`
+    /// `infer_copy_bf16`.
     pub fn prepend_cls_bf16(
         &self,
         batch: &ScopedBatch,
@@ -386,17 +480,23 @@ impl GroovaGpu {
         patch_size: usize,
         hidden: usize,
     ) {
-        let total = (patch_size + 1) * hidden;
-        if total == 0 {
+        if hidden == 0 {
             return;
         }
-        batch.set_pipeline(&self.prepend_cls_bf16);
+        batch.set_pipeline(&self.copy_bf16);
         batch.set_slice(0, cls_tok);
-        batch.set_slice(1, patch_emb);
-        batch.set_slice(2, out);
-        batch.set_bytes(3, &(patch_size as u32));
-        batch.set_bytes(4, &(hidden as u32));
-        batch.dispatch_threads((total, 1, 1), (total.min(256), 1, 1));
+        batch.set_slice(1, out);
+        batch.set_bytes(2, &(hidden as u32));
+        batch.dispatch_threads((hidden, 1, 1), (hidden.min(256), 1, 1));
+
+        let tail = patch_size * hidden;
+        if tail > 0 {
+            batch.set_pipeline(&self.copy_bf16);
+            batch.set_slice(0, patch_emb);
+            batch.set_buffer(1, out.buffer(), out.offset() + hidden * 2);
+            batch.set_bytes(2, &(tail as u32));
+            batch.dispatch_threads((tail, 1, 1), (tail.min(256), 1, 1));
+        }
     }
 
     /// Shifts sliding history buffer left by 1 patch and appends `new_patch` on-device.
@@ -431,12 +531,12 @@ impl GroovaGpu {
         batch.dispatch_threads((1, 1, 1), (1, 1, 1));
     }
 
-    /// Zero-fills an FP32 buffer of `n_elem` floats on-device.
+    /// Zero-fills an FP32 buffer of `n_elem` floats on-device via `tensa-ops` `zero_u32`.
     pub fn zero_f32(&self, batch: &ScopedBatch, dst: BufferSlice<'_>, n_elem: usize) {
         if n_elem == 0 {
             return;
         }
-        batch.set_pipeline(&self.zero_f32);
+        batch.set_pipeline(&self.zero_u32);
         batch.set_slice(0, dst);
         batch.set_bytes(1, &(n_elem as u32));
         batch.dispatch_threads((n_elem, 1, 1), (n_elem.min(256), 1, 1));
@@ -665,7 +765,7 @@ impl GroovaGpu {
         batch.dispatch_threadgroups((channels.div_ceil(32), t_len.div_ceil(32), 1), (32, 8, 1));
     }
 
-    /// Accumulates `dst[i] += src[i] * scale` in FP32.
+    /// Accumulates `dst[i] += src[i] * scale` in FP32 via `tensa-ops` `add_scaled_f32`.
     pub fn add_scaled_f32(
         &self,
         batch: &ScopedBatch,
@@ -677,11 +777,16 @@ impl GroovaGpu {
         if n_elem == 0 {
             return;
         }
+        let params = AddScaledF32Params {
+            count: n_elem as u32,
+            alpha: 1.0,
+            beta: scale,
+        };
         batch.set_pipeline(&self.add_scaled_f32);
         batch.set_slice(0, dst);
         batch.set_slice(1, src);
-        batch.set_bytes(2, &(n_elem as u32));
-        batch.set_bytes(3, &scale);
+        batch.set_slice(2, dst);
+        batch.set_bytes(3, &params);
         batch.dispatch_threads((n_elem, 1, 1), (n_elem.min(256), 1, 1));
     }
 

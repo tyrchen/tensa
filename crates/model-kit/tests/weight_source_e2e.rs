@@ -10,10 +10,18 @@
     clippy::unwrap_used
 )]
 
-use std::{collections::BTreeMap, sync::Arc};
+mod common;
 
+use std::sync::Arc;
+
+#[cfg(feature = "cuda")]
+use common::try_cuda_context;
+use common::{
+    GgufKv, GgufTensorSpec, TensorMap, bf16_to_le_bytes, build_gguf_v3, f16_to_le_bytes,
+    f32_to_le_bytes, i32_to_le_bytes, read_bf16_buf, read_buf_bytes, read_f32_buf, u32_to_le_bytes,
+};
 use half::{bf16, f16};
-use safetensors::{Dtype as StDtype, tensor::TensorView};
+use safetensors::Dtype as StDtype;
 use tensa_core::{
     Backend, DeviceBuffer, GgmlType, dequantize_block_fp8_e4m3_to_f32,
     dequantize_gguf_bytes_to_f32, dequantize_mlx_affine_f32, quantize_f32_to_block_fp8_e4m3,
@@ -27,129 +35,8 @@ use tensa_ops::{GptqZeroOffset, SharedLinearWeight};
 
 const AWQ_ORDER_MAP: [usize; 8] = [0, 2, 4, 6, 1, 3, 5, 7];
 
-#[cfg(feature = "cuda")]
-fn try_cuda_context() -> Option<Arc<tensa_cuda::CudaContext>> {
-    tensa_cuda::CudaContext::with_ordinal(0).ok().map(Arc::new)
-}
-
-fn f32_to_le_bytes(vals: &[f32]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(vals.len() * 4);
-    for &v in vals {
-        out.extend_from_slice(&v.to_le_bytes());
-    }
-    out
-}
-
-fn f16_to_le_bytes(vals: &[f32]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(vals.len() * 2);
-    for &v in vals {
-        out.extend_from_slice(&f16::from_f32(v).to_le_bytes());
-    }
-    out
-}
-
-fn bf16_to_le_bytes(vals: &[f32]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(vals.len() * 2);
-    for &v in vals {
-        out.extend_from_slice(&bf16::from_f32(v).to_le_bytes());
-    }
-    out
-}
-
-fn u32_to_le_bytes(vals: &[u32]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(vals.len() * 4);
-    for &v in vals {
-        out.extend_from_slice(&v.to_le_bytes());
-    }
-    out
-}
-
-fn i32_to_le_bytes(vals: &[i32]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(vals.len() * 4);
-    for &v in vals {
-        out.extend_from_slice(&v.to_le_bytes());
-    }
-    out
-}
-
-fn read_buf_bytes<B: Backend>(dev: &B, buf: &B::Buffer) -> Vec<u8> {
-    let mut raw = vec![0_u8; buf.len_bytes()];
-    dev.read_device_bytes_at(buf, 0, &mut raw)
-        .expect("read_device_bytes_at");
-    raw
-}
-
-fn read_bf16_buf<B: Backend>(dev: &B, buf: &B::Buffer) -> Vec<f32> {
-    let raw = read_buf_bytes(dev, buf);
-    raw.as_chunks::<2>()
-        .0
-        .iter()
-        .map(|&c| bf16::from_le_bytes(c).to_f32())
-        .collect()
-}
-
-fn read_f32_buf<B: Backend>(dev: &B, buf: &B::Buffer) -> Vec<f32> {
-    let raw = read_buf_bytes(dev, buf);
-    raw.as_chunks::<4>()
-        .0
-        .iter()
-        .map(|&c| f32::from_le_bytes(c))
-        .collect()
-}
-
-fn push_gguf_str(out: &mut Vec<u8>, s: &str) {
-    out.extend_from_slice(&(s.len() as u64).to_le_bytes());
-    out.extend_from_slice(s.as_bytes());
-}
-
-struct GgufTensorSpec<'a> {
-    name: &'a str,
-    dims_gguf: &'a [u64],
-    ggml_type: GgmlType,
-    payload: Vec<u8>,
-}
-
-fn build_gguf_v3(arch: &str, tensors: &[GgufTensorSpec<'_>]) -> Vec<u8> {
-    let mut out = Vec::new();
-    out.extend_from_slice(b"GGUF");
-    out.extend_from_slice(&3_u32.to_le_bytes());
-    out.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
-    out.extend_from_slice(&1_u64.to_le_bytes()); // 1 KV
-
-    push_gguf_str(&mut out, "general.architecture");
-    out.extend_from_slice(&8_u32.to_le_bytes());
-    push_gguf_str(&mut out, arch);
-
-    // Compute 32-byte aligned relative offsets within data section.
-    let mut rel_offsets = Vec::with_capacity(tensors.len());
-    let mut cur = 0_u64;
-    for t in tensors {
-        rel_offsets.push(cur);
-        let len = t.payload.len() as u64;
-        cur = (cur + len).div_ceil(32) * 32;
-    }
-
-    for (t, &rel_off) in tensors.iter().zip(&rel_offsets) {
-        push_gguf_str(&mut out, t.name);
-        out.extend_from_slice(&(t.dims_gguf.len() as u32).to_le_bytes());
-        for &d in t.dims_gguf {
-            out.extend_from_slice(&d.to_le_bytes());
-        }
-        out.extend_from_slice(&t.ggml_type.as_u32().to_le_bytes());
-        out.extend_from_slice(&rel_off.to_le_bytes());
-    }
-
-    while out.len() % 32 != 0 {
-        out.push(0);
-    }
-    let data_start = out.len();
-    for (t, &rel_off) in tensors.iter().zip(&rel_offsets) {
-        let target = data_start + rel_off as usize;
-        assert!(out.len() <= target);
-        out.resize(target, 0);
-        out.extend_from_slice(&t.payload);
-    }
-    out
+fn gguf_v3(arch: &str, tensors: &[GgufTensorSpec<'_>]) -> Vec<u8> {
+    build_gguf_v3(&[GgufKv::Str("general.architecture", arch)], tensors)
 }
 
 fn make_q8_0_payload(rows: usize, cols: usize) -> Vec<u8> {
@@ -204,17 +91,9 @@ fn verify_safetensors_auto<B: Backend>(dev: Arc<B>) {
     let st_path = dir.path().join("model.safetensors");
 
     let w_vals: Vec<f32> = (0..16).map(|i| (i as f32 - 7.5) * 0.25).collect();
-    let w_bytes = bf16_to_le_bytes(&w_vals);
-    let mut tensors = BTreeMap::new();
-    tensors.insert(
-        "proj.weight".to_owned(),
-        TensorView::new(StDtype::BF16, vec![4, 4], &w_bytes).expect("view"),
-    );
-    std::fs::write(
-        &st_path,
-        safetensors::serialize(&tensors, None).expect("ser"),
-    )
-    .expect("write safetensors");
+    let mut st = TensorMap::new();
+    st.insert_bf16("proj.weight", vec![4, 4], &w_vals);
+    st.write_to_file(&st_path);
 
     assert!(!is_gguf_checkpoint_path(dir.path()));
     assert!(!is_gguf_checkpoint_path(&st_path));
@@ -281,39 +160,39 @@ fn verify_gguf_weight_source<B: Backend>(dev: Arc<B>) {
     let norm_vals: Vec<f32> = (0..32).map(|i| 0.5 + (i as f32) * 0.01).collect();
 
     // Shard 1: Q8_0 + F32 norm
-    let shard1_bytes = build_gguf_v3(
+    let shard1_bytes = gguf_v3(
         "qwen4exp",
         &[
             GgufTensorSpec {
                 name: "blk.0.attn_q.weight",
-                dims_gguf: &[32, 4], // GGUF [K=32, N=4] -> row-major [4, 32]
+                dims_gguf: vec![32, 4], // GGUF [K=32, N=4] -> row-major [4, 32]
                 ggml_type: GgmlType::Q8_0,
                 payload: q8_payload.clone(),
             },
             GgufTensorSpec {
                 name: "blk.0.attn_norm.weight",
-                dims_gguf: &[32],
+                dims_gguf: vec![32],
                 ggml_type: GgmlType::F32,
                 payload: f32_to_le_bytes(&norm_vals),
             },
         ],
     );
     // Shard 2: Q4_K
-    let shard2_bytes = build_gguf_v3(
+    let shard2_bytes = gguf_v3(
         "qwen4exp",
         &[GgufTensorSpec {
             name: "blk.0.ffn_gate.weight",
-            dims_gguf: &[256, 2], // GGUF [K=256, N=2] -> row-major [2, 256]
+            dims_gguf: vec![256, 2], // GGUF [K=256, N=2] -> row-major [2, 256]
             ggml_type: GgmlType::Q4K,
             payload: q4k_payload.clone(),
         }],
     );
     // Companion files that MUST be ignored (alphabetically before "qwen4-*").
-    let mmproj_bytes = build_gguf_v3(
+    let mmproj_bytes = gguf_v3(
         "clip",
         &[GgufTensorSpec {
             name: "vision.patch_embd.weight",
-            dims_gguf: &[32],
+            dims_gguf: vec![32],
             ggml_type: GgmlType::F32,
             payload: f32_to_le_bytes(&norm_vals),
         }],
@@ -462,33 +341,32 @@ fn verify_block_fp8_weight<B: Backend>(dev: Arc<B>) {
         .collect();
     let (w_fp8, scale_inv) =
         quantize_f32_to_block_fp8_e4m3(&src, out_dim, in_dim, 128, 128).expect("quantize fp8");
-    let scale_f32_bytes = f32_to_le_bytes(&scale_inv);
-    let scale_bf16_bytes = bf16_to_le_bytes(&scale_inv);
-    let bad_i32_bytes = vec![0_u8; out_dim * in_dim * 4];
-
-    let mut tensors = BTreeMap::new();
-    tensors.insert(
-        "mlp.weight".to_owned(),
-        TensorView::new(StDtype::F8_E4M3, vec![out_dim, in_dim], &w_fp8).expect("fp8 view"),
+    let mut st = TensorMap::new();
+    st.insert_raw(
+        "mlp.weight",
+        StDtype::F8_E4M3,
+        vec![out_dim, in_dim],
+        w_fp8.clone(),
     );
-    tensors.insert(
-        "mlp.weight_scale_inv".to_owned(),
-        TensorView::new(StDtype::F32, vec![2, 3], &scale_f32_bytes).expect("scale view"),
+    st.insert_raw(
+        "mlp.weight_scale_inv",
+        StDtype::F32,
+        vec![2, 3],
+        f32_to_le_bytes(&scale_inv),
     );
-    tensors.insert(
-        "mlp.weight_scale_bf16".to_owned(),
-        TensorView::new(StDtype::BF16, vec![2, 3], &scale_bf16_bytes).expect("bf16 scale view"),
+    st.insert_raw(
+        "mlp.weight_scale_bf16",
+        StDtype::BF16,
+        vec![2, 3],
+        bf16_to_le_bytes(&scale_inv),
     );
-    tensors.insert(
-        "mlp.bad_dtype".to_owned(),
-        TensorView::new(StDtype::I32, vec![out_dim, in_dim], &bad_i32_bytes).expect("bad view"),
+    st.insert_raw(
+        "mlp.bad_dtype",
+        StDtype::I32,
+        vec![out_dim, in_dim],
+        vec![0_u8; out_dim * in_dim * 4],
     );
-    let st_path = dir.path().join("model.safetensors");
-    std::fs::write(
-        &st_path,
-        safetensors::serialize(&tensors, None).expect("ser"),
-    )
-    .expect("write fp8 safetensors");
+    st.write_to_dir(dir.path());
 
     let loader = ModelWeightLoader::open_auto(Arc::clone(&dev), dir.path()).expect("open fp8");
     let fp8 = loader
@@ -647,50 +525,73 @@ fn verify_awq_and_gptq<B: Backend>(dev: Arc<B>) {
     }
     let gptq_g_idx: Vec<i32> = (0..in_dim).map(|k| (k % num_groups) as i32).collect();
 
-    let awq_qw_bytes = u32_to_le_bytes(&awq_qw);
-    let awq_qz_bytes = u32_to_le_bytes(&awq_qz);
-    let awq_sc_bytes = f16_to_le_bytes(&awq_scales);
-    let gptq_qw_bytes = u32_to_le_bytes(&gptq_qw);
-    let gptq_qz_bytes = u32_to_le_bytes(&gptq_qz);
-    let gptq_sc_bytes = f16_to_le_bytes(&gptq_scales);
-    let gptq_gidx_bytes = i32_to_le_bytes(&gptq_g_idx);
-
-    let mut tensors = BTreeMap::new();
-    tensors.insert(
-        "awq.qweight".to_owned(),
-        TensorView::new(StDtype::I32, vec![in_dim, n_words], &awq_qw_bytes).expect("awq qw"),
-    );
-    tensors.insert(
-        "awq.qzeros".to_owned(),
-        TensorView::new(StDtype::I32, vec![num_groups, n_words], &awq_qz_bytes).expect("awq qz"),
-    );
-    tensors.insert(
-        "awq.scales".to_owned(),
-        TensorView::new(StDtype::F16, vec![num_groups, out_dim], &awq_sc_bytes).expect("awq sc"),
-    );
-    tensors.insert(
-        "gptq.qweight".to_owned(),
-        TensorView::new(StDtype::I32, vec![k_words, out_dim], &gptq_qw_bytes).expect("gptq qw"),
-    );
-    tensors.insert(
-        "gptq.qzeros".to_owned(),
-        TensorView::new(StDtype::I32, vec![num_groups, n_words], &gptq_qz_bytes).expect("gptq qz"),
-    );
-    tensors.insert(
-        "gptq.scales".to_owned(),
-        TensorView::new(StDtype::F16, vec![num_groups, out_dim], &gptq_sc_bytes).expect("gptq sc"),
-    );
-    tensors.insert(
-        "gptq.g_idx".to_owned(),
-        TensorView::new(StDtype::I32, vec![in_dim], &gptq_gidx_bytes).expect("gptq gidx"),
-    );
+    let mut st = TensorMap::new();
+    for (name, dt, sh, bytes) in [
+        (
+            "awq.qweight",
+            StDtype::I32,
+            vec![in_dim, n_words],
+            u32_to_le_bytes(&awq_qw),
+        ),
+        (
+            "awq.qzeros",
+            StDtype::I32,
+            vec![num_groups, n_words],
+            u32_to_le_bytes(&awq_qz),
+        ),
+        (
+            "awq.scales",
+            StDtype::F16,
+            vec![num_groups, out_dim],
+            f16_to_le_bytes(&awq_scales),
+        ),
+        (
+            "gptq.qweight",
+            StDtype::I32,
+            vec![k_words, out_dim],
+            u32_to_le_bytes(&gptq_qw),
+        ),
+        (
+            "gptq.qzeros",
+            StDtype::I32,
+            vec![num_groups, n_words],
+            u32_to_le_bytes(&gptq_qz),
+        ),
+        (
+            "gptq.scales",
+            StDtype::F16,
+            vec![num_groups, out_dim],
+            f16_to_le_bytes(&gptq_scales),
+        ),
+        (
+            "gptq.g_idx",
+            StDtype::I32,
+            vec![in_dim],
+            i32_to_le_bytes(&gptq_g_idx),
+        ),
+    ] {
+        st.insert_raw(name, dt, sh, bytes);
+    }
 
     let dir = tempfile::tempdir().expect("tempdir");
-    std::fs::write(
-        dir.path().join("model.safetensors"),
-        safetensors::serialize(&tensors, None).expect("ser"),
-    )
-    .expect("write");
+    st.write_to_dir(dir.path());
+
+    let dequant_quant = |lin: SharedLinearWeight<B>| -> Vec<f32> {
+        let SharedLinearWeight::Quant(q) = lin else {
+            panic!("expected Quant when allow_marlin=false");
+        };
+        let w_raw = read_buf_bytes(dev.as_ref(), &q.w_q);
+        let s: Vec<bf16> = read_bf16_buf(dev.as_ref(), &q.scales)
+            .into_iter()
+            .map(bf16::from_f32)
+            .collect();
+        let b: Vec<bf16> = read_bf16_buf(dev.as_ref(), &q.biases)
+            .into_iter()
+            .map(bf16::from_f32)
+            .collect();
+        dequantize_mlx_affine_f32(&w_raw, &s, &b, out_dim, in_dim, 4, group_size as u32)
+            .expect("dequant")
+    };
 
     // Disable Marlin so we can directly inspect & dequantize the uploaded QuantWeight buffers
     // deterministically across CPU, Metal, and CUDA.
@@ -699,38 +600,18 @@ fn verify_awq_and_gptq<B: Backend>(dev: Arc<B>) {
         .with_allow_marlin(false);
 
     // 4a. AWQ exact lossless repack & GPU roundtrip.
-    let awq_lin = loader
-        .load_awq_linear(
-            "awq.qweight",
-            "awq.scales",
-            "awq.qzeros",
-            out_dim,
-            in_dim,
-            group_size,
-        )
-        .expect("load_awq_linear");
-    let SharedLinearWeight::Quant(awq_q) = awq_lin else {
-        panic!("expected Quant when allow_marlin=false");
-    };
-    let w_raw = read_buf_bytes(dev.as_ref(), &awq_q.w_q);
-    let s_bf16: Vec<bf16> = read_bf16_buf(dev.as_ref(), &awq_q.scales)
-        .into_iter()
-        .map(bf16::from_f32)
-        .collect();
-    let b_bf16: Vec<bf16> = read_bf16_buf(dev.as_ref(), &awq_q.biases)
-        .into_iter()
-        .map(bf16::from_f32)
-        .collect();
-    let awq_deq = dequantize_mlx_affine_f32(
-        &w_raw,
-        &s_bf16,
-        &b_bf16,
-        out_dim,
-        in_dim,
-        4,
-        group_size as u32,
-    )
-    .expect("dequant awq");
+    let awq_deq = dequant_quant(
+        loader
+            .load_awq_linear(
+                "awq.qweight",
+                "awq.scales",
+                "awq.qzeros",
+                out_dim,
+                in_dim,
+                group_size,
+            )
+            .expect("load_awq_linear"),
+    );
     for (idx, (&got, &exp)) in awq_deq.iter().zip(&awq_expected).enumerate() {
         assert!(
             (got - exp).abs() < 2e-2,
@@ -738,88 +619,56 @@ fn verify_awq_and_gptq<B: Backend>(dev: Arc<B>) {
         );
     }
 
-    // 4b. GPTQ v1 (PlusOne) with explicit qzeros.
-    let gptq_v1 = loader
-        .load_gptq_linear(
-            "gptq.qweight",
-            "gptq.scales",
-            Some("gptq.qzeros"),
-            None,
-            GptqZeroOffset::PlusOne,
-            out_dim,
-            in_dim,
-            group_size,
-        )
-        .expect("load_gptq_linear v1");
-    let SharedLinearWeight::Quant(q1) = gptq_v1 else {
-        panic!("expected Quant");
-    };
-    let w1_raw = read_buf_bytes(dev.as_ref(), &q1.w_q);
-    let s1: Vec<bf16> = read_bf16_buf(dev.as_ref(), &q1.scales)
-        .into_iter()
-        .map(bf16::from_f32)
-        .collect();
-    let b1: Vec<bf16> = read_bf16_buf(dev.as_ref(), &q1.biases)
-        .into_iter()
-        .map(bf16::from_f32)
-        .collect();
-    let gptq_v1_deq =
-        dequantize_mlx_affine_f32(&w1_raw, &s1, &b1, out_dim, in_dim, 4, group_size as u32)
-            .expect("dequant gptq v1");
-    for n in 0..out_dim {
-        for k in 0..in_dim {
-            let g = k / group_size;
-            let q = ((k + n * 7) % 16) as f32;
-            let z = (((n + g + 2) % 10) + 1) as f32;
-            let exp = (q - z) * gptq_scales[g * out_dim + n];
-            let got = gptq_v1_deq[n * in_dim + k];
-            assert!(
-                (got - exp).abs() < 2e-2,
-                "gptq v1 n={n} k={k} got={got} exp={exp}"
-            );
+    let check_gptq = |deq: &[f32], label: &str, zero_fn: fn(usize, usize) -> f32| {
+        for n in 0..out_dim {
+            for k in 0..in_dim {
+                let g = k / group_size;
+                let q = ((k + n * 7) % 16) as f32;
+                let exp = (q - zero_fn(n, g)) * gptq_scales[g * out_dim + n];
+                let got = deq[n * in_dim + k];
+                assert!(
+                    (got - exp).abs() < 2e-2,
+                    "{label} n={n} k={k} got={got} exp={exp}"
+                );
+            }
         }
-    }
+    };
+
+    // 4b. GPTQ v1 (PlusOne) with explicit qzeros.
+    let gptq_v1_deq = dequant_quant(
+        loader
+            .load_gptq_linear(
+                "gptq.qweight",
+                "gptq.scales",
+                Some("gptq.qzeros"),
+                None,
+                GptqZeroOffset::PlusOne,
+                out_dim,
+                in_dim,
+                group_size,
+            )
+            .expect("load_gptq_linear v1"),
+    );
+    check_gptq(&gptq_v1_deq, "gptq v1", |n, g| {
+        (((n + g + 2) % 10) + 1) as f32
+    });
 
     // 4c. GPTQ v2 symmetric (qzeros = None -> zero = 8.0 for all channels/groups).
-    let gptq_sym = loader
-        .load_gptq_linear(
-            "gptq.qweight",
-            "gptq.scales",
-            None,
-            None,
-            GptqZeroOffset::Zero,
-            out_dim,
-            in_dim,
-            group_size,
-        )
-        .expect("load_gptq_linear symmetric");
-    let SharedLinearWeight::Quant(qs) = gptq_sym else {
-        panic!("expected Quant");
-    };
-    let ws_raw = read_buf_bytes(dev.as_ref(), &qs.w_q);
-    let ss: Vec<bf16> = read_bf16_buf(dev.as_ref(), &qs.scales)
-        .into_iter()
-        .map(bf16::from_f32)
-        .collect();
-    let bs: Vec<bf16> = read_bf16_buf(dev.as_ref(), &qs.biases)
-        .into_iter()
-        .map(bf16::from_f32)
-        .collect();
-    let gptq_sym_deq =
-        dequantize_mlx_affine_f32(&ws_raw, &ss, &bs, out_dim, in_dim, 4, group_size as u32)
-            .expect("dequant gptq sym");
-    for n in 0..out_dim {
-        for k in 0..in_dim {
-            let g = k / group_size;
-            let q = ((k + n * 7) % 16) as f32;
-            let exp = (q - 8.0) * gptq_scales[g * out_dim + n];
-            let got = gptq_sym_deq[n * in_dim + k];
-            assert!(
-                (got - exp).abs() < 2e-2,
-                "gptq sym n={n} k={k} got={got} exp={exp}"
-            );
-        }
-    }
+    let gptq_sym_deq = dequant_quant(
+        loader
+            .load_gptq_linear(
+                "gptq.qweight",
+                "gptq.scales",
+                None,
+                None,
+                GptqZeroOffset::Zero,
+                out_dim,
+                in_dim,
+                group_size,
+            )
+            .expect("load_gptq_linear symmetric"),
+    );
+    check_gptq(&gptq_sym_deq, "gptq sym", |_, _| 8.0);
 
     // 4d. GPTQ desc_act with non-sequential g_idx.
     let gptq_desc = loader

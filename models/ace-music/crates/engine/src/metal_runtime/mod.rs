@@ -32,8 +32,6 @@ pub const ACEMUSIC_CUDA_BUNDLE: tensa_core::CudaSourceBundle = tensa_core::CudaS
     prelude_name: "common.cuh",
     prelude: tensa_ops::TENSA_CUDA_PRELUDE,
     sources: &[
-        ("dense_ops.cu", include_str!("../../cuda/dense_ops.cu")),
-        ("dit_ops.cu", include_str!("../../cuda/dit_ops.cu")),
         (
             "gdn_attn_ops.cu",
             include_str!("../../cuda/gdn_attn_ops.cu"),
@@ -77,19 +75,18 @@ mod cuda_bundle_tests {
         let tu = ACEMUSIC_CUDA_BUNDLE.translation_unit();
         assert!(!tu.is_empty());
         for kernel in [
+            "rmsnorm_offset_bf16",
             "add_rmsnorm_offset_bf16",
-            "qmv_int8_g32_bf16",
-            "qmv_int4_g32_bf16",
-            "qmm_int8_g32_bf16",
-            "qmm_int4_g32_bf16",
-            "qmm_int8_g32_tc_bf16",
-            "qmm_int4_g32_tc_bf16",
-            "gdn_recurrent_scan_f32",
+            "rmsnorm_gated_bf16",
+            "scale_rows_bf16_by_f32",
+            "loop_ortho_inject_bf16",
+            "loop_ortho_inject_devpos_bf16",
+            "scatter_tap_bf16",
             "gdn_recurrent_scan_fast_f32",
             "gdn_wy_prep_f32",
             "gdn_wy_scan_f32",
-            "sdpa_gqa_gated_bf16",
             "sdpa_gqa_gated_decode_bf16",
+            "sdpa_gqa_gated_devlen_bf16",
             "sdpa_gqa_gated_fa2_bf16",
             "dit_concat4_bf16",
             "split_stereo_nhwc_f16",

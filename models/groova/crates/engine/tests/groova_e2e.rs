@@ -1489,7 +1489,7 @@ fn test_cuda_source_abi_hygiene_and_boundary_validation() {
     let cu_src = include_str!("../cuda/groova_kernels.cu");
     let kernel_count = cu_src.matches("TENSA_KERNEL ").count();
     let grid_param_count = cu_src.matches("TENSA_GRID_PARAM,").count();
-    assert_eq!(kernel_count, 21, "expected 21 CUDA kernels");
+    assert_eq!(kernel_count, 16, "expected 16 CUDA kernels");
     assert_eq!(
         grid_param_count, kernel_count,
         "every CUDA kernel must take TENSA_GRID_PARAM"

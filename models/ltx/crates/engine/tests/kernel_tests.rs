@@ -1,89 +1,20 @@
 //! Numerical verification tests for both Metal 4 NAX and portable Metal 3 compute kernels.
+#![forbid(unsafe_code)]
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::cast_precision_loss)]
 
-use std::{collections::BTreeMap, fs, sync::Arc};
+mod common;
 
+use std::sync::Arc;
+
+use common::{
+    ckpt::write_st, cosine_sim, cpu_conv1d_f64, cpu_conv2d_f64, cpu_flash_sdpa_f32, cpu_fwht_block,
+    f32_bytes, f64_to_f32, lcg_f32, max_abs_err,
+};
 use half::bf16;
 use tensa_ltx::metal_runtime::{
     LinearWeight, MetalContext, MetalOps, SafetensorsReader, ScratchArena, VaeMetalOps,
 };
-
-fn lcg_f32(seed: &mut u64) -> f32 {
-    *seed = seed
-        .wrapping_mul(6_364_136_223_846_793_005)
-        .wrapping_add(1_442_695_040_888_963_407);
-    let bits = ((*seed >> 40) as u32) as f32 / (1u32 << 24) as f32;
-    bits * 2.0 - 1.0
-}
-
-fn cosine_sim(a: &[f32], b: &[f32]) -> f64 {
-    assert_eq!(a.len(), b.len());
-    let mut dot = 0.0_f64;
-    let mut na = 0.0_f64;
-    let mut nb = 0.0_f64;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        dot += f64::from(x) * f64::from(y);
-        na += f64::from(x) * f64::from(x);
-        nb += f64::from(y) * f64::from(y);
-    }
-    if na == 0.0 || nb == 0.0 {
-        return 1.0;
-    }
-    dot / (na.sqrt() * nb.sqrt())
-}
-
-fn max_abs_err(a: &[f32], b: &[f32]) -> f32 {
-    a.iter()
-        .zip(b.iter())
-        .map(|(&x, &y)| (x - y).abs())
-        .fold(0.0_f32, f32::max)
-}
-
-fn cpu_fwht_block(data: &mut [f64], group_size: usize) {
-    // Exact Regular Hadamard H_4^{\otimes k} / sqrt(G) matching
-    // `comfy_kitchen/tensor/int8_utils.py`.
-    let inv_sqrt = 1.0 / (group_size as f64).sqrt();
-    let is_pow4 =
-        group_size >= 4 && group_size.is_power_of_two() && (group_size & 0x5555_5555) != 0;
-    for chunk in data.chunks_exact_mut(group_size) {
-        if is_pow4 {
-            let mut stride = 1;
-            while stride < group_size {
-                for base in (0..group_size).step_by(stride * 4) {
-                    for off in 0..stride {
-                        let a = chunk[base + off];
-                        let b = chunk[base + off + stride];
-                        let c = chunk[base + off + 2 * stride];
-                        let d = chunk[base + off + 3 * stride];
-                        let s = (a + b) + (c + d);
-                        chunk[base + off] = s - 2.0 * d;
-                        chunk[base + off + stride] = s - 2.0 * c;
-                        chunk[base + off + 2 * stride] = s - 2.0 * b;
-                        chunk[base + off + 3 * stride] = s - 2.0 * a;
-                    }
-                }
-                stride <<= 2;
-            }
-        } else {
-            let mut stride = 1;
-            while stride < group_size {
-                for base in (0..group_size).step_by(stride * 2) {
-                    for off in 0..stride {
-                        let a = chunk[base + off];
-                        let b = chunk[base + off + stride];
-                        chunk[base + off] = a + b;
-                        chunk[base + off + stride] = a - b;
-                    }
-                }
-                stride <<= 1;
-            }
-        }
-        for v in chunk.iter_mut() {
-            *v *= inv_sqrt;
-        }
-    }
-}
 
 fn run_convrot_suite(ctx: Arc<MetalContext>) {
     let ops = MetalOps::new(ctx.clone()).unwrap();
@@ -194,43 +125,9 @@ fn run_flash_sdpa_suite(ctx: Arc<MetalContext>) {
             .collect();
 
         let scale = 1.0 / (d as f32).sqrt();
-        let mut ref_out = vec![0.0_f32; l_q * h_q * d];
-        let gqa = h_q / h_kv;
-
-        for h in 0..h_q {
-            let kvh = h / gqa;
-            for qi in 0..l_q {
-                let k_lim = if is_causal { (qi + 1).min(l_k) } else { l_k };
-                let mut scores = vec![0.0_f64; k_lim];
-                let mut max_s = f64::NEG_INFINITY;
-                for ki in 0..k_lim {
-                    let mut dot = 0.0_f64;
-                    for dd in 0..d {
-                        let qv = f64::from(q_bf16[(qi * h_q + h) * d + dd].to_f32());
-                        let kv = f64::from(k_bf16[(ki * h_kv + kvh) * d + dd].to_f32());
-                        dot += qv * kv;
-                    }
-                    let s = dot * f64::from(scale);
-                    scores[ki] = s;
-                    if s > max_s {
-                        max_s = s;
-                    }
-                }
-                let mut sum = 0.0_f64;
-                for s in &mut scores {
-                    *s = (*s - max_s).exp();
-                    sum += *s;
-                }
-                for dd in 0..d {
-                    let mut acc = 0.0_f64;
-                    for ki in 0..k_lim {
-                        let vv = f64::from(v_bf16[(ki * h_kv + kvh) * d + dd].to_f32());
-                        acc += (scores[ki] / sum) * vv;
-                    }
-                    ref_out[(qi * h_q + h) * d + dd] = acc as f32;
-                }
-            }
-        }
+        let ref_out = cpu_flash_sdpa_f32(
+            &q_bf16, &k_bf16, &v_bf16, l_q, l_k, h_q, h_kv, d, scale, is_causal, 0, 0,
+        );
 
         let q_buf = ctx.buffer_from_slice(&q_bf16).unwrap();
         let k_buf = ctx.buffer_from_slice(&k_bf16).unwrap();
@@ -455,34 +352,26 @@ fn safetensors_comfy_quant_roundtrip() {
 
     let w_bytes: Vec<u8> = (0..64 * 256).map(|i| ((i % 251) as i8) as u8).collect();
     let s_vals: Vec<f32> = (0..64).map(|i| 0.01 + i as f32 * 0.001).collect();
-    let s_bytes: Vec<u8> = s_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
     let cq_bytes = br#"{"format":"int8_tensorwise","convrot":true,"convrot_groupsize":256}"#;
-
-    let mut header = BTreeMap::new();
-    let mut off = 0usize;
-    header.insert(
-        "blocks.0.attn1.to_q.weight",
-        serde_json::json!({"dtype":"I8","shape":[64,256],"data_offsets":[off, off + w_bytes.len()]}),
+    write_st(
+        &path,
+        None,
+        &[
+            ("blocks.0.attn1.to_q.weight", "I8", vec![64, 256], w_bytes),
+            (
+                "blocks.0.attn1.to_q.weight_scale",
+                "F32",
+                vec![64, 1],
+                f32_bytes(&s_vals),
+            ),
+            (
+                "blocks.0.attn1.to_q.comfy_quant",
+                "U8",
+                vec![cq_bytes.len()],
+                cq_bytes.to_vec(),
+            ),
+        ],
     );
-    off += w_bytes.len();
-    header.insert(
-        "blocks.0.attn1.to_q.weight_scale",
-        serde_json::json!({"dtype":"F32","shape":[64,1],"data_offsets":[off, off + s_bytes.len()]}),
-    );
-    off += s_bytes.len();
-    header.insert(
-        "blocks.0.attn1.to_q.comfy_quant",
-        serde_json::json!({"dtype":"U8","shape":[cq_bytes.len()],"data_offsets":[off, off + cq_bytes.len()]}),
-    );
-
-    let hdr_json = serde_json::to_vec(&header).unwrap();
-    let mut file_bytes = Vec::new();
-    file_bytes.extend_from_slice(&(hdr_json.len() as u64).to_le_bytes());
-    file_bytes.extend_from_slice(&hdr_json);
-    file_bytes.extend_from_slice(&w_bytes);
-    file_bytes.extend_from_slice(&s_bytes);
-    file_bytes.extend_from_slice(cq_bytes);
-    fs::write(&path, file_bytes).unwrap();
 
     let ctx = MetalContext::new().unwrap();
     let reader = SafetensorsReader::open_file(&path).unwrap();
@@ -669,49 +558,9 @@ fn test_should_match_direct_nax_flash_sdpa_d64_and_d128() {
             .map(bf16::to_f32)
             .collect();
 
-        // Exact FP32 CPU reference
-        let mut cpu = vec![0.0_f32; seq_q * q_heads * head_dim];
-        let gqa = q_heads / kv_heads;
-        for h in 0..q_heads {
-            let kvh = h / gqa;
-            for qi in 0..seq_q {
-                let mut scores = Vec::with_capacity(seq_kv);
-                let mut m = f32::NEG_INFINITY;
-                for ki in 0..seq_kv {
-                    if causal && ki > qi {
-                        scores.push(f32::NEG_INFINITY);
-                        continue;
-                    }
-                    let mut dot = 0.0_f32;
-                    for d in 0..head_dim {
-                        let qv = q[(qi * q_heads + h) * head_dim + d].to_f32();
-                        let kv = k[(ki * kv_heads + kvh) * head_dim + d].to_f32();
-                        dot += qv * kv;
-                    }
-                    let s = dot * scale;
-                    if s > m {
-                        m = s;
-                    }
-                    scores.push(s);
-                }
-                let mut l = 0.0_f32;
-                for s in &mut scores {
-                    if s.is_finite() {
-                        *s = (*s - m).exp();
-                        l += *s;
-                    } else {
-                        *s = 0.0;
-                    }
-                }
-                for d in 0..head_dim {
-                    let mut acc = 0.0_f32;
-                    for (ki, &p) in scores.iter().enumerate() {
-                        acc += p * v[(ki * kv_heads + kvh) * head_dim + d].to_f32();
-                    }
-                    cpu[(qi * q_heads + h) * head_dim + d] = acc / l;
-                }
-            }
-        }
+        let cpu = cpu_flash_sdpa_f32(
+            &q, &k, &v, seq_q, seq_kv, q_heads, kv_heads, head_dim, scale, causal, 0, 0,
+        );
 
         let cos = cosine_sim(&got, &cpu);
         let err = max_abs_err(&got, &cpu);
@@ -828,22 +677,7 @@ fn test_should_match_vae_tiled_convs_and_gpu_ops() {
 
     // Verify Conv1D
     let got1 = y1_buf.read_vec::<f32>(0, co * len).unwrap();
-    let pad1 = ((ks - 1) * dil) as isize / 2;
-    let mut ref1 = vec![0.0_f32; co * len];
-    for c_o in 0..co {
-        for t in 0..len {
-            let mut acc = b1[c_o];
-            for c_i in 0..ci {
-                for k in 0..ks {
-                    let ti = t as isize + (k * dil) as isize - pad1;
-                    if ti >= 0 && ti < len as isize {
-                        acc += x1[c_i * len + ti as usize] * w1[(c_o * ci + c_i) * ks + k];
-                    }
-                }
-            }
-            ref1[c_o * len + t] = acc;
-        }
-    }
+    let ref1 = f64_to_f32(&cpu_conv1d_f64(&x1, &w1, Some(&b1), ci, co, len, ks, dil));
     assert!(
         max_abs_err(&got1, &ref1) < 1e-4,
         "conv1d_tiled err={}",
@@ -852,36 +686,18 @@ fn test_should_match_vae_tiled_convs_and_gpu_ops() {
 
     // Verify Conv2D (causal_h = true -> pad_h_top = kh - 1, pad_w_left = kw / 2)
     let got2 = y2_buf.read_vec::<f32>(0, b_sz * co2 * h2 * w2).unwrap();
-    let mut ref2 = vec![0.0_f32; b_sz * co2 * h2 * w2];
-    let pad_ht = (kh - 1) as isize;
-    let pad_wl = (kw / 2) as isize;
-    for b in 0..b_sz {
-        for c_o in 0..co2 {
-            for oh in 0..h2 {
-                for ow in 0..w2 {
-                    let mut acc = b2_data[c_o];
-                    for c_i in 0..ci2 {
-                        for k_h in 0..kh {
-                            let ih = oh as isize + k_h as isize - pad_ht;
-                            if ih < 0 || ih >= h2 as isize {
-                                continue;
-                            }
-                            for k_w in 0..kw {
-                                let iw = ow as isize + k_w as isize - pad_wl;
-                                if iw < 0 || iw >= w2 as isize {
-                                    continue;
-                                }
-                                let x_idx = ((b * ci2 + c_i) * h2 + ih as usize) * w2 + iw as usize;
-                                let w_idx = ((c_o * ci2 + c_i) * kh + k_h) * kw + k_w;
-                                acc += x2[x_idx] * w2_data[w_idx];
-                            }
-                        }
-                    }
-                    ref2[((b * co2 + c_o) * h2 + oh) * w2 + ow] = acc;
-                }
-            }
-        }
-    }
+    let ref2 = f64_to_f32(&cpu_conv2d_f64(
+        &x2,
+        &w2_data,
+        Some(&b2_data),
+        b_sz,
+        ci2,
+        co2,
+        h2,
+        w2,
+        (kh, kw),
+        true,
+    ));
     assert!(
         max_abs_err(&got2, &ref2) < 1e-4,
         "conv2d_tiled err={}",

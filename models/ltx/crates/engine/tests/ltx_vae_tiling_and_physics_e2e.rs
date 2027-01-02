@@ -16,9 +16,12 @@
     clippy::cast_precision_loss
 )]
 
-use std::{collections::BTreeMap, fs};
+mod common;
 
-use half::{bf16, f16};
+use std::fs;
+
+use common::{bf16_bytes, ckpt::write_st, f16_bytes, f32_bytes, unpatchify_bf16_to_rgb24};
+use half::bf16;
 use tempfile::tempdir;
 use tensa_ltx::{
     core::VideoLatentShape,
@@ -28,82 +31,6 @@ use tensa_ltx::{
         video_encoder::{normalize_latent_tokens, patchify_rgb24_to_bf16},
     },
 };
-
-fn write_st(
-    path: &std::path::Path,
-    metadata: Option<serde_json::Value>,
-    tensors: &[(&str, &str, Vec<usize>, Vec<u8>)],
-) {
-    let mut header = BTreeMap::new();
-    if let Some(m) = metadata {
-        header.insert("__metadata__".to_owned(), m);
-    }
-    let mut payload = Vec::new();
-    for (name, dtype, shape, bytes) in tensors {
-        let start = payload.len();
-        payload.extend_from_slice(bytes);
-        let end = payload.len();
-        header.insert(
-            (*name).to_owned(),
-            serde_json::json!({"dtype": dtype, "shape": shape, "data_offsets": [start, end]}),
-        );
-    }
-    let hdr = serde_json::to_vec(&header).expect("hdr");
-    let mut out = Vec::with_capacity(8 + hdr.len() + payload.len());
-    out.extend_from_slice(&(hdr.len() as u64).to_le_bytes());
-    out.extend_from_slice(&hdr);
-    out.extend_from_slice(&payload);
-    fs::write(path, out).expect("write");
-}
-
-fn bf16_bytes(vals: &[f32]) -> Vec<u8> {
-    vals.iter()
-        .flat_map(|&v| bf16::from_f32(v).to_bits().to_le_bytes())
-        .collect()
-}
-
-fn f16_bytes(vals: &[f32]) -> Vec<u8> {
-    vals.iter()
-        .flat_map(|&v| f16::from_f32(v).to_bits().to_le_bytes())
-        .collect()
-}
-
-fn f32_bytes(vals: &[f32]) -> Vec<u8> {
-    vals.iter().flat_map(|v| v.to_le_bytes()).collect()
-}
-
-fn unpatchify_bf16_to_rgb24(
-    patched: &[bf16],
-    t: usize,
-    px_h: usize,
-    px_w: usize,
-    ps: usize,
-) -> Vec<u8> {
-    let (h, w, out_c) = (px_h / ps, px_w / ps, 3 * ps * ps);
-    let mut rgb = vec![0u8; t * px_h * px_w * 3];
-    for ft in 0..t {
-        for hi in 0..h {
-            for wi in 0..w {
-                let base = ((ft * h + hi) * w + wi) * out_c;
-                for ph in 0..ps {
-                    for pw in 0..ps {
-                        let dst = ((ft * px_h + hi * ps + ph) * px_w + (wi * ps + pw)) * 3;
-                        for ch in 0..3 {
-                            let pc = (ch * ps + pw) * ps + ph;
-                            let v =
-                                (patched[base + pc].to_f32().clamp(-1.0, 1.0) * 0.5 + 0.5) * 255.0;
-                            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                            {
-                                rgb[dst + ch] = v.round().clamp(0.0, 255.0) as u8;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    rgb
-}
 
 // ============================================================================
 // Cross-Platform CPU Tests (15 tests)
@@ -463,13 +390,10 @@ fn vae_phys_denorm_norm_affine_invariance_random_stats() {
 #[cfg(all(target_os = "macos", not(feature = "cuda")))]
 mod metal_e2e {
     use std::{
-        collections::BTreeMap,
-        fs,
         path::PathBuf,
         sync::{Arc, OnceLock},
     };
 
-    use half::bf16;
     use tempfile::TempDir;
     use tensa_ltx::{
         core::{AudioLatentShape, FrameImage, VideoLatentShape},
@@ -479,173 +403,10 @@ mod metal_e2e {
         },
     };
 
-    fn bf16_bytes(vals: &[f32]) -> Vec<u8> {
-        vals.iter()
-            .flat_map(|&v| bf16::from_f32(v).to_bits().to_le_bytes())
-            .collect()
-    }
-
-    fn f32_bytes(vals: &[f32]) -> Vec<u8> {
-        vals.iter().flat_map(|v| v.to_le_bytes()).collect()
-    }
-
-    struct StWriter {
-        payload: Vec<u8>,
-        header: BTreeMap<String, serde_json::Value>,
-    }
-    impl StWriter {
-        fn new() -> Self {
-            Self {
-                payload: Vec::new(),
-                header: BTreeMap::new(),
-            }
-        }
-        fn set_meta(&mut self, m: serde_json::Value) {
-            self.header.insert("__metadata__".to_owned(), m);
-        }
-        fn add(&mut self, name: &str, dtype: &str, shape: Vec<usize>, bytes: Vec<u8>) {
-            let start = self.payload.len();
-            self.payload.extend_from_slice(&bytes);
-            let end = self.payload.len();
-            self.header.insert(
-                name.to_owned(),
-                serde_json::json!({"dtype": dtype, "shape": shape, "data_offsets": [start, end]}),
-            );
-        }
-        /// 3x3x3 Conv3d BF16 with selectable tap mode:
-        /// - `temporal_tap = Some(k)`: only `kt == k` is non-zero (`k = 2` for causal current-frame
-        ///   since `im2col_3d_nhwc_bf16` uses `pad_t = 2`, `k = 1` for non-causal `pad_t = 1`).
-        /// - `spatial_center_only = true`: only `kh == 1 && kw == 1` is non-zero (pointwise 1x1x1).
-        fn add_conv3d_bf16_mode(
-            &mut self,
-            prefix: &str,
-            c_out: usize,
-            c_in: usize,
-            seed: usize,
-            temporal_tap: Option<usize>,
-            spatial_center_only: bool,
-        ) {
-            let mut w = vec![0.0f32; c_out * c_in * 27];
-            for co in 0..c_out {
-                for ci in 0..c_in {
-                    for kt in 0..3 {
-                        if let Some(only_kt) = temporal_tap
-                            && kt != only_kt
-                        {
-                            continue;
-                        }
-                        for kh in 0..3 {
-                            for kw in 0..3 {
-                                if spatial_center_only && (kh != 1 || kw != 1) {
-                                    continue;
-                                }
-                                let idx = ((((co * c_in + ci) * 3 + kt) * 3 + kh) * 3) + kw;
-                                let scale = if spatial_center_only { 0.45 } else { 0.06 };
-                                w[idx] = (((idx + seed) as f32) * 0.19).sin() * scale;
-                            }
-                        }
-                    }
-                }
-            }
-            let b: Vec<f32> = (0..c_out)
-                .map(|i| (((i + seed) as f32) * 0.11).cos() * 0.02)
-                .collect();
-            self.add(
-                &format!("{prefix}.conv.weight"),
-                "BF16",
-                vec![c_out, c_in, 3, 3, 3],
-                bf16_bytes(&w),
-            );
-            self.add(
-                &format!("{prefix}.conv.bias"),
-                "BF16",
-                vec![c_out],
-                bf16_bytes(&b),
-            );
-        }
-        fn add_conv3d_f32_symmetric(
-            &mut self,
-            prefix: &str,
-            c_out: usize,
-            c_in: usize,
-            seed: usize,
-        ) {
-            // Spatially symmetric 3x3x3 kernel: k[kt, kh, kw] depends only on |kh-1| and |kw-1|.
-            let mut w = vec![0.0f32; c_out * c_in * 27];
-            for co in 0..c_out {
-                for ci in 0..c_in {
-                    for kt in 0..3 {
-                        for kh in 0usize..3 {
-                            let dh = kh.abs_diff(1);
-                            for kw in 0usize..3 {
-                                let dw = kw.abs_diff(1);
-                                let sym_key =
-                                    co * 97 + ci * 31 + kt * 7 + (dh + dw) * 3 + (dh * dw);
-                                let idx = ((((co * c_in + ci) * 3 + kt) * 3 + kh) * 3) + kw;
-                                w[idx] = (((sym_key + seed) as f32) * 0.23).sin() * 0.05;
-                            }
-                        }
-                    }
-                }
-            }
-            self.add(
-                &format!("{prefix}.weight"),
-                "F32",
-                vec![c_out, c_in, 3, 3, 3],
-                f32_bytes(&w),
-            );
-            self.add(
-                &format!("{prefix}.bias"),
-                "F32",
-                vec![c_out],
-                f32_bytes(&vec![0.0; c_out]),
-            );
-        }
-        #[allow(clippy::too_many_arguments)]
-        fn add_conv2d_f32(
-            &mut self,
-            prefix: &str,
-            c_out: usize,
-            c_in: usize,
-            kh: usize,
-            kw: usize,
-            seed: usize,
-            bias_val: f32,
-            positive_only: bool,
-        ) {
-            let n = c_out * c_in * kh * kw;
-            let w: Vec<f32> = (0..n)
-                .map(|i| {
-                    let v = (((i + seed) as f32) * 0.23).cos();
-                    if positive_only {
-                        (v.abs() + 0.2) * 0.04
-                    } else {
-                        v * 0.07
-                    }
-                })
-                .collect();
-            self.add(
-                &format!("{prefix}.conv.weight"),
-                "F32",
-                vec![c_out, c_in, kh, kw],
-                f32_bytes(&w),
-            );
-            self.add(
-                &format!("{prefix}.conv.bias"),
-                "F32",
-                vec![c_out],
-                f32_bytes(&vec![bias_val; c_out]),
-            );
-        }
-        fn finish(&self, path: &std::path::Path) {
-            let hdr = serde_json::to_vec(&self.header).expect("hdr");
-            let mut out = Vec::with_capacity(8 + hdr.len() + self.payload.len());
-            out.extend_from_slice(&(hdr.len() as u64).to_le_bytes());
-            out.extend_from_slice(&hdr);
-            out.extend_from_slice(&self.payload);
-            fs::write(path, out).expect("write");
-        }
-    }
+    use crate::common::ckpt::{
+        AudioVaeCkptSpec, VideoDecoderSpec, write_audio_vae_ckpt, write_upsampler_ckpt,
+        write_video_decoder_ckpt, write_video_encoder_ckpt,
+    };
 
     #[allow(clippy::too_many_arguments)]
     fn write_decoder(
@@ -657,95 +418,20 @@ mod metal_e2e {
         temporal_center_only: bool,
         spatial_center_only: bool,
     ) -> PathBuf {
-        let cfg = serde_json::json!({
-            "vae": {
-                "patch_size": patch_size,
-                "causal_decoder": causal,
-                "latent_channels": 4,
-                "decoder_blocks": blocks
-            }
-        });
-        let mut w = StWriter::new();
-        w.set_meta(serde_json::json!({"config": cfg.to_string()}));
-        w.add(
-            "per_channel_statistics.mean-of-means",
-            "F32",
-            vec![4],
-            f32_bytes(&[0.0; 4]),
-        );
-        w.add(
-            "per_channel_statistics.std-of-means",
-            "F32",
-            vec![4],
-            f32_bytes(&[1.0; 4]),
-        );
-        let arr = blocks.as_array().expect("arr");
-        let temporal_tap = if temporal_center_only {
-            Some(if causal { 2 } else { 1 })
-        } else {
-            None
-        };
-        let mut cur_c = 8usize;
-        w.add_conv3d_bf16_mode(
-            "decoder.conv_in",
-            cur_c,
-            4,
-            1,
-            temporal_tap,
-            spatial_center_only,
-        );
-        for (idx, item) in arr.iter().rev().enumerate() {
-            let btype = item[0].as_str().expect("btype");
-            let up = format!("decoder.up_blocks.{idx}");
-            if btype.starts_with("res") {
-                let n = item[1]["num_layers"].as_u64().unwrap_or(1) as usize;
-                for r in 0..n {
-                    w.add_conv3d_bf16_mode(
-                        &format!("{up}.res_blocks.{r}.conv1"),
-                        cur_c,
-                        cur_c,
-                        10 + r,
-                        temporal_tap,
-                        spatial_center_only,
-                    );
-                    w.add_conv3d_bf16_mode(
-                        &format!("{up}.res_blocks.{r}.conv2"),
-                        cur_c,
-                        cur_c,
-                        20 + r,
-                        temporal_tap,
-                        spatial_center_only,
-                    );
-                }
-            } else {
-                let factor = match btype {
-                    "compress_space" => 4,
-                    "compress_time" => 2,
-                    _ => 8,
-                };
-                let next_c = 4usize;
-                w.add_conv3d_bf16_mode(
-                    &format!("{up}.conv"),
-                    next_c * factor,
-                    cur_c,
-                    30 + idx,
-                    temporal_tap,
-                    spatial_center_only,
-                );
-                cur_c = next_c;
-            }
-        }
-        w.add_conv3d_bf16_mode(
-            "decoder.conv_out",
-            3 * patch_size * patch_size,
-            cur_c,
-            99,
-            temporal_tap,
-            spatial_center_only,
-        );
-        let path = dir.path().join(name);
-        w.finish(&path);
-        path
+        write_video_decoder_ckpt(
+            dir,
+            name,
+            &VideoDecoderSpec {
+                causal,
+                patch_size,
+                latent_channels: 4,
+                blocks,
+                temporal_center_only,
+                spatial_center_only,
+                mean: vec![0.0; 4],
+                std: vec![1.0; 4],
+            },
+        )
     }
 
     fn write_audio_vae(
@@ -757,340 +443,18 @@ mod metal_e2e {
         with_shortcut: bool,
         positive_only: bool,
     ) -> PathBuf {
-        let bias = if zero_bias { 0.0 } else { 0.01 };
-        let mut w = StWriter::new();
-        w.set_meta(serde_json::json!({
-            "config": serde_json::json!({"vocoder": {"upsample_rates": [2]}}).to_string()
-        }));
-        w.add(
-            "audio_vae.per_channel_statistics.mean-of-means",
-            "F32",
-            vec![16],
-            f32_bytes(&[0.0; 16]),
-        );
-        w.add(
-            "audio_vae.per_channel_statistics.std-of-means",
-            "F32",
-            vec![16],
-            f32_bytes(&[1.0; 16]),
-        );
-        w.add_conv2d_f32(
-            "audio_vae.decoder.conv_in",
-            4,
-            4,
-            3,
-            3,
-            1,
-            bias,
-            positive_only,
-        );
-        for blk in [
-            "audio_vae.decoder.mid.block_1",
-            "audio_vae.decoder.mid.block_2",
-        ] {
-            w.add_conv2d_f32(&format!("{blk}.conv1"), 4, 4, 3, 3, 10, bias, positive_only);
-            w.add_conv2d_f32(&format!("{blk}.conv2"), 4, 4, 3, 3, 11, bias, positive_only);
-        }
-        let up_c = if with_shortcut { 6 } else { 4 };
-        w.add_conv2d_f32(
-            "audio_vae.decoder.up.0.block.0.conv1",
-            up_c,
-            4,
-            3,
-            3,
-            12,
-            bias,
-            positive_only,
-        );
-        w.add_conv2d_f32(
-            "audio_vae.decoder.up.0.block.0.conv2",
-            up_c,
-            up_c,
-            3,
-            3,
-            13,
-            bias,
-            positive_only,
-        );
-        if with_shortcut {
-            w.add_conv2d_f32(
-                "audio_vae.decoder.up.0.block.0.nin_shortcut",
-                up_c,
-                4,
-                1,
-                1,
-                14,
-                bias,
+        write_audio_vae_ckpt(
+            dir,
+            &AudioVaeCkptSpec {
+                name,
+                in_channels: 4,
+                voc_root,
+                zero_bias,
+                with_act_post,
+                with_shortcut,
                 positive_only,
-            );
-        }
-        w.add_conv2d_f32(
-            "audio_vae.decoder.up.0.upsample.conv",
-            up_c,
-            up_c,
-            3,
-            3,
-            15,
-            bias,
-            positive_only,
-        );
-        w.add_conv2d_f32(
-            "audio_vae.decoder.conv_out",
-            2,
-            up_c,
-            3,
-            3,
-            20,
-            bias,
-            positive_only,
-        );
-
-        let mk_w = |n: usize, freq: f32, scale: f32, off: usize| -> Vec<f32> {
-            (0..n)
-                .map(|i| {
-                    let v = (((i + off) as f32) * freq).sin();
-                    if positive_only {
-                        (v.abs() + 0.2) * (scale * 0.5)
-                    } else {
-                        v * scale
-                    }
-                })
-                .collect()
-        };
-        let cp_w = mk_w(4 * 16 * 3, 0.13, 0.09, 0);
-        w.add(
-            &format!("{voc_root}.conv_pre.weight"),
-            "F32",
-            vec![4, 16, 3],
-            f32_bytes(&cp_w),
-        );
-        w.add(
-            &format!("{voc_root}.conv_pre.bias"),
-            "F32",
-            vec![4],
-            f32_bytes(&[bias; 4]),
-        );
-
-        let up_w = mk_w(4 * 4 * 4, 0.21, 0.12, 1);
-        w.add(
-            &format!("{voc_root}.ups.0.weight"),
-            "F32",
-            vec![4, 4, 4],
-            f32_bytes(&up_w),
-        );
-        w.add(
-            &format!("{voc_root}.ups.0.bias"),
-            "F32",
-            vec![4],
-            f32_bytes(&[bias; 4]),
-        );
-
-        let (alpha_v, beta_v) = if positive_only {
-            (0.1f32, 0.5f32)
-        } else {
-            (0.2, 0.2)
-        };
-        for k in 0..3 {
-            let cw = mk_w(4 * 4 * 3, 0.17, 0.08, k);
-            w.add(
-                &format!("{voc_root}.resblocks.0.convs1.{k}.weight"),
-                "F32",
-                vec![4, 4, 3],
-                f32_bytes(&cw),
-            );
-            w.add(
-                &format!("{voc_root}.resblocks.0.convs2.{k}.weight"),
-                "F32",
-                vec![4, 4, 3],
-                f32_bytes(&cw),
-            );
-            for act in ["acts1", "acts2"] {
-                w.add(
-                    &format!("{voc_root}.resblocks.0.{act}.{k}.act.alpha"),
-                    "F32",
-                    vec![4],
-                    f32_bytes(&[alpha_v; 4]),
-                );
-                w.add(
-                    &format!("{voc_root}.resblocks.0.{act}.{k}.act.beta"),
-                    "F32",
-                    vec![4],
-                    f32_bytes(&[beta_v; 4]),
-                );
-            }
-        }
-        if with_act_post {
-            w.add(
-                &format!("{voc_root}.act_post.act.alpha"),
-                "F32",
-                vec![4],
-                f32_bytes(&[alpha_v; 4]),
-            );
-            w.add(
-                &format!("{voc_root}.act_post.act.beta"),
-                "F32",
-                vec![4],
-                f32_bytes(&[beta_v; 4]),
-            );
-        }
-        let post_w = mk_w(2 * 4 * 3, 0.19, 0.15, 3);
-        w.add(
-            &format!("{voc_root}.conv_post.weight"),
-            "F32",
-            vec![2, 4, 3],
-            f32_bytes(&post_w),
-        );
-        w.add(
-            &format!("{voc_root}.conv_post.bias"),
-            "F32",
-            vec![2],
-            f32_bytes(&[bias; 2]),
-        );
-
-        let path = dir.path().join(name);
-        w.finish(&path);
-        path
-    }
-
-    fn write_symmetric_upsampler(dir: &TempDir, name: &str) -> PathBuf {
-        let (in_c, mid_c) = (4usize, 8usize);
-        let mut w = StWriter::new();
-        w.add_conv3d_f32_symmetric("initial_conv", mid_c, in_c, 1);
-        w.add(
-            "initial_norm.weight",
-            "F32",
-            vec![mid_c],
-            f32_bytes(&vec![1.0; mid_c]),
-        );
-        w.add(
-            "initial_norm.bias",
-            "F32",
-            vec![mid_c],
-            f32_bytes(&vec![0.0; mid_c]),
-        );
-        for prefix in ["res_blocks.0", "post_upsample_res_blocks.0"] {
-            w.add_conv3d_f32_symmetric(&format!("{prefix}.conv1"), mid_c, mid_c, 10);
-            w.add(
-                &format!("{prefix}.norm1.weight"),
-                "F32",
-                vec![mid_c],
-                f32_bytes(&vec![1.0; mid_c]),
-            );
-            w.add(
-                &format!("{prefix}.norm1.bias"),
-                "F32",
-                vec![mid_c],
-                f32_bytes(&vec![0.0; mid_c]),
-            );
-            w.add_conv3d_f32_symmetric(&format!("{prefix}.conv2"), mid_c, mid_c, 20);
-            w.add(
-                &format!("{prefix}.norm2.weight"),
-                "F32",
-                vec![mid_c],
-                f32_bytes(&vec![1.0; mid_c]),
-            );
-            w.add(
-                &format!("{prefix}.norm2.bias"),
-                "F32",
-                vec![mid_c],
-                f32_bytes(&vec![0.0; mid_c]),
-            );
-        }
-        // Make all 4 sub-pixel channels in upsampler.0 share the SAME spatially symmetric 3x3
-        // kernel so horizontal and vertical flips commute with DepthToSpace(1, 2, 2)!
-        let mut up_w = vec![0.0f32; (4 * mid_c) * mid_c * 9];
-        for co_base in 0..mid_c {
-            for ci in 0..mid_c {
-                for kh in 0usize..3 {
-                    let dh = kh.abs_diff(1);
-                    for kw in 0usize..3 {
-                        let dw = kw.abs_diff(1);
-                        let val =
-                            (((co_base * 17 + ci * 7 + (dh + dw) * 5) as f32) * 0.21).sin() * 0.06;
-                        for sub in 0..4 {
-                            let co = co_base * 4 + sub;
-                            up_w[((co * mid_c + ci) * 3 + kh) * 3 + kw] = val;
-                        }
-                    }
-                }
-            }
-        }
-        w.add(
-            "upsampler.0.weight",
-            "F32",
-            vec![4 * mid_c, mid_c, 3, 3],
-            f32_bytes(&up_w),
-        );
-        w.add(
-            "upsampler.0.bias",
-            "F32",
-            vec![4 * mid_c],
-            f32_bytes(&vec![0.0; 4 * mid_c]),
-        );
-        w.add_conv3d_f32_symmetric("final_conv", in_c, mid_c, 30);
-        let path = dir.path().join(name);
-        w.finish(&path);
-        path
-    }
-
-    fn write_encoder(dir: &TempDir, name: &str, block_type: &str) -> PathBuf {
-        let (conv_out_c, s2d_factor) = match block_type {
-            "compress_space_res" => (4usize, 4usize),
-            _ => (4usize, 8usize),
-        };
-        let cfg = serde_json::json!({
-            "vae": {
-                "patch_size": 2,
-                "latent_channels": 4,
-                "encoder_blocks": [
-                    ["res_x", {"num_layers": 1}],
-                    [block_type, {}]
-                ]
-            }
-        });
-        let mut w = StWriter::new();
-        w.set_meta(serde_json::json!({"config": cfg.to_string()}));
-        w.add(
-            "per_channel_statistics.mean-of-means",
-            "F32",
-            vec![4],
-            f32_bytes(&[0.0; 4]),
-        );
-        w.add(
-            "per_channel_statistics.std-of-means",
-            "F32",
-            vec![4],
-            f32_bytes(&[1.0; 4]),
-        );
-        w.add_conv3d_bf16_mode("encoder.conv_in", 8, 12, 1, None, false);
-        w.add_conv3d_bf16_mode(
-            "encoder.down_blocks.0.res_blocks.0.conv1",
-            8,
-            8,
-            2,
-            None,
-            false,
-        );
-        w.add_conv3d_bf16_mode(
-            "encoder.down_blocks.0.res_blocks.0.conv2",
-            8,
-            8,
-            3,
-            None,
-            false,
-        );
-        w.add_conv3d_bf16_mode("encoder.down_blocks.1.conv", conv_out_c, 8, 5, None, false);
-        w.add_conv3d_bf16_mode(
-            "encoder.conv_out",
-            8,
-            conv_out_c * s2d_factor,
-            6,
-            None,
-            false,
-        );
-        let path = dir.path().join(name);
-        w.finish(&path);
-        path
+            },
+        )
     }
 
     struct VaeFixture {
@@ -1197,9 +561,9 @@ mod metal_e2e {
                 false,
             );
 
-            let p_ea = write_encoder(&dir, "enc_all.st", "compress_all_res");
-            let p_es = write_encoder(&dir, "enc_sp.st", "compress_space_res");
-            let p_up = write_symmetric_upsampler(&dir, "up_sym.st");
+            let p_ea = write_video_encoder_ckpt(&dir, "enc_all.st", "compress_all_res", false);
+            let p_es = write_video_encoder_ckpt(&dir, "enc_sp.st", "compress_space_res", false);
+            let p_up = write_upsampler_ckpt(&dir, "up_sym.st", 4, 8, true);
             let p_az = write_audio_vae(&dir, "aud_zero.st", "vocoder", true, true, false, false);
             let p_ap = write_audio_vae(&dir, "aud_pos.st", "vocoder", true, true, false, true);
             let p_aa = write_audio_vae(
@@ -1493,6 +857,35 @@ mod metal_e2e {
         }
     }
 
+    fn max_laplacian_in_window(
+        rgb: &[u8],
+        w: usize,
+        ys: std::ops::Range<usize>,
+        xs: std::ops::Range<usize>,
+        horiz: bool,
+        vert: bool,
+    ) -> i32 {
+        let mut max_lap = 0i32;
+        for y in ys {
+            for x in xs.clone() {
+                for ch in 0..3 {
+                    let m = i32::from(rgb[(y * w + x) * 3 + ch]);
+                    if horiz {
+                        let l = i32::from(rgb[(y * w + x - 1) * 3 + ch]);
+                        let r = i32::from(rgb[(y * w + x + 1) * 3 + ch]);
+                        max_lap = max_lap.max((r - 2 * m + l).abs());
+                    }
+                    if vert {
+                        let u = i32::from(rgb[((y - 1) * w + x) * 3 + ch]);
+                        let d = i32::from(rgb[((y + 1) * w + x) * 3 + ch]);
+                        max_lap = max_lap.max((d - 2 * m + u).abs());
+                    }
+                }
+            }
+        }
+        max_lap
+    }
+
     #[test]
     fn vae_metal_decode_tiled_spatial_linear_horizontal_gradient_seam_continuity() {
         let f = fixture();
@@ -1516,17 +909,7 @@ mod metal_e2e {
         }
         let out = f.dec_tiled_pointwise.decode(&lat, shape).expect("horiz");
         // Second derivative |I[x+1] - 2*I[x] + I[x-1]| across seam zone x in [4..22] must be tiny.
-        let mut max_laplacian = 0i32;
-        for y in 4..22 {
-            for x in 4..22 {
-                for ch in 0..3 {
-                    let l = i32::from(out.rgb24[(y * w + x - 1) * 3 + ch]);
-                    let m = i32::from(out.rgb24[(y * w + x) * 3 + ch]);
-                    let r = i32::from(out.rgb24[(y * w + x + 1) * 3 + ch]);
-                    max_laplacian = max_laplacian.max((r - 2 * m + l).abs());
-                }
-            }
-        }
+        let max_laplacian = max_laplacian_in_window(&out.rgb24, w, 4..22, 4..22, true, false);
         assert!(
             max_laplacian <= 4,
             "horizontal gradient tile seam step artifact: max_laplacian={max_laplacian}"
@@ -1554,17 +937,7 @@ mod metal_e2e {
             }
         }
         let out = f.dec_tiled_pointwise.decode(&lat, shape).expect("vert");
-        let mut max_laplacian = 0i32;
-        for y in 4..22 {
-            for x in 4..22 {
-                for ch in 0..3 {
-                    let u = i32::from(out.rgb24[((y - 1) * w + x) * 3 + ch]);
-                    let m = i32::from(out.rgb24[(y * w + x) * 3 + ch]);
-                    let d = i32::from(out.rgb24[((y + 1) * w + x) * 3 + ch]);
-                    max_laplacian = max_laplacian.max((d - 2 * m + u).abs());
-                }
-            }
-        }
+        let max_laplacian = max_laplacian_in_window(&out.rgb24, w, 4..22, 4..22, false, true);
         assert!(
             max_laplacian <= 4,
             "vertical gradient tile seam step artifact: max_laplacian={max_laplacian}"
@@ -1595,21 +968,7 @@ mod metal_e2e {
         let out = f.dec_tiled_pointwise.decode(&lat, shape).expect("diag");
         assert_eq!((out.num_frames, out.height, out.width), (1, h, w));
         // Verify 4-tile corner junction around (y=8..20, x=10..20) has smooth 2D gradients.
-        let mut max_lap = 0i32;
-        for y in 6..22 {
-            for x in 6..24 {
-                for ch in 0..3 {
-                    let l = i32::from(out.rgb24[(y * w + x - 1) * 3 + ch]);
-                    let m = i32::from(out.rgb24[(y * w + x) * 3 + ch]);
-                    let r = i32::from(out.rgb24[(y * w + x + 1) * 3 + ch]);
-                    let u = i32::from(out.rgb24[((y - 1) * w + x) * 3 + ch]);
-                    let d = i32::from(out.rgb24[((y + 1) * w + x) * 3 + ch]);
-                    max_lap = max_lap
-                        .max((r - 2 * m + l).abs())
-                        .max((d - 2 * m + u).abs());
-                }
-            }
-        }
+        let max_lap = max_laplacian_in_window(&out.rgb24, w, 6..22, 6..24, true, true);
         assert!(
             max_lap <= 4,
             "4-tile corner junction discontinuity: {max_lap}"
