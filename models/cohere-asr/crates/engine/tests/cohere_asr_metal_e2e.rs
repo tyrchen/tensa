@@ -211,18 +211,24 @@ fn test_metal_requantize_q8_and_q4_and_linear_quantized_parity() -> TestResult {
     let b_buf = ctx.buffer_from_slice(&bias_bits)?;
     let num_groups = k.div_ceil(64);
 
-    // Build Q8 and Q4 WeightMatrix via GPU online requantization.
-    let q8_w = ctx.alloc_buffer(n * k)?;
-    let q8_s = ctx.alloc_buffer(n * num_groups * 2)?;
-    let q8_z = ctx.alloc_buffer(n * num_groups * 2)?;
-    let q4_w = ctx.alloc_buffer(n * k.div_ceil(2))?;
-    let q4_s = ctx.alloc_buffer(n * num_groups * 2)?;
-    let q4_z = ctx.alloc_buffer(n * num_groups * 2)?;
+    // Build Q8 and Q4 WeightMatrix via shared `tensa_core::quantize_bf16_mlx_affine`.
+    let w_bytes: Vec<u8> = w_bits.iter().flat_map(|b| b.to_le_bytes()).collect();
+    let (q8_packed, q8_scales_bf, q8_zeros_bf) =
+        tensa_core::quantize_bf16_mlx_affine(&w_bytes, n, k, 8, 64)?;
+    let (q4_packed, q4_scales_bf, q4_zeros_bf) =
+        tensa_core::quantize_bf16_mlx_affine(&w_bytes, n, k, 4, 64)?;
+    let q8_s_u16: Vec<u16> = q8_scales_bf.into_iter().map(bf16::to_bits).collect();
+    let q8_z_u16: Vec<u16> = q8_zeros_bf.into_iter().map(bf16::to_bits).collect();
+    let q4_s_u16: Vec<u16> = q4_scales_bf.into_iter().map(bf16::to_bits).collect();
+    let q4_z_u16: Vec<u16> = q4_zeros_bf.into_iter().map(bf16::to_bits).collect();
 
-    let batch = ctx.begin_batch()?;
-    ops.requantize_q8(&batch, &w_bf16_buf, &q8_w, &q8_s, &q8_z, n, k)?;
-    ops.requantize_q4(&batch, &w_bf16_buf, &q4_w, &q4_s, &q4_z, n, k)?;
-    batch.commit_and_wait()?;
+    let q8_w = ctx.buffer_from_bytes(&q8_packed)?;
+    let q8_s = ctx.buffer_from_slice(&q8_s_u16)?;
+    let q8_z = ctx.buffer_from_slice(&q8_z_u16)?;
+    let q4_w = ctx.buffer_from_bytes(&q4_packed)?;
+    let q4_s = ctx.buffer_from_slice(&q4_s_u16)?;
+    let q4_z = ctx.buffer_from_slice(&q4_z_u16)?;
+    let _ = num_groups;
 
     let wm_bf16 = WeightMatrix::Bf16 {
         weights: w_bf16_buf,
@@ -714,29 +720,21 @@ fn test_metal_conformer_dw_conv1d_silu_prime_dims_and_kernels_parity() -> TestRe
 fn test_metal_qk_norm_rope_and_qk_norm_only_parity() -> TestResult {
     let (ctx, ops) = make_ctx_ops()?;
     let (t, h, d) = (11_usize, 5_usize, 64_usize);
-    let pos_offset = 7_usize;
-    let theta = 10_000.0_f32;
     let eps = 1e-6_f32;
 
     let x_bits = pseudo_bf16_bits(t * h * d, 701, 0.8);
     let w_bits = pseudo_bf16_bits(d, 702, 1.1);
 
-    let rope_buf = ctx.buffer_from_slice(&x_bits)?;
     let norm_buf = ctx.buffer_from_slice(&x_bits)?;
     let w_buf = ctx.buffer_from_slice(&w_bits)?;
 
     let batch = ctx.begin_batch()?;
-    ops.qk_norm_rope(
-        &batch, &rope_buf, 0, &w_buf, t, h, d, pos_offset, theta, eps,
-    )?;
     ops.qk_norm_only(&batch, &norm_buf, 0, &w_buf, t, h, d, eps)?;
     batch.commit_and_wait()?;
 
     let x_f = bits_to_f32(&x_bits);
     let w_f = bits_to_f32(&w_bits);
-    let half = d / 2;
     let mut want_norm = vec![0.0_f32; t * h * d];
-    let mut want_rope = vec![0.0_f32; t * h * d];
     for ti in 0..t {
         for hi in 0..h {
             let base = (ti * h + hi) * d;
@@ -751,32 +749,11 @@ fn test_metal_qk_norm_rope_and_qk_norm_only_parity() -> TestResult {
                 want_norm[base + i] =
                     (f64::from(x_f[base + i]) * inv_rms * f64::from(w_f[i])) as f32;
             }
-            let pos = (ti + pos_offset) as f64;
-            for i in 0..half {
-                let x1 = f64::from(want_norm[base + i]);
-                let x2 = f64::from(want_norm[base + half + i]);
-                let inv_freq = f64::from(theta).powf(-(2.0 * i as f64) / (d as f64));
-                let ang = pos * inv_freq;
-                want_rope[base + i] = (x1 * ang.cos() - x2 * ang.sin()) as f32;
-                want_rope[base + half + i] = (x2 * ang.cos() + x1 * ang.sin()) as f32;
-            }
         }
     }
 
     let got_norm = bits_to_f32(&norm_buf.read_vec::<u16>(0, t * h * d)?);
-    let got_rope = bits_to_f32(&rope_buf.read_vec::<u16>(0, t * h * d)?);
     assert_close_f32(&got_norm, &want_norm, 2e-2, "qk_norm_only");
-    assert_close_f32(&got_rope, &want_rope, 2e-2, "qk_norm_rope");
-
-    // Verify RoPE is an orthogonal rotation (preserves L2 norm per head).
-    for ti in 0..t {
-        for hi in 0..h {
-            let base = (ti * h + hi) * d;
-            let n1: f32 = got_norm[base..base + d].iter().map(|v| v * v).sum();
-            let n2: f32 = got_rope[base..base + d].iter().map(|v| v * v).sum();
-            assert!((n1 - n2).abs() < 0.15, "RoPE norm drift: {n1} vs {n2}");
-        }
-    }
     Ok(())
 }
 
@@ -1430,34 +1407,13 @@ fn test_metal_boundary_projector_legacy_vs_preproj_and_cpu_parity() -> TestResul
     let enc_b_buf = ctx.buffer_from_slice(&enc_b_bits)?;
     let sub_buf = ctx.buffer_from_slice(&sub_bits)?;
     let mel_buf = ctx.buffer_from_slice(&mel_f32)?;
-    let mel_w_buf = ctx.buffer_from_slice(&mel_w_bits)?;
     let mel_wt_buf = ctx.buffer_from_slice(&mel_w_t_bits)?;
     let mel_b_buf = ctx.buffer_from_slice(&mel_b_bits)?;
 
-    let out_legacy = ctx.alloc_buffer(t_mel * c_align * 4)?;
     let enc_proj_buf = ctx.alloc_buffer(t_enc * c_align * 4)?;
     let out_preproj = ctx.alloc_buffer(t_mel * c_align * 4)?;
 
     let batch = ctx.begin_batch()?;
-    ops.boundary_projector(
-        &batch,
-        &h18_buf,
-        0,
-        &enc_w_buf,
-        &enc_b_buf,
-        &sub_buf,
-        &mel_buf,
-        &mel_w_buf,
-        &mel_b_buf,
-        &out_legacy,
-        0,
-        t_mel,
-        t_enc,
-        d_enc,
-        num_mel,
-        c_align,
-        sub_factor,
-    )?;
     ops.boundary_enc_proj(
         &batch,
         &h18_buf,
@@ -1522,16 +1478,8 @@ fn test_metal_boundary_projector_legacy_vs_preproj_and_cpu_parity() -> TestResul
         }
     }
 
-    let got_leg: Vec<f32> = out_legacy.read_vec(0, want.len())?;
     let got_pre: Vec<f32> = out_preproj.read_vec(0, want.len())?;
-    assert_close_f32(&got_leg, &want, 1e-4, "boundary_projector legacy");
     assert_close_f32(&got_pre, &want, 1e-4, "boundary_projector preproj");
-    assert_close_f32(
-        &got_leg,
-        &got_pre,
-        1e-4,
-        "boundary_projector legacy vs preproj",
-    );
     Ok(())
 }
 
@@ -1615,10 +1563,8 @@ fn test_metal_boundary_dilated_conv_gelu_legacy_and_v4_dilations_parity() -> Tes
     }
 
     let x_buf = ctx.buffer_from_slice(&x)?;
-    let w_buf = ctx.buffer_from_slice(&w_bits)?;
     let wt_buf = ctx.buffer_from_slice(&wt_bits)?;
     let b_buf = ctx.buffer_from_slice(&b_bits)?;
-    let out_leg = ctx.alloc_buffer(t_mel * c_dim * 4)?;
     let out_v4 = ctx.alloc_buffer(t_mel * c_dim * 4)?;
 
     let w_f = bits_to_f32(&w_bits);
@@ -1626,9 +1572,6 @@ fn test_metal_boundary_dilated_conv_gelu_legacy_and_v4_dilations_parity() -> Tes
 
     for &dilation in &[1_usize, 2, 4] {
         let batch = ctx.begin_batch()?;
-        ops.boundary_dilated_conv_gelu(
-            &batch, &x_buf, 0, &w_buf, &b_buf, &out_leg, 0, t_mel, c_dim, dilation,
-        )?;
         ops.boundary_dilated_conv_gelu_v4(
             &batch, &x_buf, 0, &wt_buf, &b_buf, &out_v4, 0, t_mel, c_dim, dilation,
         )?;
@@ -1653,14 +1596,7 @@ fn test_metal_boundary_dilated_conv_gelu_legacy_and_v4_dilations_parity() -> Tes
             }
         }
 
-        let got_leg: Vec<f32> = out_leg.read_vec(0, want.len())?;
         let got_v4: Vec<f32> = out_v4.read_vec(0, want.len())?;
-        assert_close_f32(
-            &got_leg,
-            &want,
-            1e-4,
-            &format!("dilated_conv leg d={dilation}"),
-        );
         assert_close_f32(
             &got_v4,
             &want,

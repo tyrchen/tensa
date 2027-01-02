@@ -11,6 +11,21 @@ use crate::metal_runtime::{
 
 type Pso = ComputePipeline;
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct AddScaledF32Params {
+    count: u32,
+    alpha: f32,
+    beta: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ElemwiseActParams {
+    count: u32,
+    act_mode: u32,
+}
+
 /// Pre-compiled Metal FP32 compute pipelines for AudioVAE V2 (causal 1D convs, transposed convs,
 /// Snake1d, sample-rate FiLM conditioning).
 pub struct AudioVaeOps {
@@ -18,7 +33,6 @@ pub struct AudioVaeOps {
     shared_f32: SharedF32Ops,
     dummy_buf: MetalBuffer,
     pad_or_concat_left_f32: Pso,
-    slice_time_f32: Pso,
     dw_conv1d_f32: Pso,
     conv1d_general_f32: Pso,
     conv_transpose1d_f32: Pso,
@@ -28,8 +42,8 @@ pub struct AudioVaeOps {
     sr_cond_scale_bias_f32: Pso,
     sr_cond_add_f32: Pso,
     sr_cond_concat_f32: Pso,
-    add_f32: Pso,
-    tanh_f32: Pso,
+    add_scaled_f32: Pso,
+    vision_act_f32: Pso,
     noise_block_f32: Pso,
 }
 
@@ -48,10 +62,10 @@ impl AudioVaeOps {
     /// Returns [`MetalError`] if any kernel fails to compile.
     pub fn new(ctx: Arc<MetalContext>) -> Result<Self, MetalError> {
         let shared_f32 = ctx.load_shared_f32_ops()?;
+        let shared_ops = ctx.load_shared_ops_library()?;
         let dummy_buf = ctx.alloc_buffer(64)?;
         Ok(Self {
             pad_or_concat_left_f32: ctx.pipeline("pad_or_concat_left_f32")?,
-            slice_time_f32: ctx.pipeline("slice_time_f32")?,
             dw_conv1d_f32: ctx.pipeline("dw_conv1d_f32")?,
             conv1d_general_f32: ctx.pipeline("conv1d_general_f32")?,
             conv_transpose1d_f32: ctx.pipeline("conv_transpose1d_f32")?,
@@ -61,8 +75,8 @@ impl AudioVaeOps {
             sr_cond_scale_bias_f32: ctx.pipeline("sr_cond_scale_bias_f32")?,
             sr_cond_add_f32: ctx.pipeline("sr_cond_add_f32")?,
             sr_cond_concat_f32: ctx.pipeline("sr_cond_concat_f32")?,
-            add_f32: ctx.pipeline("add_f32")?,
-            tanh_f32: ctx.pipeline("tanh_f32")?,
+            add_scaled_f32: shared_ops.pipeline("add_scaled_f32")?,
+            vision_act_f32: shared_ops.pipeline("vision_act_f32")?,
             noise_block_f32: ctx.pipeline("noise_block_f32")?,
             ctx,
             shared_f32,
@@ -143,16 +157,26 @@ impl AudioVaeOps {
         if out_len == 0 || channels == 0 {
             return Ok(());
         }
-        let s_u = to_u32("slice_time.start_t", start_t)?;
-        let l_u = to_u32("slice_time.out_len", out_len)?;
-        let c_u = to_u32("slice_time.channels", channels)?;
-        batch.set_pipeline(&self.slice_time_f32);
-        batch.set_slice(0, src);
+        let count = out_len
+            .checked_mul(channels)
+            .ok_or_else(|| MetalError::Shape("slice_time count overflow".to_owned()))?;
+        let byte_off = start_t
+            .checked_mul(channels)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| MetalError::Shape("slice_time byte offset overflow".to_owned()))?;
+        let byte_len = count
+            .checked_mul(4)
+            .ok_or_else(|| MetalError::Shape("slice_time byte len overflow".to_owned()))?;
+        let src_sub = src.subslice(byte_off, byte_len)?;
+        let params = ElemwiseActParams {
+            count: to_u32("slice_time.count", count)?,
+            act_mode: 0,
+        };
+        batch.set_pipeline(&self.vision_act_f32);
+        batch.set_slice(0, src_sub);
         batch.set_slice(1, dst);
-        batch.set_bytes(2, &s_u);
-        batch.set_bytes(3, &l_u);
-        batch.set_bytes(4, &c_u);
-        batch.dispatch_threads((channels, out_len, 1), (32, 8, 1));
+        batch.set_bytes(2, &params);
+        batch.dispatch_threads((count, 1, 1), (256.min(count), 1, 1));
         Ok(())
     }
 
@@ -618,13 +642,17 @@ impl AudioVaeOps {
         if count == 0 {
             return Ok(());
         }
-        let n_u = to_u32("add_f32.count", count)?;
-        batch.set_pipeline(&self.add_f32);
+        let params = AddScaledF32Params {
+            count: to_u32("add_f32.count", count)?,
+            alpha: 1.0,
+            beta: 1.0,
+        };
+        batch.set_pipeline(&self.add_scaled_f32);
         batch.set_slice(0, a);
         batch.set_slice(1, b);
         batch.set_slice(2, dst);
-        batch.set_bytes(3, &n_u);
-        batch.dispatch_threads((count, 1, 1), (256, 1, 1));
+        batch.set_bytes(3, &params);
+        batch.dispatch_threads((count, 1, 1), (256.min(count), 1, 1));
         Ok(())
     }
 
@@ -644,12 +672,15 @@ impl AudioVaeOps {
         if count == 0 {
             return Ok(());
         }
-        let n_u = to_u32("tanh_f32.count", count)?;
-        batch.set_pipeline(&self.tanh_f32);
+        let params = ElemwiseActParams {
+            count: to_u32("tanh_f32.count", count)?,
+            act_mode: 4,
+        };
+        batch.set_pipeline(&self.vision_act_f32);
         batch.set_slice(0, x);
         batch.set_slice(1, dst);
-        batch.set_bytes(2, &n_u);
-        batch.dispatch_threads((count, 1, 1), (256, 1, 1));
+        batch.set_bytes(2, &params);
+        batch.dispatch_threads((count, 1, 1), (256.min(count), 1, 1));
         Ok(())
     }
 

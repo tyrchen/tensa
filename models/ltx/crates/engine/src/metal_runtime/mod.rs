@@ -31,10 +31,6 @@ pub const LTX_CUDA_BUNDLE: tensa_core::CudaSourceBundle = tensa_core::CudaSource
     sources: &[
         ("linear_ops.cu", include_str!("../../cuda/linear_ops.cu")),
         (
-            "norm_elem_ops.cu",
-            include_str!("../../cuda/norm_elem_ops.cu"),
-        ),
-        (
             "attention_ops.cu",
             include_str!("../../cuda/attention_ops.cu"),
         ),
@@ -53,21 +49,21 @@ mod cuda_bundle_tests {
         for kernel in [
             "fwht_block_bf16",
             "gelu_fwht_block_bf16",
+            "rmsnorm_adaln_fwht_bf16",
+            "affine_mod_bf16",
+            "gelu_approx_bf16",
+            "embed_lookup_bf16",
+            "scatter_layer_rms_bf16",
             "int8_gemv",
             "int8_gemm_m3",
             "int8_gemm_nax_32",
             "int8_gemm_nax_64",
-            "rmsnorm_adaln_bf16",
-            "rmsnorm_adaln_fwht_bf16",
+            "apply_attn_gate_bf16",
             "flash_sdpa_bf16_m3",
             "flash_sdpa_bf16_nax",
             "conv1d_tiled_f32",
             "conv2d_tiled_f32",
-            "upsample_nearest_2x_f32",
             "reshape_stereo_mel_f32",
-            "copy_f32",
-            "add_scaled_f32",
-            "cthw_f32_to_thwc_bf16",
         ] {
             assert!(
                 tu.contains(kernel),
