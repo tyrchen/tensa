@@ -86,6 +86,50 @@ pub struct TrainAsrArgs {
     /// LLM backbone/head submodule policy for `aut-asr` (`freeze`, `lora`, `dora`, `qat`, `full`).
     #[arg(long, default_value = "lora")]
     pub llm_policy: String,
+    /// Default Group-STE QAT bit-width (`2`, `3`, `4`, `6`, or `8`) used when a submodule uses
+    /// `qat` and no per-submodule override is provided.
+    #[arg(long, default_value_t = 4)]
+    pub qat_bits: u32,
+    /// Optional encoder/projector QAT bit-width override (e.g. `8` for `a8e8d4`).
+    #[arg(long)]
+    pub encoder_qat_bits: Option<u32>,
+    /// Optional tied `embed_tokens`/`lm_head` QAT bit-width override (e.g. `8` for `a8e8d4`).
+    #[arg(long)]
+    pub embed_qat_bits: Option<u32>,
+    /// Optional LLM decoder QAT bit-width override (e.g. `4` for `a8e8d4`).
+    #[arg(long)]
+    pub llm_qat_bits: Option<u32>,
+    /// Group-STE QAT group size (`32`, `64`, or `128`).
+    #[arg(long, default_value_t = 64)]
+    pub qat_group_size: u32,
+    /// Global optimizer step at which delayed STE QAT activates (`0` = immediate).
+    #[arg(long, default_value_t = 0)]
+    pub qat_start_step: u64,
+    /// Relative LR multiplier for audio encoder parameters.
+    #[arg(long, default_value_t = 1.0)]
+    pub encoder_lr_scale: f32,
+    /// Relative LR multiplier for cross-modal projector parameters.
+    #[arg(long, default_value_t = 2.0)]
+    pub projector_lr_scale: f32,
+    /// Relative LR multiplier for LLM decoder/embedding parameters.
+    #[arg(long, default_value_t = 1.0)]
+    pub llm_lr_scale: f32,
+    /// Optional frozen multimodal `AuT` teacher model directory for online Top-K logit KD.
+    #[arg(long)]
+    pub teacher_model: Option<PathBuf>,
+    /// Optional LoRA adapter path folded into `--teacher-model` in FP32 before distillation.
+    #[arg(long)]
+    pub teacher_lora: Option<PathBuf>,
+    /// Online teacher Top-K KL distillation weight (`(1 - kd_kl_coef) * CE + kd_kl_coef * T^2 *
+    /// KL`).
+    #[arg(long, default_value_t = 0.0)]
+    pub kd_kl_coef: f32,
+    /// Top-K vocabulary width for online teacher logit distillation.
+    #[arg(long, default_value_t = 64)]
+    pub kd_topk: usize,
+    /// Softmax temperature `T > 0` for online teacher logit distillation.
+    #[arg(long, default_value_t = 2.0)]
+    pub kd_temp: f32,
     /// Optional existing adapter directory to warm-start from.
     #[arg(long)]
     pub init_adapter: Option<PathBuf>,
@@ -99,6 +143,9 @@ pub struct TrainAsrArgs {
     /// speech).
     #[arg(long, default_value_t = 0.1)]
     pub kl_coef: f32,
+    /// Export dtype for clean unwrapped full/QAT `model.safetensors` (`f16`, `bf16`, or `f32`).
+    #[arg(long, default_value = "f16")]
+    pub export_dtype: String,
     /// Training epochs.
     #[arg(long, default_value_t = 30)]
     pub epochs: usize,
@@ -108,6 +155,9 @@ pub struct TrainAsrArgs {
     /// Decoupled AdamW weight decay.
     #[arg(long, default_value_t = 1e-2)]
     pub weight_decay: f32,
+    /// Global L2 gradient clip norm (`<= 0` disables).
+    #[arg(long, default_value_t = 1.0)]
+    pub grad_clip: f32,
     /// Deterministic PRNG seed.
     #[arg(long, default_value_t = 42)]
     pub seed: u64,

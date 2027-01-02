@@ -18,7 +18,7 @@ const TARGET_SAMPLE_RATE: usize = 16_000;
 pub struct AsrPairExample {
     /// Resolved path to the audio waveform (`.wav`).
     pub audio_path: PathBuf,
-    /// Target ground-truth transcript.
+    /// Target ground-truth transcript (may be empty when `skip_kd == true` for silence rejection).
     pub text: String,
     /// Optional language tag.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -26,20 +26,32 @@ pub struct AsrPairExample {
     /// Optional conditioning prompt / domain hint.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt: Option<String>,
+    /// When `true`, teacher KL distillation is masked out for this record while CE still trains
+    /// (e.g., silence / anti-echo targets).
+    #[serde(default)]
+    pub skip_kd: bool,
 }
 
 #[derive(Debug, Deserialize)]
 struct RawAsrPairRow {
     audio: String,
+    #[serde(default)]
     text: String,
     #[serde(default)]
     language: Option<String>,
     #[serde(default)]
     prompt: Option<String>,
+    #[serde(default, alias = "skipKd")]
+    skip_kd: bool,
+    #[serde(default, alias = "klMask")]
+    kl_mask: Option<bool>,
 }
 
 /// Loads and validates `{"audio": "...", "text": "..."}` JSONL rows, resolving relative audio paths
 /// against the JSONL file's parent directory.
+///
+/// Supports optional `"skip_kd": true` (or `"kl_mask": false`) so silence/anti-echo records can
+/// train CE with empty transcript while skipping teacher KL.
 ///
 /// # Errors
 /// Returns [`LmTrainError::InvalidInput`] if the file is oversized, empty, or contains malformed
@@ -68,7 +80,8 @@ pub fn load_asr_pairs_jsonl(path: &Path) -> Result<Vec<AsrPairExample>> {
                 idx + 1
             ))
         })?;
-        if row.audio.trim().is_empty() || row.text.trim().is_empty() {
+        let skip_kd = row.skip_kd || row.kl_mask == Some(false);
+        if row.audio.trim().is_empty() || (!skip_kd && row.text.trim().is_empty()) {
             return Err(LmTrainError::InvalidInput(format!(
                 "empty `audio` or `text` at `{}` line {}",
                 path.display(),
@@ -82,6 +95,7 @@ pub fn load_asr_pairs_jsonl(path: &Path) -> Result<Vec<AsrPairExample>> {
             text: row.text,
             language: row.language,
             prompt: row.prompt,
+            skip_kd,
         });
     }
     if pairs.is_empty() {
@@ -273,13 +287,179 @@ pub fn extract_asr_mel_tensor<B: PrimBackend + TrainBackend>(
         .map_err(map_t)
 }
 
-/// Pre-extracted training sample for [`super::AutAsrTrainer`].
-#[derive(Debug, Clone)]
+/// Pre-extracted multimodal training sample for [`super::AutAsrTrainer`].
+#[derive(Debug)]
 pub struct AutAsrSample<B: PrimBackend> {
     /// Mel spectrogram `[1, 1, num_mel_bins, T_mel]`.
     pub mel: Tensor<B>,
-    /// Target token IDs `[L_tgt]` (clamped `< vocab_size`).
+    /// Supervised assistant response token IDs `[L_tgt]` (clamped `< vocab_size`).
     pub target_ids: Vec<u32>,
+    /// Optional prompt token IDs placed immediately before the `<|audio_pad|>` span
+    /// (e.g. `<|im_start|>user\n<|audio_start|>`). Empty uses the spec's default framing.
+    pub prompt_prefix_ids: Vec<u32>,
+    /// Optional prompt token IDs placed immediately after the `<|audio_pad|>` span and ending at
+    /// the assistant boundary (e.g. `<|audio_end|><|im_end|>\n<|im_start|>assistant\n`).
+    pub prompt_suffix_ids: Vec<u32>,
+    /// When `true`, skips teacher KL divergence for this sample while still applying CE loss
+    /// (used for silence / anti-echo records).
+    pub skip_kd: bool,
+}
+
+impl<B: PrimBackend> Clone for AutAsrSample<B> {
+    fn clone(&self) -> Self {
+        Self {
+            mel: self.mel.clone(),
+            target_ids: self.target_ids.clone(),
+            prompt_prefix_ids: self.prompt_prefix_ids.clone(),
+            prompt_suffix_ids: self.prompt_suffix_ids.clone(),
+            skip_kd: self.skip_kd,
+        }
+    }
+}
+
+impl<B: PrimBackend> AutAsrSample<B> {
+    /// Constructs a standard training sample with default ChatML multimodal framing and KD
+    /// enabled.
+    #[must_use]
+    pub const fn new(mel: Tensor<B>, target_ids: Vec<u32>) -> Self {
+        Self {
+            mel,
+            target_ids,
+            prompt_prefix_ids: Vec::new(),
+            prompt_suffix_ids: Vec::new(),
+            skip_kd: false,
+        }
+    }
+
+    /// Marks this sample to skip teacher KL while preserving cross-entropy supervision.
+    #[must_use]
+    pub const fn with_skip_kd(mut self, skip_kd: bool) -> Self {
+        self.skip_kd = skip_kd;
+        self
+    }
+
+    /// Attaches explicit prompt prefix and suffix token IDs framing `<|audio_pad|>`.
+    #[must_use]
+    pub fn with_prompt_framing(mut self, prefix_ids: Vec<u32>, suffix_ids: Vec<u32>) -> Self {
+        self.prompt_prefix_ids = prefix_ids;
+        self.prompt_suffix_ids = suffix_ids;
+        self
+    }
+}
+
+/// Constructed full multimodal token sequence with exact causal shift indices for response-only
+/// supervision.
+#[derive(Debug, Clone)]
+pub struct MultimodalSequence {
+    /// Complete decoder input token IDs `[prefix..., audio_pad * audio_len, suffix...,
+    /// response...]`.
+    pub input_ids: Vec<u32>,
+    /// Effective `<|audio_pad|>` placeholder token ID used inside `input_ids`.
+    pub audio_token_id: u32,
+    /// Starting index in `input_ids` where supervised assistant response tokens begin.
+    pub response_start: usize,
+    /// Starting logit index (`response_start - 1`) for causal shifted next-token prediction.
+    pub pred_start: usize,
+    /// Exact supervised assistant response targets (`input_ids[response_start..]`).
+    pub response_targets: Vec<u32>,
+}
+
+/// Locates the first token index immediately after the last `<|im_start|>` + `assistant_marker`
+/// sequence inside `full_ids` (used to verify assistant-only response masking).
+#[must_use]
+pub fn find_assistant_response_start(
+    full_ids: &[u32],
+    im_start_id: u32,
+    assistant_marker_ids: &[u32],
+) -> Option<usize> {
+    let pat_len = 1 + assistant_marker_ids.len();
+    if full_ids.len() <= pat_len {
+        return None;
+    }
+    let mut found = None;
+    for i in 0..=(full_ids.len() - pat_len) {
+        if full_ids[i] == im_start_id && &full_ids[i + 1..i + pat_len] == assistant_marker_ids {
+            found = Some(i + pat_len);
+        }
+    }
+    found
+}
+
+/// Builds the full multimodal decoder sequence `[prefix, <|audio_pad|> * audio_len, suffix,
+/// response]` and exact response-only shifted CE mask coordinates for `sample`.
+///
+/// # Errors
+/// Returns [`LmTrainError::InvalidInput`] if `audio_len == 0` or `sample.target_ids` is empty.
+pub fn build_multimodal_sequence<B: PrimBackend>(
+    spec: &AutAsrModelSpec,
+    sample: &AutAsrSample<B>,
+    audio_len: usize,
+) -> Result<MultimodalSequence> {
+    if audio_len == 0 {
+        return Err(LmTrainError::InvalidInput(
+            "build_multimodal_sequence requires audio_len >= 1".to_owned(),
+        ));
+    }
+    if sample.target_ids.is_empty() {
+        return Err(LmTrainError::InvalidInput(
+            "build_multimodal_sequence requires non-empty target_ids".to_owned(),
+        ));
+    }
+    let max_id = (spec.llm_vocab_size - 1) as u32;
+    let audio_tok = spec.audio_token_id.min(max_id);
+    let clamp = |id: u32| -> u32 { id.min(max_id) };
+
+    let prefix: Vec<u32> = if sample.prompt_prefix_ids.is_empty() {
+        vec![
+            clamp(spec.im_start_token_id),
+            clamp(spec.audio_start_token_id),
+        ]
+    } else {
+        sample
+            .prompt_prefix_ids
+            .iter()
+            .copied()
+            .map(clamp)
+            .collect()
+    };
+    let suffix: Vec<u32> = if sample.prompt_suffix_ids.is_empty() {
+        vec![
+            clamp(spec.audio_end_token_id),
+            clamp(spec.im_end_token_id),
+            clamp(spec.im_start_token_id),
+        ]
+    } else {
+        sample
+            .prompt_suffix_ids
+            .iter()
+            .copied()
+            .map(clamp)
+            .collect()
+    };
+    let response: Vec<u32> = sample.target_ids.iter().copied().map(clamp).collect();
+
+    let total_len = prefix.len() + audio_len + suffix.len() + response.len();
+    let mut input_ids = Vec::with_capacity(total_len);
+    input_ids.extend_from_slice(&prefix);
+    input_ids.extend(std::iter::repeat_n(audio_tok, audio_len));
+    input_ids.extend_from_slice(&suffix);
+    let response_start = input_ids.len();
+    input_ids.extend_from_slice(&response);
+
+    let pred_start = response_start.checked_sub(1).ok_or_else(|| {
+        LmTrainError::InvalidInput(
+            "multimodal sequence requires at least 1 prefix/audio/suffix token before response"
+                .to_owned(),
+        )
+    })?;
+
+    Ok(MultimodalSequence {
+        input_ids,
+        audio_token_id: audio_tok,
+        response_start,
+        pred_start,
+        response_targets: response,
+    })
 }
 
 /// Tokenizes transcript text using an optional HuggingFace [`Tokenizer`], falling back cleanly to
@@ -304,8 +484,9 @@ pub fn encode_asr_target_tokens(
     ids
 }
 
-/// Decodes WAV files for `pairs`, extracts log-Mel spectrograms, and tokenizes transcripts using
-/// `model_dir/tokenizer.json` when present (falling back cleanly to byte tokens otherwise).
+/// Decodes WAV files for `pairs`, extracts log-Mel spectrograms, and builds ChatML-framed
+/// multimodal samples using `model_dir/tokenizer.json` when present (falling back cleanly to
+/// deterministic special-token + byte framing otherwise).
 ///
 /// # Errors
 /// Propagates WAV decoding or mel extraction errors.
@@ -320,15 +501,60 @@ pub fn load_asr_samples_for_model_dir<B: PrimBackend + TrainBackend>(
         let p = d.join("tokenizer.json");
         p.is_file().then(|| Tokenizer::from_file(&p).ok()).flatten()
     });
+    let max_id = (spec.llm_vocab_size - 1) as u32;
+    let im_end = spec.im_end_token_id.min(max_id);
     let mut samples = Vec::with_capacity(pairs.len());
     let mut total_tokens = 0_usize;
+
     for pair in pairs {
         let pcm = read_wav_mono_16k(&pair.audio_path)?;
         let mel = extract_asr_mel_tensor(dev, &pcm, spec.audio.num_mel_bins)?;
-        let target_ids =
-            encode_asr_target_tokens(&pair.text, tokenizer.as_ref(), spec.llm_vocab_size);
+
+        let (prefix_ids, suffix_ids) = if let Some(ref tok) = tokenizer {
+            let sys_prompt = pair.prompt.as_deref().unwrap_or("");
+            let prefix_str = if sys_prompt.is_empty() {
+                "<|im_start|>user\n<|audio_start|>".to_owned()
+            } else {
+                format!(
+                    "<|im_start|>system\n{sys_prompt}<|im_end|>\n<|im_start|>user\n<|audio_start|>"
+                )
+            };
+            let suffix_str = "<|audio_end|><|im_end|>\n<|im_start|>assistant\n";
+            let p_ids = tok
+                .encode(prefix_str.as_str(), true)
+                .map(|e| e.get_ids().to_vec())
+                .unwrap_or_default();
+            let s_ids = tok
+                .encode(suffix_str, true)
+                .map(|e| e.get_ids().to_vec())
+                .unwrap_or_default();
+            (p_ids, s_ids)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+
+        let mut target_ids = if pair.text.trim().is_empty() && pair.skip_kd {
+            // Silence / anti-echo record: supervise immediate EOS (`<|im_end|>`) rejection.
+            vec![im_end]
+        } else {
+            let mut ids =
+                encode_asr_target_tokens(&pair.text, tokenizer.as_ref(), spec.llm_vocab_size);
+            if tokenizer.is_some() && ids.last().copied() != Some(im_end) {
+                ids.push(im_end);
+            }
+            ids
+        };
+        if target_ids.is_empty() {
+            target_ids.push(im_end);
+        }
         total_tokens += target_ids.len();
-        samples.push(AutAsrSample { mel, target_ids });
+        samples.push(AutAsrSample {
+            mel,
+            target_ids,
+            prompt_prefix_ids: prefix_ids,
+            prompt_suffix_ids: suffix_ids,
+            skip_kd: pair.skip_kd,
+        });
     }
     Ok((samples, total_tokens))
 }

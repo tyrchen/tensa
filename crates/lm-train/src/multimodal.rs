@@ -7,7 +7,14 @@
 //! multimodal model with zero domain-specific hardcoding.
 #![forbid(unsafe_code)]
 
-use std::{collections::BTreeMap, fmt, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    fmt,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 use serde::{Deserialize, Serialize};
 use tensa_autograd::{Conv2dConfig, FusedGroupQatSteFn, Variable, conv2d, dora_linear, layer_norm};
@@ -49,10 +56,23 @@ pub struct MultimodalWrapperConfig {
     pub adapter_rank: usize,
     /// Low-rank adapter alpha scaling (default `2 * rank`).
     pub adapter_alpha: f32,
-    /// QAT bit-width (`4` or `8`) when a submodule uses `Qat`.
+    /// Default QAT bit-width (`4` or `8`) when a submodule uses `Qat` and no per-submodule
+    /// override is specified.
     pub qat_bits: u32,
+    /// Optional encoder/projector-specific QAT bit-width override (e.g. `8` for `a8e8d4`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encoder_qat_bits: Option<u32>,
+    /// Optional tied `embed_tokens`/`lm_head` QAT bit-width override (e.g. `8` for `a8e8d4`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub embed_qat_bits: Option<u32>,
+    /// Optional LLM decoder QAT bit-width override (e.g. `4` for `a8e8d4`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub llm_qat_bits: Option<u32>,
     /// QAT group size (`32`, `64`, or `128`).
     pub qat_group_size: u32,
+    /// Global optimizer step at which STE QAT fake-quantization activates (`0` = immediate).
+    #[serde(default)]
+    pub qat_start_step: u64,
 }
 
 impl Default for MultimodalWrapperConfig {
@@ -67,12 +87,33 @@ impl Default for MultimodalWrapperConfig {
             adapter_rank: 16,
             adapter_alpha: 32.0,
             qat_bits: 4,
+            encoder_qat_bits: None,
+            embed_qat_bits: None,
+            llm_qat_bits: None,
             qat_group_size: 64,
+            qat_start_step: 0,
         }
     }
 }
 
 impl MultimodalWrapperConfig {
+    /// Returns effective QAT bit-width for the modality encoder and projector.
+    #[must_use]
+    pub fn effective_encoder_qat_bits(&self) -> u32 {
+        self.encoder_qat_bits.unwrap_or(self.qat_bits)
+    }
+
+    /// Returns effective QAT bit-width for tied `embed_tokens` / `lm_head`.
+    #[must_use]
+    pub fn effective_embed_qat_bits(&self) -> u32 {
+        self.embed_qat_bits.unwrap_or(self.qat_bits)
+    }
+
+    /// Returns effective QAT bit-width for LLM decoder linear projections.
+    #[must_use]
+    pub fn effective_llm_qat_bits(&self) -> u32 {
+        self.llm_qat_bits.unwrap_or(self.qat_bits)
+    }
     /// Builds a [`MultimodalWrapperConfig`] from a `train.yaml v2` `model.submodules` map.
     #[must_use]
     pub fn from_submodules_map(
@@ -141,6 +182,7 @@ pub struct PolicyLinear<B: PrimBackend> {
     qat_bits: u32,
     qat_group_size: u32,
     qat_ops: Option<Arc<SharedQatOps<B>>>,
+    qat_active: Arc<AtomicBool>,
 }
 
 impl<B: PrimBackend + TrainBackend> PolicyLinear<B> {
@@ -229,6 +271,7 @@ impl<B: PrimBackend + TrainBackend> PolicyLinear<B> {
             qat_bits,
             qat_group_size,
             qat_ops,
+            qat_active: Arc::new(AtomicBool::new(true)),
         })
     }
 
@@ -236,6 +279,29 @@ impl<B: PrimBackend + TrainBackend> PolicyLinear<B> {
     #[must_use]
     pub const fn policy(&self) -> SubmodulePolicy {
         self.policy
+    }
+
+    /// Returns the configured QAT bit-width for this layer.
+    #[must_use]
+    pub const fn qat_bits(&self) -> u32 {
+        self.qat_bits
+    }
+
+    /// Returns the configured QAT group size for this layer.
+    #[must_use]
+    pub const fn qat_group_size(&self) -> u32 {
+        self.qat_group_size
+    }
+
+    /// Toggles delayed STE QAT fake-quantization on this linear layer.
+    pub fn set_qat_active(&self, active: bool) {
+        self.qat_active.store(active, Ordering::Relaxed);
+    }
+
+    /// Returns whether STE QAT fake-quantization is currently active on this layer.
+    #[must_use]
+    pub fn is_qat_active(&self) -> bool {
+        self.qat_active.load(Ordering::Relaxed)
     }
 
     /// Forward pass honoring `Freeze | Lora | Dora | Qat | Full` with zero host sync.
@@ -250,19 +316,28 @@ impl<B: PrimBackend + TrainBackend> PolicyLinear<B> {
                 x.linear(&w, b.as_ref()).map_err(map_ag)
             }
             SubmodulePolicy::Qat => {
-                let qat_ops = self.qat_ops.as_ref().ok_or_else(|| {
-                    LmTrainError::Config("PolicyLinear QAT ops not initialized".to_owned())
-                })?;
-                let w_eff = FusedGroupQatSteFn::apply(
-                    Arc::clone(qat_ops),
-                    &w,
-                    self.qat_bits,
-                    self.qat_group_size,
-                    QatScheme::MlxAffine,
-                    true,
-                )
-                .map_err(map_ag)?;
-                x.linear(&w_eff, b.as_ref()).map_err(map_ag)
+                let last_dim = w.dims().last().copied().unwrap_or(0);
+                let apply_qat = self.is_qat_active()
+                    && self.qat_bits > 0
+                    && last_dim > 0
+                    && last_dim.is_multiple_of(self.qat_group_size as usize);
+                if apply_qat {
+                    let qat_ops = self.qat_ops.as_ref().ok_or_else(|| {
+                        LmTrainError::Config("PolicyLinear QAT ops not initialized".to_owned())
+                    })?;
+                    let w_eff = FusedGroupQatSteFn::apply(
+                        Arc::clone(qat_ops),
+                        &w,
+                        self.qat_bits,
+                        self.qat_group_size,
+                        QatScheme::MlxAffine,
+                        true,
+                    )
+                    .map_err(map_ag)?;
+                    x.linear(&w_eff, b.as_ref()).map_err(map_ag)
+                } else {
+                    x.linear(&w, b.as_ref()).map_err(map_ag)
+                }
             }
             SubmodulePolicy::Lora => {
                 let base = x.linear(&w, b.as_ref()).map_err(map_ag)?;
@@ -397,6 +472,9 @@ pub trait ModalityEncoder<B: PrimBackend>: Send + Sync + fmt::Debug {
 
     /// Collects all named [`Parameter`] handles (trainable and frozen) for checkpoint I/O.
     fn collect_all_parameters(&self, _out: &mut BTreeMap<String, Parameter<B>>) {}
+
+    /// Toggles delayed STE QAT activation across encoder linear layers.
+    fn set_qat_active(&self, _active: bool) {}
 }
 
 /// Architecture parameters for a trainable `AuT` `AudioTower` (3-layer strided Conv2d stem +
@@ -503,18 +581,22 @@ impl<B: PrimBackend + TrainBackend> AuTAudioTower<B> {
         let (conv1_w, conv1_b) = mk_conv(c, 1)?;
         let (conv2_w, conv2_b) = mk_conv(c, c)?;
         let (conv3_w, conv3_b) = mk_conv(c, c)?;
-        let conv_out = PolicyLinear::new(
-            dev,
-            "audio_tower.conv_out",
-            c * f_out,
-            d,
-            false,
-            policy,
-            wrapper_cfg.adapter_rank,
-            wrapper_cfg.adapter_alpha,
-            wrapper_cfg.qat_bits,
-            wrapper_cfg.qat_group_size,
-        )?;
+        let enc_qat_bits = wrapper_cfg.effective_encoder_qat_bits();
+        let mk_lin = |name: String, in_d: usize, out_d: usize, has_bias: bool| {
+            PolicyLinear::new(
+                dev,
+                name,
+                in_d,
+                out_d,
+                has_bias,
+                policy,
+                wrapper_cfg.adapter_rank,
+                wrapper_cfg.adapter_alpha,
+                enc_qat_bits,
+                wrapper_cfg.qat_group_size,
+            )
+        };
+        let conv_out = mk_lin("audio_tower.conv_out".to_owned(), c * f_out, d, false)?;
 
         let mut layers = Vec::with_capacity(cfg.num_layers);
         for l in 0..cfg.num_layers {
@@ -528,54 +610,10 @@ impl<B: PrimBackend + TrainBackend> AuTAudioTower<B> {
                     Tensor::zeros(dev, [d], DType::F32).map_err(map_t)?,
                     train_cnn,
                 ),
-                q_proj: PolicyLinear::new(
-                    dev,
-                    format!("{pfx}.self_attn.q_proj"),
-                    d,
-                    d,
-                    true,
-                    policy,
-                    wrapper_cfg.adapter_rank,
-                    wrapper_cfg.adapter_alpha,
-                    wrapper_cfg.qat_bits,
-                    wrapper_cfg.qat_group_size,
-                )?,
-                k_proj: PolicyLinear::new(
-                    dev,
-                    format!("{pfx}.self_attn.k_proj"),
-                    d,
-                    d,
-                    true,
-                    policy,
-                    wrapper_cfg.adapter_rank,
-                    wrapper_cfg.adapter_alpha,
-                    wrapper_cfg.qat_bits,
-                    wrapper_cfg.qat_group_size,
-                )?,
-                v_proj: PolicyLinear::new(
-                    dev,
-                    format!("{pfx}.self_attn.v_proj"),
-                    d,
-                    d,
-                    true,
-                    policy,
-                    wrapper_cfg.adapter_rank,
-                    wrapper_cfg.adapter_alpha,
-                    wrapper_cfg.qat_bits,
-                    wrapper_cfg.qat_group_size,
-                )?,
-                o_proj: PolicyLinear::new(
-                    dev,
-                    format!("{pfx}.self_attn.out_proj"),
-                    d,
-                    d,
-                    true,
-                    policy,
-                    wrapper_cfg.adapter_rank,
-                    wrapper_cfg.adapter_alpha,
-                    wrapper_cfg.qat_bits,
-                    wrapper_cfg.qat_group_size,
-                )?,
+                q_proj: mk_lin(format!("{pfx}.self_attn.q_proj"), d, d, true)?,
+                k_proj: mk_lin(format!("{pfx}.self_attn.k_proj"), d, d, true)?,
+                v_proj: mk_lin(format!("{pfx}.self_attn.v_proj"), d, d, true)?,
+                o_proj: mk_lin(format!("{pfx}.self_attn.out_proj"), d, d, true)?,
                 ln2_w: Parameter::with_requires_grad(
                     Tensor::ones(dev, [d], DType::F32).map_err(map_t)?,
                     train_cnn,
@@ -584,30 +622,8 @@ impl<B: PrimBackend + TrainBackend> AuTAudioTower<B> {
                     Tensor::zeros(dev, [d], DType::F32).map_err(map_t)?,
                     train_cnn,
                 ),
-                fc1: PolicyLinear::new(
-                    dev,
-                    format!("{pfx}.fc1"),
-                    d,
-                    cfg.ffn_dim,
-                    true,
-                    policy,
-                    wrapper_cfg.adapter_rank,
-                    wrapper_cfg.adapter_alpha,
-                    wrapper_cfg.qat_bits,
-                    wrapper_cfg.qat_group_size,
-                )?,
-                fc2: PolicyLinear::new(
-                    dev,
-                    format!("{pfx}.fc2"),
-                    cfg.ffn_dim,
-                    d,
-                    true,
-                    policy,
-                    wrapper_cfg.adapter_rank,
-                    wrapper_cfg.adapter_alpha,
-                    wrapper_cfg.qat_bits,
-                    wrapper_cfg.qat_group_size,
-                )?,
+                fc1: mk_lin(format!("{pfx}.fc1"), d, cfg.ffn_dim, true)?,
+                fc2: mk_lin(format!("{pfx}.fc2"), cfg.ffn_dim, d, true)?,
                 num_heads: cfg.num_heads,
             });
         }
@@ -838,6 +854,18 @@ impl<B: PrimBackend + TrainBackend> ModalityEncoder<B> for AuTAudioTower<B> {
             blk.fc2.collect_all_parameters(out);
         }
     }
+
+    fn set_qat_active(&self, active: bool) {
+        self.conv_out.set_qat_active(active);
+        for blk in &self.layers {
+            blk.q_proj.set_qat_active(active);
+            blk.k_proj.set_qat_active(active);
+            blk.v_proj.set_qat_active(active);
+            blk.o_proj.set_qat_active(active);
+            blk.fc1.set_qat_active(active);
+            blk.fc2.set_qat_active(active);
+        }
+    }
 }
 
 /// 2-layer GELU MLP multimodal projector (`encoder_dim -> llm_hidden_dim`) matching Qwen3-ASR /
@@ -861,6 +889,7 @@ impl<B: PrimBackend + TrainBackend> MultimodalProjector<B> {
         wrapper_cfg: &MultimodalWrapperConfig,
     ) -> Result<Self> {
         let p = wrapper_cfg.projector_policy;
+        let qat_bits = wrapper_cfg.effective_encoder_qat_bits();
         Ok(Self {
             proj1: PolicyLinear::new(
                 dev,
@@ -871,7 +900,7 @@ impl<B: PrimBackend + TrainBackend> MultimodalProjector<B> {
                 p,
                 wrapper_cfg.adapter_rank,
                 wrapper_cfg.adapter_alpha,
-                wrapper_cfg.qat_bits,
+                qat_bits,
                 wrapper_cfg.qat_group_size,
             )?,
             proj2: PolicyLinear::new(
@@ -883,7 +912,7 @@ impl<B: PrimBackend + TrainBackend> MultimodalProjector<B> {
                 p,
                 wrapper_cfg.adapter_rank,
                 wrapper_cfg.adapter_alpha,
-                wrapper_cfg.qat_bits,
+                qat_bits,
                 wrapper_cfg.qat_group_size,
             )?,
         })
@@ -914,6 +943,12 @@ impl<B: PrimBackend + TrainBackend> MultimodalProjector<B> {
     pub fn collect_all_parameters(&self, out: &mut BTreeMap<String, Parameter<B>>) {
         self.proj1.collect_all_parameters(out);
         self.proj2.collect_all_parameters(out);
+    }
+
+    /// Toggles delayed STE QAT activation across projector layers.
+    pub fn set_qat_active(&self, active: bool) {
+        self.proj1.set_qat_active(active);
+        self.proj2.set_qat_active(active);
     }
 }
 
@@ -988,5 +1023,11 @@ impl<B: PrimBackend + TrainBackend, E: ModalityEncoder<B>> MultimodalWrapper<B, 
         self.encoder.collect_all_parameters(&mut out);
         self.projector.collect_all_parameters(&mut out);
         out
+    }
+
+    /// Toggles delayed STE QAT activation across encoder and projector.
+    pub fn set_qat_active(&self, active: bool) {
+        self.encoder.set_qat_active(active);
+        self.projector.set_qat_active(active);
     }
 }

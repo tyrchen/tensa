@@ -252,6 +252,8 @@ pub(super) fn run_train_auto(args: TrainAutoArgs) -> Result<()> {
 
     match kind {
         DetectedDatasetKind::Asr => {
+            let teacher_model = args.teacher.as_ref().map(PathBuf::from);
+            let kd_kl_coef = if teacher_model.is_some() { 0.5 } else { 0.0 };
             run_train_asr(TrainAsrArgs {
                 model: chosen_model.clone(),
                 arch: "auto".to_owned(),
@@ -263,13 +265,29 @@ pub(super) fn run_train_auto(args: TrainAutoArgs) -> Result<()> {
                 encoder_policy: "lora".to_owned(),
                 projector_policy: "full".to_owned(),
                 llm_policy: "lora".to_owned(),
+                qat_bits: 4,
+                encoder_qat_bits: None,
+                embed_qat_bits: None,
+                llm_qat_bits: None,
+                qat_group_size: 64,
+                qat_start_step: 0,
+                encoder_lr_scale: 1.0,
+                projector_lr_scale: 2.0,
+                llm_lr_scale: 1.0,
+                teacher_model,
+                teacher_lora: None,
+                kd_kl_coef,
+                kd_topk: 64,
+                kd_temp: 2.0,
                 init_adapter: args.init_adapter,
                 rank: args.rank.unwrap_or(16),
                 alpha: None,
                 kl_coef: 0.1,
+                export_dtype: "f16".to_owned(),
                 epochs: args.epochs.unwrap_or(30),
                 lr: 3e-3,
                 weight_decay: 1e-2,
+                grad_clip: 1.0,
                 seed: args.seed,
                 plan: false,
                 plan_json: false,

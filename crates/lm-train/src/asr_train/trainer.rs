@@ -1,10 +1,12 @@
-use std::{collections::BTreeMap, path::Path};
+use std::{
+    collections::BTreeMap,
+    path::Path,
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+};
 
-use half::{bf16, f16};
-use safetensors::{Dtype as StDtype, SafeTensors, tensor::TensorView};
 use tensa_autograd::{Variable, no_grad};
 use tensa_core::{
-    DeviceKind,
+    DType, DeviceKind,
     amp::{AutocastGuard, AutocastPolicy, bump_autocast_epoch},
 };
 use tensa_nn::Parameter;
@@ -13,36 +15,44 @@ use tensa_optim::{AdamW, Optimizer, ParamGroup, clip_grad_norm};
 use tensa_tensor::{Device, PrimBackend, Tensor};
 
 use super::{
-    audio::AutAsrSample,
+    audio::{AutAsrSample, MultimodalSequence, build_multimodal_sequence},
+    decoder::AutAsrTextDecoder,
+    distill::{AutAsrTeacher, compute_response_topk_kl},
+    io::{export_aut_asr_safetensors, load_aut_asr_safetensors_dir},
     map_ag, map_opt, map_t,
     plan::{AutAsrEpochMetrics, AutAsrExportReport, AutAsrTrainConfig},
     spec::AutAsrModelSpec,
 };
 use crate::{
-    checkpoint::write_atomic_dir_with,
     error::{LmTrainError, Result},
-    multimodal::{
-        AuTAudioTower, MultimodalProjector, MultimodalWrapper, NamedOptimParam, PolicyLinear,
-    },
-    recipe_v2::SubmodulePolicy,
+    multimodal::{AuTAudioTower, MultimodalProjector, MultimodalWrapper, NamedOptimParam},
 };
 
-/// End-to-end differentiable `AuT` Multimodal ASR Trainer (`AudioTower + Projector + LLM Head`).
+/// End-to-end differentiable multimodal `AuT` (`Qwen3-ASR`) Trainer combining `AuTAudioTower`,
+/// `MultimodalProjector`, `<|audio_pad|>` feature injection, full-depth causal Qwen3 decoder with
+/// tied `embed_tokens`/`lm_head`, per-submodule delayed STE-QAT, and cross-model Teacher→Student
+/// Top-K logit KL distillation.
 #[derive(Debug)]
 pub struct AutAsrTrainer<B: PrimBackend + TrainBackend> {
     spec: AutAsrModelSpec,
     wrapper: MultimodalWrapper<B, AuTAudioTower<B>>,
-    llm_head: PolicyLinear<B>,
+    decoder: AutAsrTextDecoder<B>,
+    teacher: Option<AutAsrTeacher<B>>,
     config: AutAsrTrainConfig,
+    qat_active: AtomicBool,
+    global_step: AtomicU64,
 }
 
 impl<B: PrimBackend + TrainBackend> AutAsrTrainer<B> {
     /// Initializes an [`AutAsrTrainer`] on `dev` with independent `(encoder, projector, llm)`
-    /// submodule policies.
+    /// submodule policies, optional delayed mixed-precision QAT, and optional frozen multimodal
+    /// teacher distillation.
     ///
     /// # Errors
-    /// Returns [`LmTrainError::Config`] if hyperparameters or dimensions are invalid.
+    /// Returns [`LmTrainError::Config`] if hyperparameters, dimensions, or teacher/adapter files
+    /// are invalid.
     pub fn new(dev: &Device<B>, spec: AutAsrModelSpec, config: AutAsrTrainConfig) -> Result<Self> {
+        spec.validate()?;
         if !config.lr.is_finite() || config.lr <= 0.0 {
             return Err(LmTrainError::Config(format!(
                 "ASR lr must be positive finite, got {}",
@@ -55,6 +65,27 @@ impl<B: PrimBackend + TrainBackend> AutAsrTrainer<B> {
                 config.kl_coef
             )));
         }
+        if !config.kd_kl_coef.is_finite() || !(0.0..=1.0).contains(&config.kd_kl_coef) {
+            return Err(LmTrainError::Config(format!(
+                "ASR kd_kl_coef must be in [0.0, 1.0], got {}",
+                config.kd_kl_coef
+            )));
+        }
+        if !config.kd_temp.is_finite() || config.kd_temp <= 0.0 {
+            return Err(LmTrainError::Config(format!(
+                "ASR kd_temp must be positive finite, got {}",
+                config.kd_temp
+            )));
+        }
+        if config.kd_topk == 0 {
+            return Err(LmTrainError::Config("ASR kd_topk must be >= 1".to_owned()));
+        }
+        if config.teacher_lora.is_some() && config.teacher_model.is_none() {
+            return Err(LmTrainError::Config(
+                "ASR teacher_lora requires teacher_model".to_owned(),
+            ));
+        }
+
         let tower = AuTAudioTower::new(dev, spec.audio.clone(), &config.wrapper)?;
         let projector = MultimodalProjector::new(
             dev,
@@ -63,24 +94,33 @@ impl<B: PrimBackend + TrainBackend> AutAsrTrainer<B> {
             &config.wrapper,
         )?;
         let wrapper = MultimodalWrapper::new(tower, projector, config.wrapper.clone());
-        let llm_head = PolicyLinear::new(
-            dev,
-            "llm.lm_head",
-            spec.llm_hidden_size,
-            spec.llm_vocab_size,
-            false,
-            config.wrapper.llm_policy,
-            config.wrapper.adapter_rank,
-            config.wrapper.adapter_alpha,
-            config.wrapper.qat_bits,
-            config.wrapper.qat_group_size,
-        )?;
+        let decoder = AutAsrTextDecoder::new(dev, spec.clone(), &config.wrapper)?;
+
+        let teacher = if let Some(ref teacher_dir) = config.teacher_model {
+            let t = AutAsrTeacher::from_dir(dev, teacher_dir, config.teacher_lora.as_deref())?;
+            if t.spec().llm_vocab_size != spec.llm_vocab_size {
+                return Err(LmTrainError::Config(format!(
+                    "teacher vocab_size ({}) != student vocab_size ({})",
+                    t.spec().llm_vocab_size,
+                    spec.llm_vocab_size
+                )));
+            }
+            Some(t)
+        } else {
+            None
+        };
+
+        let init_qat_active = config.wrapper.qat_start_step == 0;
         let trainer = Self {
             spec,
             wrapper,
-            llm_head,
+            decoder,
+            teacher,
             config,
+            qat_active: AtomicBool::new(init_qat_active),
+            global_step: AtomicU64::new(0),
         };
+        trainer.set_qat_active(init_qat_active);
         if let Some(ref init_dir) = trainer.config.init_adapter {
             trainer.load_safetensors_dir(init_dir, true)?;
         }
@@ -93,11 +133,65 @@ impl<B: PrimBackend + TrainBackend> AutAsrTrainer<B> {
         &self.spec
     }
 
-    /// Collects all trainable [`NamedOptimParam`] entries across encoder, projector, and LLM head.
+    /// Returns the active [`AutAsrTrainConfig`].
+    #[must_use]
+    pub const fn config(&self) -> &AutAsrTrainConfig {
+        &self.config
+    }
+
+    /// Returns the underlying [`AutAsrTextDecoder`].
+    #[must_use]
+    pub const fn decoder(&self) -> &AutAsrTextDecoder<B> {
+        &self.decoder
+    }
+
+    /// Returns the attached frozen [`AutAsrTeacher`], if any.
+    #[must_use]
+    pub const fn teacher(&self) -> Option<&AutAsrTeacher<B>> {
+        self.teacher.as_ref()
+    }
+
+    /// Attaches an in-memory frozen [`AutAsrTeacher`] for cross-model online distillation.
+    ///
+    /// # Errors
+    /// Returns [`LmTrainError::Config`] if teacher and student vocabulary sizes differ.
+    pub fn attach_teacher(&mut self, teacher: AutAsrTeacher<B>) -> Result<()> {
+        if teacher.spec().llm_vocab_size != self.spec.llm_vocab_size {
+            return Err(LmTrainError::Config(format!(
+                "teacher vocab_size ({}) != student vocab_size ({})",
+                teacher.spec().llm_vocab_size,
+                self.spec.llm_vocab_size
+            )));
+        }
+        self.teacher = Some(teacher);
+        Ok(())
+    }
+
+    /// Toggles delayed STE QAT activation across encoder, projector, tied embeddings, and decoder.
+    pub fn set_qat_active(&self, active: bool) {
+        self.qat_active.store(active, Ordering::Relaxed);
+        self.wrapper.set_qat_active(active);
+        self.decoder.set_qat_active(active);
+    }
+
+    /// Returns whether delayed STE QAT is currently active.
+    #[must_use]
+    pub fn is_qat_active(&self) -> bool {
+        self.qat_active.load(Ordering::Relaxed)
+    }
+
+    /// Returns the number of completed optimizer steps.
+    #[must_use]
+    pub fn global_step(&self) -> u64 {
+        self.global_step.load(Ordering::Relaxed)
+    }
+
+    /// Collects all trainable [`NamedOptimParam`] entries across encoder, projector, and full
+    /// decoder (with tied `embed_tokens` registered at most once).
     #[must_use]
     pub fn optim_params(&self) -> Vec<NamedOptimParam<B>> {
         let mut out = self.wrapper.optim_params();
-        self.llm_head
+        self.decoder
             .collect_optim_params(self.config.wrapper.llm_lr_scale, &mut out);
         out
     }
@@ -106,112 +200,58 @@ impl<B: PrimBackend + TrainBackend> AutAsrTrainer<B> {
     #[must_use]
     pub fn all_parameters(&self) -> BTreeMap<String, Parameter<B>> {
         let mut out = self.wrapper.all_parameters();
-        self.llm_head.collect_all_parameters(&mut out);
+        self.decoder.collect_all_parameters(&mut out);
         out
     }
 
     /// Loads matching base or adapter tensors from `dir` (`adapter_model.safetensors`,
-    /// `model.safetensors`, or sharded `*.safetensors`), returning the number of matched tensors.
+    /// `model.safetensors`, or sharded `*.safetensors`), supporting real HuggingFace `thinker.*`
+    /// and `tensa-qwen3-asr` adapter key conventions.
     ///
     /// # Errors
-    /// Returns [`LmTrainError::Weight`] on shape mismatch or when `strict` is true and no tensors
+    /// Returns [`LmTrainError::Weight`] on shape mismatch or when `strict` is true and 0 tensors
     /// matched.
-    #[allow(clippy::disallowed_methods)]
     pub fn load_safetensors_dir(&self, dir: &Path, strict: bool) -> Result<usize> {
-        let mut files = Vec::new();
-        for name in ["adapter_model.safetensors", "model.safetensors"] {
-            let candidate = dir.join(name);
-            if candidate.is_file() {
-                files.push(candidate);
-                break;
-            }
-        }
-        if files.is_empty() && dir.is_dir() {
-            for entry in std::fs::read_dir(dir)?.flatten() {
-                let p = entry.path();
-                if p.is_file()
-                    && p.extension()
-                        .and_then(|e| e.to_str())
-                        .is_some_and(|e| e.eq_ignore_ascii_case("safetensors"))
-                {
-                    files.push(p);
-                }
-            }
-            files.sort();
-        }
-        if files.is_empty() {
-            if strict {
-                return Err(LmTrainError::Weight {
-                    name: dir.display().to_string(),
-                    reason: "no .safetensors file found in directory".to_owned(),
-                });
-            }
-            return Ok(0);
-        }
-
         let params = self.all_parameters();
-        let mut loaded = 0_usize;
-        for file_path in files {
-            let raw = std::fs::read(&file_path)?;
-            let st = SafeTensors::deserialize(&raw).map_err(|e| LmTrainError::Weight {
-                name: file_path.display().to_string(),
-                reason: e.to_string(),
-            })?;
-            for (name, param) in &params {
-                let candidate_keys = [
-                    name.as_str(),
-                    name.strip_prefix("audio_tower.").unwrap_or(name.as_str()),
-                ];
-                let thinker_key = format!("thinker.{name}");
-                let tv_opt = candidate_keys
-                    .iter()
-                    .find_map(|k| st.tensor(k).ok())
-                    .or_else(|| st.tensor(&thinker_key).ok());
-                let Some(tv) = tv_opt else {
-                    continue;
-                };
-                let expected_shape = param.data().dims().to_vec();
-                if tv.shape() != expected_shape.as_slice() {
-                    return Err(LmTrainError::Weight {
-                        name: name.clone(),
-                        reason: format!(
-                            "shape mismatch: file {:?} vs model {expected_shape:?}",
-                            tv.shape()
-                        ),
-                    });
-                }
-                let f32_vals = decode_safetensor_to_f32(name, &tv)?;
-                let dev = param.data().device().clone();
-                let new_t =
-                    Tensor::from_slice_f32(&dev, &f32_vals, expected_shape).map_err(map_t)?;
-                param.set_data(new_t);
-                loaded += 1;
-            }
-        }
-        if strict && loaded == 0 {
-            return Err(LmTrainError::Weight {
-                name: dir.display().to_string(),
-                reason: "strict load matched 0 tensors in adapter/checkpoint".to_owned(),
-            });
-        }
-        Ok(loaded)
+        load_aut_asr_safetensors_dir(&params, dir, strict)
     }
 
-    /// Runs `mel -> AudioTower -> Projector -> LLM Head`, returning `[T_out, V]` logits.
+    /// Runs the full multimodal autoregressive forward pass:
+    /// `mel -> AuTAudioTower -> MultimodalProjector -> <|audio_pad|> splice -> N-layer Qwen3
+    /// causal decoder -> tied lm_head`, returning `(full_logits [S, V], MultimodalSequence)`.
+    ///
+    /// # Errors
+    /// Propagates autograd, sequence framing, or shape errors.
+    pub fn forward_multimodal(
+        &self,
+        sample: &AutAsrSample<B>,
+    ) -> Result<(Variable<B>, MultimodalSequence)> {
+        let audio_embeds = self
+            .wrapper
+            .encode_and_project(&Variable::constant(sample.mel.clone()))?;
+        let audio_len = audio_embeds.dims()[1];
+        let seq = build_multimodal_sequence(&self.spec, sample, audio_len)?;
+        let logits =
+            self.decoder
+                .forward_with_audio(&seq.input_ids, &audio_embeds, seq.audio_token_id)?;
+        Ok((logits, seq))
+    }
+
+    /// Convenience helper running `mel -> AudioTower -> Projector -> Decoder` over a single audio
+    /// sequence with default placeholder framing, returning `[S, V]` logits.
     ///
     /// # Errors
     /// Propagates autograd or shape errors.
     pub fn forward_logits(&self, mel: &Tensor<B>) -> Result<Variable<B>> {
-        let proj = self
-            .wrapper
-            .encode_and_project(&Variable::constant(mel.clone()))?;
-        let logits_3d = self.llm_head.forward(&proj)?; // [1, T_out, V]
-        let dims = logits_3d.dims();
-        logits_3d.reshape([dims[1], dims[2]]).map_err(map_ag)
+        let dummy_sample = AutAsrSample::new(mel.clone(), vec![1]);
+        let (logits, _) = self.forward_multimodal(&dummy_sample)?;
+        Ok(logits)
     }
 
     /// Trains over `samples` using multi-group `AdamW` (respecting per-submodule `lr_scale` and
-    /// `apply_weight_decay`) and optional KL-to-base anchor regularization (`kl_coef`).
+    /// `apply_weight_decay`), delayed mixed-precision STE-QAT (`qat_start_step`), strict
+    /// response-only shifted causal CE loss, and optional cross-model Teacher→Student online Top-K
+    /// KL distillation (with per-example `skip_kd` masking) or self-KL anchor regularization.
     ///
     /// # Errors
     /// Returns [`LmTrainError::Config`] if `samples` is empty or no parameters are trainable.
@@ -236,19 +276,30 @@ impl<B: PrimBackend + TrainBackend> AutAsrTrainer<B> {
             ));
         }
 
-        // Snapshot frozen step-0 reference logits when KL anchor is enabled.
-        let ref_probs: Vec<Option<Tensor<B>>> = if self.config.kl_coef > 0.0 {
+        let use_teacher_kd = self.teacher.is_some() && self.config.kd_kl_coef > 0.0;
+        // Snapshot frozen step-0 reference logits only when anchor self-KL is active (no external
+        // teacher KD).
+        let ref_probs: Vec<Option<Tensor<B>>> = if !use_teacher_kd && self.config.kl_coef > 0.0 {
             let mut refs = Vec::with_capacity(samples.len());
             for s in samples {
-                let p = no_grad(|| -> Result<Tensor<B>> {
-                    let logits = self.forward_logits(&s.mel)?;
-                    let t_out = logits.dims()[0];
-                    let aligned_len = t_out.min(s.target_ids.len()).max(1);
-                    let sliced = logits.narrow(0, 0, aligned_len).map_err(map_ag)?;
-                    let probs = sliced.softmax(-1).map_err(map_ag)?;
-                    Ok(probs.data().clone())
-                })?;
-                refs.push(Some(p));
+                let p = if s.skip_kd {
+                    None
+                } else {
+                    Some(no_grad(|| -> Result<Tensor<B>> {
+                        let (logits, seq) = self.forward_multimodal(s)?;
+                        let resp = logits
+                            .narrow(0, seq.pred_start, seq.response_targets.len())
+                            .map_err(map_ag)?;
+                        let resp_f32 = if resp.dtype() != DType::F32 {
+                            resp.to_dtype(DType::F32).map_err(map_ag)?
+                        } else {
+                            resp
+                        };
+                        let probs = resp_f32.softmax(-1).map_err(map_ag)?;
+                        Ok(probs.data().clone())
+                    })?)
+                };
+                refs.push(p);
             }
             refs
         } else {
@@ -277,6 +328,7 @@ impl<B: PrimBackend + TrainBackend> AutAsrTrainer<B> {
 
         let mut opt = AdamW::new(param_groups);
         let epochs = self.config.epochs.max(1);
+        let total_steps = epochs.saturating_mul(samples.len());
         let mut history = Vec::with_capacity(epochs);
         let use_bf16 = samples
             .first()
@@ -298,47 +350,68 @@ impl<B: PrimBackend + TrainBackend> AutAsrTrainer<B> {
                 pred_ids: Tensor<B>,
                 tgt_i32: Vec<i32>,
             }
-            // Defer host readbacks until epoch end and compute token argmax on device so zero
-            // mid-step D2H syncs or full `[T_out, V]` logit downloads stall GPU execution.
             let mut detached_metrics: Vec<DetachedAsrStepMetrics<B>> =
                 Vec::with_capacity(samples.len());
 
             for (sample, ref_p_opt) in samples.iter().zip(&ref_probs) {
-                opt.zero_grad();
-                let (aligned_logits, ce, kl_opt, loss, tgt_i32) = {
-                    let _amp_guard = use_bf16.then(|| AutocastGuard::enter(AutocastPolicy::Bf16));
-                    let logits = self.forward_logits(&sample.mel)?;
-                    let logits_f32 = if logits.dtype() != tensa_core::DType::F32 {
-                        logits.to_dtype(tensa_core::DType::F32).map_err(map_ag)?
+                let step_idx = self.global_step.load(Ordering::Relaxed);
+                let qat_now = step_idx >= self.config.wrapper.qat_start_step;
+                self.set_qat_active(qat_now);
+
+                // Compute frozen teacher Top-K probabilities strictly under `no_grad` before
+                // building student autograd graph (skipped completely when `sample.skip_kd`).
+                let teacher_topk = if use_teacher_kd && !sample.skip_kd {
+                    if let Some(ref teacher) = self.teacher {
+                        Some(teacher.forward_response_topk(
+                            sample,
+                            self.config.kd_temp,
+                            self.config.kd_topk,
+                        )?)
                     } else {
-                        logits
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                opt.zero_grad();
+                let (resp_logits, ce, kl_opt, loss, tgt_i32) = {
+                    let _amp_guard = use_bf16.then(|| AutocastGuard::enter(AutocastPolicy::Bf16));
+                    let (full_logits, seq) = self.forward_multimodal(sample)?;
+                    let full_f32 = if full_logits.dtype() != DType::F32 {
+                        full_logits.to_dtype(DType::F32).map_err(map_ag)?
+                    } else {
+                        full_logits
                     };
-                    let t_out = logits_f32.dims()[0];
-                    let vocab = logits_f32.dims()[1];
-                    let aligned_len = t_out.min(sample.target_ids.len()).max(1);
-                    let aligned_logits = logits_f32.narrow(0, 0, aligned_len).map_err(map_ag)?;
-                    let tgt_i32: Vec<i32> = (0..aligned_len)
-                        .map(|i| {
-                            let id = sample
-                                .target_ids
-                                .get(i)
-                                .copied()
-                                .unwrap_or(0)
-                                .min((vocab - 1) as u32);
-                            id as i32
-                        })
-                        .collect();
+                    // Strict causal shifted response-only slice (`pred_start = resp_start - 1`).
+                    let resp_len = seq.response_targets.len();
+                    let resp_logits = full_f32
+                        .narrow(0, seq.pred_start, resp_len)
+                        .map_err(map_ag)?;
+                    let tgt_i32: Vec<i32> =
+                        seq.response_targets.iter().map(|&id| id as i32).collect();
                     let dev = sample.mel.device().clone();
                     let tgt_t =
-                        Tensor::from_slice_i32(&dev, &tgt_i32, [aligned_len]).map_err(map_t)?;
-                    let ce = aligned_logits
-                        .cross_entropy_logits(&tgt_t)
-                        .map_err(map_ag)?;
+                        Tensor::from_slice_i32(&dev, &tgt_i32, [resp_len]).map_err(map_t)?;
+                    let ce = resp_logits.cross_entropy_logits(&tgt_t).map_err(map_ag)?;
 
-                    let (loss, kl_opt) = if let Some(ref_p) = ref_p_opt
+                    let (loss, kl_opt) = if let Some((ref tids, ref tprobs)) = teacher_topk {
+                        let kl = compute_response_topk_kl(
+                            &resp_logits,
+                            tids,
+                            tprobs,
+                            self.config.kd_temp,
+                        )?;
+                        let alpha = self.config.kd_kl_coef;
+                        let ce_part = ce.mul_scalar(1.0 - alpha).map_err(map_ag)?;
+                        let kl_part = kl.mul_scalar(alpha).map_err(map_ag)?;
+                        let total = ce_part.add(&kl_part).map_err(map_ag)?;
+                        (total, Some(kl.data().clone()))
+                    } else if let Some(ref_p) = ref_p_opt
                         && self.config.kl_coef > 0.0
+                        && !sample.skip_kd
                     {
-                        let log_p = aligned_logits.log_softmax(-1).map_err(map_ag)?;
+                        let log_p = resp_logits.log_softmax(-1).map_err(map_ag)?;
                         let ref_v = Variable::constant(ref_p.clone());
                         let ref_log = ref_v
                             .clamp(1e-7, 1.0)
@@ -361,7 +434,7 @@ impl<B: PrimBackend + TrainBackend> AutAsrTrainer<B> {
                     };
 
                     loss.backward().map_err(map_ag)?;
-                    (aligned_logits, ce, kl_opt, loss, tgt_i32)
+                    (resp_logits, ce, kl_opt, loss, tgt_i32)
                 };
 
                 if self.config.max_grad_norm > 0.0 {
@@ -369,11 +442,10 @@ impl<B: PrimBackend + TrainBackend> AutAsrTrainer<B> {
                         .map_err(map_opt)?;
                 }
                 opt.step().map_err(map_opt)?;
+                self.global_step.fetch_add(1, Ordering::Relaxed);
                 bump_autocast_epoch();
 
-                // Compute predicted token IDs on device (`[aligned_len]` I32 instead of copying
-                // `[aligned_len, vocab_size]` F32 to host!).
-                let pred_ids = aligned_logits.data().argmax(-1, false).map_err(map_t)?;
+                let pred_ids = resp_logits.data().argmax(-1, false).map_err(map_t)?;
                 detached_metrics.push(DetachedAsrStepMetrics {
                     total: loss.data().clone(),
                     ce: ce.data().clone(),
@@ -403,14 +475,18 @@ impl<B: PrimBackend + TrainBackend> AutAsrTrainer<B> {
             }
 
             let denom = samples.len() as f64;
+            let completed_step = self.global_step.load(Ordering::Relaxed) as usize;
             let metrics = AutAsrEpochMetrics {
                 epoch: ep + 1,
                 total_epochs: epochs,
+                step: completed_step,
+                total_steps,
                 total_loss: (ep_total / denom) as f32,
                 ce_loss: (ep_ce / denom) as f32,
                 kl_loss: (ep_kl / denom) as f32,
                 token_accuracy: (ep_correct as f32) / (ep_tokens.max(1) as f32),
                 lr: lr_now,
+                qat_active: self.is_qat_active(),
             };
             on_epoch(&metrics);
             history.push(metrics);
@@ -419,131 +495,22 @@ impl<B: PrimBackend + TrainBackend> AutAsrTrainer<B> {
         Ok(history)
     }
 
-    /// Exports trained weights to `out_dir` as standard Safetensors (`adapter_model.safetensors`
-    /// when any submodule uses LoRA/DoRA/Freeze, or `model.safetensors` for all-Full/QAT) along
-    /// with `adapter_config.json`.
+    /// Exports trained weights to `out_dir` as clean unwrapped FP16/BF16 `model.safetensors`
+    /// (for all-Full/QAT policies, zero wrapper keys, zero duplicate tied `lm_head.weight`) or
+    /// `tensa-qwen3-asr`-compatible `adapter_model.safetensors` (for LoRA/DoRA/mixed policies).
     ///
     /// # Errors
     /// Propagates filesystem or serialization errors.
-    #[allow(clippy::disallowed_methods)]
     pub fn export_safetensors(&self, out_dir: &Path) -> Result<AutAsrExportReport> {
-        let is_full_model = matches!(
-            (
-                self.config.wrapper.encoder_policy,
-                self.config.wrapper.projector_policy,
-                self.config.wrapper.llm_policy,
-            ),
-            (
-                SubmodulePolicy::Full | SubmodulePolicy::Qat,
-                SubmodulePolicy::Full | SubmodulePolicy::Qat,
-                SubmodulePolicy::Full | SubmodulePolicy::Qat,
-            )
-        );
-        let weights_file = if is_full_model {
-            "model.safetensors".to_owned()
-        } else {
-            "adapter_model.safetensors".to_owned()
-        };
-
-        let mut export_map: BTreeMap<String, Parameter<B>> = BTreeMap::new();
-        if is_full_model {
-            export_map = self.all_parameters();
-        } else {
-            for entry in self.optim_params() {
-                export_map.insert(entry.name, entry.param);
-            }
-        }
-
-        let mut raw_bufs: Vec<(String, Vec<usize>, Vec<u8>)> = Vec::with_capacity(export_map.len());
-        let mut total_params = 0_usize;
-        for (name, param) in &export_map {
-            let t = param.data();
-            let shape = t.dims().to_vec();
-            let vals = t.to_vec_f32().map_err(map_t)?;
-            total_params += vals.len();
-            let mut bytes = Vec::with_capacity(vals.len() * 4);
-            for v in vals {
-                bytes.extend_from_slice(&v.to_le_bytes());
-            }
-            raw_bufs.push((name.clone(), shape, bytes));
-        }
-
-        let mut views = Vec::with_capacity(raw_bufs.len());
-        for (name, shape, bytes) in &raw_bufs {
-            let tv = TensorView::new(StDtype::F32, shape.clone(), bytes).map_err(|e| {
-                LmTrainError::Weight {
-                    name: name.clone(),
-                    reason: e.to_string(),
-                }
-            })?;
-            views.push((name.as_str(), tv));
-        }
-        let st_bytes = safetensors::serialize(views, None).map_err(|e| LmTrainError::Weight {
-            name: weights_file.clone(),
-            reason: e.to_string(),
-        })?;
-        let blake3_hex = blake3::hash(&st_bytes).to_hex().to_string();
-        let tensor_count = raw_bufs.len();
-
-        let meta_json = serde_json::json!({
-            "arch": "aut-asr",
-            "model_type": self.spec.model_type,
-            "weights_file": weights_file,
-            "rank": self.config.wrapper.adapter_rank,
-            "alpha": self.config.wrapper.adapter_alpha,
-            "encoder_policy": self.config.wrapper.encoder_policy,
-            "projector_policy": self.config.wrapper.projector_policy,
-            "llm_policy": self.config.wrapper.llm_policy,
-            "spec": self.spec,
-            "tensor_count": tensor_count,
-            "total_params": total_params,
-            "blake3": blake3_hex,
-        });
-        let meta_bytes = serde_json::to_vec_pretty(&meta_json)?;
-        let weights_file_clone = weights_file.clone();
-
-        write_atomic_dir_with(out_dir, |staging| {
-            std::fs::write(staging.join(&weights_file_clone), &st_bytes)?;
-            std::fs::write(staging.join("adapter_config.json"), &meta_bytes)?;
-            Ok(())
-        })?;
-
-        Ok(AutAsrExportReport {
-            weights_file,
-            tensor_count,
-            total_params,
-            blake3_hex,
-        })
-    }
-}
-
-pub(crate) fn decode_safetensor_to_f32(name: &str, tv: &TensorView<'_>) -> Result<Vec<f32>> {
-    match tv.dtype() {
-        StDtype::F32 => Ok(tv
-            .data()
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|&b| f32::from_le_bytes(b))
-            .collect()),
-        StDtype::BF16 => Ok(tv
-            .data()
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|&b| bf16::from_le_bytes(b).to_f32())
-            .collect()),
-        StDtype::F16 => Ok(tv
-            .data()
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|&b| f16::from_le_bytes(b).to_f32())
-            .collect()),
-        other => Err(LmTrainError::Weight {
-            name: name.to_owned(),
-            reason: format!("unsupported safetensors dtype {other:?} (expected F32/BF16/F16)"),
-        }),
+        let all_params = self.all_parameters();
+        let optim_params = self.optim_params();
+        export_aut_asr_safetensors(
+            &self.spec,
+            &self.config,
+            &all_params,
+            &optim_params,
+            out_dir,
+        )
     }
 }
 

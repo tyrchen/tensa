@@ -5,6 +5,19 @@ use serde::{Deserialize, Serialize};
 use super::spec::AutAsrModelSpec;
 use crate::{multimodal::MultimodalWrapperConfig, recipe_v2::SubmodulePolicy};
 
+/// Serialization dtype for clean unwrapped full/QAT `model.safetensors` exports.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AutAsrExportDtype {
+    /// Clean IEEE FP16 (`model.safetensors`).
+    #[default]
+    F16,
+    /// Clean BF16 (`model.safetensors`).
+    Bf16,
+    /// Full FP32 (`model.safetensors`).
+    F32,
+}
+
 /// Static zero-GPU training plan for `AuT` multimodal ASR fine-tuning (`--plan` / `--dry-run`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -19,6 +32,16 @@ pub struct AutAsrTrainPlan {
     pub projector_policy: SubmodulePolicy,
     /// LLM submodule policy.
     pub llm_policy: SubmodulePolicy,
+    /// Effective encoder/projector QAT bit-width.
+    pub encoder_qat_bits: u32,
+    /// Effective tied `embed_tokens`/`lm_head` QAT bit-width.
+    pub embed_qat_bits: u32,
+    /// Effective LLM decoder QAT bit-width.
+    pub llm_qat_bits: u32,
+    /// QAT group size (`32`, `64`, or `128`).
+    pub qat_group_size: u32,
+    /// Global optimizer step when STE QAT activates (`0` = immediate).
+    pub qat_start_step: u64,
     /// Total encoder parameters.
     pub encoder_total_params: usize,
     /// Trainable encoder parameters under `encoder_policy`.
@@ -27,7 +50,9 @@ pub struct AutAsrTrainPlan {
     pub projector_total_params: usize,
     /// Trainable projector parameters under `projector_policy`.
     pub projector_trainable_params: usize,
-    /// Trainable LLM adapter/head parameters under `llm_policy`.
+    /// Total full-depth LLM decoder + embedding parameters.
+    pub llm_total_params: usize,
+    /// Trainable LLM decoder/adapter/embedding parameters under `llm_policy`.
     pub llm_trainable_params: usize,
     /// Total trainable parameters across all submodules.
     pub total_trainable_params: usize,
@@ -39,20 +64,80 @@ pub struct AutAsrTrainPlan {
     pub total_steps: usize,
     /// Estimated peak memory in bytes.
     pub estimated_peak_bytes: usize,
+    /// Optional online teacher model path/spec when KD is enabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub teacher_model: Option<String>,
+    /// Optional teacher LoRA adapter path folded before KD.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub teacher_lora: Option<String>,
+    /// Online teacher KL distillation weight (`0.0` disables).
+    #[serde(default)]
+    pub kd_kl_coef: f32,
+    /// Top-K width for online teacher logit KL distillation.
+    #[serde(default)]
+    pub kd_topk: usize,
+    /// Softmax temperature `T` for online teacher KL distillation.
+    #[serde(default)]
+    pub kd_temp: f32,
 }
 
 impl AutAsrTrainPlan {
+    /// Attaches optional cross-model teacher distillation metadata to this plan.
+    #[must_use]
+    pub fn with_kd_plan(
+        mut self,
+        teacher_model: Option<String>,
+        teacher_lora: Option<String>,
+        kd_kl_coef: f32,
+        kd_topk: usize,
+        kd_temp: f32,
+    ) -> Self {
+        self.teacher_model = teacher_model;
+        self.teacher_lora = teacher_lora;
+        self.kd_kl_coef = kd_kl_coef;
+        self.kd_topk = kd_topk;
+        self.kd_temp = kd_temp;
+        self
+    }
+
     /// Formats a concise human-readable plan table for CLI output.
     #[must_use]
     #[allow(clippy::cast_precision_loss)]
     pub fn format_table(&self) -> String {
         let mib = |b: usize| b as f64 / (1024.0 * 1024.0);
+        let qat_line = if matches!(self.encoder_policy, SubmodulePolicy::Qat)
+            || matches!(self.projector_policy, SubmodulePolicy::Qat)
+            || matches!(self.llm_policy, SubmodulePolicy::Qat)
+        {
+            format!(
+                "  QAT schedule     : a{}e{}d{} (group_size={}, start_step={})\n",
+                self.encoder_qat_bits,
+                self.embed_qat_bits,
+                self.llm_qat_bits,
+                self.qat_group_size,
+                self.qat_start_step
+            )
+        } else {
+            String::new()
+        };
+        let kd_line = if let Some(ref tm) = self.teacher_model {
+            let lora_sfx = self
+                .teacher_lora
+                .as_deref()
+                .map_or(String::new(), |l| format!(" + lora={l}"));
+            format!(
+                "  Teacher KD       : {tm}{lora_sfx} (kl_coef={:.3}, topk={}, temp={:.2})\n",
+                self.kd_kl_coef, self.kd_topk, self.kd_temp
+            )
+        } else {
+            String::new()
+        };
         format!(
             "tensa train asr plan | arch={} | model_type={}\n  Policies         : encoder={:?}, \
-             projector={:?}, llm={:?}\n  Encoder params   : {:.2} M trainable / {:.2} M total\n  \
-             Projector params : {:.2} M trainable / {:.2} M total\n  LLM head params  : {:.2} M \
-             trainable\n  Total trainable  : {:.2} M | examples={} | epochs={} | steps={}\n  Est. \
-             peak memory : {:.1} MiB\n",
+             projector={:?}, llm={:?}\n{qat_line}{kd_line}  Encoder params   : {:.2} M trainable \
+             / {:.2} M total\n  Projector params : {:.2} M trainable / {:.2} M total\n  LLM \
+             params       : {:.2} M trainable / {:.2} M total\n  Total trainable  : {:.2} M | \
+             examples={} | epochs={} | steps={}\n  Est. peak memory : {:.1} MiB\n",
             self.arch,
             self.model_type,
             self.encoder_policy,
@@ -63,6 +148,7 @@ impl AutAsrTrainPlan {
             self.projector_trainable_params as f64 / 1e6,
             self.projector_total_params as f64 / 1e6,
             self.llm_trainable_params as f64 / 1e6,
+            self.llm_total_params as f64 / 1e6,
             self.total_trainable_params as f64 / 1e6,
             self.num_examples,
             self.epochs,
@@ -117,21 +203,48 @@ pub fn estimate_aut_asr_plan(
     let pp = wrapper_cfg.projector_policy;
     let projector_trainable_params = linear_policy_trainable(a.d_model, a.d_model, pp, r)
         + linear_policy_trainable(a.d_model, spec.llm_hidden_size, pp, r);
-    let llm_trainable_params = linear_policy_trainable(
-        spec.llm_hidden_size,
-        spec.llm_vocab_size,
-        wrapper_cfg.llm_policy,
-        r,
-    );
+
+    // Full-depth Qwen3 causal decoder + tied (or untied) embed_tokens / lm_head.
+    let d = spec.llm_hidden_size;
+    let q_dim = spec.llm_num_attention_heads * spec.llm_head_dim;
+    let kv_dim = spec.llm_num_key_value_heads * spec.llm_head_dim;
+    let inter = spec.llm_intermediate_size;
+    let emb_params = spec.llm_vocab_size.saturating_mul(d);
+    let head_params = if spec.tie_word_embeddings {
+        0
+    } else {
+        emb_params
+    };
+    let dec_layer_total = d * q_dim + 2 * d * kv_dim + q_dim * d + 3 * d * inter;
+    let llm_total_params =
+        emb_params + head_params + dec_layer_total.saturating_mul(spec.llm_num_layers);
+
+    let lp = wrapper_cfg.llm_policy;
+    let dec_layer_train = linear_policy_trainable(d, q_dim, lp, r)
+        + 2 * linear_policy_trainable(d, kv_dim, lp, r)
+        + linear_policy_trainable(q_dim, d, lp, r)
+        + 2 * linear_policy_trainable(d, inter, lp, r)
+        + linear_policy_trainable(inter, d, lp, r);
+    let emb_train = if matches!(lp, SubmodulePolicy::Full | SubmodulePolicy::Qat) {
+        emb_params
+    } else {
+        0
+    };
+    let untied_head_train = if spec.tie_word_embeddings {
+        0
+    } else {
+        linear_policy_trainable(d, spec.llm_vocab_size, lp, r)
+    };
+    let llm_trainable_params =
+        emb_train + untied_head_train + dec_layer_train.saturating_mul(spec.llm_num_layers);
+
     let total_trainable_params =
         encoder_trainable_params + projector_trainable_params + llm_trainable_params;
 
     let steps_per_epoch = num_examples.max(1).div_ceil(batch_size.max(1));
     let total_steps = steps_per_epoch.saturating_mul(epochs.max(1));
-    let base_bytes = (encoder_total_params
-        + projector_total_params
-        + spec.llm_hidden_size.saturating_mul(spec.llm_vocab_size))
-    .saturating_mul(2);
+    let base_bytes =
+        (encoder_total_params + projector_total_params + llm_total_params).saturating_mul(2);
     let train_bytes = total_trainable_params.saturating_mul(16);
     let estimated_peak_bytes = base_bytes
         .saturating_add(train_bytes)
@@ -143,16 +256,27 @@ pub fn estimate_aut_asr_plan(
         encoder_policy: wrapper_cfg.encoder_policy,
         projector_policy: wrapper_cfg.projector_policy,
         llm_policy: wrapper_cfg.llm_policy,
+        encoder_qat_bits: wrapper_cfg.effective_encoder_qat_bits(),
+        embed_qat_bits: wrapper_cfg.effective_embed_qat_bits(),
+        llm_qat_bits: wrapper_cfg.effective_llm_qat_bits(),
+        qat_group_size: wrapper_cfg.qat_group_size,
+        qat_start_step: wrapper_cfg.qat_start_step,
         encoder_total_params,
         encoder_trainable_params,
         projector_total_params,
         projector_trainable_params,
+        llm_total_params,
         llm_trainable_params,
         total_trainable_params,
         num_examples,
         epochs,
         total_steps,
         estimated_peak_bytes,
+        teacher_model: None,
+        teacher_lora: None,
+        kd_kl_coef: 0.0,
+        kd_topk: 64,
+        kd_temp: 2.0,
     }
 }
 
@@ -160,13 +284,13 @@ pub fn estimate_aut_asr_plan(
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AutAsrTrainConfig {
-    /// Multimodal submodule policy & LR-scale configuration.
+    /// Multimodal submodule policy, per-submodule QAT bit-widths, and LR-scale configuration.
     pub wrapper: MultimodalWrapperConfig,
     /// Peak AdamW learning rate.
     pub lr: f32,
     /// Decoupled weight decay.
     pub weight_decay: f32,
-    /// KL-to-base anchor coefficient (`0.0` disables; `0.1` prevents catastrophic forgetting).
+    /// Self-KL anchor coefficient when no external teacher is attached (`0.0` disables).
     pub kl_coef: f32,
     /// Training epochs.
     pub epochs: usize,
@@ -175,6 +299,33 @@ pub struct AutAsrTrainConfig {
     /// Optional warm-start adapter directory.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub init_adapter: Option<PathBuf>,
+    /// Optional frozen multimodal `AuT` teacher directory for cross-model online KD.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub teacher_model: Option<PathBuf>,
+    /// Optional LoRA adapter path folded into `--teacher-model` in FP32 before distillation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub teacher_lora: Option<PathBuf>,
+    /// Cross-model teacher Top-K KL distillation weight (`(1 - kd_kl_coef) * CE + kd_kl_coef *
+    /// T^2 * KL`).
+    #[serde(default)]
+    pub kd_kl_coef: f32,
+    /// Top-K width for teacher logit distillation (default `64`).
+    #[serde(default = "default_kd_topk")]
+    pub kd_topk: usize,
+    /// Softmax temperature `T > 0` for teacher logit distillation (default `2.0`).
+    #[serde(default = "default_kd_temp")]
+    pub kd_temp: f32,
+    /// Export dtype for clean unwrapped full/QAT `model.safetensors` (default `F16`).
+    #[serde(default)]
+    pub export_dtype: AutAsrExportDtype,
+}
+
+const fn default_kd_topk() -> usize {
+    64
+}
+
+const fn default_kd_temp() -> f32 {
+    2.0
 }
 
 impl Default for AutAsrTrainConfig {
@@ -187,6 +338,12 @@ impl Default for AutAsrTrainConfig {
             epochs: 5,
             max_grad_norm: 1.0,
             init_adapter: None,
+            teacher_model: None,
+            teacher_lora: None,
+            kd_kl_coef: 0.0,
+            kd_topk: default_kd_topk(),
+            kd_temp: default_kd_temp(),
+            export_dtype: AutAsrExportDtype::F16,
         }
     }
 }
@@ -199,16 +356,22 @@ pub struct AutAsrEpochMetrics {
     pub epoch: usize,
     /// Total epochs.
     pub total_epochs: usize,
-    /// Mean total loss (`ce_loss + kl_coef * kl_loss`).
+    /// Cumulative completed optimizer step at the end of this epoch.
+    pub step: usize,
+    /// Total planned optimizer steps across all epochs.
+    pub total_steps: usize,
+    /// Mean total loss.
     pub total_loss: f32,
-    /// Mean cross-entropy loss.
+    /// Mean cross-entropy loss over supervised response tokens.
     pub ce_loss: f32,
-    /// Mean KL-to-base divergence loss.
+    /// Mean KL divergence loss (teacher Top-K KL or anchor self-KL).
     pub kl_loss: f32,
-    /// Token argmax accuracy (`0.0..=1.0`).
+    /// Token argmax accuracy (`0.0..=1.0`) over supervised response tokens.
     pub token_accuracy: f32,
     /// Learning rate used in this epoch.
     pub lr: f32,
+    /// Whether delayed STE QAT was active on the final step of this epoch.
+    pub qat_active: bool,
 }
 
 /// Export metadata returned by [`super::AutAsrTrainer::export_safetensors`].
@@ -223,4 +386,35 @@ pub struct AutAsrExportReport {
     pub total_params: usize,
     /// BLAKE3 digest of the serialized Safetensors file.
     pub blake3_hex: String,
+}
+
+/// Formats a CTTP v1 `@@colt-metric` JSON progress line carrying ASR CE + KL + total loss fields
+/// (`phase`, `step`, `total_steps`, `loss`, `ce`, `kl`, `lr`).
+#[must_use]
+pub fn format_asr_colt_metric_line(
+    phase: &str,
+    step: usize,
+    total_steps: usize,
+    loss: f32,
+    ce: f32,
+    kl: f32,
+    lr: f32,
+) -> String {
+    let mut obj = serde_json::Map::new();
+    obj.insert("phase".to_owned(), serde_json::json!(phase));
+    obj.insert("step".to_owned(), serde_json::json!(step));
+    obj.insert("total_steps".to_owned(), serde_json::json!(total_steps));
+    if loss.is_finite() {
+        obj.insert("loss".to_owned(), serde_json::json!(loss));
+    }
+    if ce.is_finite() {
+        obj.insert("ce".to_owned(), serde_json::json!(ce));
+    }
+    if kl.is_finite() {
+        obj.insert("kl".to_owned(), serde_json::json!(kl));
+    }
+    if lr.is_finite() {
+        obj.insert("lr".to_owned(), serde_json::json!(lr));
+    }
+    format!("@@colt-metric {}", serde_json::Value::Object(obj))
 }
