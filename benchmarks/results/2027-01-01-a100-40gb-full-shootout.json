@@ -1,0 +1,1670 @@
+{
+  "benchmark_date": "2027-01-01",
+  "timestamp": "2027-01-02T04:09:01Z",
+  "tensa_commit": "af82ae4c",
+  "tensa_version": "tensa 0.21.0",
+  "hardware": {
+    "gpu_csv": "NVIDIA A100-SXM4-40GB, 40960 MiB, 8.0, 580.82.07",
+    "hbm2e_peak_gb_s": 1555.0,
+    "bf16_tc_peak_tflops": 312.0
+  },
+  "software": {
+    "sys_pytorch_info": "WARNING: All log messages before absl::InitializeLog() is called are written to STDERR\nI0000 00:00:1798862926.545710   75020 port.cc:153] oneDNN custom operations are on. You may see slightly different numerical results due to floating-point round-off errors from different computation orders. To turn them off, set the environment variable `TF_ENABLE_ONEDNN_OPTS=0`.\nI0000 00:00:1798862926.601994   75020 cpu_feature_guard.cc:227] This TensorFlow binary is optimized to use available CPU instructions in performance-critical operations.\nTo enable the following instructions: AVX2 AVX512F AVX512_VNNI FMA, in other operations, rebuild TensorFlow with the appropriate compiler flags.\nWARNING: All log messages before absl::InitializeLog() is called are written to STDERR\nI0000 00:00:1798862930.288716   75020 port.cc:153] oneDNN custom operations are on. You may see slightly different numerical results due to floating-point round-off errors from different computation orders. To turn them off, set the environment variable `TF_ENABLE_ONEDNN_OPTS=0`.\n/usr/local/lib/python3.13/dist-packages/peft/import_utils.py:52: FutureWarning: Support for Transformers < 5.6 is deprecated in PEFT and will be removed in the next release, v1.0. You have Transformers 4.57.6. Please upgrade to Transformers >= 5.6.\n  warnings.warn(\n2.14.1+cu130 13.0 4.57.6 0.22.0",
+    "vllm_venv_info": "0.36.0 2.14.0+cu130 13.0"
+  },
+  "suite1_cuda_ops_microbench": {
+    "rc": 0,
+    "elapsed_s": 116.91,
+    "parsed": [
+      {
+        "kernel": "bf16_gemv",
+        "shape": "M=1 K=2048 N=2048",
+        "us": 8.46,
+        "value": 992.5,
+        "unit": "GB/s"
+      },
+      {
+        "kernel": "bf16_gemv",
+        "shape": "M=1 K=4096 N=4096",
+        "us": 21.51,
+        "value": 1560.6,
+        "unit": "GB/s"
+      },
+      {
+        "kernel": "bf16_gemv",
+        "shape": "M=1 K=2048 N=12288",
+        "us": 41.72,
+        "value": 1207.2,
+        "unit": "GB/s"
+      },
+      {
+        "kernel": "bf16_gemm",
+        "shape": "M=512 K=2048 N=2048",
+        "us": 63.28,
+        "value": 67.87,
+        "unit": "TFLOPS"
+      },
+      {
+        "kernel": "bf16_gemm",
+        "shape": "M=1024 K=2048 N=4096",
+        "us": 154.44,
+        "value": 111.24,
+        "unit": "TFLOPS"
+      },
+      {
+        "kernel": "bf16_gemm",
+        "shape": "M=2048 K=4096 N=4096",
+        "us": 469.34,
+        "value": 146.42,
+        "unit": "TFLOPS"
+      },
+      {
+        "kernel": "qmv_8b",
+        "shape": "M=1 K=4096 N=4096",
+        "us": 18.56,
+        "value": 961.5,
+        "unit": "GB/s"
+      },
+      {
+        "kernel": "qmm_8b",
+        "shape": "M=512 K=4096 N=4096",
+        "us": 358.55,
+        "value": 47.92,
+        "unit": "TFLOPS"
+      },
+      {
+        "kernel": "qmv_4b",
+        "shape": "M=1 K=4096 N=4096",
+        "us": 15.2,
+        "value": 622.1,
+        "unit": "GB/s"
+      },
+      {
+        "kernel": "qmm_4b",
+        "shape": "M=512 K=4096 N=4096",
+        "us": 253.66,
+        "value": 67.73,
+        "unit": "TFLOPS"
+      },
+      {
+        "kernel": "f32_gemv",
+        "shape": "M=1 K=1024 N=4096",
+        "us": 10.41,
+        "value": 1613.8,
+        "unit": "GB/s"
+      },
+      {
+        "kernel": "f32_gemm",
+        "shape": "M=512 K=1024 N=4096",
+        "us": 169.31,
+        "value": 25.37,
+        "unit": "TFLOPS"
+      },
+      {
+        "kernel": "rmsnorm",
+        "shape": "R=1024 D=4096",
+        "us": 12.94,
+        "value": 1297.6,
+        "unit": "GB/s"
+      }
+    ],
+    "raw_lines": [
+      "Device: NVIDIA A100-SXM4-40GB | SM (8, 0) | 108 SMs | tensor_cores=true",
+      "bf16_gemv  M=1    K=2048  N=2048  :    8.46 us |   992.5 GB/s",
+      "bf16_gemv  M=1    K=4096  N=4096  :   21.51 us |  1560.6 GB/s",
+      "bf16_gemv  M=1    K=2048  N=12288 :   41.72 us |  1207.2 GB/s",
+      "bf16_gemm  M=512  K=2048  N=2048  :   63.28 us |   67.87 TFLOPS",
+      "bf16_gemm  M=1024 K=2048  N=4096  :  154.44 us |  111.24 TFLOPS",
+      "bf16_gemm  M=2048 K=4096  N=4096  :  469.34 us |  146.42 TFLOPS",
+      "qmv_8b     M=1    K=4096  N=4096  :   18.56 us |   961.5 GB/s",
+      "qmm_8b     M=512  K=4096  N=4096  :  358.55 us |   47.92 TFLOPS",
+      "qmv_4b     M=1    K=4096  N=4096  :   15.20 us |   622.1 GB/s",
+      "qmm_4b     M=512  K=4096  N=4096  :  253.66 us |   67.73 TFLOPS",
+      "f32_gemv   M=1    K=1024  N=4096  :   10.41 us |  1613.8 GB/s",
+      "f32_gemm   M=512  K=1024  N=4096  :  169.31 us |   25.37 TFLOPS",
+      "rmsnorm    R=1024 D=4096          :   12.94 us |  1297.6 GB/s"
+    ]
+  },
+  "suite2_rfc164_ops_vs_pytorch": {
+    "rc": 0,
+    "elapsed_s": 39.93,
+    "gpu": "NVIDIA A100-SXM4-40GB",
+    "torch_version": "2.14.1+cu130",
+    "cuda_version": "13.0",
+    "tensa_backend": "cuda",
+    "comparisons": [
+      {
+        "name": "group_qat_ste_fwd_bf16_4b_gs64",
+        "shape": "[4096,4096]",
+        "dtype": "bf16",
+        "tensa_us": 63.071,
+        "pt_eager_us": 1401.69,
+        "pt_compile_us": 113.344,
+        "speedup_vs_eager": 22.224,
+        "speedup_vs_compile": 1.797,
+        "effective_gbps": 1097.26,
+        "tflops": 0.0,
+        "hbm_util_pct": 61.2,
+        "tc_util_pct": 0.0,
+        "status": "WIN",
+        "a100_hbm_util_pct": 70.6,
+        "a100_tc_util_pct": 0.0
+      },
+      {
+        "name": "group_qat_ste_bwd_bf16",
+        "shape": "[4096,4096]",
+        "dtype": "bf16",
+        "tensa_us": 55.121,
+        "pt_eager_us": 19.801,
+        "pt_compile_us": null,
+        "speedup_vs_eager": 0.359,
+        "speedup_vs_compile": null,
+        "effective_gbps": 1255.52,
+        "tflops": 0.0,
+        "hbm_util_pct": 70.1,
+        "tc_util_pct": 0.0,
+        "status": "NEEDS_OPT",
+        "a100_hbm_util_pct": 80.7,
+        "a100_tc_util_pct": 0.0
+      },
+      {
+        "name": "group_qat_ste_fwd_f32_4b_gs64",
+        "shape": "[4096,4096]",
+        "dtype": "f32",
+        "tensa_us": 160.762,
+        "pt_eager_us": 1252.429,
+        "pt_compile_us": 105.69,
+        "speedup_vs_eager": 7.791,
+        "speedup_vs_compile": 0.657,
+        "effective_gbps": 847.93,
+        "tflops": 0.0,
+        "hbm_util_pct": 47.3,
+        "tc_util_pct": 0.0,
+        "status": "NEEDS_OPT",
+        "a100_hbm_util_pct": 54.5,
+        "a100_tc_util_pct": 0.0
+      },
+      {
+        "name": "grad_norm_and_guard_256tensors_f32",
+        "shape": "256x[262144]",
+        "dtype": "f32",
+        "tensa_us": 198.09,
+        "pt_eager_us": 1354.691,
+        "pt_compile_us": null,
+        "speedup_vs_eager": 6.839,
+        "speedup_vs_compile": null,
+        "effective_gbps": 1355.12,
+        "tflops": 0.0,
+        "hbm_util_pct": 75.6,
+        "tc_util_pct": 0.0,
+        "status": "WIN",
+        "a100_hbm_util_pct": 87.1,
+        "a100_tc_util_pct": 0.0
+      },
+      {
+        "name": "adamw_fp32_guarded_16m",
+        "shape": "[16777216]",
+        "dtype": "f32",
+        "tensa_us": 352.935,
+        "pt_eager_us": 374.464,
+        "pt_compile_us": null,
+        "speedup_vs_eager": 1.061,
+        "speedup_vs_compile": null,
+        "effective_gbps": 1331.02,
+        "tflops": 0.0,
+        "hbm_util_pct": 74.3,
+        "tc_util_pct": 0.0,
+        "status": "AHEAD_TUNE",
+        "a100_hbm_util_pct": 85.6,
+        "a100_tc_util_pct": 0.0
+      },
+      {
+        "name": "adamw_q8_guarded_16m",
+        "shape": "[16777216]",
+        "dtype": "f32+q8",
+        "tensa_us": 302.85,
+        "pt_eager_us": 374.464,
+        "pt_compile_us": null,
+        "speedup_vs_eager": 1.236,
+        "speedup_vs_compile": null,
+        "effective_gbps": 889.83,
+        "tflops": 0.0,
+        "hbm_util_pct": 49.7,
+        "tc_util_pct": 0.0,
+        "status": "WIN",
+        "a100_hbm_util_pct": 57.2,
+        "a100_tc_util_pct": 0.0
+      },
+      {
+        "name": "bf16_gemm_nn_dx_4096",
+        "shape": "[4096,4096]@[4096,4096]",
+        "dtype": "bf16",
+        "tensa_us": 505.56,
+        "pt_eager_us": 512.676,
+        "pt_compile_us": null,
+        "speedup_vs_eager": 1.014,
+        "speedup_vs_compile": null,
+        "effective_gbps": 199.11,
+        "tflops": 271.85,
+        "hbm_util_pct": 11.1,
+        "tc_util_pct": 54.4,
+        "status": "AHEAD_TUNE",
+        "a100_hbm_util_pct": 12.8,
+        "a100_tc_util_pct": 87.1
+      },
+      {
+        "name": "bf16_gemm_tn_dw_f32_4096",
+        "shape": "[4096,4096]^T@[4096,4096]",
+        "dtype": "bf16->f32",
+        "tensa_us": 505.169,
+        "pt_eager_us": 606.208,
+        "pt_compile_us": null,
+        "speedup_vs_eager": 1.2,
+        "speedup_vs_compile": null,
+        "effective_gbps": 265.69,
+        "tflops": 272.07,
+        "hbm_util_pct": 14.8,
+        "tc_util_pct": 54.4,
+        "status": "WIN",
+        "a100_hbm_util_pct": 17.1,
+        "a100_tc_util_pct": 87.2
+      },
+      {
+        "name": "rmsnorm_bwd_bf16_4096x4096",
+        "shape": "[4096,4096]",
+        "dtype": "bf16",
+        "tensa_us": 80.755,
+        "pt_eager_us": 165.76,
+        "pt_compile_us": null,
+        "speedup_vs_eager": 2.053,
+        "speedup_vs_compile": null,
+        "effective_gbps": 1246.63,
+        "tflops": 0.0,
+        "hbm_util_pct": 69.6,
+        "tc_util_pct": 0.0,
+        "status": "WIN",
+        "a100_hbm_util_pct": 80.2,
+        "a100_tc_util_pct": 0.0
+      },
+      {
+        "name": "swiglu_split_bwd_bf16_4096x11008",
+        "shape": "[4096,11008]",
+        "dtype": "bf16",
+        "tensa_us": 331.479,
+        "pt_eager_us": 937.766,
+        "pt_compile_us": 346.662,
+        "speedup_vs_eager": 2.829,
+        "speedup_vs_compile": 1.046,
+        "effective_gbps": 1360.23,
+        "tflops": 0.0,
+        "hbm_util_pct": 75.9,
+        "tc_util_pct": 0.0,
+        "status": "HW_ROOF",
+        "a100_hbm_util_pct": 87.5,
+        "a100_tc_util_pct": 0.0
+      },
+      {
+        "name": "sdpa_causal_fwd_bf16_gqa32x8_s2048",
+        "shape": "S=2048,H=32,KV=8,D=128",
+        "dtype": "bf16",
+        "tensa_us": 245.416,
+        "pt_eager_us": 271.804,
+        "pt_compile_us": null,
+        "speedup_vs_eager": 1.108,
+        "speedup_vs_compile": null,
+        "effective_gbps": 0.0,
+        "tflops": 140.01,
+        "hbm_util_pct": 0.0,
+        "tc_util_pct": 28.0,
+        "status": "AHEAD_TUNE",
+        "a100_hbm_util_pct": 0.0,
+        "a100_tc_util_pct": 44.9
+      },
+      {
+        "name": "sdpa_causal_bwd_bf16_gqa32x8_s2048",
+        "shape": "S=2048,H=32,KV=8,D=128",
+        "dtype": "bf16",
+        "tensa_us": 987.896,
+        "pt_eager_us": 841.694,
+        "pt_compile_us": null,
+        "speedup_vs_eager": 0.852,
+        "speedup_vs_compile": null,
+        "effective_gbps": 0.0,
+        "tflops": 86.95,
+        "hbm_util_pct": 0.0,
+        "tc_util_pct": 17.4,
+        "status": "NEEDS_OPT",
+        "a100_hbm_util_pct": 0.0,
+        "a100_tc_util_pct": 27.9
+      },
+      {
+        "name": "sdpa_causal_varlen_fwd_bf16_gqa32x8_4x512",
+        "shape": "S=4x512,H=32,KV=8,D=128",
+        "dtype": "bf16",
+        "tensa_us": 117.233,
+        "pt_eager_us": null,
+        "pt_compile_us": null,
+        "speedup_vs_eager": null,
+        "speedup_vs_compile": null,
+        "effective_gbps": 0.0,
+        "tflops": 73.27,
+        "hbm_util_pct": 0.0,
+        "tc_util_pct": 14.7,
+        "status": "NEEDS_OPT",
+        "a100_hbm_util_pct": 0.0,
+        "a100_tc_util_pct": 23.5
+      },
+      {
+        "name": "sdpa_causal_varlen_bwd_bf16_gqa32x8_4x512",
+        "shape": "S=4x512,H=32,KV=8,D=128",
+        "dtype": "bf16",
+        "tensa_us": 433.777,
+        "pt_eager_us": null,
+        "pt_compile_us": null,
+        "speedup_vs_eager": null,
+        "speedup_vs_compile": null,
+        "effective_gbps": 0.0,
+        "tflops": 49.51,
+        "hbm_util_pct": 0.0,
+        "tc_util_pct": 9.9,
+        "status": "NEEDS_OPT",
+        "a100_hbm_util_pct": 0.0,
+        "a100_tc_util_pct": 15.9
+      },
+      {
+        "name": "qlora_q4_nt_fwd_4096x11008x2048",
+        "shape": "M=4096,N=11008,K=2048,gs=64",
+        "dtype": "q4",
+        "tensa_us": 1404.253,
+        "pt_eager_us": null,
+        "pt_compile_us": null,
+        "speedup_vs_eager": null,
+        "speedup_vs_compile": null,
+        "effective_gbps": 0.0,
+        "tflops": 131.52,
+        "hbm_util_pct": 0.0,
+        "tc_util_pct": 26.3,
+        "status": "NEEDS_OPT",
+        "a100_hbm_util_pct": 0.0,
+        "a100_tc_util_pct": 42.2
+      },
+      {
+        "name": "qlora_q4_nn_bwd_4096x11008x2048",
+        "shape": "M=4096,N=11008,K=2048,gs=64",
+        "dtype": "q4",
+        "tensa_us": 1378.351,
+        "pt_eager_us": null,
+        "pt_compile_us": null,
+        "speedup_vs_eager": null,
+        "speedup_vs_compile": null,
+        "effective_gbps": 0.0,
+        "tflops": 133.99,
+        "hbm_util_pct": 0.0,
+        "tc_util_pct": 26.8,
+        "status": "NEEDS_OPT",
+        "a100_hbm_util_pct": 0.0,
+        "a100_tc_util_pct": 42.9
+      },
+      {
+        "name": "qlora_q4_nt_fwd_dequant_cublas_4096x11008x2048",
+        "shape": "M=4096,N=11008,K=2048,gs=64",
+        "dtype": "q4",
+        "tensa_us": 737.301,
+        "pt_eager_us": null,
+        "pt_compile_us": null,
+        "speedup_vs_eager": null,
+        "speedup_vs_compile": null,
+        "effective_gbps": 0.0,
+        "tflops": 250.49,
+        "hbm_util_pct": 0.0,
+        "tc_util_pct": 50.1,
+        "status": "NEEDS_OPT",
+        "a100_hbm_util_pct": 0.0,
+        "a100_tc_util_pct": 80.3
+      },
+      {
+        "name": "qlora_q4_nn_bwd_dequant_cublas_4096x11008x2048",
+        "shape": "M=4096,N=11008,K=2048,gs=64",
+        "dtype": "q4",
+        "tensa_us": 714.132,
+        "pt_eager_us": null,
+        "pt_compile_us": null,
+        "speedup_vs_eager": null,
+        "speedup_vs_compile": null,
+        "effective_gbps": 0.0,
+        "tflops": 258.61,
+        "hbm_util_pct": 0.0,
+        "tc_util_pct": 51.7,
+        "status": "NEEDS_OPT",
+        "a100_hbm_util_pct": 0.0,
+        "a100_tc_util_pct": 82.9
+      },
+      {
+        "name": "qlora_q8_nt_fwd_4096x11008x2048",
+        "shape": "M=4096,N=11008,K=2048,gs=64",
+        "dtype": "q8",
+        "tensa_us": 1389.346,
+        "pt_eager_us": null,
+        "pt_compile_us": null,
+        "speedup_vs_eager": null,
+        "speedup_vs_compile": null,
+        "effective_gbps": 0.0,
+        "tflops": 132.93,
+        "hbm_util_pct": 0.0,
+        "tc_util_pct": 26.6,
+        "status": "NEEDS_OPT",
+        "a100_hbm_util_pct": 0.0,
+        "a100_tc_util_pct": 42.6
+      },
+      {
+        "name": "qlora_q8_nn_bwd_4096x11008x2048",
+        "shape": "M=4096,N=11008,K=2048,gs=64",
+        "dtype": "q8",
+        "tensa_us": 1416.804,
+        "pt_eager_us": null,
+        "pt_compile_us": null,
+        "speedup_vs_eager": null,
+        "speedup_vs_compile": null,
+        "effective_gbps": 0.0,
+        "tflops": 130.35,
+        "hbm_util_pct": 0.0,
+        "tc_util_pct": 26.1,
+        "status": "NEEDS_OPT",
+        "a100_hbm_util_pct": 0.0,
+        "a100_tc_util_pct": 41.8
+      },
+      {
+        "name": "qlora_q8_nt_fwd_dequant_cublas_4096x11008x2048",
+        "shape": "M=4096,N=11008,K=2048,gs=64",
+        "dtype": "q8",
+        "tensa_us": 738.034,
+        "pt_eager_us": null,
+        "pt_compile_us": null,
+        "speedup_vs_eager": null,
+        "speedup_vs_compile": null,
+        "effective_gbps": 0.0,
+        "tflops": 250.24,
+        "hbm_util_pct": 0.0,
+        "tc_util_pct": 50.0,
+        "status": "NEEDS_OPT",
+        "a100_hbm_util_pct": 0.0,
+        "a100_tc_util_pct": 80.2
+      },
+      {
+        "name": "qlora_q8_nn_bwd_dequant_cublas_4096x11008x2048",
+        "shape": "M=4096,N=11008,K=2048,gs=64",
+        "dtype": "q8",
+        "tensa_us": 718.382,
+        "pt_eager_us": null,
+        "pt_compile_us": null,
+        "speedup_vs_eager": null,
+        "speedup_vs_compile": null,
+        "effective_gbps": 0.0,
+        "tflops": 257.08,
+        "hbm_util_pct": 0.0,
+        "tc_util_pct": 51.4,
+        "status": "NEEDS_OPT",
+        "a100_hbm_util_pct": 0.0,
+        "a100_tc_util_pct": 82.4
+      },
+      {
+        "name": "apple_cce_1mib_fwd_bwd_v151936",
+        "shape": "S=1024,D=2048,V=151936",
+        "dtype": "bf16",
+        "tensa_us": 17641.386,
+        "pt_eager_us": 12527.002,
+        "pt_compile_us": null,
+        "speedup_vs_eager": 0.71,
+        "speedup_vs_compile": null,
+        "effective_gbps": 0.0,
+        "tflops": 108.37,
+        "hbm_util_pct": 0.0,
+        "tc_util_pct": 21.7,
+        "status": "NEEDS_OPT",
+        "a100_hbm_util_pct": 0.0,
+        "a100_tc_util_pct": 34.7
+      },
+      {
+        "name": "apple_cce_adaptive_fwd_bwd_v151936",
+        "shape": "S=1024,D=2048,V=151936,scratch=16MiB",
+        "dtype": "bf16",
+        "tensa_us": 11025.336,
+        "pt_eager_us": 12527.002,
+        "pt_compile_us": null,
+        "speedup_vs_eager": 1.136,
+        "speedup_vs_compile": null,
+        "effective_gbps": 0.0,
+        "tflops": 173.4,
+        "hbm_util_pct": 0.0,
+        "tc_util_pct": 34.7,
+        "status": "AHEAD_TUNE",
+        "a100_hbm_util_pct": 0.0,
+        "a100_tc_util_pct": 55.6
+      },
+      {
+        "name": "distill_1mib_topk_kl_bwd_v151936",
+        "shape": "S=256,D=2048,V=151936,K=64",
+        "dtype": "bf16",
+        "tensa_us": 5245.076,
+        "pt_eager_us": 4076.954,
+        "pt_compile_us": null,
+        "speedup_vs_eager": 0.777,
+        "speedup_vs_compile": null,
+        "effective_gbps": 0.0,
+        "tflops": 91.12,
+        "hbm_util_pct": 0.0,
+        "tc_util_pct": 18.2,
+        "status": "NEEDS_OPT",
+        "a100_hbm_util_pct": 0.0,
+        "a100_tc_util_pct": 29.2
+      },
+      {
+        "name": "distill_adaptive_topk_kl_bwd_v151936",
+        "shape": "S=256,D=2048,V=151936,K=64,scratch=16MiB",
+        "dtype": "bf16",
+        "tensa_us": 4127.877,
+        "pt_eager_us": 4076.954,
+        "pt_compile_us": null,
+        "speedup_vs_eager": 0.988,
+        "speedup_vs_compile": null,
+        "effective_gbps": 0.0,
+        "tflops": 115.79,
+        "hbm_util_pct": 0.0,
+        "tc_util_pct": 23.2,
+        "status": "NEEDS_OPT",
+        "a100_hbm_util_pct": 0.0,
+        "a100_tc_util_pct": 37.1
+      },
+      {
+        "name": "moe_grouped_relu2_fwd_e16_k4",
+        "shape": "N=512,D=1024,H=2048,E=16,K=4",
+        "dtype": "f32",
+        "tensa_us": 1971.64,
+        "pt_eager_us": 5854.515,
+        "pt_compile_us": null,
+        "speedup_vs_eager": 2.969,
+        "speedup_vs_compile": null,
+        "effective_gbps": 0.0,
+        "tflops": 8.71,
+        "hbm_util_pct": 0.0,
+        "tc_util_pct": 1.7,
+        "status": "WIN",
+        "a100_hbm_util_pct": 0.0,
+        "a100_tc_util_pct": 2.8
+      },
+      {
+        "name": "moe_grouped_relu2_fwd_bwd_e16_k4",
+        "shape": "N=512,D=1024,H=2048,E=16,K=4",
+        "dtype": "f32",
+        "tensa_us": 5052.581,
+        "pt_eager_us": 22892.065,
+        "pt_compile_us": null,
+        "speedup_vs_eager": 4.531,
+        "speedup_vs_compile": null,
+        "effective_gbps": 0.0,
+        "tflops": 10.2,
+        "hbm_util_pct": 0.0,
+        "tc_util_pct": 2.0,
+        "status": "WIN",
+        "a100_hbm_util_pct": 0.0,
+        "a100_tc_util_pct": 3.3
+      },
+      {
+        "name": "gemma4_partial_rope_hd512_fwd_bwd",
+        "shape": "[4,16,1024,512]",
+        "dtype": "f32",
+        "tensa_us": 402.708,
+        "pt_eager_us": 2144.486,
+        "pt_compile_us": null,
+        "speedup_vs_eager": 5.325,
+        "speedup_vs_compile": null,
+        "effective_gbps": 1333.15,
+        "tflops": 0.0,
+        "hbm_util_pct": 74.4,
+        "tc_util_pct": 0.0,
+        "status": "WIN",
+        "a100_hbm_util_pct": 85.7,
+        "a100_tc_util_pct": 0.0
+      },
+      {
+        "name": "mamba2_chunked_ssd_fwd_bwd",
+        "shape": "B=4,T=256,H=32,P=64,N=16",
+        "dtype": "f32",
+        "tensa_us": 1488.216,
+        "pt_eager_us": 277357.153,
+        "pt_compile_us": null,
+        "speedup_vs_eager": 186.369,
+        "speedup_vs_compile": null,
+        "effective_gbps": 0.0,
+        "tflops": 0.0,
+        "hbm_util_pct": 0.0,
+        "tc_util_pct": 0.0,
+        "status": "WIN",
+        "a100_hbm_util_pct": 0.0,
+        "a100_tc_util_pct": 0.0
+      },
+      {
+        "name": "qwen4_gdn_chunked_fwd_bwd",
+        "shape": "B=2,T=128,Hv=16,Dk=64,Dv=64",
+        "dtype": "f32",
+        "tensa_us": 469.719,
+        "pt_eager_us": 123797.192,
+        "pt_compile_us": null,
+        "speedup_vs_eager": 263.556,
+        "speedup_vs_compile": null,
+        "effective_gbps": 0.0,
+        "tflops": 0.0,
+        "hbm_util_pct": 0.0,
+        "tc_util_pct": 0.0,
+        "status": "WIN",
+        "a100_hbm_util_pct": 0.0,
+        "a100_tc_util_pct": 0.0
+      },
+      {
+        "name": "qwen4_hc_mix_fwd_bwd",
+        "shape": "N=2048,HC=4,D=2048",
+        "dtype": "f32",
+        "tensa_us": 316.373,
+        "pt_eager_us": 1472.444,
+        "pt_compile_us": 1091.584,
+        "speedup_vs_eager": 4.654,
+        "speedup_vs_compile": 3.45,
+        "effective_gbps": 1007.57,
+        "tflops": 0.0,
+        "hbm_util_pct": 56.2,
+        "tc_util_pct": 0.0,
+        "status": "WIN",
+        "a100_hbm_util_pct": 64.8,
+        "a100_tc_util_pct": 0.0
+      },
+      {
+        "name": "qwen4_qsa_sparse_attn_fwd_bwd",
+        "shape": "B=2,Hq=16,S=512,D=128,topB=4",
+        "dtype": "f32",
+        "tensa_us": 1927.574,
+        "pt_eager_us": 1247.898,
+        "pt_compile_us": null,
+        "speedup_vs_eager": 0.647,
+        "speedup_vs_compile": null,
+        "effective_gbps": 0.0,
+        "tflops": 0.0,
+        "hbm_util_pct": 0.0,
+        "tc_util_pct": 0.0,
+        "status": "NEEDS_OPT",
+        "a100_hbm_util_pct": 0.0,
+        "a100_tc_util_pct": 0.0
+      },
+      {
+        "name": "mamba2_gated_rmsnorm_fwd_bwd",
+        "shape": "[4096,4096],G=8",
+        "dtype": "f32",
+        "tensa_us": 704.228,
+        "pt_eager_us": 2322.304,
+        "pt_compile_us": 578.688,
+        "speedup_vs_eager": 3.298,
+        "speedup_vs_compile": 0.822,
+        "effective_gbps": 762.35,
+        "tflops": 0.0,
+        "hbm_util_pct": 42.5,
+        "tc_util_pct": 0.0,
+        "status": "NEEDS_OPT",
+        "a100_hbm_util_pct": 49.0,
+        "a100_tc_util_pct": 0.0
+      },
+      {
+        "name": "gemma4_axial_rope_2d_fwd_bwd",
+        "shape": "[4,16,1024,128]",
+        "dtype": "f32",
+        "tensa_us": 114.022,
+        "pt_eager_us": 831.539,
+        "pt_compile_us": 412.109,
+        "speedup_vs_eager": 7.293,
+        "speedup_vs_compile": 3.614,
+        "effective_gbps": 1177.13,
+        "tflops": 0.0,
+        "hbm_util_pct": 65.7,
+        "tc_util_pct": 0.0,
+        "status": "WIN",
+        "a100_hbm_util_pct": 75.7,
+        "a100_tc_util_pct": 0.0
+      },
+      {
+        "name": "fp8_quant_amax_bf16_4096x4096",
+        "shape": "[4096,4096]",
+        "dtype": "bf16->e4m3",
+        "tensa_us": 53.998,
+        "pt_eager_us": 486.182,
+        "pt_compile_us": 267.622,
+        "speedup_vs_eager": 9.004,
+        "speedup_vs_compile": 4.956,
+        "effective_gbps": 932.11,
+        "tflops": 0.0,
+        "hbm_util_pct": 52.0,
+        "tc_util_pct": 0.0,
+        "status": "WIN",
+        "a100_hbm_util_pct": 59.9,
+        "a100_tc_util_pct": 0.0
+      },
+      {
+        "name": "fp8_transpose_quant_amax_bf16_4096",
+        "shape": "[4096,4096]",
+        "dtype": "bf16->e4m3",
+        "tensa_us": 65.236,
+        "pt_eager_us": 677.491,
+        "pt_compile_us": 363.686,
+        "speedup_vs_eager": 10.385,
+        "speedup_vs_compile": 5.575,
+        "effective_gbps": 771.53,
+        "tflops": 0.0,
+        "hbm_util_pct": 43.1,
+        "tc_util_pct": 0.0,
+        "status": "WIN",
+        "a100_hbm_util_pct": 49.6,
+        "a100_tc_util_pct": 0.0
+      },
+      {
+        "name": "e2e_transformer_layer_bf16_eager",
+        "shape": "S=2048,D=2048,H=16,KV=4,I=5632",
+        "dtype": "bf16",
+        "tensa_us": 3258.885,
+        "pt_eager_us": 4705.116,
+        "pt_compile_us": 3698.319,
+        "speedup_vs_eager": 1.444,
+        "speedup_vs_compile": 1.135,
+        "effective_gbps": 0.0,
+        "tflops": 188.46,
+        "hbm_util_pct": 0.0,
+        "tc_util_pct": 37.7,
+        "status": "AHEAD_TUNE",
+        "a100_hbm_util_pct": 0.0,
+        "a100_tc_util_pct": 60.4
+      },
+      {
+        "name": "e2e_transformer_layer_bf16_cudagraph",
+        "shape": "S=2048,D=2048,H=16,KV=4,I=5632",
+        "dtype": "bf16",
+        "tensa_us": 3206.072,
+        "pt_eager_us": 4705.116,
+        "pt_compile_us": 3698.319,
+        "speedup_vs_eager": 1.468,
+        "speedup_vs_compile": 1.154,
+        "effective_gbps": 0.0,
+        "tflops": 191.57,
+        "hbm_util_pct": 0.0,
+        "tc_util_pct": 38.3,
+        "status": "AHEAD_TUNE",
+        "a100_hbm_util_pct": 0.0,
+        "a100_tc_util_pct": 61.4
+      }
+    ]
+  },
+  "suite3_universal_train_vs_pytorch": {
+    "rc": 0,
+    "elapsed_s": 22.71,
+    "hardware": {
+      "platform": "Linux-6.6.159+-x86_64-with-glibc2.39",
+      "machine": "x86_64",
+      "cpu": "NVIDIA A100-SXM4-40GB",
+      "pytorchVersion": "2.14.1+cu130",
+      "tensaVersion": "0.20.2"
+    },
+    "coldStartMs": {
+      "tensa": 601.49,
+      "pytorch": 2618.28,
+      "speedup": 4.35
+    },
+    "tensa": {
+      "framework": "tensa",
+      "version": "0.20.2",
+      "coldStartMs": 0.535263,
+      "devices": [
+        {
+          "device": "cuda",
+          "allocatorHitRatePct": 93.43521436641494,
+          "peakLiveMib": 832.632568359375,
+          "entries": [
+            {
+              "id": "gemm_1024",
+              "label": "FP32 GEMM (1024x1024x1024)",
+              "device": "cuda",
+              "meanMs": 0.056587399999999996,
+              "throughput": 37.949855409508125,
+              "throughputUnit": "TFLOP/s"
+            },
+            {
+              "id": "gemm_2048",
+              "label": "FP32 GEMM (2048x2048x2048)",
+              "device": "cuda",
+              "meanMs": 0.227283,
+              "throughput": 75.588007831646,
+              "throughputUnit": "TFLOP/s"
+            },
+            {
+              "id": "fused_8op_1m",
+              "label": "Fused 8-Op Elementwise Chain (1M FP32)",
+              "device": "cuda",
+              "meanMs": 0.007737566666666667,
+              "throughput": 1626.2104796081455,
+              "throughputUnit": "GB/s"
+            },
+            {
+              "id": "transformer_4l_s128",
+              "label": "Causal Transformer 4L (B=4, S=128, D=256, AdamW)",
+              "device": "cuda",
+              "meanMs": 3.0517979,
+              "throughput": 167769.95619532996,
+              "throughputUnit": "tokens/s"
+            },
+            {
+              "id": "transformer_4l_s256_d512",
+              "label": "Causal Transformer 4L (B=4, S=256, D=512, AdamW)",
+              "device": "cuda",
+              "meanMs": 4.1417272,
+              "throughput": 247239.84718259572,
+              "throughputUnit": "tokens/s"
+            },
+            {
+              "id": "transformer_4l_s1024_d512",
+              "label": "Long-Seq Causal Transformer 4L (B=2, S=1024, D=512, AdamW)",
+              "device": "cuda",
+              "meanMs": 5.9312222,
+              "throughput": 345291.39710867684,
+              "throughputUnit": "tokens/s"
+            },
+            {
+              "id": "dit_flow_matching_4l",
+              "label": "2D DiT Flow Matching 4L (B=8, 3x32x32, D=256, AdamW)",
+              "device": "cuda",
+              "meanMs": 4.018477799999999,
+              "throughput": 1990.8035823913226,
+              "throughputUnit": "images/s"
+            },
+            {
+              "id": "audio_ctc_asr",
+              "label": "Audio CTC ASR (B=8, mel=80, T=128, D=256, AdamW)",
+              "device": "cuda",
+              "meanMs": 1.6141573,
+              "throughput": 634386.7478095227,
+              "throughputUnit": "frames/s"
+            },
+            {
+              "id": "pinn_2nd_order",
+              "label": "2nd-Order PDE PINN (N=64, 2x32 tanh MLP, AdamW)",
+              "device": "cuda",
+              "meanMs": 1.246198,
+              "throughput": 802.4407036442043,
+              "throughputUnit": "steps/s"
+            }
+          ]
+        }
+      ]
+    },
+    "pytorch": {
+      "framework": "pytorch",
+      "version": "2.14.1+cu130",
+      "devices": [
+        {
+          "device": "cuda",
+          "entries": [
+            {
+              "id": "gemm_1024",
+              "label": "FP32 GEMM (1024x1024x1024)",
+              "device": "cuda",
+              "meanMs": 0.0585458000083842,
+              "throughput": 36.680404874345626,
+              "throughputUnit": "TFLOP/s"
+            },
+            {
+              "id": "gemm_2048",
+              "label": "FP32 GEMM (2048x2048x2048)",
+              "device": "cuda",
+              "meanMs": 0.1947613333565338,
+              "throughput": 88.20985607317755,
+              "throughputUnit": "TFLOP/s"
+            },
+            {
+              "id": "fused_8op_1m",
+              "label": "Fused 8-Op Elementwise Chain (1M FP32)",
+              "device": "cuda",
+              "meanMs": 0.15222343329999907,
+              "throughput": 82.66080804524908,
+              "throughputUnit": "GB/s"
+            },
+            {
+              "id": "transformer_4l_s128",
+              "label": "Causal Transformer 4L (B=4, S=128, D=256, AdamW)",
+              "device": "cuda",
+              "meanMs": 10.303027700138045,
+              "throughput": 49694.130201468826,
+              "throughputUnit": "tokens/s"
+            },
+            {
+              "id": "transformer_4l_s256_d512",
+              "label": "Causal Transformer 4L (B=4, S=256, D=512, AdamW)",
+              "device": "cuda",
+              "meanMs": 11.516105999908177,
+              "throughput": 88918.94534560248,
+              "throughputUnit": "tokens/s"
+            },
+            {
+              "id": "transformer_4l_s1024_d512",
+              "label": "Long-Seq Causal Transformer 4L (B=2, S=1024, D=512, AdamW)",
+              "device": "cuda",
+              "meanMs": 10.89644900021085,
+              "throughput": 187951.13894080266,
+              "throughputUnit": "tokens/s"
+            },
+            {
+              "id": "dit_flow_matching_4l",
+              "label": "2D DiT Flow Matching 4L (B=8, 3x32x32, D=256, AdamW)",
+              "device": "cuda",
+              "meanMs": 12.99586029999773,
+              "throughput": 615.5806399366572,
+              "throughputUnit": "images/s"
+            },
+            {
+              "id": "audio_ctc_asr",
+              "label": "Audio CTC ASR (B=8, mel=80, T=128, D=256, AdamW)",
+              "device": "cuda",
+              "meanMs": 4.538972299997113,
+              "throughput": 225601.72927264866,
+              "throughputUnit": "frames/s"
+            },
+            {
+              "id": "pinn_2nd_order",
+              "label": "2nd-Order PDE PINN (N=64, 2x32 tanh MLP, AdamW)",
+              "device": "cuda",
+              "meanMs": 4.241644999941248,
+              "throughput": 235.7575893347631,
+              "throughputUnit": "steps/s"
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "suite4_audio_train_vs_pytorch": {
+    "rc": 0,
+    "elapsed_s": 11.09,
+    "host": {
+      "platform": "Linux-6.6.159+-x86_64-with-glibc2.39",
+      "machine": "x86_64",
+      "pytorch_version": "2.14.1+cu130",
+      "pytorch_device": "cuda",
+      "tensa_backend": "cuda",
+      "tensa_nax_active": false
+    },
+    "comparisons": [
+      {
+        "name": "audio_gemm_nt_2048x512x512",
+        "shape": "M=2048,K=512,N=512,reps=8",
+        "tensa_variant": "tensa_nax_auto",
+        "tensa_p50_ms": 0.195,
+        "pytorch_p50_ms": 0.74,
+        "speedup_vs_pytorch": 3.79,
+        "tensa_tflops": 44.06,
+        "pytorch_tflops": 11.61
+      },
+      {
+        "name": "audio_gemm_nt_2048x512x512",
+        "shape": "M=2048,K=512,N=512,reps=8",
+        "tensa_variant": "tensa_simdgroup_32x32",
+        "tensa_p50_ms": 1.469,
+        "pytorch_p50_ms": 0.74,
+        "speedup_vs_pytorch": 0.5,
+        "tensa_tflops": 5.85,
+        "pytorch_tflops": 11.61
+      },
+      {
+        "name": "audio_gemm_nt_4096x1024x1024",
+        "shape": "M=4096,K=1024,N=1024,reps=4",
+        "tensa_variant": "tensa_nax_auto",
+        "tensa_p50_ms": 0.465,
+        "pytorch_p50_ms": 2.11,
+        "speedup_vs_pytorch": 4.53,
+        "tensa_tflops": 73.81,
+        "pytorch_tflops": 16.28
+      },
+      {
+        "name": "audio_gemm_nt_4096x1024x1024",
+        "shape": "M=4096,K=1024,N=1024,reps=4",
+        "tensa_variant": "tensa_simdgroup_32x32",
+        "tensa_p50_ms": 5.181,
+        "pytorch_p50_ms": 2.11,
+        "speedup_vs_pytorch": 0.41,
+        "tensa_tflops": 6.63,
+        "pytorch_tflops": 16.28
+      },
+      {
+        "name": "adain1d_leaky_relu_fwd_bwd",
+        "shape": "B=16,T=512,C=512",
+        "tensa_variant": "tensa_fused",
+        "tensa_p50_ms": 0.175,
+        "pytorch_p50_ms": 0.901,
+        "speedup_vs_pytorch": 5.14,
+        "tensa_tflops": null,
+        "pytorch_tflops": null
+      },
+      {
+        "name": "adain1d_leaky_relu_fwd_bwd",
+        "shape": "B=16,T=512,C=512",
+        "tensa_variant": "tensa_unfused",
+        "tensa_p50_ms": 0.221,
+        "pytorch_p50_ms": 0.901,
+        "speedup_vs_pytorch": 4.08,
+        "tensa_tflops": null,
+        "pytorch_tflops": null
+      },
+      {
+        "name": "multires_stft_mel_loss_fwd_bwd",
+        "shape": "B=16,L=24000,scales=4",
+        "tensa_variant": "tensa_gpu_zero_sync",
+        "tensa_p50_ms": 0.554,
+        "pytorch_p50_ms": 8.427,
+        "speedup_vs_pytorch": 15.2,
+        "tensa_tflops": null,
+        "pytorch_tflops": null
+      },
+      {
+        "name": "combined_disc_d_g_step",
+        "shape": "B=8,L=12000,mrd=3,mpd=5",
+        "tensa_variant": "tensa_implicit_f16acc",
+        "tensa_p50_ms": 45.332,
+        "pytorch_p50_ms": 78.306,
+        "speedup_vs_pytorch": 1.73,
+        "tensa_tflops": null,
+        "pytorch_tflops": null
+      }
+    ],
+    "tensa": {
+      "backend": "cuda",
+      "nax_active": false,
+      "cases": [
+        {
+          "name": "audio_gemm_nt_2048x512x512",
+          "variant": "tensa_nax_auto",
+          "shape": "M=2048,K=512,N=512,reps=8",
+          "warmup": 6,
+          "iters": 25,
+          "mean_ms": 0.1952966,
+          "p50_ms": 0.194961,
+          "min_ms": 0.19433899999999998,
+          "tflops": 44.05975857735649,
+          "effective_gb_s": null
+        },
+        {
+          "name": "audio_gemm_nt_2048x512x512",
+          "variant": "tensa_simdgroup_32x32",
+          "shape": "M=2048,K=512,N=512,reps=8",
+          "warmup": 6,
+          "iters": 25,
+          "mean_ms": 1.46887388,
+          "p50_ms": 1.468625,
+          "min_ms": 1.4669329999999998,
+          "tflops": 5.8489638893522855,
+          "effective_gb_s": null
+        },
+        {
+          "name": "audio_gemm_nt_4096x1024x1024",
+          "variant": "tensa_nax_auto",
+          "shape": "M=4096,K=1024,N=1024,reps=4",
+          "warmup": 6,
+          "iters": 20,
+          "mean_ms": 0.4660659000000001,
+          "p50_ms": 0.465499,
+          "min_ms": 0.464117,
+          "tflops": 73.81270071042042,
+          "effective_gb_s": null
+        },
+        {
+          "name": "audio_gemm_nt_4096x1024x1024",
+          "variant": "tensa_simdgroup_32x32",
+          "shape": "M=4096,K=1024,N=1024,reps=4",
+          "warmup": 6,
+          "iters": 20,
+          "mean_ms": 4.73508735,
+          "p50_ms": 5.180565,
+          "min_ms": 4.04788,
+          "tflops": 6.632430703600862,
+          "effective_gb_s": null
+        },
+        {
+          "name": "adain1d_leaky_relu_fwd_bwd",
+          "variant": "tensa_fused",
+          "shape": "B=16,T=512,C=512",
+          "warmup": 10,
+          "iters": 40,
+          "mean_ms": 0.17566754999999998,
+          "p50_ms": 0.175485,
+          "min_ms": 0.172857,
+          "tflops": null,
+          "effective_gb_s": 478.0242185941818
+        },
+        {
+          "name": "adain1d_leaky_relu_fwd_bwd",
+          "variant": "tensa_unfused",
+          "shape": "B=16,T=512,C=512",
+          "warmup": 10,
+          "iters": 40,
+          "mean_ms": 0.22141635000000007,
+          "p50_ms": 0.22110000000000002,
+          "min_ms": 0.21940600000000002,
+          "tflops": null,
+          "effective_gb_s": 379.4033469018543
+        },
+        {
+          "name": "multires_stft_mel_loss_fwd_bwd",
+          "variant": "tensa_gpu_zero_sync",
+          "shape": "B=16,L=24000,scales=4",
+          "warmup": 6,
+          "iters": 25,
+          "mean_ms": 0.55661244,
+          "p50_ms": 0.5543250000000001,
+          "min_ms": 0.552832,
+          "tflops": null,
+          "effective_gb_s": null
+        },
+        {
+          "name": "combined_disc_d_g_step",
+          "variant": "tensa_implicit_f16acc",
+          "shape": "B=8,L=12000,mrd=3,mpd=5",
+          "warmup": 4,
+          "iters": 15,
+          "mean_ms": 45.33304246666667,
+          "p50_ms": 45.3316,
+          "min_ms": 45.289314999999995,
+          "tflops": null,
+          "effective_gb_s": null
+        }
+      ]
+    },
+    "pytorch": [
+      {
+        "name": "audio_gemm_nt_2048x512x512",
+        "variant": "pytorch_cuda_fp32",
+        "shape": "M=2048,K=512,N=512,reps=8",
+        "warmup": 6,
+        "iters": 25,
+        "mean_ms": 0.7400304802285973,
+        "p50_ms": 0.7397730005322956,
+        "min_ms": 0.7353750006586779,
+        "tflops": 11.611581641691716,
+        "effective_gb_s": null
+      },
+      {
+        "name": "audio_gemm_nt_4096x1024x1024",
+        "variant": "pytorch_cuda_fp32",
+        "shape": "M=4096,K=1024,N=1024,reps=4",
+        "warmup": 6,
+        "iters": 20,
+        "mean_ms": 2.120492349695269,
+        "p50_ms": 2.1103590006532613,
+        "min_ms": 2.100419998896541,
+        "tflops": 16.281466024199652,
+        "effective_gb_s": null
+      },
+      {
+        "name": "adain1d_leaky_relu_fwd_bwd",
+        "variant": "pytorch_cuda_fp32",
+        "shape": "B=16,T=512,C=512",
+        "warmup": 10,
+        "iters": 40,
+        "mean_ms": 0.9012741252263368,
+        "p50_ms": 0.901407000128529,
+        "min_ms": 0.8652630003780359,
+        "tflops": null,
+        "effective_gb_s": 93.0612697572117
+      },
+      {
+        "name": "multires_stft_mel_loss_fwd_bwd",
+        "variant": "pytorch_cuda_fp32",
+        "shape": "B=16,L=24000,scales=4",
+        "warmup": 6,
+        "iters": 25,
+        "mean_ms": 8.456508919771295,
+        "p50_ms": 8.42710500000976,
+        "min_ms": 8.30338500054495,
+        "tflops": null,
+        "effective_gb_s": null
+      },
+      {
+        "name": "combined_disc_d_g_step",
+        "variant": "pytorch_cuda_fp32",
+        "shape": "B=8,L=12000,mrd=3,mpd=5",
+        "warmup": 4,
+        "iters": 15,
+        "mean_ms": 78.35356926674042,
+        "p50_ms": 78.30604999981006,
+        "min_ms": 75.76370800052246,
+        "tflops": null,
+        "effective_gb_s": null
+      }
+    ]
+  },
+  "suite5_llm_sft_vs_pytorch_peft": {
+    "model": "Qwen/Qwen3-1.7B",
+    "dataset_examples": 32,
+    "rank": 16,
+    "alpha": 32,
+    "batch": 4,
+    "epochs": 2,
+    "tensa_sft_bf16": {
+      "rc": 0,
+      "wall_s": 22.03,
+      "steady_tps": 9388.0,
+      "ms_per_step": 42.4,
+      "peak_vram_gib": 4.65,
+      "tail": ""
+    },
+    "tensa_sft_q4": {
+      "rc": 0,
+      "wall_s": 12.39,
+      "steady_tps": 7880.8,
+      "ms_per_step": 50.5,
+      "peak_vram_gib": 2.79,
+      "tail": ""
+    },
+    "pytorch_peft": {
+      "total_tokens_per_epoch": 3182,
+      "padded_seq_len": 100,
+      "torch": "2.14.1+cu130",
+      "pt_peft_bf16": {
+        "load_s": 2.79,
+        "wall_s": 9.16,
+        "steady_tps": 1556.3,
+        "ms_per_step": 256.09,
+        "peak_vram_gib": 5.38,
+        "final_loss": 0.4563
+      },
+      "pt_peft_q4_bnb": {
+        "load_s": 2.0,
+        "wall_s": 7.54,
+        "steady_tps": 1149.1,
+        "ms_per_step": 346.87,
+        "peak_vram_gib": 3.32,
+        "final_loss": 0.3169
+      }
+    }
+  },
+  "suite6_qwen3_1.7b_vs_vllm": {
+    "model": "Qwen/Qwen3-1.7B",
+    "dtype": "bfloat16",
+    "tensa_serve": {
+      "ready": true,
+      "startup_s": 8.81,
+      "loaded_vram_mib": 3826.0,
+      "short_b1": {
+        "status": 200,
+        "prompt_tokens": 27,
+        "cached_tokens": 0,
+        "completion_tokens": 128,
+        "ttft_ms": 70.15,
+        "total_ms": 568.39,
+        "decode_tps": 254.9,
+        "e2e_tps": 225.2,
+        "has_usage": true,
+        "sample_preview": "<think>\nOkay, I need to write a thread-safe LRU cache in Rust with O(1) get and put operations. Let me think about how to approach this.\n\nFirst, I remember that"
+      },
+      "long_cold": {
+        "status": 200,
+        "prompt_tokens": 3317,
+        "cached_tokens": 0,
+        "completion_tokens": 128,
+        "ttft_ms": 192.17,
+        "total_ms": 769.83,
+        "decode_tps": 219.85,
+        "e2e_tps": 166.27,
+        "has_usage": true,
+        "sample_preview": "<think>\nOkay, let's tackle this query. The user provided a bunch of sections that all say the same thing: memory bandwidth utilization in GPU inference systems "
+      },
+      "long_warm": {
+        "status": 200,
+        "prompt_tokens": 3313,
+        "cached_tokens": 0,
+        "completion_tokens": 128,
+        "ttft_ms": 67.15,
+        "total_ms": 645.91,
+        "decode_tps": 219.44,
+        "e2e_tps": 198.17,
+        "has_usage": true,
+        "sample_preview": "<think>\nOkay, let's see. The user provided a bunch of sections that all say the same thing: in modern GPU inference systems, memory bandwidth utilization during"
+      },
+      "b1_same": {
+        "batch": 1,
+        "total_tokens": 128,
+        "wall_s": 0.534,
+        "aggregate_tps": 239.6,
+        "per_req_tps": 239.6,
+        "avg_ttft_ms": 43.56,
+        "all_have_usage": true
+      },
+      "b4_same": {
+        "batch": 4,
+        "total_tokens": 512,
+        "wall_s": 0.608,
+        "aggregate_tps": 842.23,
+        "per_req_tps": 210.56,
+        "avg_ttft_ms": 63.63,
+        "all_have_usage": true
+      },
+      "b8_same": {
+        "batch": 8,
+        "total_tokens": 1024,
+        "wall_s": 0.701,
+        "aggregate_tps": 1461.0,
+        "per_req_tps": 182.62,
+        "avg_ttft_ms": 100.56,
+        "all_have_usage": true
+      },
+      "b16_same": {
+        "batch": 16,
+        "total_tokens": 2048,
+        "wall_s": 0.723,
+        "aggregate_tps": 2831.4,
+        "per_req_tps": 176.96,
+        "avg_ttft_ms": 69.26,
+        "all_have_usage": true
+      },
+      "b32_same": {
+        "batch": 32,
+        "total_tokens": 4096,
+        "wall_s": 0.768,
+        "aggregate_tps": 5334.09,
+        "per_req_tps": 166.69,
+        "avg_ttft_ms": 88.23,
+        "all_have_usage": true
+      },
+      "b4_distinct": {
+        "batch": 4,
+        "total_tokens": 512,
+        "wall_s": 0.586,
+        "aggregate_tps": 873.14,
+        "per_req_tps": 218.29,
+        "avg_ttft_ms": 67.99,
+        "all_have_usage": true
+      },
+      "b8_distinct": {
+        "batch": 8,
+        "total_tokens": 1024,
+        "wall_s": 0.618,
+        "aggregate_tps": 1655.88,
+        "per_req_tps": 206.99,
+        "avg_ttft_ms": 80.74,
+        "all_have_usage": true
+      },
+      "b16_distinct": {
+        "batch": 16,
+        "total_tokens": 2048,
+        "wall_s": 0.689,
+        "aggregate_tps": 2971.42,
+        "per_req_tps": 185.71,
+        "avg_ttft_ms": 86.6,
+        "all_have_usage": true
+      },
+      "b32_distinct": {
+        "batch": 32,
+        "total_tokens": 4096,
+        "wall_s": 0.753,
+        "aggregate_tps": 5438.78,
+        "per_req_tps": 169.96,
+        "avg_ttft_ms": 119.47,
+        "all_have_usage": true
+      },
+      "vram_after_stop_mib": 6.0
+    },
+    "tensa_batch_infer_128": {
+      "bf16": {
+        "rc": 0,
+        "wall_s": 11.05,
+        "tok_s_mentions": [
+          "11214.6"
+        ],
+        "tail": "[tensa batch-infer] completed 128 new (128/128 total) in 1.46s | 11214.6 tok/s | 87.61 req/s | prefix hit rate 0.0% | output: /content/colt/jobs/d5cf6df2/shootout_out/bi_qwen3_bf16.jsonl\n"
+      },
+      "fp8": {
+        "rc": 0,
+        "wall_s": 10.83,
+        "tok_s_mentions": [
+          "11643.2"
+        ],
+        "tail": "[tensa batch-infer] completed 128 new (128/128 total) in 1.41s | 11643.2 tok/s | 90.96 req/s | prefix hit rate 0.0% | output: /content/colt/jobs/d5cf6df2/shootout_out/bi_qwen3_fp8.jsonl\n"
+      }
+    },
+    "vllm_serve": {
+      "ready": true,
+      "startup_s": 149.39,
+      "loaded_vram_mib": 18316.0,
+      "short_b1": {
+        "status": 200,
+        "prompt_tokens": 27,
+        "cached_tokens": 0,
+        "completion_tokens": 128,
+        "ttft_ms": 22.39,
+        "total_ms": 576.96,
+        "decode_tps": 229.01,
+        "e2e_tps": 221.85,
+        "has_usage": true,
+        "sample_preview": "<think>\nOkay, I need to write a thread-safe LRU cache in Rust with O(1) get and put operations. Let me think about how to approach this.\n\nFirst, I remember that"
+      },
+      "long_cold": {
+        "status": 200,
+        "prompt_tokens": 3317,
+        "cached_tokens": 0,
+        "completion_tokens": 128,
+        "ttft_ms": 83.59,
+        "total_ms": 661.05,
+        "decode_tps": 219.93,
+        "e2e_tps": 193.63,
+        "has_usage": true,
+        "sample_preview": "<think>\nOkay, let's tackle this query. The user provided a bunch of sections that all say the same thing: memory bandwidth utilization in GPU inference systems "
+      },
+      "long_warm": {
+        "status": 200,
+        "prompt_tokens": 3313,
+        "cached_tokens": 0,
+        "completion_tokens": 128,
+        "ttft_ms": 29.82,
+        "total_ms": 606.48,
+        "decode_tps": 220.23,
+        "e2e_tps": 211.05,
+        "has_usage": true,
+        "sample_preview": "<think>\nOkay, let's see. The user provided a bunch of sections that all say the same thing: in modern GPU inference systems, memory bandwidth utilization during"
+      },
+      "b1_same": {
+        "batch": 1,
+        "total_tokens": 128,
+        "wall_s": 0.558,
+        "aggregate_tps": 229.24,
+        "per_req_tps": 229.24,
+        "avg_ttft_ms": 22.5,
+        "all_have_usage": true
+      },
+      "b4_same": {
+        "batch": 4,
+        "total_tokens": 512,
+        "wall_s": 0.59,
+        "aggregate_tps": 867.16,
+        "per_req_tps": 216.79,
+        "avg_ttft_ms": 39.09,
+        "all_have_usage": true
+      },
+      "b8_same": {
+        "batch": 8,
+        "total_tokens": 1024,
+        "wall_s": 0.605,
+        "aggregate_tps": 1691.8,
+        "per_req_tps": 211.47,
+        "avg_ttft_ms": 47.8,
+        "all_have_usage": true
+      },
+      "b16_same": {
+        "batch": 16,
+        "total_tokens": 2048,
+        "wall_s": 0.646,
+        "aggregate_tps": 3170.36,
+        "per_req_tps": 198.15,
+        "avg_ttft_ms": 61.36,
+        "all_have_usage": true
+      },
+      "b32_same": {
+        "batch": 32,
+        "total_tokens": 4096,
+        "wall_s": 0.72,
+        "aggregate_tps": 5687.58,
+        "per_req_tps": 177.74,
+        "avg_ttft_ms": 107.34,
+        "all_have_usage": true
+      },
+      "b4_distinct": {
+        "batch": 4,
+        "total_tokens": 512,
+        "wall_s": 0.588,
+        "aggregate_tps": 870.69,
+        "per_req_tps": 217.67,
+        "avg_ttft_ms": 36.61,
+        "all_have_usage": true
+      },
+      "b8_distinct": {
+        "batch": 8,
+        "total_tokens": 1024,
+        "wall_s": 0.605,
+        "aggregate_tps": 1693.96,
+        "per_req_tps": 211.74,
+        "avg_ttft_ms": 46.25,
+        "all_have_usage": true
+      },
+      "b16_distinct": {
+        "batch": 16,
+        "total_tokens": 2048,
+        "wall_s": 0.656,
+        "aggregate_tps": 3124.26,
+        "per_req_tps": 195.27,
+        "avg_ttft_ms": 67.75,
+        "all_have_usage": true
+      },
+      "b32_distinct": {
+        "batch": 32,
+        "total_tokens": 4096,
+        "wall_s": 0.705,
+        "aggregate_tps": 5806.41,
+        "per_req_tps": 181.45,
+        "avg_ttft_ms": 93.39,
+        "all_have_usage": true
+      }
+    }
+  },
+  "suite7_nemotron_30b_nvfp4_vs_vllm": {
+    "model": "vroomfondel/Nemotron-Labs-Cascade-3-30B-A3B-NVFP4-ModelOpt",
+    "tensa_serve": {
+      "ready": true,
+      "startup_s": 66.44,
+      "loaded_vram_mib": 27850.0,
+      "short_b1": {
+        "status": 200,
+        "prompt_tokens": 35,
+        "cached_tokens": 0,
+        "completion_tokens": 128,
+        "ttft_ms": 24.82,
+        "total_ms": 656.21,
+        "decode_tps": 201.14,
+        "e2e_tps": 195.06,
+        "has_usage": true,
+        "sample_preview": "The objective is to implement a Least Recently Used (LRU) cache in Rust with $O(1)$ time complexity for both `get` and `put` operations.\n\n    *   *Hash Map:* Pr"
+      },
+      "long_cold": {
+        "status": 200,
+        "prompt_tokens": 2910,
+        "cached_tokens": 0,
+        "completion_tokens": 128,
+        "ttft_ms": 173.17,
+        "total_ms": 714.24,
+        "decode_tps": 234.72,
+        "e2e_tps": 179.21,
+        "has_usage": true,
+        "sample_preview": "*   Input: A list of 67 identical paragraphs stating: \"Hybrid state-space and sparse mixture-of-experts architectures combine linear-time Mamba-2 recurrence wit"
+      },
+      "long_warm": {
+        "status": 200,
+        "prompt_tokens": 2906,
+        "cached_tokens": 2816,
+        "completion_tokens": 128,
+        "ttft_ms": 33.3,
+        "total_ms": 590.79,
+        "decode_tps": 227.8,
+        "e2e_tps": 216.66,
+        "has_usage": true,
+        "sample_preview": "*   Input: A series of 67 identical paragraphs describing a hybrid architecture.\n    *   Task: Name the 3 layer types described.\n\n    *   Paragraph text: \"Hybri"
+      },
+      "b1_same": {
+        "batch": 1,
+        "total_tokens": 128,
+        "wall_s": 0.637,
+        "aggregate_tps": 200.92,
+        "per_req_tps": 200.92,
+        "avg_ttft_ms": 23.57,
+        "all_have_usage": true
+      },
+      "b4_same": {
+        "batch": 4,
+        "total_tokens": 512,
+        "wall_s": 0.883,
+        "aggregate_tps": 579.77,
+        "per_req_tps": 144.94,
+        "avg_ttft_ms": 35.55,
+        "all_have_usage": true
+      },
+      "b8_same": {
+        "batch": 8,
+        "total_tokens": 1024,
+        "wall_s": 0.858,
+        "aggregate_tps": 1193.94,
+        "per_req_tps": 149.24,
+        "avg_ttft_ms": 49.77,
+        "all_have_usage": true
+      },
+      "b16_same": {
+        "batch": 16,
+        "total_tokens": 2048,
+        "wall_s": 1.041,
+        "aggregate_tps": 1966.85,
+        "per_req_tps": 122.93,
+        "avg_ttft_ms": 58.78,
+        "all_have_usage": true
+      },
+      "b4_distinct": {
+        "batch": 4,
+        "total_tokens": 512,
+        "wall_s": 0.892,
+        "aggregate_tps": 573.7,
+        "per_req_tps": 143.43,
+        "avg_ttft_ms": 37.76,
+        "all_have_usage": true
+      },
+      "b8_distinct": {
+        "batch": 8,
+        "total_tokens": 1024,
+        "wall_s": 1.05,
+        "aggregate_tps": 975.08,
+        "per_req_tps": 121.88,
+        "avg_ttft_ms": 61.07,
+        "all_have_usage": true
+      },
+      "b16_distinct": {
+        "batch": 16,
+        "total_tokens": 2048,
+        "wall_s": 1.343,
+        "aggregate_tps": 1524.47,
+        "per_req_tps": 95.28,
+        "avg_ttft_ms": 82.53,
+        "all_have_usage": true
+      },
+      "vram_after_stop_mib": 6.0
+    },
+    "vllm_serve": {
+      "ready": false,
+      "startup_s": 229.85,
+      "loaded_vram_mib": 6.0,
+      "log_tail": "t(\n  File \"/usr/lib/python3.12/contextlib.py\", line 210, in __aenter__\n    return await anext(self.gen)\n           ^^^^^^^^^^^^^^^^^^^^^\n  File \"/content/.cache/vllm-bench-venv/lib/python3.12/site-packages/vllm/entrypoints/launchers/api_server/entry.py\", line 60, in build_async_engine_client\n    async with build_async_engine_client_from_engine_args(\n  File \"/usr/lib/python3.12/contextlib.py\", line 210, in __aenter__\n    return await anext(self.gen)\n           ^^^^^^^^^^^^^^^^^^^^^\n  File \"/content/.cache/vllm-bench-venv/lib/python3.12/site-packages/vllm/entrypoints/launchers/api_server/entry.py\", line 94, in build_async_engine_client_from_engine_args\n    async_llm = AsyncLLM.from_vllm_config(\n                ^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/content/.cache/vllm-bench-venv/lib/python3.12/site-packages/vllm/v1/engine/async_llm.py\", line 286, in from_vllm_config\n    return cls(\n           ^^^^\n  File \"/content/.cache/vllm-bench-venv/lib/python3.12/site-packages/vllm/v1/engine/async_llm.py\", line 209, in __init__\n    self.engine_core = EngineCoreClient.make_async_mp_client(\n                       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/content/.cache/vllm-bench-venv/lib/python3.12/site-packages/vllm/tracing/otel.py\", line 172, in sync_wrapper\n    return func(*args, **kwargs)\n           ^^^^^^^^^^^^^^^^^^^^^\n  File \"/content/.cache/vllm-bench-venv/lib/python3.12/site-packages/vllm/v1/engine/core_client.py\", line 185, in make_async_mp_client\n    return AsyncMPClient(\n           ^^^^^^^^^^^^^^\n  File \"/content/.cache/vllm-bench-venv/lib/python3.12/site-packages/vllm/tracing/otel.py\", line 172, in sync_wrapper\n    return func(*args, **kwargs)\n           ^^^^^^^^^^^^^^^^^^^^^\n  File \"/content/.cache/vllm-bench-venv/lib/python3.12/site-packages/vllm/v1/engine/core_client.py\", line 1222, in __init__\n    super().__init__(\n  File \"/content/.cache/vllm-bench-venv/lib/python3.12/site-packages/vllm/v1/engine/core_client.py\", line 745, in __init__\n    with launch_core_engines(\n  File \"/usr/lib/python3.12/contextlib.py\", line 144, in __exit__\n    next(self.gen)\n  File \"/content/.cache/vllm-bench-venv/lib/python3.12/site-packages/vllm/v1/engine/utils.py\", line 1427, in launch_core_engines\n    wait_for_engine_startup(\n  File \"/content/.cache/vllm-bench-venv/lib/python3.12/site-packages/vllm/v1/engine/utils.py\", line 1511, in wait_for_engine_startup\n    raise RuntimeError(\nRuntimeError: Engine core initialization failed. See root cause above. Failed core proc(s): {}\n"
+    }
+  }
+}

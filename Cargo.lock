@@ -3642,7 +3642,7 @@ dependencies = [
 
 [[package]]
 name = "inkling2-conformance"
-version = "0.21.0"
+version = "2027.1.0"
 dependencies = [
  "half",
  "safetensors",
@@ -5141,7 +5141,7 @@ dependencies = [
 
 [[package]]
 name = "nemotron-conformance"
-version = "0.21.0"
+version = "2027.1.0"
 dependencies = [
  "half",
  "safetensors",
@@ -6230,7 +6230,7 @@ dependencies = [
 
 [[package]]
 name = "qwen4-rs-conformance"
-version = "0.21.0"
+version = "2027.1.0"
 dependencies = [
  "anyhow",
  "half",
@@ -6243,7 +6243,7 @@ dependencies = [
 
 [[package]]
 name = "qwen4-rs-reference"
-version = "0.21.0"
+version = "2027.1.0"
 dependencies = [
  "half",
  "thiserror 2.0.21",
@@ -8031,7 +8031,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-cli"
-version = "0.21.0"
+version = "2027.1.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -8106,7 +8106,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-conformance"
-version = "0.21.0"
+version = "2027.1.0"
 dependencies = [
  "anyhow",
  "half",

@@ -3,10 +3,10 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>tensa Benchmarks — Tensa vs PyTorch 2.16 (Apple Silicon Metal &amp; CPU)</title>
+    <title>tensa Benchmarks — NVIDIA A100 vs vLLM 0.36 &amp; PyTorch 2.14 + Apple M5 Pro</title>
     <meta
       name="description"
-      content="Reproducible apples-to-apples single-device training &amp; kernel benchmarks comparing pure-Rust tensa against PyTorch 2.16.0 on Apple M5 Pro (CPU &amp; Metal/MPS): cold start, JIT fusion, GEMM, LLM, DiT Diffusion, Audio CTC ASR, and 2nd-order PINN."
+      content="Reproducible apples-to-apples inference, training &amp; operator benchmarks comparing pure-Rust tensa against vLLM 0.36.0 and PyTorch 2.14.1+cu130 on NVIDIA A100-SXM4-40GB and PyTorch 2.16.0 on Apple M5 Pro (CPU &amp; Metal/MPS)."
     />
     <script>
       try {
@@ -112,7 +112,7 @@
             </svg>
             <span>tensa</span>
           </a>
-          <a class="ver-chip" href="https://github.com/tyrchen/tensa/releases/latest" target="_blank" rel="noreferrer">v0.21.0</a>
+          <a class="ver-chip" href="https://github.com/tyrchen/tensa/releases/latest" target="_blank" rel="noreferrer">v2027.1.0</a>
         </div>
         <nav class="nav-links" aria-label="Primary">
           <a href="index.html" data-i18n="nav_overview">Overview</a>
@@ -144,17 +144,18 @@
           <div class="hero-inner">
             <div class="hero-kicker">
               <span class="kicker-dot" aria-hidden="true"></span>
-              <span data-i18n="b_kicker">Measured on Apple M5 Pro (64 GB) · Tensa (Metal 4 NAX + Fused Training) vs PyTorch 2.16.0</span>
+              <span data-i18n="b_kicker">Updated 2027-01-01 · NVIDIA A100-SXM4-40GB (vs vLLM 0.36.0 &amp; PyTorch 2.14.1) · Apple M5 Pro (vs PyTorch 2.16.0)</span>
             </div>
             <h1 data-i18n="b_title">
-              Tensa vs PyTorch 2.16.<br />
-              <span class="hero-accent">9/9 Metal Wins, 6/6 CPU Training Wins (Up to 10.6×).</span>
+              Tensa vs vLLM &amp; PyTorch.<br />
+              <span class="hero-accent">Faster Serving. Faster Training. Zero Python.</span>
             </h1>
             <p class="hero-lead" data-i18n="b_lead">
-              Identical FP32 model architectures, shapes, batch sizes, AdamW optimizers, and strict device synchronization (<code>dev.flush()</code> vs <code>torch.mps.synchronize()</code>) across 9 core training &amp; kernel workloads on Apple M5 Pro. Pure-Rust tensa sweeps 9/9 Metal workloads against PyTorch 2.16.0 MPS (1.09×–18.0× faster, up to <strong>7.31 TFLOP/s</strong> FP32 GEMM and <strong>10.6×</strong> faster than v0.9.0) AND wins 6/6 end-to-end CPU training &amp; JIT workloads (1.06×–1.84× faster across Transformer S=128/256, DiT 4L, Audio CTC, PINN, and 8-Op JIT, with AMX GEMM hardware parity) at 43%–57% lower peak memory.
+              Freshly verified on <strong>NVIDIA A100-SXM4-40GB</strong> (<code>af82ae4c</code>, 2027-01-01) against <code>vLLM 0.36.0</code> &amp; <code>PyTorch 2.14.1+cu130</code>: <strong>16.96× faster startup</strong> &amp; <strong>4.79× less VRAM</strong> on Qwen3-1.7B BF16 (<code>254.9 tok/s</code> B=1, <code>1.11×</code> vLLM; <code>11,643 tok/s</code> FP8 KV <code>batch-infer</code>), <strong>1,524.5 tok/s</strong> Distinct / <strong>1,966.9 tok/s</strong> Same on Nemotron-30B-NVFP4 (<code>+10.6%</code> vs vLLM), <strong>8/9</strong> Universal CUDA training wins (<code>1.84×–19.67×</code>), <strong>5/5</strong> Audio CUDA wins (<code>1.73×–15.20×</code>), <strong>6.03×–6.86×</strong> Qwen3-1.7B SFT vs PyTorch+PEFT, and <strong>191.6 TFLOPS</strong> E2E BF16 Transformer Layer (<code>1.47×</code> Eager / <code>1.15×</code> <code>torch.compile</code>) — alongside our <strong>9/9 Metal</strong> &amp; <strong>6/6 CPU</strong> sweeps on Apple M5 Pro.
             </p>
             <div class="hero-actions">
-              <a class="btn-primary" href="#cuda-vllm-table" data-i18n="b_cta0">CUDA vs vLLM 0.36</a>
+              <a class="btn-primary" href="#a100-2027-shootout" data-i18n="b_cta00">2027-01 A100 Shootout</a>
+              <a class="btn-secondary" href="#cuda-vllm-table" data-i18n="b_cta0">Nemotron vs vLLM 0.36</a>
               <a class="btn-secondary" href="#metal-table" data-i18n="b_cta1">Metal / MPS Comparison</a>
               <a class="btn-secondary" href="#cpu-table" data-i18n="b_cta2">CPU Comparison</a>
               <a class="btn-secondary" href="#reproduce" data-i18n="b_cta3">Reproduce Locally</a>
@@ -248,8 +249,162 @@
         </div>
       </section>
 
+      <!-- ==================== 2027-01-01 NVIDIA A100-40GB FULL SHOOTOUT ==================== -->
+      <section class="stage stage-alt" id="a100-2027-shootout">
+        <div class="wrap">
+          <div class="section-head">
+            <span class="eyebrow">UPDATED 2027-01-01 · NVIDIA A100-SXM4-40GB (SM 8.0, CUDA 13.0, COMMIT af82ae4c)</span>
+            <h2 data-i18n="a27_title">Latest A100-40GB Full-Stack Shootout vs vLLM 0.36.0 &amp; PyTorch 2.14.1</h2>
+            <p data-i18n="a27_desc">7-suite same-GPU verification on NVIDIA A100-SXM4-40GB comparing latest pure-Rust <code>tensa</code> (<code>af82ae4c</code>, with Wave 3A/3B fused QKV+Gate/Up, Paged FA2, and PR #351 vectorized FP8 KV) directly against <code>vLLM 0.36.0</code> and <code>PyTorch 2.14.1+cu130</code> (+ <code>PEFT 0.22.0</code> &amp; <code>bitsandbytes</code>).</p>
+          </div>
+
+          <h3 style="margin: 20px 0 10px" data-i18n="a27_h1">1. Dense BF16 Serving (Qwen3-1.7B BF16, HTTP/SSE, max_tokens=128) &amp; batch-infer</h3>
+          <div class="card table-wrap">
+            <table class="bench-table">
+              <thead>
+                <tr>
+                  <th data-i18n="th_metric">Metric / Workload</th>
+                  <th class="num" data-i18n="th_tensa_cuda">tensa CUDA</th>
+                  <th class="num" data-i18n="th_vllm">vLLM 0.36.0</th>
+                  <th class="num" data-i18n="th_ratio">Relative</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><strong>Cold Startup Ready</strong></td>
+                  <td class="num mono">8.81 s</td>
+                  <td class="num mono">149.39 s</td>
+                  <td class="num"><span class="win-pill">16.96× faster</span></td>
+                </tr>
+                <tr>
+                  <td><strong>Resident VRAM → After Stop</strong></td>
+                  <td class="num mono">3,826 MiB (3.74 GiB) → 6 MiB</td>
+                  <td class="num mono">18,316 MiB (17.89 GiB)</td>
+                  <td class="num"><span class="win-pill">4.79× less VRAM</span></td>
+                </tr>
+                <tr>
+                  <td><strong>Short B=1 Decode / E2E</strong></td>
+                  <td class="num mono">254.90 / 225.20 tok/s</td>
+                  <td class="num mono">229.01 / 221.85 tok/s</td>
+                  <td class="num"><span class="win-pill">1.11× (+11.3%) dec</span></td>
+                </tr>
+                <tr>
+                  <td><strong>Concurrent B=1 / B=4 Distinct</strong></td>
+                  <td class="num mono">239.60 / 873.14 tok/s</td>
+                  <td class="num mono">229.24 / 870.69 tok/s</td>
+                  <td class="num"><span class="win-pill">1.05× / 1.003×</span></td>
+                </tr>
+                <tr>
+                  <td><strong>Concurrent B=8 / B=16 / B=32 Distinct</strong></td>
+                  <td class="num mono">1,655.9 / 2,971.4 / 5,438.8 tok/s</td>
+                  <td class="num mono">1,694.0 / 3,124.3 / 5,806.4 tok/s</td>
+                  <td class="num"><span class="gap-pill">93.7%–97.8% parity</span></td>
+                </tr>
+                <tr>
+                  <td><strong>Offline <code>tensa batch-infer</code> (128 prompts)</strong></td>
+                  <td class="num mono">BF16 KV: 11,214.6 · <strong>FP8 KV: 11,643.2 tok/s</strong></td>
+                  <td class="num mono">—</td>
+                  <td class="num"><span class="win-pill">FP8 KV +3.8% &amp; 2× KV</span></td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h3 style="margin: 26px 0 10px" data-i18n="a27_h2">2. End-to-End LLM SFT, Universal Training (8/9 Wins), Audio (5/5 Wins) &amp; RFC-164 Ops vs PyTorch 2.14.1+cu130</h3>
+          <div class="card table-wrap">
+            <table class="bench-table">
+              <thead>
+                <tr>
+                  <th data-i18n="th_bench">Benchmark</th>
+                  <th class="num" data-i18n="th_tensa_cuda">tensa CUDA</th>
+                  <th class="num">PyTorch 2.14.1+cu130</th>
+                  <th class="num" data-i18n="th_ratio">Relative</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><strong>Qwen3-1.7B SFT BF16 LoRA (r=16, B=4)</strong></td>
+                  <td class="num mono">9,388.0 tok/s (42.4 ms · 4.65 GiB)</td>
+                  <td class="num mono">1,556.3 tok/s (256.1 ms · 5.38 GiB, PEFT)</td>
+                  <td class="num"><span class="win-pill">6.03× · -13.6% VRAM</span></td>
+                </tr>
+                <tr>
+                  <td><strong>Qwen3-1.7B SFT Q4 QLoRA (r=16, B=4)</strong></td>
+                  <td class="num mono">7,880.8 tok/s (50.5 ms · 2.79 GiB)</td>
+                  <td class="num mono">1,149.1 tok/s (346.9 ms · 3.32 GiB, bnb)</td>
+                  <td class="num"><span class="win-pill">6.86× · -16.0% VRAM</span></td>
+                </tr>
+                <tr>
+                  <td><strong>Universal CUDA: Cold Start / 8-Op JIT (1M FP32)</strong></td>
+                  <td class="num mono">601.5 ms / 0.008 ms (1,626.2 GB/s)</td>
+                  <td class="num mono">2,618.3 ms / 0.152 ms (82.7 GB/s)</td>
+                  <td class="num"><span class="win-pill">4.35× / 19.67×</span></td>
+                </tr>
+                <tr>
+                  <td><strong>Universal CUDA: Transformer 4L (S=128 / 256 / 1024)</strong></td>
+                  <td class="num mono">3.05 / 4.14 / 5.93 ms</td>
+                  <td class="num mono">10.30 / 11.52 / 10.90 ms</td>
+                  <td class="num"><span class="win-pill">3.38× / 2.78× / 1.84×</span></td>
+                </tr>
+                <tr>
+                  <td><strong>Universal CUDA: 2D DiT 4L / Audio CTC / 2nd-Order PINN</strong></td>
+                  <td class="num mono">4.02 / 1.61 / 1.25 ms</td>
+                  <td class="num mono">13.00 / 4.54 / 4.24 ms</td>
+                  <td class="num"><span class="win-pill">3.23× / 2.81× / 3.40×</span></td>
+                </tr>
+                <tr>
+                  <td><strong>Audio CUDA: MultiRes-STFT+Mel / AdaIN1d / Disc D+G</strong></td>
+                  <td class="num mono">0.554 / 0.175 / 45.33 ms</td>
+                  <td class="num mono">8.427 / 0.901 / 78.31 ms</td>
+                  <td class="num"><span class="win-pill">15.20× / 5.14× / 1.73×</span></td>
+                </tr>
+                <tr>
+                  <td><strong>Audio CUDA: GEMM NT (2048×512² / 4096×1024²)</strong></td>
+                  <td class="num mono">0.195 ms (44.1 TF) / 0.465 ms (73.8 TF)</td>
+                  <td class="num mono">0.740 ms / 2.110 ms</td>
+                  <td class="num"><span class="win-pill">3.79× / 4.53×</span></td>
+                </tr>
+                <tr>
+                  <td><strong>RFC-164: E2E BF16 Transformer Layer (CUDA Graph)</strong></td>
+                  <td class="num mono">3,206.1 µs (191.6 TFLOPS)</td>
+                  <td class="num mono">4,705.1 µs Eager / 3,698.3 µs Compile</td>
+                  <td class="num"><span class="win-pill">1.47× Eager / 1.15× Comp</span></td>
+                </tr>
+                <tr>
+                  <td><strong>RFC-164: BF16 GEMM dX / dW (4096³)</strong></td>
+                  <td class="num mono">505.6 / 505.2 µs (271.9 / 272.1 TF)</td>
+                  <td class="num mono">512.7 / 606.2 µs</td>
+                  <td class="num"><span class="win-pill">1.01× / 1.20× (87.2% TC)</span></td>
+                </tr>
+                <tr>
+                  <td><strong>RFC-164: Group-STE QAT / GradNorm (256) / SwiGLU Bwd</strong></td>
+                  <td class="num mono">63.1 / 198.1 / 331.5 µs</td>
+                  <td class="num mono">1,401.7 (113.3 C) / 1,354.7 / 937.8 (346.7 C)</td>
+                  <td class="num"><span class="win-pill">22.2× / 6.84× / 2.83×</span></td>
+                </tr>
+                <tr>
+                  <td><strong>RFC-164: FA2 Causal Fwd / Adaptive Apple CCE (V=151k)</strong></td>
+                  <td class="num mono">245.4 µs (140 TF) / 11.03 ms (173.4 TF)</td>
+                  <td class="num mono">271.8 µs / 12.53 ms</td>
+                  <td class="num"><span class="win-pill">1.11× / 1.14×</span></td>
+                </tr>
+                <tr>
+                  <td><strong>RFC-164: Mamba-2 SSD / Qwen4 GDN / Grouped MoE ReLU²</strong></td>
+                  <td class="num mono">1.49 / 0.47 / 5.05 ms</td>
+                  <td class="num mono">277.4 / 123.8 / 22.89 ms</td>
+                  <td class="num"><span class="win-pill">186× / 264× / 4.53×</span></td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <p class="kpi-sub" style="margin-top: 14px" data-i18n="a27_note">
+            Raw archived JSON: <code>benchmarks/results/2027-01-01-a100-40gb-full-shootout.json</code>. On the same run, <code>Nemotron-30B-A3B-NVFP4</code> also climbed to <strong>1,524.5 tok/s</strong> (B=16 Distinct, <code>+10.0%</code> over Dec 29 &amp; <code>+10.6%</code> over A100 vLLM 0.36.0) and <strong>1,966.9 tok/s</strong> (B=16 SamePrompt) with <code>33.30 ms</code> warm 2.9K prefix-cache TTFT (<code>5.20×</code> faster than cold).
+          </p>
+        </div>
+      </section>
+
       <!-- ==================== NVIDIA CUDA VS VLLM 0.36.0 & PYTORCH ==================== -->
-      <section class="stage stage-alt" id="cuda-vllm-table">
+      <section class="stage" id="cuda-vllm-table">
         <div class="wrap">
           <div class="section-head">
             <span class="eyebrow">NVIDIA CUDA SM80 / SM120a · PURE-RUST MARLIN NVFP4 &amp; CUDA GRAPHS</span>
@@ -577,13 +732,19 @@ uv run --with torch --with numpy python3 benchmarks/tensa_vs_pytorch.py \
         nav_api: "API 与 CLI",
         nav_rel: "版本发布",
         copy: "复制",
-        b_kicker: "Apple M5 Pro (64 GB) 实机测量 · Tensa (Metal 4 NAX + 全融合训练) vs PyTorch 2.16.0",
-        b_title: "Tensa vs PyTorch 2.16。<br /><span class=\"hero-accent\">Metal 9/9 全胜，CPU 6/6 训练全反超（最高 10.6×）。</span>",
-        b_lead: "在同一台 Apple M5 Pro 上以完全相同的 FP32 模型结构、张量形状、Batch、AdamW 优化器与严格设备同步（<code>dev.flush()</code> 对比 <code>torch.mps.synchronize()</code>）对称实测：纯 Rust tensa 在 Apple Metal 上 9/9 全项目超越 PyTorch 2.16.0 MPS（快 1.09×–18.0×，FP32 GEMM 达 <strong>7.31 TFLOP/s</strong>，较 v0.9.0 提速最高 <strong>10.6×</strong>），同时 CPU 端 6/6 训练与 JIT 场景全面反超 PyTorch CPU（快 1.06×–1.84×，GEMM 与 Accelerate AMX 硬件上限齐平），峰值显存/内存降低 43%–57%。",
-        b_cta0: "CUDA vs vLLM 0.36",
+        b_kicker: "2027-01-01 更新 · NVIDIA A100-SXM4-40GB（对决 vLLM 0.36.0 与 PyTorch 2.14.1）· Apple M5 Pro（对决 PyTorch 2.16.0）",
+        b_title: "Tensa vs vLLM &amp; PyTorch。<br /><span class=\"hero-accent\">推理更快，训练更快，零 Python。</span>",
+        b_lead: "2027-01-01 在同台 <strong>NVIDIA A100-SXM4-40GB</strong>（<code>af82ae4c</code>）直面对决 <code>vLLM 0.36.0</code> 与 <code>PyTorch 2.14.1+cu130</code>：Qwen3-1.7B BF16 冷启动快 <strong>16.96×</strong>、显存省 <strong>4.79×</strong>（<code>B=1</code> 解码 <code>254.9 tok/s</code> 快 <code>1.11×</code>，FP8 KV <code>batch-infer</code> 达 <code>11,643 tok/s</code>）；Nemotron-30B-NVFP4 <code>B=16</code> 异构并发 <strong>1,524.5 tok/s</strong>（超 vLLM <code>+10.6%</code>，同前缀 <code>1,966.9 tok/s</code>）；通用 CUDA 训练 <strong>8/9 胜出</strong>（<code>1.84×–19.67×</code>）、音频 CUDA <strong>5/5 全胜</strong>（<code>1.73×–15.20×</code>）、Qwen3-1.7B SFT 快于 PyTorch+PEFT <strong>6.03×–6.86×</strong>、端到端 BF16 Transformer 层 CUDA Graph <strong>191.6 TFLOPS</strong>（超 Eager <code>1.47×</code> / <code>torch.compile</code> <code>1.15×</code>）；同时在 Apple M5 Pro 保持 <strong>Metal 9/9</strong> 与 <strong>CPU 6/6</strong> 全胜。",
+        b_cta00: "2027-01 A100 全栈实测",
+        b_cta0: "Nemotron vs vLLM 0.36",
         b_cta1: "Metal / MPS 对比表",
         b_cta2: "CPU 对比表",
         b_cta3: "本地一键复现",
+        a27_title: "最新 NVIDIA A100-40GB 全栈对决 vLLM 0.36.0 &amp; PyTorch 2.14.1（2027-01-01）",
+        a27_desc: "在同一张 NVIDIA A100-SXM4-40GB 上对最新纯 Rust <code>tensa</code>（<code>af82ae4c</code>，集成 Wave 3A/3B 融合 QKV+Gate/Up、Paged FA2 与 PR #351 向量化 FP8 KV）完成 7 大套件同卡验证，直面对标 <code>vLLM 0.36.0</code> 与 <code>PyTorch 2.14.1+cu130</code>（+ <code>PEFT 0.22.0</code> / <code>bitsandbytes</code>）。",
+        a27_h1: "1. 密集 BF16 大模型服务（Qwen3-1.7B BF16，HTTP/SSE，max_tokens=128）与 batch-infer",
+        a27_h2: "2. 端到端 LLM SFT、通用训练（8/9 胜出）、音频训练（5/5 全胜）与 RFC-164 算子 vs PyTorch 2.14.1+cu130",
+        a27_note: "完整原始 JSON 归档于 <code>benchmarks/results/2027-01-01-a100-40gb-full-shootout.json</code>。同批测试中 <code>Nemotron-30B-A3B-NVFP4</code> 也再创新高：<code>B=16</code> 异构并发达 <strong>1,524.5 tok/s</strong>（较 12/29 提升 <code>+10.0%</code>，超同卡 vLLM 0.36.0 <code>+10.6%</code>），同前缀并发 <strong>1,966.9 tok/s</strong>，2.9K 热前缀缓存 TTFT 仅 <code>33.30 ms</code>（较冷启动提速 <code>5.20×</code>）。",
         cv_title: "NVIDIA A100 推理对决 vLLM 0.36.0（13/13 全项领先）",
         cv_desc: "在同一台 NVIDIA A100-SXM4-40GB 上使用相同 <code>Nemotron-30B-A3B-NVFP4</code> 权重（52 层 Mamba-2 + 128 专家 ReLU² MoE + NoPE Attention）对称实测，12/12 真 CUDA 门禁全绿、输出 100% 连贯一致。",
         th_metric: "评测维度 / 并发档位",
