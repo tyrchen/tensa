@@ -8,6 +8,8 @@
 #![forbid(unsafe_code)]
 #![allow(clippy::expect_used)]
 
+mod common;
+
 use tensa_ace_music::{
     core::MUSIC_TOKEN_RATE_HZ,
     dit::{
@@ -477,232 +479,34 @@ fn dit_e2e_erfinv_f64_monotonicity_tail_accuracy_and_clamping() {
 
 #[cfg(all(target_os = "macos", not(feature = "cuda")))]
 mod metal_e2e {
-    use std::{io::Write as _, sync::Arc};
+    use std::sync::Arc;
 
     use half::bf16;
-    use tempfile::NamedTempFile;
     use tensa_ace_music::{
         core::WeightPrecision,
         dit::{
-            AudioRefinerWeights, DitError, DitFullAttnLayer, DitGdnLayer, DitLayer, DitModel,
-            DitProjections, DitTowerConfig, TEXT_ENCODER_CACHE_CAPACITY, TextAttnWeights,
-            TextEncoder, TextEncoderConfig, TextEncoderLayer, TextGdnWeights, TextLayerMixer,
+            DitError, DitModel, DitProjections, DitTowerConfig, TEXT_ENCODER_CACHE_CAPACITY,
+            TextEncoder, TextEncoderConfig,
         },
-        metal_runtime::{LinearWeight, MetalBuffer, MetalContext, SafetensorsReader},
+        metal_runtime::{MetalContext, SafetensorsReader},
     };
 
-    fn det_bf16_buf(ctx: &MetalContext, n: usize, salt: usize, scale: f32) -> MetalBuffer {
-        let v: Vec<bf16> = (0..n)
-            .map(|i| bf16::from_f32((((i * 7 + salt * 11) % 19) as f32 - 9.0) * scale))
-            .collect();
-        ctx.buffer_from_slice(&v).expect("bf16 buf")
-    }
-
-    fn det_linear(ctx: &MetalContext, out_f: usize, in_f: usize, salt: usize) -> LinearWeight {
-        LinearWeight::Bf16 {
-            weight: det_bf16_buf(ctx, out_f * in_f, salt, 0.015),
-            bias: None,
-            in_features: in_f,
-            out_features: out_f,
-        }
-    }
+    use super::common::{
+        builders::{
+            build_mini_dit_with, build_mini_text_encoder as build_mini_te, det_bf16_buf,
+            det_linear_bf16 as det_linear, mini_dit_cfg,
+        },
+        write_safetensors,
+    };
 
     fn build_mini_text_encoder(ctx: Arc<MetalContext>) -> TextEncoder {
-        let cfg = TextEncoderConfig {
-            vocab_size: 32,
-            hidden_size: 32,
-            intermediate_size: 64,
-            num_layers: 2,
-            num_heads: 2,
-            num_kv_heads: 1,
-            head_dim: 32,
-            rope_dim: 8,
-            rope_theta: 10_000.0,
-            gdn_num_v_heads: 2,
-            gdn_num_k_heads: 2,
-            gdn_head_dim: 32,
-            conv_kernel: 4,
-            rms_norm_eps: 1e-6,
-        };
-        let qkv_dim = (2 * cfg.gdn_num_k_heads + cfg.gdn_num_v_heads) * cfg.gdn_head_dim;
-        let v_dim = cfg.gdn_num_v_heads * cfg.gdn_head_dim;
-        let gdn = TextEncoderLayer {
-            input_layernorm: det_bf16_buf(&ctx, cfg.hidden_size, 1, 0.01),
-            post_attention_layernorm: det_bf16_buf(&ctx, cfg.hidden_size, 2, 0.01),
-            mixer: TextLayerMixer::Gdn(TextGdnWeights {
-                in_proj_qkv: det_linear(&ctx, qkv_dim, cfg.hidden_size, 3),
-                in_proj_z: det_linear(&ctx, v_dim, cfg.hidden_size, 4),
-                in_proj_a: det_linear(&ctx, cfg.gdn_num_v_heads, cfg.hidden_size, 5),
-                in_proj_b: det_linear(&ctx, cfg.gdn_num_v_heads, cfg.hidden_size, 6),
-                conv1d_weight: det_bf16_buf(&ctx, qkv_dim * cfg.conv_kernel, 7, 0.02),
-                a_log: ctx
-                    .buffer_from_slice(&vec![-0.5f32; cfg.gdn_num_v_heads])
-                    .expect("a_log"),
-                dt_bias: ctx
-                    .buffer_from_slice(&vec![0.1f32; cfg.gdn_num_v_heads])
-                    .expect("dt_bias"),
-                norm_weight: ctx
-                    .buffer_from_slice(&vec![bf16::ONE; cfg.gdn_head_dim])
-                    .expect("norm"),
-                out_proj: det_linear(&ctx, cfg.hidden_size, v_dim, 8),
-            }),
-            gate_proj: det_linear(&ctx, cfg.intermediate_size, cfg.hidden_size, 9),
-            up_proj: det_linear(&ctx, cfg.intermediate_size, cfg.hidden_size, 10),
-            down_proj: det_linear(&ctx, cfg.hidden_size, cfg.intermediate_size, 11),
-        };
-        let attn = TextEncoderLayer {
-            input_layernorm: det_bf16_buf(&ctx, cfg.hidden_size, 12, 0.01),
-            post_attention_layernorm: det_bf16_buf(&ctx, cfg.hidden_size, 13, 0.01),
-            mixer: TextLayerMixer::FullAttn(TextAttnWeights {
-                q_proj: det_linear(&ctx, cfg.num_heads * 2 * cfg.head_dim, cfg.hidden_size, 14),
-                k_proj: det_linear(&ctx, cfg.num_kv_heads * cfg.head_dim, cfg.hidden_size, 15),
-                v_proj: det_linear(&ctx, cfg.num_kv_heads * cfg.head_dim, cfg.hidden_size, 16),
-                o_proj: det_linear(&ctx, cfg.hidden_size, cfg.num_heads * cfg.head_dim, 17),
-                q_norm: det_bf16_buf(&ctx, cfg.head_dim, 18, 0.01),
-                k_norm: det_bf16_buf(&ctx, cfg.head_dim, 19, 0.01),
-            }),
-            gate_proj: det_linear(&ctx, cfg.intermediate_size, cfg.hidden_size, 20),
-            up_proj: det_linear(&ctx, cfg.intermediate_size, cfg.hidden_size, 21),
-            down_proj: det_linear(&ctx, cfg.hidden_size, cfg.intermediate_size, 22),
-        };
-        let embed = det_bf16_buf(&ctx, cfg.vocab_size * cfg.hidden_size, 23, 0.05);
-        let final_norm = det_bf16_buf(&ctx, cfg.hidden_size, 24, 0.01);
-        TextEncoder::new(ctx, cfg, embed, vec![gdn, attn], final_norm).expect("text encoder")
+        build_mini_te(ctx, 32)
     }
 
     fn build_mini_dit(ctx: Arc<MetalContext>) -> (DitModel, DitTowerConfig) {
-        let cfg = DitTowerConfig {
-            hidden_size: 32,
-            intermediate_size: 64,
-            num_layers: 4,
-            full_attention_interval: 4,
-            latent_channels: 16,
-            timestep_dim: 32,
-            num_q_heads: 1,
-            num_kv_heads: 1,
-            head_dim: 32,
-            rotary_dim: 16,
-            rope_theta: 10_000_000.0,
-            gdn_num_k_heads: 1,
-            gdn_num_v_heads: 1,
-            gdn_head_k_dim: 32,
-            gdn_head_v_dim: 32,
-            gdn_conv_kernel: 4,
-            refiner_slots: 4,
-            rms_norm_eps: 1e-6,
-        };
-        let conv_dim = cfg.gdn_conv_dim();
-        let val_dim = cfg.gdn_num_v_heads * cfg.gdn_head_v_dim;
-        let q_tot = cfg.num_q_heads * cfg.head_dim;
-        let kv_tot = cfg.num_kv_heads * cfg.head_dim;
-
-        let mut layers = Vec::new();
-        for i in 0..cfg.num_layers {
-            let refiner = if i >= 2 {
-                Some(AudioRefinerWeights {
-                    key: det_bf16_buf(&ctx, cfg.refiner_slots * cfg.hidden_size, i + 50, 0.02),
-                    value: det_bf16_buf(&ctx, cfg.refiner_slots * cfg.hidden_size, i + 60, 0.02),
-                    scale: 0.25,
-                })
-            } else {
-                None
-            };
-            if cfg.is_full_attention(i) {
-                layers.push(DitLayer::FullAttn(DitFullAttnLayer {
-                    input_layernorm: det_bf16_buf(&ctx, cfg.hidden_size, i + 1, 0.01),
-                    q_proj: det_linear(&ctx, 2 * q_tot, cfg.hidden_size, i + 2),
-                    k_proj: det_linear(&ctx, kv_tot, cfg.hidden_size, i + 3),
-                    v_proj: det_linear(&ctx, kv_tot, cfg.hidden_size, i + 4),
-                    q_norm: det_bf16_buf(&ctx, cfg.head_dim, i + 5, 0.01),
-                    k_norm: det_bf16_buf(&ctx, cfg.head_dim, i + 6, 0.01),
-                    o_proj: det_linear(&ctx, cfg.hidden_size, q_tot, i + 7),
-                    refiner,
-                    post_layernorm: det_bf16_buf(&ctx, cfg.hidden_size, i + 8, 0.01),
-                    mlp_gate_up: det_linear(
-                        &ctx,
-                        2 * cfg.intermediate_size,
-                        cfg.hidden_size,
-                        i + 9,
-                    ),
-                    mlp_down: det_linear(&ctx, cfg.hidden_size, cfg.intermediate_size, i + 10),
-                }));
-            } else {
-                layers.push(DitLayer::Gdn(DitGdnLayer {
-                    input_layernorm: det_bf16_buf(&ctx, cfg.hidden_size, i + 11, 0.01),
-                    in_proj_qkv: det_linear(&ctx, conv_dim, cfg.hidden_size, i + 12),
-                    in_proj_z: det_linear(&ctx, val_dim, cfg.hidden_size, i + 13),
-                    in_proj_b: det_linear(&ctx, cfg.gdn_num_v_heads, cfg.hidden_size, i + 14),
-                    in_proj_a: det_linear(&ctx, cfg.gdn_num_v_heads, cfg.hidden_size, i + 15),
-                    conv1d_weight: det_bf16_buf(&ctx, conv_dim * cfg.gdn_conv_kernel, i + 16, 0.04),
-                    a_log_f32: ctx
-                        .buffer_from_slice(&vec![-1.0f32; cfg.gdn_num_v_heads])
-                        .expect("a_log"),
-                    dt_bias_f32: ctx
-                        .buffer_from_slice(&vec![0.2f32; cfg.gdn_num_v_heads])
-                        .expect("dt_bias"),
-                    norm_weight: ctx
-                        .buffer_from_slice(&vec![bf16::ONE; cfg.gdn_head_v_dim])
-                        .expect("norm"),
-                    out_proj: det_linear(&ctx, cfg.hidden_size, val_dim, i + 17),
-                    refiner,
-                    post_layernorm: det_bf16_buf(&ctx, cfg.hidden_size, i + 18, 0.01),
-                    mlp_gate_up: det_linear(
-                        &ctx,
-                        2 * cfg.intermediate_size,
-                        cfg.hidden_size,
-                        i + 19,
-                    ),
-                    mlp_down: det_linear(&ctx, cfg.hidden_size, cfg.intermediate_size, i + 20),
-                }));
-            }
-        }
-
-        let proj = DitProjections {
-            target_proj: det_linear(&ctx, cfg.hidden_size, cfg.latent_channels, 70),
-            src_proj: det_linear(&ctx, cfg.hidden_size, cfg.latent_channels, 71),
-            proj_in: det_linear(&ctx, cfg.hidden_size, 4 * cfg.hidden_size, 72),
-            music_token_embed: det_bf16_buf(&ctx, 32 * 16, 73, 0.02),
-            music_vocab_size: 32,
-            music_embed_dim: 16,
-            music_token_proj: det_linear(&ctx, cfg.hidden_size, 16, 74),
-            mask_embed: det_bf16_buf(&ctx, 2 * cfg.hidden_size, 75, 0.02),
-            time_embed: det_bf16_buf(&ctx, 16 * cfg.hidden_size, 76, 0.02),
-            time_embed_rows: 16,
-            silence_frame: vec![bf16::ZERO; cfg.latent_channels],
-            t_mlp_0: det_linear(&ctx, cfg.hidden_size, cfg.timestep_dim, 77),
-            t_mlp_2: det_linear(&ctx, cfg.hidden_size, cfg.hidden_size, 78),
-            null_vocal_token: vec![bf16::from_f32(0.1); cfg.hidden_size],
-            final_norm: det_bf16_buf(&ctx, cfg.hidden_size, 79, 0.01),
-            proj_out: det_linear(&ctx, cfg.hidden_size, cfg.hidden_size, 80),
-            flow_head: det_linear(&ctx, cfg.latent_channels, cfg.hidden_size, 81),
-        };
-        let model = DitModel::from_parts(ctx, cfg, proj, layers).expect("dit model");
+        let cfg = mini_dit_cfg(16);
+        let model = build_mini_dit_with(ctx, cfg, WeightPrecision::Bf16, 0.25, 32);
         (model, cfg)
-    }
-
-    fn write_safetensors(tensors: &[(&str, &str, &[usize], Vec<u8>)]) -> NamedTempFile {
-        let mut header = serde_json::Map::new();
-        let mut payload = Vec::new();
-        for (name, dtype, shape, bytes) in tensors {
-            let start = payload.len();
-            payload.extend_from_slice(bytes);
-            let end = payload.len();
-            header.insert(
-                (*name).to_owned(),
-                serde_json::json!({
-                    "dtype": dtype,
-                    "shape": shape,
-                    "data_offsets": [start, end],
-                }),
-            );
-        }
-        let hb = serde_json::to_vec(&header).expect("ser");
-        let mut f = NamedTempFile::new().expect("tmp");
-        f.write_all(&(hb.len() as u64).to_le_bytes()).expect("len");
-        f.write_all(&hb).expect("hdr");
-        f.write_all(&payload).expect("payload");
-        f.flush().expect("flush");
-        f
     }
 
     #[test]
@@ -923,224 +727,85 @@ mod metal_e2e {
             refiner_slots: 2,
             rms_norm_eps: 1e-6,
         };
-        let bf16_zeros = |n: usize| vec![0u8; n * 2];
-        let f32_zeros = |n: usize| vec![0u8; n * 4];
         let h = cfg.hidden_size;
         let ch = cfg.latent_channels;
         let conv_dim = cfg.gdn_conv_dim();
 
-        let mut tensors: Vec<(String, &'static str, Vec<usize>, Vec<u8>)> = vec![
+        let mut tensors: Vec<(String, &'static str, Vec<usize>, Vec<u8>)> = Vec::new();
+        let mut push_z = |name: String, dtype: &'static str, shape: Vec<usize>| {
+            let elem_bytes = if dtype == "F32" { 4 } else { 2 };
+            let n: usize = shape.iter().product();
+            tensors.push((name, dtype, shape, vec![0u8; n * elem_bytes]));
+        };
+        for (name, dtype, shape) in [
+            ("model.target_proj.weight", "BF16", vec![h, ch]),
+            ("model.src_proj.weight", "BF16", vec![h, ch]),
+            ("model.proj_in.weight", "BF16", vec![h, 4 * h]),
+            ("model.proj_out.weight", "BF16", vec![h, h]),
+            ("model.flow_head.weight", "BF16", vec![ch, h]),
+            ("model.t_embed.mlp.0.weight", "BF16", vec![h, h]),
+            ("model.t_embed.mlp.2.weight", "BF16", vec![h, h]),
             (
-                "model.target_proj.weight".into(),
-                "BF16",
-                vec![h, ch],
-                bf16_zeros(h * ch),
-            ),
-            (
-                "model.src_proj.weight".into(),
-                "BF16",
-                vec![h, ch],
-                bf16_zeros(h * ch),
-            ),
-            (
-                "model.proj_in.weight".into(),
-                "BF16",
-                vec![h, 4 * h],
-                bf16_zeros(4 * h * h),
-            ),
-            (
-                "model.proj_out.weight".into(),
-                "BF16",
-                vec![h, h],
-                bf16_zeros(h * h),
-            ),
-            (
-                "model.flow_head.weight".into(),
-                "BF16",
-                vec![ch, h],
-                bf16_zeros(ch * h),
-            ),
-            (
-                "model.t_embed.mlp.0.weight".into(),
-                "BF16",
-                vec![h, h],
-                bf16_zeros(h * h),
-            ),
-            (
-                "model.t_embed.mlp.2.weight".into(),
-                "BF16",
-                vec![h, h],
-                bf16_zeros(h * h),
-            ),
-            (
-                "model.embeddings.ace_music_token_embed.weight".into(),
+                "model.embeddings.ace_music_token_embed.weight",
                 "BF16",
                 vec![4, h],
-                bf16_zeros(4 * h),
             ),
             (
-                "model.embeddings.ace_music_token_proj.weight".into(),
+                "model.embeddings.ace_music_token_proj.weight",
                 "BF16",
                 vec![h, h],
-                bf16_zeros(h * h),
             ),
-            (
-                "model.embeddings.mask_embed.weight".into(),
-                "BF16",
-                vec![2, h],
-                bf16_zeros(2 * h),
-            ),
-            (
-                "model.embeddings.time_embed.weight".into(),
-                "BF16",
-                vec![4, h],
-                bf16_zeros(4 * h),
-            ),
-            ("silence_latents".into(), "F32", vec![ch], f32_zeros(ch)),
-            (
-                "model.vocal_ref_encoder.null_token".into(),
-                "F32",
-                vec![h],
-                f32_zeros(h),
-            ),
-            (
-                "model.final_norm.weight".into(),
-                "BF16",
-                vec![h],
-                bf16_zeros(h),
-            ),
-        ];
+            ("model.embeddings.mask_embed.weight", "BF16", vec![2, h]),
+            ("model.embeddings.time_embed.weight", "BF16", vec![4, h]),
+            ("silence_latents", "F32", vec![ch]),
+            ("model.vocal_ref_encoder.null_token", "F32", vec![h]),
+            ("model.final_norm.weight", "BF16", vec![h]),
+        ] {
+            push_z(name.into(), dtype, shape);
+        }
 
         for i in 0..=18 {
             let lp = format!("model.transformer.layers.{i}");
-            tensors.push((
-                format!("{lp}.input_layernorm.weight"),
-                "BF16",
-                vec![h],
-                bf16_zeros(h),
-            ));
-            tensors.push((
-                format!("{lp}.post_attention_layernorm.weight"),
-                "BF16",
-                vec![h],
-                bf16_zeros(h),
-            ));
-            tensors.push((
-                format!("{lp}.mlp.gate_proj.weight"),
-                "BF16",
-                vec![h, h],
-                bf16_zeros(h * h),
-            ));
-            tensors.push((
-                format!("{lp}.mlp.up_proj.weight"),
-                "BF16",
-                vec![h, h],
-                bf16_zeros(h * h),
-            ));
-            tensors.push((
-                format!("{lp}.mlp.down_proj.weight"),
-                "BF16",
-                vec![h, h],
-                bf16_zeros(h * h),
-            ));
+            for (suffix, shape) in [
+                ("input_layernorm.weight", vec![h]),
+                ("post_attention_layernorm.weight", vec![h]),
+                ("mlp.gate_proj.weight", vec![h, h]),
+                ("mlp.up_proj.weight", vec![h, h]),
+                ("mlp.down_proj.weight", vec![h, h]),
+            ] {
+                push_z(format!("{lp}.{suffix}"), "BF16", shape);
+            }
             if cfg.is_full_attention(i) {
-                tensors.push((
-                    format!("{lp}.self_attn.q_proj.weight"),
-                    "BF16",
-                    vec![2 * h, h],
-                    bf16_zeros(2 * h * h),
-                ));
-                tensors.push((
-                    format!("{lp}.self_attn.k_proj.weight"),
-                    "BF16",
-                    vec![h, h],
-                    bf16_zeros(h * h),
-                ));
-                tensors.push((
-                    format!("{lp}.self_attn.v_proj.weight"),
-                    "BF16",
-                    vec![h, h],
-                    bf16_zeros(h * h),
-                ));
-                tensors.push((
-                    format!("{lp}.self_attn.o_proj.weight"),
-                    "BF16",
-                    vec![h, h],
-                    bf16_zeros(h * h),
-                ));
-                tensors.push((
-                    format!("{lp}.self_attn.q_norm.weight"),
-                    "BF16",
-                    vec![h],
-                    bf16_zeros(h),
-                ));
-                tensors.push((
-                    format!("{lp}.self_attn.k_norm.weight"),
-                    "BF16",
-                    vec![h],
-                    bf16_zeros(h),
-                ));
+                for (suffix, shape) in [
+                    ("self_attn.q_proj.weight", vec![2 * h, h]),
+                    ("self_attn.k_proj.weight", vec![h, h]),
+                    ("self_attn.v_proj.weight", vec![h, h]),
+                    ("self_attn.o_proj.weight", vec![h, h]),
+                    ("self_attn.q_norm.weight", vec![h]),
+                    ("self_attn.k_norm.weight", vec![h]),
+                ] {
+                    push_z(format!("{lp}.{suffix}"), "BF16", shape);
+                }
             } else {
-                tensors.push((
-                    format!("{lp}.linear_attn.in_proj_qkv.weight"),
-                    "BF16",
-                    vec![conv_dim, h],
-                    bf16_zeros(conv_dim * h),
-                ));
-                tensors.push((
-                    format!("{lp}.linear_attn.in_proj_z.weight"),
-                    "BF16",
-                    vec![h, h],
-                    bf16_zeros(h * h),
-                ));
-                tensors.push((
-                    format!("{lp}.linear_attn.in_proj_b.weight"),
-                    "BF16",
-                    vec![1, h],
-                    bf16_zeros(h),
-                ));
-                tensors.push((
-                    format!("{lp}.linear_attn.in_proj_a.weight"),
-                    "BF16",
-                    vec![1, h],
-                    bf16_zeros(h),
-                ));
-                tensors.push((
-                    format!("{lp}.linear_attn.conv1d.weight"),
-                    "BF16",
-                    vec![conv_dim, 2],
-                    bf16_zeros(conv_dim * 2),
-                ));
-                tensors.push((
-                    format!("{lp}.linear_attn.A_log"),
-                    "F32",
-                    vec![1],
-                    f32_zeros(1),
-                ));
-                tensors.push((
-                    format!("{lp}.linear_attn.dt_bias"),
-                    "F32",
-                    vec![1],
-                    f32_zeros(1),
-                ));
-                tensors.push((
-                    format!("{lp}.linear_attn.norm.weight"),
-                    "BF16",
-                    vec![h],
-                    bf16_zeros(h),
-                ));
-                tensors.push((
-                    format!("{lp}.linear_attn.out_proj.weight"),
-                    "BF16",
-                    vec![h, h],
-                    bf16_zeros(h * h),
-                ));
+                for (suffix, dtype, shape) in [
+                    ("linear_attn.in_proj_qkv.weight", "BF16", vec![conv_dim, h]),
+                    ("linear_attn.in_proj_z.weight", "BF16", vec![h, h]),
+                    ("linear_attn.in_proj_b.weight", "BF16", vec![1, h]),
+                    ("linear_attn.in_proj_a.weight", "BF16", vec![1, h]),
+                    ("linear_attn.conv1d.weight", "BF16", vec![conv_dim, 2]),
+                    ("linear_attn.A_log", "F32", vec![1]),
+                    ("linear_attn.dt_bias", "F32", vec![1]),
+                    ("linear_attn.norm.weight", "BF16", vec![h]),
+                    ("linear_attn.out_proj.weight", "BF16", vec![h, h]),
+                ] {
+                    push_z(format!("{lp}.{suffix}"), dtype, shape);
+                }
             }
         }
 
-        let refs: Vec<(&str, &str, &[usize], Vec<u8>)> = tensors
+        let refs: Vec<(&str, &str, &[usize], &[u8])> = tensors
             .iter()
-            .map(|(n, d, s, b)| (n.as_str(), *d, s.as_slice(), b.clone()))
+            .map(|(n, d, s, b)| (n.as_str(), *d, s.as_slice(), b.as_slice()))
             .collect();
         let file = write_safetensors(&refs);
         let reader = SafetensorsReader::open(file.path()).expect("reader");

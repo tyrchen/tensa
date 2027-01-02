@@ -13,9 +13,11 @@
     clippy::expect_used
 )]
 
+mod common;
+
 use std::{collections::HashMap, fs};
 
-use half::bf16;
+use common::{bf16_bytes, f32_bytes};
 use safetensors::{Dtype as StDtype, tensor::TensorView};
 use tempfile::tempdir;
 use tensa_ltx::{
@@ -38,16 +40,6 @@ use tensa_ltx::{
     },
     vae::AudioOutput,
 };
-
-fn f32_bytes(vals: &[f32]) -> Vec<u8> {
-    vals.iter().flat_map(|v| v.to_le_bytes()).collect()
-}
-
-fn bf16_bytes(vals: &[f32]) -> Vec<u8> {
-    vals.iter()
-        .flat_map(|&v| bf16::from_f32(v).to_le_bytes())
-        .collect()
-}
 
 #[test]
 fn e2e_video_latent_shape_8k_plus_1_and_spatial_divisibility_validation() {
@@ -854,31 +846,7 @@ mod metal_parity {
         metal_runtime::{MetalContext, MetalOps, VaeMetalOps},
     };
 
-    fn det_vec(seed: u64, len: usize, scale: f32) -> Vec<f32> {
-        let mut s = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        (0..len)
-            .map(|_| {
-                s = s.wrapping_add(0x9E37_79B9_7F4A_7C15);
-                let mut z = s;
-                z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-                z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-                z ^= z >> 31;
-                let u = ((z >> 11) as f64) / ((1u64 << 53) as f64);
-                ((u * 2.0 - 1.0) as f32) * scale
-            })
-            .collect()
-    }
-
-    fn cosine_sim(a: &[f32], b: &[f32]) -> f64 {
-        let (mut dot, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
-        for (&x, &y) in a.iter().zip(b.iter()) {
-            let (xd, yd) = (f64::from(x), f64::from(y));
-            dot += xd * yd;
-            na += xd * xd;
-            nb += yd * yd;
-        }
-        dot / (na.sqrt() * nb.sqrt() + 1e-12)
-    }
+    use crate::common::{cosine_sim, det_vec};
 
     #[test]
     fn e2e_metal_fwht_orthogonal_involution_and_group_validation() {

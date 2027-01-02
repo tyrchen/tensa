@@ -8,6 +8,9 @@
 #![forbid(unsafe_code)]
 #![allow(clippy::expect_used)]
 
+mod common;
+
+use common::small_vocab;
 use tensa_ace_music::{
     core::{
         Bpm, Caption, DurationSecs, LoopDepth, Lyrics, MAX_DURATION_SECS, MUSIC_TOKEN_RATE_HZ,
@@ -32,18 +35,6 @@ fn prod_vocab() -> VocabLayout {
         eos_token_id: 248_044,
         im_end_token_id: 248_046,
         think_end_token_id: 248_069,
-    }
-}
-
-fn small_vocab() -> VocabLayout {
-    VocabLayout {
-        vocab_size: 128,
-        text_limit: 80,
-        first_music_id: 90,
-        last_music_id: 121,
-        eos_token_id: 125,
-        im_end_token_id: 126,
-        think_end_token_id: 85,
     }
 }
 
@@ -629,225 +620,31 @@ fn lm_e2e_dspark_speculative_empirical_distribution_multi_category() {
 
 #[cfg(all(target_os = "macos", not(feature = "cuda")))]
 mod metal_e2e {
-    use std::{io::Write as _, sync::Arc};
+    use std::sync::Arc;
 
     use half::bf16;
-    use tempfile::NamedTempFile;
     use tensa_ace_music::{
         core::{LoopDepth, Stage, WeightPrecision},
-        lm::{
-            FullAttnLayerWeights, GdnLayerWeights, LmError, LmState, LoopBoundaryWeights,
-            LoopedQwen35Config, LoopedQwen35Model, PhysicalLayerWeights, VocabLayout,
-        },
-        metal_runtime::{
-            LinearWeight, MetalBuffer, MetalContext, SafetensorsReader, quantize_bf16_to_int4_g32,
-        },
+        lm::{LmError, LmState, LoopBoundaryWeights, LoopedQwen35Config, LoopedQwen35Model},
+        metal_runtime::{MetalContext, SafetensorsReader},
     };
 
-    fn mini_cfg(depth: LoopDepth, max_seq_len: usize) -> LoopedQwen35Config {
-        LoopedQwen35Config {
-            hidden_size: 32,
-            intermediate_size: 64,
-            num_physical_layers: 6,
-            core_start: 2,
-            core_end: 4,
-            full_attention_interval: 2,
-            num_q_heads: 2,
-            num_kv_heads: 1,
-            head_dim: 32,
-            rotary_dim: 16,
-            rope_theta: 10_000_000.0,
-            gdn_num_k_heads: 1,
-            gdn_num_v_heads: 1,
-            gdn_head_k_dim: 32,
-            gdn_head_v_dim: 32,
-            gdn_conv_kernel: 4,
-            vocab_size: 64,
-            rms_norm_eps: 1e-6,
-            max_seq_len,
-            loop_depth: depth,
-        }
-    }
-
-    fn mini_vocab() -> VocabLayout {
-        VocabLayout {
-            vocab_size: 64,
-            text_limit: 40,
-            first_music_id: 44,
-            last_music_id: 59,
-            eos_token_id: 62,
-            im_end_token_id: 63,
-            think_end_token_id: 42,
-        }
-    }
-
-    fn det_bf16_buf(ctx: &MetalContext, len: usize, salt: usize, scale: f32) -> MetalBuffer {
-        let vals: Vec<bf16> = (0..len)
-            .map(|i| {
-                let x = (((i * 13 + salt * 7) % 29) as f32 - 14.0) * scale;
-                bf16::from_f32(x)
-            })
-            .collect();
-        ctx.buffer_from_slice(&vals).expect("bf16 buf")
-    }
-
-    fn det_linear(
-        ctx: &MetalContext,
-        out_f: usize,
-        in_f: usize,
-        salt: usize,
-        quant4: bool,
-    ) -> LinearWeight {
-        let vals: Vec<bf16> = (0..out_f * in_f)
-            .map(|i| {
-                let x = (((i * 7 + salt * 5) % 19) as f32 - 9.0) * 0.02;
-                bf16::from_f32(x)
-            })
-            .collect();
-        if quant4 && in_f.is_multiple_of(32) {
-            quantize_bf16_to_int4_g32(ctx, &vals, out_f, in_f, None).expect("q4")
-        } else {
-            LinearWeight::Bf16 {
-                weight: ctx.buffer_from_slice(&vals).expect("w"),
-                bias: None,
-                in_features: in_f,
-                out_features: out_f,
-            }
-        }
-    }
+    use super::common::{
+        builders::{build_mini_lm, det_bf16_buf, det_linear_bf16, mini_lm_cfg as mini_cfg},
+        mini_vocab, write_safetensors,
+    };
 
     fn build_mini_model(
         ctx: Arc<MetalContext>,
         cfg: LoopedQwen35Config,
         quant4: bool,
     ) -> LoopedQwen35Model {
-        let conv_dim = cfg.gdn_conv_dim();
-        let val_dim = cfg.gdn_num_v_heads * cfg.gdn_head_v_dim;
-        let q_tot = cfg.num_q_heads * cfg.head_dim;
-        let kv_tot = cfg.num_kv_heads * cfg.head_dim;
-
-        let mut layers = Vec::with_capacity(cfg.num_physical_layers);
-        for i in 0..cfg.num_physical_layers {
-            if cfg.is_full_attention(i) {
-                layers.push(PhysicalLayerWeights::FullAttn(FullAttnLayerWeights {
-                    input_layernorm: det_bf16_buf(&ctx, cfg.hidden_size, i + 1, 0.01),
-                    q_proj: det_linear(&ctx, 2 * q_tot, cfg.hidden_size, i + 2, quant4),
-                    k_proj: det_linear(&ctx, kv_tot, cfg.hidden_size, i + 3, quant4),
-                    v_proj: det_linear(&ctx, kv_tot, cfg.hidden_size, i + 4, quant4),
-                    q_norm: det_bf16_buf(&ctx, cfg.head_dim, i + 5, 0.01),
-                    k_norm: det_bf16_buf(&ctx, cfg.head_dim, i + 6, 0.01),
-                    o_proj: det_linear(&ctx, cfg.hidden_size, q_tot, i + 7, quant4),
-                    post_layernorm: det_bf16_buf(&ctx, cfg.hidden_size, i + 8, 0.01),
-                    mlp_gate_up: det_linear(
-                        &ctx,
-                        2 * cfg.intermediate_size,
-                        cfg.hidden_size,
-                        i + 9,
-                        quant4,
-                    ),
-                    mlp_down: det_linear(
-                        &ctx,
-                        cfg.hidden_size,
-                        cfg.intermediate_size,
-                        i + 10,
-                        quant4,
-                    ),
-                }));
-            } else {
-                layers.push(PhysicalLayerWeights::Gdn(GdnLayerWeights {
-                    input_layernorm: det_bf16_buf(&ctx, cfg.hidden_size, i + 11, 0.01),
-                    in_proj_qkv: det_linear(&ctx, conv_dim, cfg.hidden_size, i + 12, quant4),
-                    in_proj_z: det_linear(&ctx, val_dim, cfg.hidden_size, i + 13, quant4),
-                    in_proj_b: det_linear(
-                        &ctx,
-                        cfg.gdn_num_v_heads,
-                        cfg.hidden_size,
-                        i + 14,
-                        false,
-                    ),
-                    in_proj_a: det_linear(
-                        &ctx,
-                        cfg.gdn_num_v_heads,
-                        cfg.hidden_size,
-                        i + 15,
-                        false,
-                    ),
-                    conv1d_weight: det_bf16_buf(&ctx, conv_dim * cfg.gdn_conv_kernel, i + 16, 0.04),
-                    a_log_f32: ctx
-                        .buffer_from_slice(&vec![-1.0f32; cfg.gdn_num_v_heads])
-                        .expect("a_log"),
-                    dt_bias_f32: ctx
-                        .buffer_from_slice(&vec![0.1f32; cfg.gdn_num_v_heads])
-                        .expect("dt_bias"),
-                    norm_weight: ctx
-                        .buffer_from_slice(&vec![bf16::ONE; cfg.gdn_head_v_dim])
-                        .expect("norm"),
-                    out_proj: det_linear(&ctx, cfg.hidden_size, val_dim, i + 17, quant4),
-                    post_layernorm: det_bf16_buf(&ctx, cfg.hidden_size, i + 18, 0.01),
-                    mlp_gate_up: det_linear(
-                        &ctx,
-                        2 * cfg.intermediate_size,
-                        cfg.hidden_size,
-                        i + 19,
-                        quant4,
-                    ),
-                    mlp_down: det_linear(
-                        &ctx,
-                        cfg.hidden_size,
-                        cfg.intermediate_size,
-                        i + 20,
-                        quant4,
-                    ),
-                }));
-            }
-        }
-
-        let loop_boundary = LoopBoundaryWeights {
-            projection: det_linear(&ctx, cfg.hidden_size, cfg.hidden_size, 99, false),
-            scale_f32: ctx
-                .buffer_from_slice(&vec![0.5f32; cfg.hidden_size])
-                .expect("scale"),
-            decay_f32: ctx
-                .buffer_from_slice(&vec![0.7f32; cfg.hidden_size])
-                .expect("decay"),
-            initial_state: det_bf16_buf(&ctx, cfg.max_seq_len * cfg.hidden_size, 101, 0.01),
-            ortho_eps: Some(1e-6),
+        let prec = if quant4 {
+            WeightPrecision::Int4
+        } else {
+            WeightPrecision::Bf16
         };
-
-        LoopedQwen35Model::from_parts(
-            Arc::clone(&ctx),
-            cfg,
-            det_bf16_buf(&ctx, cfg.vocab_size * cfg.hidden_size, 103, 0.03),
-            layers,
-            loop_boundary,
-            det_bf16_buf(&ctx, cfg.hidden_size, 107, 0.01),
-        )
-        .expect("from_parts")
-    }
-
-    fn write_safetensors(tensors: &[(&str, &str, &[usize], &[u8])]) -> NamedTempFile {
-        let mut header = serde_json::Map::new();
-        let mut payload = Vec::new();
-        for &(name, dtype, shape, bytes) in tensors {
-            let start = payload.len();
-            payload.extend_from_slice(bytes);
-            let end = payload.len();
-            header.insert(
-                name.to_owned(),
-                serde_json::json!({
-                    "dtype": dtype,
-                    "shape": shape,
-                    "data_offsets": [start, end],
-                }),
-            );
-        }
-        let hb = serde_json::to_vec(&header).expect("ser header");
-        let mut f = NamedTempFile::new().expect("tmp");
-        f.write_all(&(hb.len() as u64).to_le_bytes()).expect("len");
-        f.write_all(&hb).expect("hdr");
-        f.write_all(&payload).expect("payload");
-        f.flush().expect("flush");
-        f
+        build_mini_lm(ctx, cfg, prec, Some(1e-6))
     }
 
     #[test]
@@ -855,7 +652,7 @@ mod metal_e2e {
         let ctx = Arc::new(MetalContext::new().expect("MetalContext"));
         let cfg = mini_cfg(LoopDepth::Two, 32);
         let loop_boundary = LoopBoundaryWeights {
-            projection: det_linear(&ctx, cfg.hidden_size, cfg.hidden_size, 1, false),
+            projection: det_linear_bf16(&ctx, cfg.hidden_size, cfg.hidden_size, 1),
             scale_f32: ctx
                 .buffer_from_slice(&vec![0.5f32; cfg.hidden_size])
                 .expect("scale"),

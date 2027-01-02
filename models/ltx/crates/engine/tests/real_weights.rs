@@ -1,6 +1,7 @@
 //! Real-checkpoint hardware integration tests for Apple Silicon Metal 4 NAX.
 //! Run explicitly with `--ignored --nocapture` once weights exist in
 //! `~/.cache/ltfx/models/LTX-2.5`.
+#![forbid(unsafe_code)]
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::print_stdout, clippy::cast_precision_loss)]
 

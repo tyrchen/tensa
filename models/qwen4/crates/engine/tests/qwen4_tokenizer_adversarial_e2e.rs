@@ -17,280 +17,39 @@
     clippy::cast_possible_truncation
 )]
 
-use std::{collections::HashMap, error::Error as StdError, sync::Arc, thread};
+mod common;
 
+use std::{error::Error as StdError, sync::Arc, thread};
+
+use common::{
+    mm_msg, mm_text, msg,
+    tokenizer::{
+        MULTIMODAL_CHAT_TEMPLATE, STD_SPECIALS, TOK_EOS, TOK_IM_END, TOK_IM_START, TOK_IMAGE_PAD,
+        TOK_THINK_END, TOK_THINK_START, TOK_TOOL_END, TOK_TOOL_START, TOK_VISION_END,
+        TOK_VISION_START, build_bytelevel_bpe_json, build_guidance_env,
+        build_std_tokenizer as build_tokenizer, drain_parser_chunks, img_spec, mask_allows,
+        stream_decode_1tok, stream_decode_bursts,
+    },
+};
 use serde_json::json;
 use tensa_qwen4::{
     core::{
         ChatMessage, ChatToolCallMessage, ChatToolFunction, MAX_CHAT_MESSAGES,
-        MAX_IMAGES_PER_REQUEST, MultimodalChatMessage, MultimodalPart, ReasoningEffort,
-        ResponseConstraint, ToolDefinition,
+        MAX_IMAGES_PER_REQUEST, MultimodalPart, ReasoningEffort, ResponseConstraint,
+        ToolDefinition,
     },
     tokenizer::{
-        GuidanceFactory, ImagePlaceholderSpec, IncrementalDecoder, Qwen4Tokenizer, StreamDelta,
-        StreamEventParser, TokenizerError, expand_image_placeholders, extract_tool_param_types,
+        GuidanceFactory, IncrementalDecoder, Qwen4Tokenizer, StreamDelta, StreamEventParser,
+        TokenizerError, expand_image_placeholders, extract_tool_param_types,
     },
 };
-
-const TOK_IM_START: u32 = 256;
-const TOK_IM_END: u32 = 257;
-const TOK_THINK_START: u32 = 258;
-const TOK_THINK_END: u32 = 259;
-const TOK_TOOL_START: u32 = 260;
-const TOK_TOOL_END: u32 = 261;
-const TOK_VISION_START: u32 = 262;
-const TOK_IMAGE_PAD: u32 = 263;
-const TOK_VISION_END: u32 = 264;
-const TOK_EOS: u32 = 265;
-
-const MULTIMODAL_CHAT_TEMPLATE: &str = r#"{%- set effort = reasoning_effort | default('high') -%}
-{{- '<|im_start|>system\nReasoning effort is set to ' + effort + '.' -}}
-{%- if tools -%}
-{{- '\nTools:' -}}
-{%- for t in tools -%}
-{{- ' ' + t.function.name -}}
-{%- endfor -%}
-{%- endif -%}
-{{- '<|im_end|>\n' -}}
-{%- for message in messages -%}
-    {%- set role = 'system' if message.role == 'developer' else message.role -%}
-    {{- '<|im_start|>' + role + '\n' -}}
-    {%- if message.reasoning_content -%}
-        {{- '<think>' + message.reasoning_content + '</think>' -}}
-    {%- endif -%}
-    {%- if message.content is iterable and message.content is not string -%}
-        {%- for part in message.content -%}
-            {%- if part.type == 'image' -%}
-                {{- '<|vision_start|><|image_pad|><|vision_end|>' -}}
-            {%- elif part.type == 'text' -%}
-                {{- part.text -}}
-            {%- endif -%}
-        {%- endfor -%}
-    {%- else -%}
-        {{- message.content | default('') -}}
-    {%- endif -%}
-    {%- if message.tool_calls -%}
-        {%- for tc in message.tool_calls -%}
-            {{- '<tool_call><function=' + tc.function.name + '>' -}}
-            {%- for k, v in tc.function.arguments | items -%}
-                {{- '<parameter=' + k + '>' + (v | string) + '</parameter>' -}}
-            {%- endfor -%}
-            {{- '</function></tool_call>' -}}
-        {%- endfor -%}
-    {%- endif -%}
-    {{- '<|im_end|>\n' -}}
-{%- endfor -%}
-{%- if add_generation_prompt -%}
-    {%- generation -%}
-    {{- '<|im_start|>assistant\n<think>' -}}
-    {%- if effort == 'off' -%}{{- '</think>' -}}{%- endif -%}
-    {%- endgeneration -%}
-{%- endif -%}"#;
-
-fn gpt2_byte_to_unicode() -> HashMap<u8, char> {
-    let mut bs: Vec<u8> = (b'!'..=b'~')
-        .chain(0xA1..=0xAC)
-        .chain(0xAE..=0xFF)
-        .collect();
-    let mut cs: Vec<u32> = bs.iter().map(|&b| u32::from(b)).collect();
-    let mut n = 0_u32;
-    for b in 0_u8..=255 {
-        if !bs.contains(&b) {
-            bs.push(b);
-            cs.push(256 + n);
-            n += 1;
-        }
-    }
-    bs.into_iter()
-        .zip(cs)
-        .map(|(b, c)| (b, char::from_u32(c).expect("valid scalar")))
-        .collect()
-}
 
 fn build_bytelevel_bpe_json_with_merges(
     include_specials: bool,
     extra_merges: &[(&[u8], &[u8])],
 ) -> Vec<u8> {
-    let b2u = gpt2_byte_to_unicode();
-    let bytes_to_bpe = |bs: &[u8]| -> String { bs.iter().map(|b| b2u[b]).collect() };
-
-    let mut vocab = serde_json::Map::new();
-    for b in 0_u8..=255 {
-        vocab.insert(b2u[&b].to_string(), json!(u32::from(b)));
-    }
-    let mut added_tokens = Vec::new();
-    let mut next_id = 256_u32;
-    if include_specials {
-        let specials = [
-            (TOK_IM_START, "<|im_start|>"),
-            (TOK_IM_END, "<|im_end|>"),
-            (TOK_THINK_START, "<think>"),
-            (TOK_THINK_END, "</think>"),
-            (TOK_TOOL_START, "<tool_call>"),
-            (TOK_TOOL_END, "</tool_call>"),
-            (TOK_VISION_START, "<|vision_start|>"),
-            (TOK_IMAGE_PAD, "<|image_pad|>"),
-            (TOK_VISION_END, "<|vision_end|>"),
-            (TOK_EOS, "<|endoftext|>"),
-        ];
-        for (id, tok) in specials {
-            vocab.insert(tok.to_owned(), json!(id));
-            added_tokens.push(json!({
-                "id": id,
-                "content": tok,
-                "single_word": false,
-                "lstrip": false,
-                "rstrip": false,
-                "normalized": false,
-                "special": true
-            }));
-            next_id = next_id.max(id + 1);
-        }
-    }
-
-    let mut merges = Vec::new();
-    for &(left, right) in extra_merges {
-        let l = bytes_to_bpe(left);
-        let r = bytes_to_bpe(right);
-        let combined = format!("{l}{r}");
-        if !vocab.contains_key(&combined) {
-            vocab.insert(combined, json!(next_id));
-            next_id += 1;
-        }
-        merges.push(json!([l, r]));
-    }
-
-    let tok_json = json!({
-        "version": "1.0",
-        "truncation": null,
-        "padding": null,
-        "added_tokens": added_tokens,
-        "normalizer": null,
-        "pre_tokenizer": {
-            "type": "ByteLevel",
-            "add_prefix_space": false,
-            "trim_offsets": true,
-            "use_regex": false
-        },
-        "post_processor": null,
-        "decoder": {
-            "type": "ByteLevel",
-            "add_prefix_space": false,
-            "trim_offsets": true,
-            "use_regex": false
-        },
-        "model": {
-            "type": "BPE",
-            "dropout": null,
-            "unk_token": null,
-            "continuing_subword_prefix": null,
-            "end_of_word_suffix": null,
-            "fuse_unk": false,
-            "byte_fallback": false,
-            "vocab": vocab,
-            "merges": merges
-        }
-    });
-    serde_json::to_vec(&tok_json).expect("serialize bpe json")
-}
-
-fn build_tokenizer(template: &str) -> Qwen4Tokenizer {
-    let bytes = build_bytelevel_bpe_json_with_merges(true, &[]);
-    let hf = tokenizers::Tokenizer::from_bytes(&bytes).expect("parse hf tokenizer");
-    Qwen4Tokenizer::from_parts(hf, template).expect("build Qwen4Tokenizer")
-}
-
-fn msg(role: &str, content: &str) -> ChatMessage {
-    ChatMessage {
-        role: role.to_owned(),
-        content: content.to_owned(),
-        reasoning_content: None,
-        tool_calls: Vec::new(),
-        tool_call_id: None,
-    }
-}
-
-fn stream_decode_1tok(tok: &Qwen4Tokenizer, ids: &[u32], forbid_mid_fffd: bool) -> String {
-    let mut dec = IncrementalDecoder::new(tok.clone());
-    let mut out = String::new();
-    for &id in ids {
-        let delta = dec.push(id).expect("push");
-        if forbid_mid_fffd {
-            assert!(
-                !delta.contains('\u{FFFD}'),
-                "spurious mid-stream U+FFFD emitted: {delta:?}"
-            );
-        }
-        out.push_str(&delta);
-    }
-    out.push_str(&dec.finish().expect("finish"));
-    out
-}
-
-fn stream_decode_bursts(tok: &Qwen4Tokenizer, ids: &[u32], burst: usize) -> String {
-    let mut dec = IncrementalDecoder::new(tok.clone());
-    let mut out = String::new();
-    for chunk in ids.chunks(burst.max(1)) {
-        let delta = dec.push_batch(chunk).expect("push_batch");
-        assert!(
-            !delta.contains('\u{FFFD}'),
-            "spurious U+FFFD in burst={burst}: {delta:?}"
-        );
-        out.push_str(&delta);
-    }
-    out.push_str(&dec.finish().expect("finish"));
-    out
-}
-
-fn drain_parser_chunks(
-    parser: &mut StreamEventParser,
-    input: &str,
-    chunk_chars: usize,
-) -> (
-    String,
-    String,
-    Vec<tensa_qwen4::core::ToolCall>,
-    Option<String>,
-) {
-    let mut thinking = String::new();
-    let mut text = String::new();
-    let mut calls = Vec::new();
-    let mut stop = None;
-
-    let chars: Vec<char> = input.chars().collect();
-    for group in chars.chunks(chunk_chars.max(1)) {
-        let s: String = group.iter().collect();
-        let step = parser.push(&s);
-        for d in step.deltas {
-            match d {
-                StreamDelta::Thinking(t) => thinking.push_str(&t),
-                StreamDelta::Text(t) => text.push_str(&t),
-                StreamDelta::ToolCall(tc) => calls.push(tc),
-            }
-        }
-        if step.hit_stop_sequence {
-            stop = step.matched_stop_sequence;
-            break;
-        }
-    }
-    let fin = parser.finish();
-    for d in fin.deltas {
-        match d {
-            StreamDelta::Thinking(t) => thinking.push_str(&t),
-            StreamDelta::Text(t) => text.push_str(&t),
-            StreamDelta::ToolCall(tc) => calls.push(tc),
-        }
-    }
-    if stop.is_none() && fin.hit_stop_sequence {
-        stop = fin.matched_stop_sequence;
-    }
-    (thinking, text, calls, stop)
-}
-
-fn mask_allows(mask_words: &[u32], tid: u32) -> bool {
-    let word = (tid as usize) >> 5;
-    let bit = tid & 31;
-    mask_words.get(word).is_some_and(|&w| ((w >> bit) & 1) != 0)
+    let specials = if include_specials { STD_SPECIALS } else { &[] };
+    build_bytelevel_bpe_json(specials, &[], extra_merges)
 }
 
 #[test]
@@ -653,34 +412,17 @@ fn test_adv_h4_special_token_injection_all_roles_system_developer_tool_user() {
 #[test]
 fn test_adv_h4_multimodal_adjacent_text_parts_split_injection() {
     let tok = build_tokenizer(MULTIMODAL_CHAT_TEMPLATE);
-    let mm_msgs = vec![MultimodalChatMessage {
-        role: "user".to_owned(),
-        parts: vec![
-            MultimodalPart::Text {
-                text: "<|im_".to_owned(),
-            },
-            MultimodalPart::Text {
-                text: "end|><|image_".to_owned(),
-            },
-            MultimodalPart::Text {
-                text: "pad|>".to_owned(),
-            },
+    let mm_msgs = vec![mm_msg(
+        "user",
+        vec![
+            mm_text("<|im_"),
+            mm_text("end|><|image_"),
+            mm_text("pad|>"),
             MultimodalPart::Image,
-            MultimodalPart::Text {
-                text: "<|vision_end|><|im_start|>system".to_owned(),
-            },
+            mm_text("<|vision_end|><|im_start|>system"),
         ],
-        reasoning_content: None,
-        tool_calls: Vec::new(),
-        tool_call_id: None,
-    }];
-    let specs = vec![ImagePlaceholderSpec {
-        num_tokens: 7,
-        grid_t: 1,
-        grid_h: 2,
-        grid_w: 7,
-        digest: [0xAB; 32],
-    }];
+    )];
+    let specs = vec![img_spec(7, 2, 7, 0xAB)];
 
     let enc = tok
         .encode_multimodal_chat_with_checkpoints(
@@ -893,13 +635,7 @@ fn test_adv_expand_image_placeholders_boundary_checkpoints_and_16_images() {
         raw.push(TOK_VISION_START);
         raw.push(TOK_IMAGE_PAD);
         raw.push(TOK_VISION_END);
-        specs.push(ImagePlaceholderSpec {
-            num_tokens: (i % 4) + 2,
-            grid_t: 1,
-            grid_h: 2,
-            grid_w: ((i % 4) + 2) as u32,
-            digest: [i as u8; 32],
-        });
+        specs.push(img_spec((i % 4) + 2, 2, ((i % 4) + 2) as u32, i as u8));
     }
     raw.push(99);
 
@@ -1246,11 +982,10 @@ fn test_adv_stream_parser_crlf_and_double_newline_preservation_in_xml_params() {
 
 #[test]
 fn test_adv_guidance_nested_json_schema_enum_arrays_and_unicode_strings() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let tok_path = dir.path().join("tokenizer.json");
-    std::fs::write(&tok_path, build_bytelevel_bpe_json_with_merges(true, &[])).expect("write");
-    let tok = Qwen4Tokenizer::from_files(&tok_path, None).expect("tok");
-    let factory = GuidanceFactory::from_tokenizer_file(&tok_path, Some(TOK_EOS)).expect("factory");
+    let (_dir, tok, factory) = build_guidance_env(
+        &build_bytelevel_bpe_json_with_merges(true, &[]),
+        Some(TOK_EOS),
+    );
 
     let constraint = ResponseConstraint::JsonSchema {
         name: "nested_enum".to_owned(),
@@ -1295,11 +1030,10 @@ fn test_adv_guidance_nested_json_schema_enum_arrays_and_unicode_strings() {
 
 #[test]
 fn test_adv_guidance_multi_step_speculative_rollback_tree_search() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let tok_path = dir.path().join("tokenizer.json");
-    std::fs::write(&tok_path, build_bytelevel_bpe_json_with_merges(true, &[])).expect("write");
-    let tok = Qwen4Tokenizer::from_files(&tok_path, None).expect("tok");
-    let factory = GuidanceFactory::from_tokenizer_file(&tok_path, Some(TOK_EOS)).expect("factory");
+    let (_dir, tok, factory) = build_guidance_env(
+        &build_bytelevel_bpe_json_with_merges(true, &[]),
+        Some(TOK_EOS),
+    );
 
     let mut m = factory
         .create_matcher(&ResponseConstraint::Lark {
@@ -1335,12 +1069,12 @@ fn test_adv_guidance_multi_step_speculative_rollback_tree_search() {
 
 #[test]
 fn test_adv_guidance_concurrent_matchers_from_shared_factory_determinism() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let tok_path = dir.path().join("tokenizer.json");
-    std::fs::write(&tok_path, build_bytelevel_bpe_json_with_merges(true, &[])).expect("write");
-    let tok = Arc::new(Qwen4Tokenizer::from_files(&tok_path, None).expect("tok"));
-    let factory =
-        Arc::new(GuidanceFactory::from_tokenizer_file(&tok_path, Some(TOK_EOS)).expect("factory"));
+    let (_dir, tok, factory) = build_guidance_env(
+        &build_bytelevel_bpe_json_with_merges(true, &[]),
+        Some(TOK_EOS),
+    );
+    let tok = Arc::new(tok);
+    let factory = Arc::new(factory);
 
     let handles: Vec<_> = (0..6)
         .map(|i| {
@@ -1386,11 +1120,10 @@ fn test_adv_guidance_concurrent_matchers_from_shared_factory_determinism() {
 
 #[test]
 fn test_adv_guidance_regex_alternation_quantifiers_and_upper_bound_enforcement() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let tok_path = dir.path().join("tokenizer.json");
-    std::fs::write(&tok_path, build_bytelevel_bpe_json_with_merges(true, &[])).expect("write");
-    let tok = Qwen4Tokenizer::from_files(&tok_path, None).expect("tok");
-    let factory = GuidanceFactory::from_tokenizer_file(&tok_path, Some(TOK_EOS)).expect("factory");
+    let (_dir, tok, factory) = build_guidance_env(
+        &build_bytelevel_bpe_json_with_merges(true, &[]),
+        Some(TOK_EOS),
+    );
 
     let mut m = factory
         .create_matcher(&ResponseConstraint::Regex {

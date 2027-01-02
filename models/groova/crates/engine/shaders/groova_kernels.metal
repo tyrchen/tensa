@@ -114,117 +114,7 @@ kernel void groova_split_qkv_rope_kv_bf16(
 }
 
 // ============================================================================
-// 2. Causal GQA Attention (Prefill & On-Device-Length Single-Step Decode)
-// ============================================================================
-
-/// Causal GQA FlashAttention (online softmax, FP32 accumulation).
-/// - `q`: `[q_len, Hq, D]`
-/// - `k_cache`, `v_cache`: `[max_len, Hkv, D]`
-/// - `out`: `[q_len, Hq, D]`
-/// Grid: `(Hq, q_len, 1)` threadgroups, Threadgroup: `(128, 1, 1)` (4 simdgroups).
-/// Each thread handles `D/32` elements (supports `head_dim <= 128`).
-kernel void groova_sdpa_causal_gqa_bf16(
-    device const bf16_t* q [[buffer(0)]],
-    device const bf16_t* k_cache [[buffer(1)]],
-    device const bf16_t* v_cache [[buffer(2)]],
-    device bf16_t* out [[buffer(3)]],
-    device const uint* dev_pos [[buffer(4)]],
-    constant uint& q_len [[buffer(5)]],
-    constant uint& num_q_heads [[buffer(6)]],
-    constant uint& num_kv_heads [[buffer(7)]],
-    constant uint& head_dim [[buffer(8)]],
-    constant uint& host_pos [[buffer(9)]],
-    constant uint& use_dev_pos [[buffer(10)]],
-    constant float& scale [[buffer(11)]],
-    uint3 tgid [[threadgroup_position_in_grid]],
-    uint sgitg [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]]
-) {
-    uint hq = tgid.x;
-    uint qi = tgid.y;
-    if (hq >= num_q_heads || qi >= q_len) return;
-
-    uint base_pos = (use_dev_pos != 0u) ? dev_pos[0] : host_pos;
-    uint kv_len = base_pos + qi + 1u;
-    uint gqa_ratio = num_q_heads / num_kv_heads;
-    uint hkv = hq / gqa_ratio;
-
-    device const bf16_t* q_row = q + (ulong(qi) * ulong(num_q_heads) + ulong(hq)) * ulong(head_dim);
-
-    // Load Q into registers (up to 4 elements per lane for D <= 128)
-    float q_reg[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    uint d_iters = (head_dim + 31u) / 32u;
-    for (uint i = 0; i < d_iters; ++i) {
-        uint d = lane + i * 32u;
-        if (d < head_dim) q_reg[i] = bf16_to_f32(q_row[d]) * scale;
-    }
-
-    // 4 simdgroups split keys strided by 4, then merge via shared memory
-    float m_local = -INFINITY;
-    float l_local = 0.0f;
-    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-
-    for (uint ki = sgitg; ki < kv_len; ki += 4u) {
-        ulong kv_off = (ulong(ki) * ulong(num_kv_heads) + ulong(hkv)) * ulong(head_dim);
-        device const bf16_t* k_row = k_cache + kv_off;
-        device const bf16_t* v_row = v_cache + kv_off;
-
-        float dot_val = 0.0f;
-        for (uint i = 0; i < d_iters; ++i) {
-            uint d = lane + i * 32u;
-            if (d < head_dim) dot_val = fma(q_reg[i], bf16_to_f32(k_row[d]), dot_val);
-        }
-        float score = simd_sum(dot_val);
-
-        float m_new = max(m_local, score);
-        float alpha = (m_local == -INFINITY) ? 0.0f : exp(m_local - m_new);
-        float p = exp(score - m_new);
-        l_local = l_local * alpha + p;
-        for (uint i = 0; i < d_iters; ++i) {
-            uint d = lane + i * 32u;
-            float v_val = (d < head_dim) ? bf16_to_f32(v_row[d]) : 0.0f;
-            acc[i] = fma(acc[i], alpha, p * v_val);
-        }
-        m_local = m_new;
-    }
-
-    threadgroup float s_m[4];
-    threadgroup float s_l[4];
-    threadgroup float s_o[4][128];
-
-    if (lane == 0u) {
-        s_m[sgitg] = m_local;
-        s_l[sgitg] = l_local;
-    }
-    for (uint i = 0; i < d_iters; ++i) {
-        uint d = lane + i * 32u;
-        if (d < head_dim) s_o[sgitg][d] = acc[i];
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    if (sgitg == 0u) {
-        float m_global = max(max(s_m[0], s_m[1]), max(s_m[2], s_m[3]));
-        float l_global = 0.0f;
-        float w_sg[4];
-        for (uint g = 0u; g < 4u; ++g) {
-            w_sg[g] = (s_l[g] > 0.0f) ? exp(s_m[g] - m_global) : 0.0f;
-            l_global += s_l[g] * w_sg[g];
-        }
-        float inv_l = (l_global > 0.0f) ? (1.0f / l_global) : 0.0f;
-        device bf16_t* o_row = out + (ulong(qi) * ulong(num_q_heads) + ulong(hq)) * ulong(head_dim);
-        for (uint i = 0; i < d_iters; ++i) {
-            uint d = lane + i * 32u;
-            if (d < head_dim) {
-                float sum_o = s_o[0][d] * w_sg[0] + s_o[1][d] * w_sg[1]
-                            + s_o[2][d] * w_sg[2] + s_o[3][d] * w_sg[3];
-                o_row[d] = f32_to_bf16(sum_o * inv_l);
-            }
-        }
-    }
-}
-
-// ============================================================================
-// 3. Specialized Bidirectional DiT / Encoder SDPA with Inline `cond_free` Mask
+// 2. Specialized Bidirectional DiT / Encoder SDPA with Inline `cond_free` Mask
 // ============================================================================
 
 /// Bidirectional MHA SDPA for FlowHead DiT (`B=2, S=23, H=16, D=96`) and AudioFeatureEncoder
@@ -560,6 +450,11 @@ kernel void groova_cfm_step_f32(
     threadgroup float red_b[8];
     threadgroup float red_c[8];
 
+    float st_star = 1.0f;
+    float clip_scale = 1.0f;
+    float inv_cond_norm = 0.0f;
+    float tot_proj = 0.0f;
+
     if (mode == 0u) {
         // CFG-Zero*: st_star = dot(cond, uncond) / (||uncond||^2 + 1e-8)
         float dot_acc = 0.0f;
@@ -583,17 +478,7 @@ kernel void groova_cfm_step_f32(
             tot_dot += red_a[g];
             tot_norm2 += red_b[g];
         }
-        float st_star = tot_dot / (tot_norm2 + 1e-8f);
-        for (uint i = tid; i < n_elem; i += 256u) {
-            float c = bf16_to_f32(pred_both[i]);
-            float u = bf16_to_f32(pred_both[n_elem + i]) * st_star;
-            float dphi = u + cfg_scale * (c - u);
-            float v_eff = (ab2_coef > 0.0f) ? fma(1.0f + ab2_coef, dphi, -ab2_coef * prev_v[i]) : dphi;
-            prev_v[i] = dphi;
-            float xn = x_f32[i] - dt * v_eff;
-            x_f32[i] = xn;
-            x_bf16[i] = f32_to_bf16(xn);
-        }
+        st_star = tot_dot / (tot_norm2 + 1e-8f);
     } else if (mode == 1u) {
         // APG: update momentum, optional norm clip, orthogonal/parallel decomposition on cond
         float diff_norm2 = 0.0f;
@@ -619,62 +504,38 @@ kernel void groova_cfm_step_f32(
             tot_diff2 += red_a[g];
             tot_cond2 += red_b[g];
         }
-        float clip_scale = 1.0f;
         if (apg_norm_threshold > 0.0f) {
             clip_scale = min(1.0f, apg_norm_threshold / (sqrt(tot_diff2) + 1e-8f));
         }
-        float inv_cond_norm = 1.0f / (sqrt(tot_cond2) + 1e-8f);
+        inv_cond_norm = 1.0f / (sqrt(tot_cond2) + 1e-8f);
 
-        // Compute dot(guidance, cond_dir)
         float proj_acc = 0.0f;
         for (uint i = tid; i < n_elem; i += 256u) {
-            float g_val = apg_mom[i] * clip_scale;
-            float c_dir = bf16_to_f32(pred_both[i]) * inv_cond_norm;
-            proj_acc = fma(g_val, c_dir, proj_acc);
+            proj_acc = fma(apg_mom[i] * clip_scale, bf16_to_f32(pred_both[i]) * inv_cond_norm, proj_acc);
         }
         proj_acc = simd_sum(proj_acc);
         // Separate threadgroup array `red_c` avoids WAR race with simdgroups still reading `red_a`.
         if (lane == 0u) red_c[sgitg] = proj_acc;
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        float tot_proj = 0.0f;
         for (uint g = 0u; g < 8u; ++g) tot_proj += red_c[g];
+    }
 
-        for (uint i = tid; i < n_elem; i += 256u) {
-            float c = bf16_to_f32(pred_both[i]);
+    for (uint i = tid; i < n_elem; i += 256u) {
+        float c = bf16_to_f32(pred_both[i]);
+        float dphi = c;
+        if (mode == 0u || mode == 2u) {
+            float u = bf16_to_f32(pred_both[n_elem + i]) * st_star;
+            dphi = u + cfg_scale * (c - u);
+        } else if (mode == 1u) {
             float g_val = apg_mom[i] * clip_scale;
-            float c_dir = c * inv_cond_norm;
-            float g_par = tot_proj * c_dir;
-            float g_orth = g_val - g_par;
-            float upd = g_orth + apg_eta * g_par;
-            float dphi = c + (cfg_scale - 1.0f) * upd;
-            float v_eff = (ab2_coef > 0.0f) ? fma(1.0f + ab2_coef, dphi, -ab2_coef * prev_v[i]) : dphi;
-            prev_v[i] = dphi;
-            float xn = x_f32[i] - dt * v_eff;
-            x_f32[i] = xn;
-            x_bf16[i] = f32_to_bf16(xn);
+            float g_par = tot_proj * (c * inv_cond_norm);
+            dphi = c + (cfg_scale - 1.0f) * ((g_val - g_par) + apg_eta * g_par);
         }
-    } else if (mode == 2u) {
-        // Standard CFG
-        for (uint i = tid; i < n_elem; i += 256u) {
-            float c = bf16_to_f32(pred_both[i]);
-            float u = bf16_to_f32(pred_both[n_elem + i]);
-            float dphi = u + cfg_scale * (c - u);
-            float v_eff = (ab2_coef > 0.0f) ? fma(1.0f + ab2_coef, dphi, -ab2_coef * prev_v[i]) : dphi;
-            prev_v[i] = dphi;
-            float xn = x_f32[i] - dt * v_eff;
-            x_f32[i] = xn;
-            x_bf16[i] = f32_to_bf16(xn);
-        }
-    } else {
-        // Late-Step CFG-free (`B = 1` conditional branch only)
-        for (uint i = tid; i < n_elem; i += 256u) {
-            float dphi = bf16_to_f32(pred_both[i]);
-            float v_eff = (ab2_coef > 0.0f) ? fma(1.0f + ab2_coef, dphi, -ab2_coef * prev_v[i]) : dphi;
-            prev_v[i] = dphi;
-            float xn = x_f32[i] - dt * v_eff;
-            x_f32[i] = xn;
-            x_bf16[i] = f32_to_bf16(xn);
-        }
+        float v_eff = (ab2_coef > 0.0f) ? fma(1.0f + ab2_coef, dphi, -ab2_coef * prev_v[i]) : dphi;
+        prev_v[i] = dphi;
+        float xn = x_f32[i] - dt * v_eff;
+        x_f32[i] = xn;
+        x_bf16[i] = f32_to_bf16(xn);
     }
 }
 
@@ -693,46 +554,6 @@ kernel void groova_fsq_tanh_round_bf16(
     float v = tanh(bf16_to_f32(data[gid]));
     float q = rint(v * scale) / scale;
     data[gid] = f32_to_bf16(q);
-}
-
-/// Concatenates `a[rows, d_a]` and `b[rows, d_b]` along the last dimension into `out[rows, d_a + d_b]`.
-kernel void groova_concat_last_bf16(
-    device const bf16_t* a [[buffer(0)]],
-    device const bf16_t* b [[buffer(1)]],
-    device bf16_t* out [[buffer(2)]],
-    constant uint& rows [[buffer(3)]],
-    constant uint& d_a [[buffer(4)]],
-    constant uint& d_b [[buffer(5)]],
-    uint gid [[thread_position_in_grid]]
-) {
-    uint d_tot = d_a + d_b;
-    uint total = rows * d_tot;
-    if (gid >= total) return;
-    uint r = gid / d_tot;
-    uint c = gid % d_tot;
-    if (c < d_a) {
-        out[gid] = a[ulong(r) * ulong(d_a) + ulong(c)];
-    } else {
-        out[gid] = b[ulong(r) * ulong(d_b) + ulong(c - d_a)];
-    }
-}
-
-/// Prepends `cls[1, hidden]` before `patch[patch_size, hidden]` -> `out[patch_size + 1, hidden]`.
-kernel void groova_prepend_cls_bf16(
-    device const bf16_t* cls_tok [[buffer(0)]],
-    device const bf16_t* patch_emb [[buffer(1)]],
-    device bf16_t* out [[buffer(2)]],
-    constant uint& patch_size [[buffer(3)]],
-    constant uint& hidden [[buffer(4)]],
-    uint gid [[thread_position_in_grid]]
-) {
-    uint total = (patch_size + 1u) * hidden;
-    if (gid >= total) return;
-    if (gid < hidden) {
-        out[gid] = cls_tok[gid];
-    } else {
-        out[gid] = patch_emb[gid - hidden];
-    }
 }
 
 /// Shifts sliding history buffer `cond_f32[N, P, D]` left by 1 patch, writes `new_patch[P, D]`
@@ -769,22 +590,16 @@ kernel void groova_shift_history_f32(
     }
 }
 
-/// Increments on-device scalar position `dev_pos[0]` by `delta`.
+/// Increments on-device scalar cursor `[pos, pos + 1]` by `delta`.
 kernel void groova_devpos_add_u32(
     device uint* dev_pos [[buffer(0)]],
     constant uint& delta [[buffer(1)]],
     uint gid [[thread_position_in_grid]]
 ) {
-    if (gid == 0u) dev_pos[0] += delta;
-}
-
-/// Zero-fills an FP32 buffer of `n_elem` elements on-device.
-kernel void groova_zero_f32(
-    device float* dst [[buffer(0)]],
-    constant uint& n_elem [[buffer(1)]],
-    uint gid [[thread_position_in_grid]]
-) {
-    if (gid < n_elem) dst[gid] = 0.0f;
+    if (gid == 0u) {
+        dev_pos[0] += delta;
+        dev_pos[1] += delta;
+    }
 }
 
 // ============================================================================
@@ -1108,17 +923,6 @@ kernel void groova_kaiser_act1d_f32(
             y[ulong(to) * ulong(channels) + ulong(c)] = acc;
         }
     }
-}
-
-/// Elementwise FP32 residual accumulate `dst[i] = dst[i] + src[i] * scale`.
-kernel void groova_add_scaled_f32(
-    device float* dst [[buffer(0)]],
-    device const float* src [[buffer(1)]],
-    constant uint& n_elem [[buffer(2)]],
-    constant float& scale [[buffer(3)]],
-    uint gid [[thread_position_in_grid]]
-) {
-    if (gid < n_elem) dst[gid] = fma(src[gid], scale, dst[gid]);
 }
 
 /// Elementwise FP32 output bounding (`use_tanh != 0 ? tanh(x) : clamp(x, -1, 1)`).

@@ -33,29 +33,40 @@
     clippy::cast_sign_loss
 )]
 
-use std::{collections::HashMap, io::Cursor, str::FromStr, sync::Arc};
+mod common;
 
+use std::{collections::HashMap, str::FromStr, sync::Arc};
+
+use common::{
+    config::default_vision_config as default_vision_cfg,
+    image::{encode_rgb_image, img_span, make_minimal_png_header as make_ihdr_png},
+    mm_msg, mm_text, msg,
+    tokenizer::{
+        LIFECYCLE_SPECIALS, build_bytelevel_bpe_json, build_guidance_env,
+        build_tokenizer_from_bytes, img_spec, mask_allows,
+    },
+};
 use half::bf16;
 use image::{ImageFormat, Rgb, RgbImage};
 use qwen4_rs_reference::{Rng, bf16 as ref_bf16, ops as ref_ops};
 use serde_json::json;
 use tensa_qwen4::{
     core::{
-        ChatMessage, ChatToolCallMessage, ChatToolFunction, ImageDetail, ImageSpanMeta,
-        MAX_IMAGE_BYTES, MAX_STOP_SEQUENCE_BYTES, MAX_STOP_SEQUENCES, MultimodalChatMessage,
-        MultimodalPart, ReasoningEffort, ResponseConstraint, RuntimeProfile, SamplingParams,
-        ServerConfig, StateId, ToolDefinition, VirtualModelAlias,
+        ChatMessage, ChatToolCallMessage, ChatToolFunction, ImageDetail, MAX_IMAGE_BYTES,
+        MAX_STOP_SEQUENCE_BYTES, MAX_STOP_SEQUENCES, MultimodalPart, ReasoningEffort,
+        ResponseConstraint, RuntimeProfile, SamplingParams, ServerConfig, StateId, ToolDefinition,
+        VirtualModelAlias,
     },
     engine::{
         AdaptiveDFlash2Controller, DFlash2DepthModel, DFlash2WeightFormat, DegenerateLoopDetector,
         MAX_ASPECT_RATIO, MAX_IMAGE_PIXELS, MAX_IMAGE_SIDE, NvmeColdStore, PageAllocOutcome,
-        PageTable, PromptLookupDrafter, Qwen4Config, SamplingConfig, VisionConfig,
-        VisionEmbedCache, VisionEmbedKey, build_zh_en_vocab_keep_ids, compute_chunk_block_pos0,
+        PageTable, PromptLookupDrafter, Qwen4Config, SamplingConfig, VisionEmbedCache,
+        VisionEmbedKey, build_zh_en_vocab_keep_ids, compute_chunk_block_pos0,
         compute_mrope_positions, compute_vision_grid_metadata, decode_and_prepare_qwen4_image,
         parse_lora_tensor_name, prepare_qwen4_image_bytes, smart_resize, validate_snapshot_name,
     },
     tokenizer::{
-        GuidanceFactory, IncrementalDecoder, Qwen4Tokenizer, StreamDelta, StreamEventParser,
+        IncrementalDecoder, Qwen4Tokenizer, StreamDelta, StreamEventParser,
         extract_tool_param_types,
     },
 };
@@ -68,10 +79,6 @@ const TOK_IM_START: u32 = 256;
 const TOK_IM_END: u32 = 257;
 const TOK_THINK_START: u32 = 258;
 const TOK_THINK_END: u32 = 259;
-const TOK_TOOL_START: u32 = 260;
-const TOK_TOOL_END: u32 = 261;
-const TOK_VISION_START: u32 = 262;
-const TOK_VISION_END: u32 = 263;
 const TOK_IMAGE_PAD: u32 = 264;
 const TOK_EOS: u32 = 265;
 
@@ -103,99 +110,12 @@ const LIFECYCLE_CHAT_TEMPLATE: &str = r#"{%- set effort = reasoning_effort | def
     {%- if effort == 'off' -%}{{- '</think>' -}}{%- endif -%}
 {%- endif -%}"#;
 
-fn gpt2_byte_to_unicode() -> HashMap<u8, char> {
-    let mut bs: Vec<u8> = (b'!'..=b'~')
-        .chain(0xA1..=0xAC)
-        .chain(0xAE..=0xFF)
-        .collect();
-    let mut cs: Vec<u32> = bs.iter().map(|&b| u32::from(b)).collect();
-    let mut n = 0_u32;
-    for b in 0_u8..=255 {
-        if !bs.contains(&b) {
-            bs.push(b);
-            cs.push(256 + n);
-            n += 1;
-        }
-    }
-    bs.into_iter()
-        .zip(cs)
-        .map(|(b, c)| (b, char::from_u32(c).expect("valid scalar")))
-        .collect()
-}
-
 fn build_byte_bpe_tokenizer_json(extra_words: &[(&str, u32)]) -> Vec<u8> {
-    let b2u = gpt2_byte_to_unicode();
-    let mut vocab = serde_json::Map::new();
-    for b in 0_u8..=255 {
-        vocab.insert(b2u[&b].to_string(), json!(u32::from(b)));
-    }
-    for &(word, id) in extra_words {
-        let enc: String = word.as_bytes().iter().map(|b| b2u[b]).collect();
-        vocab.insert(enc, json!(id));
-    }
-    let specials = [
-        (TOK_IM_START, "<|im_start|>"),
-        (TOK_IM_END, "<|im_end|>"),
-        (TOK_THINK_START, "<think>"),
-        (TOK_THINK_END, "</think>"),
-        (TOK_TOOL_START, "<tool_call>"),
-        (TOK_TOOL_END, "</tool_call>"),
-        (TOK_VISION_START, "<|vision_start|>"),
-        (TOK_VISION_END, "<|vision_end|>"),
-        (TOK_IMAGE_PAD, "<|image_pad|>"),
-        (TOK_EOS, "<|endoftext|>"),
-    ];
-    let mut added_tokens = Vec::with_capacity(specials.len());
-    for (id, tok) in specials {
-        vocab.insert(tok.to_owned(), json!(id));
-        added_tokens.push(json!({
-            "id": id,
-            "content": tok,
-            "single_word": false,
-            "lstrip": false,
-            "rstrip": false,
-            "normalized": false,
-            "special": true
-        }));
-    }
-    let tok_json = json!({
-        "version": "1.0",
-        "truncation": null,
-        "padding": null,
-        "added_tokens": added_tokens,
-        "normalizer": null,
-        "pre_tokenizer": {
-            "type": "ByteLevel",
-            "add_prefix_space": false,
-            "trim_offsets": true,
-            "use_regex": false
-        },
-        "post_processor": null,
-        "decoder": {
-            "type": "ByteLevel",
-            "add_prefix_space": false,
-            "trim_offsets": true,
-            "use_regex": false
-        },
-        "model": {
-            "type": "BPE",
-            "dropout": null,
-            "unk_token": null,
-            "continuing_subword_prefix": null,
-            "end_of_word_suffix": null,
-            "fuse_unk": false,
-            "byte_fallback": false,
-            "vocab": vocab,
-            "merges": []
-        }
-    });
-    serde_json::to_vec(&tok_json).expect("serialize tokenizer json")
+    build_bytelevel_bpe_json(LIFECYCLE_SPECIALS, extra_words, &[])
 }
 
 fn build_lifecycle_tokenizer() -> Qwen4Tokenizer {
-    let bytes = build_byte_bpe_tokenizer_json(&[]);
-    let hf = tokenizers::Tokenizer::from_bytes(&bytes).expect("parse tokenizer");
-    Qwen4Tokenizer::from_parts(hf, LIFECYCLE_CHAT_TEMPLATE).expect("build Qwen4Tokenizer")
+    build_tokenizer_from_bytes(&build_byte_bpe_tokenizer_json(&[]), LIFECYCLE_CHAT_TEMPLATE)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -263,39 +183,6 @@ fn run_parser_chunks(
     deltas.extend(fin.deltas);
     let matched = parser.matched_stop_sequence().map(str::to_owned);
     (normalize_stream_deltas(deltas), matched)
-}
-
-fn default_vision_cfg() -> VisionConfig {
-    serde_json::from_str("{}").expect("default VisionConfig")
-}
-
-fn crc32_ieee(data: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFF_u32;
-    for &b in data {
-        crc ^= u32::from(b);
-        for _ in 0..8 {
-            crc = if crc & 1 != 0 {
-                (crc >> 1) ^ 0xEDB8_8320
-            } else {
-                crc >> 1
-            };
-        }
-    }
-    !crc
-}
-
-fn make_ihdr_png(width: u32, height: u32) -> Vec<u8> {
-    let mut out = Vec::with_capacity(64);
-    out.extend_from_slice(b"\x89PNG\r\n\x1a\n");
-    let mut ihdr = Vec::with_capacity(17);
-    ihdr.extend_from_slice(b"IHDR");
-    ihdr.extend_from_slice(&width.to_be_bytes());
-    ihdr.extend_from_slice(&height.to_be_bytes());
-    ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
-    out.extend_from_slice(&13_u32.to_be_bytes());
-    out.extend_from_slice(&ihdr);
-    out.extend_from_slice(&crc32_ieee(&ihdr).to_be_bytes());
-    out
 }
 
 // ===========================================================================
@@ -716,11 +603,8 @@ fn test_qwen4_sampling_params_stop_sequence_count_and_byte_size_limits() {
 
 #[test]
 fn test_qwen4_grammar_driver_nested_json_schema_enum_regex_and_deep_rollback() {
-    let bytes = build_byte_bpe_tokenizer_json(&[]);
-    let tmp = tempfile::tempdir().expect("tempdir llg");
-    let tok_path = tmp.path().join("tokenizer.json");
-    std::fs::write(&tok_path, &bytes).expect("write tok");
-    let factory = GuidanceFactory::from_tokenizer_file(&tok_path, Some(TOK_EOS)).expect("factory");
+    let (_tmp, _tok, factory) =
+        build_guidance_env(&build_byte_bpe_tokenizer_json(&[]), Some(TOK_EOS));
     let schema = json!({
         "type": "object",
         "properties": {
@@ -775,11 +659,8 @@ fn test_qwen4_grammar_driver_nested_json_schema_enum_regex_and_deep_rollback() {
 
 #[test]
 fn test_qwen4_grammar_driver_fast_forward_and_zero_mask_recovery() {
-    let bytes = build_byte_bpe_tokenizer_json(&[]);
-    let tmp = tempfile::tempdir().expect("tempdir llg ff");
-    let tok_path = tmp.path().join("tokenizer.json");
-    std::fs::write(&tok_path, &bytes).expect("write tok");
-    let factory = GuidanceFactory::from_tokenizer_file(&tok_path, Some(TOK_EOS)).expect("factory");
+    let (_tmp, _tok, factory) =
+        build_guidance_env(&build_byte_bpe_tokenizer_json(&[]), Some(TOK_EOS));
     let constraint = ResponseConstraint::Regex {
         pattern: r"PREFIX_[0-9]{2}".to_owned(),
     };
@@ -791,9 +672,8 @@ fn test_qwen4_grammar_driver_fast_forward_and_zero_mask_recovery() {
     let tok = build_lifecycle_tokenizer();
     let p_id = tok.encode("P").expect("P")[0];
     let z_id = tok.encode("Z").expect("Z")[0];
-    let allow = |w: &[u32], id: u32| ((w[(id as usize) >> 5] >> (id & 31)) & 1) != 0;
-    assert!(allow(&words, p_id));
-    assert!(!allow(&words, z_id));
+    assert!(mask_allows(&words, p_id));
+    assert!(!mask_allows(&words, z_id));
     let ff = matcher.compute_ff_tokens();
     assert!(
         !ff.is_empty(),
@@ -805,34 +685,11 @@ fn test_qwen4_grammar_driver_fast_forward_and_zero_mask_recovery() {
 fn test_qwen4_multimodal_mismatched_placeholder_counts_and_ordering_rejected() {
     let tok = build_lifecycle_tokenizer();
     // 1 image placeholder in message, but 2 placeholder specs -> must error!
-    let msgs = vec![MultimodalChatMessage {
-        role: "user".to_owned(),
-        parts: vec![
-            MultimodalPart::Image,
-            MultimodalPart::Text {
-                text: "describe".to_owned(),
-            },
-        ],
-        reasoning_content: None,
-        tool_calls: Vec::new(),
-        tool_call_id: None,
-    }];
-    let two_specs = vec![
-        tensa_qwen4::tokenizer::ImagePlaceholderSpec {
-            num_tokens: 4,
-            grid_t: 1,
-            grid_h: 4,
-            grid_w: 4,
-            digest: [1; 32],
-        },
-        tensa_qwen4::tokenizer::ImagePlaceholderSpec {
-            num_tokens: 4,
-            grid_t: 1,
-            grid_h: 4,
-            grid_w: 4,
-            digest: [2; 32],
-        },
-    ];
+    let msgs = vec![mm_msg(
+        "user",
+        vec![MultimodalPart::Image, mm_text("describe")],
+    )];
+    let two_specs = vec![img_spec(4, 4, 4, 1), img_spec(4, 4, 4, 2)];
     assert!(
         tok.encode_multimodal_chat_with_checkpoints(
             &msgs,
@@ -859,35 +716,11 @@ fn test_qwen4_multimodal_mismatched_placeholder_counts_and_ordering_rejected() {
     );
 
     // Out-of-bounds ImageSpanMeta rejected by compute_mrope_positions.
-    let bad_span = [ImageSpanMeta {
-        token_start: 8,
-        num_tokens: 4,
-        grid_t: 1,
-        grid_h: 4,
-        grid_w: 4,
-        digest: [0; 32],
-    }];
+    let bad_span = [img_span(8, 4, 4, 4, 0)];
     assert!(compute_mrope_positions(10, &bad_span, 2, 0).is_err());
 
     // Overlapping spans rejected by compute_mrope_positions.
-    let overlap = [
-        ImageSpanMeta {
-            token_start: 2,
-            num_tokens: 4,
-            grid_t: 1,
-            grid_h: 4,
-            grid_w: 4,
-            digest: [1; 32],
-        },
-        ImageSpanMeta {
-            token_start: 5,
-            num_tokens: 4,
-            grid_t: 1,
-            grid_h: 4,
-            grid_w: 4,
-            digest: [2; 32],
-        },
-    ];
+    let overlap = [img_span(2, 4, 4, 4, 1), img_span(5, 4, 4, 4, 2)];
     assert!(compute_mrope_positions(20, &overlap, 2, 0).is_err());
 }
 
@@ -946,14 +779,8 @@ fn test_qwen4_multimodal_vision_embed_cache_lru_eviction_and_key_collision_isola
     let mut img_b = img_a.clone();
     img_b.put_pixel(0, 0, Rgb([11, 20, 30])); // 1-bit pixel diff
 
-    let mut buf_a = Vec::new();
-    img_a
-        .write_to(&mut Cursor::new(&mut buf_a), ImageFormat::Png)
-        .expect("png a");
-    let mut buf_b = Vec::new();
-    img_b
-        .write_to(&mut Cursor::new(&mut buf_b), ImageFormat::Png)
-        .expect("png b");
+    let buf_a = encode_rgb_image(&img_a, ImageFormat::Png);
+    let buf_b = encode_rgb_image(&img_b, ImageFormat::Png);
     let pa = prepare_qwen4_image_bytes(&buf_a, &vcfg, ImageDetail::Low, None).expect("pa");
     let pb = prepare_qwen4_image_bytes(&buf_b, &vcfg, ImageDetail::Low, None).expect("pb");
 
@@ -1267,30 +1094,9 @@ fn test_qwen4_mrope_positions_0_1_2_3_images_arbitrary_positions_and_chunk_pos0(
 
     // 3 images at start (0..4), middle (7..13), end (16..20).
     let spans = [
-        ImageSpanMeta {
-            token_start: 0,
-            num_tokens: 4,
-            grid_t: 1,
-            grid_h: 4,
-            grid_w: 4,
-            digest: [1; 32],
-        },
-        ImageSpanMeta {
-            token_start: 7,
-            num_tokens: 6,
-            grid_t: 1,
-            grid_h: 4,
-            grid_w: 6,
-            digest: [2; 32],
-        },
-        ImageSpanMeta {
-            token_start: 16,
-            num_tokens: 4,
-            grid_t: 1,
-            grid_h: 4,
-            grid_w: 4,
-            digest: [3; 32],
-        },
+        img_span(0, 4, 4, 4, 1),
+        img_span(7, 6, 4, 6, 2),
+        img_span(16, 4, 4, 4, 3),
     ];
     let m3 = compute_mrope_positions(20, &spans, 2, 0).expect("3 imgs");
     assert_eq!(m3.seq_len, 20);
@@ -1330,13 +1136,6 @@ fn test_qwen4_vision_grid_metadata_multiple_prime_grids_cu_seqlens() {
 #[test]
 fn test_qwen4_chat_template_multi_turn_tool_results_empty_cjk_emoji_rtl() {
     let tok = build_lifecycle_tokenizer();
-    let msg = |role: &str, content: &str| ChatMessage {
-        role: role.to_owned(),
-        content: content.to_owned(),
-        reasoning_content: None,
-        tool_calls: Vec::new(),
-        tool_call_id: None,
-    };
     let msgs = vec![
         msg("developer", "Be brief."),
         msg("user", ""),
@@ -1470,601 +1269,29 @@ mod metal_e2e {
 
     use half::bf16;
     use image::{Rgb, RgbImage};
-    use qwen4_rs_reference::{AffineQuant, Rng};
-    use serde_json::json;
     use tensa_metal::MetalContext;
     use tensa_qwen4::{
         core::{
             DenseBits, ImageDetail, ImageSpanMeta, LmHeadBits, SamplingParams, VisionLoadPolicy,
         },
         engine::{
-            BatchedSlotSampling, GdnStateDtype, ModelCache, ModelLoadOptions,
-            MultimodalPrefillOutcome, PagedKvConfig, QsaKvMode, Qwen4Model, SamplingConfig,
-            StreamStepOutcome, TextConfig, VisionEmbedCache, VisionEmbedKey,
-            prepare_qwen4_rgb_image,
+            GdnStateDtype, ModelCache, ModelLoadOptions, MultimodalPrefillOutcome, PagedKvConfig,
+            QsaKvMode, Qwen4Model, SamplingConfig, StreamStepOutcome, VisionEmbedCache,
+            VisionEmbedKey, prepare_qwen4_rgb_image,
         },
     };
-    use tensa_qwen4_backend::{Backend, CommandList, DeviceBuffer, Placement, Qwen4Kernels};
+    use tensa_qwen4_backend::{Backend, Qwen4Kernels};
 
-    struct SafetensorsBuilder {
-        entries: Vec<String>,
-        payload: Vec<u8>,
-    }
-
-    impl SafetensorsBuilder {
-        fn new() -> Self {
-            Self {
-                entries: Vec::new(),
-                payload: Vec::new(),
-            }
-        }
-
-        fn add_raw(&mut self, name: &str, dtype: &str, shape: &[usize], bytes: &[u8]) {
-            let start = self.payload.len();
-            self.payload.extend_from_slice(bytes);
-            let end = self.payload.len();
-            let shape_s = shape
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(",");
-            self.entries.push(format!(
-                "\"{name}\":{{\"dtype\":\"{dtype}\",\"shape\":[{shape_s}],\"data_offsets\":\
-                 [{start},{end}]}}"
-            ));
-        }
-
-        fn add_bf16(&mut self, name: &str, shape: &[usize], vals: &[f32]) {
-            let mut bytes = Vec::with_capacity(vals.len() * 2);
-            for &v in vals {
-                bytes.extend_from_slice(&bf16::from_f32(v).to_le_bytes());
-            }
-            self.add_raw(name, "BF16", shape, &bytes);
-        }
-
-        fn add_f32(&mut self, name: &str, shape: &[usize], vals: &[f32]) {
-            let mut bytes = Vec::with_capacity(vals.len() * 4);
-            for &v in vals {
-                bytes.extend_from_slice(&v.to_le_bytes());
-            }
-            self.add_raw(name, "F32", shape, &bytes);
-        }
-
-        #[allow(clippy::too_many_arguments)]
-        fn add_quant_2d(
-            &mut self,
-            prefix: &str,
-            rows: usize,
-            cols: usize,
-            bits: u32,
-            group_size: u32,
-            rng: &mut Rng,
-            std: f32,
-        ) {
-            let w = rng.normal(rows * cols, std);
-            let q = AffineQuant::quantize(&w, rows, cols, bits, group_size).expect("quant 2d");
-            let packed_u32_cols = (cols * (bits as usize)) / 32;
-            let groups = cols / (group_size as usize);
-            self.add_raw(
-                &format!("{prefix}.weight"),
-                "U32",
-                &[rows, packed_u32_cols],
-                q.packed(),
-            );
-            let s_bytes: Vec<u8> = q
-                .scales_bits()
-                .iter()
-                .flat_map(|u| u.to_le_bytes())
-                .collect();
-            let b_bytes: Vec<u8> = q
-                .biases_bits()
-                .iter()
-                .flat_map(|u| u.to_le_bytes())
-                .collect();
-            self.add_raw(
-                &format!("{prefix}.scales"),
-                "BF16",
-                &[rows, groups],
-                &s_bytes,
-            );
-            self.add_raw(
-                &format!("{prefix}.biases"),
-                "BF16",
-                &[rows, groups],
-                &b_bytes,
-            );
-        }
-
-        #[allow(clippy::too_many_arguments)]
-        fn add_quant_3d(
-            &mut self,
-            prefix: &str,
-            experts: usize,
-            rows: usize,
-            cols: usize,
-            bits: u32,
-            group_size: u32,
-            rng: &mut Rng,
-            std: f32,
-        ) {
-            let packed_u32_cols = (cols * (bits as usize)) / 32;
-            let groups = cols / (group_size as usize);
-            let mut w_all = Vec::new();
-            let mut s_all = Vec::new();
-            let mut b_all = Vec::new();
-            for _ in 0..experts {
-                let w = rng.normal(rows * cols, std);
-                let q = AffineQuant::quantize(&w, rows, cols, bits, group_size).expect("quant 3d");
-                w_all.extend_from_slice(q.packed());
-                for &u in q.scales_bits() {
-                    s_all.extend_from_slice(&u.to_le_bytes());
-                }
-                for &u in q.biases_bits() {
-                    b_all.extend_from_slice(&u.to_le_bytes());
-                }
-            }
-            self.add_raw(
-                &format!("{prefix}.weight"),
-                "U32",
-                &[experts, rows, packed_u32_cols],
-                &w_all,
-            );
-            self.add_raw(
-                &format!("{prefix}.scales"),
-                "BF16",
-                &[experts, rows, groups],
-                &s_all,
-            );
-            self.add_raw(
-                &format!("{prefix}.biases"),
-                "BF16",
-                &[experts, rows, groups],
-                &b_all,
-            );
-        }
-
-        fn finish(self) -> Vec<u8> {
-            let header = format!("{{{}}}", self.entries.join(","));
-            let hb = header.as_bytes();
-            let mut out = Vec::with_capacity(8 + hb.len() + self.payload.len());
-            out.extend_from_slice(&(hb.len() as u64).to_le_bytes());
-            out.extend_from_slice(hb);
-            out.extend_from_slice(&self.payload);
-            out
-        }
-    }
-
-    fn tiny_text_config() -> TextConfig {
-        serde_json::from_value(json!({
-            "hidden_size": 256,
-            "num_hidden_layers": 2,
-            "vocab_size": 256,
-            "rms_norm_eps": 1e-6,
-            "num_attention_heads": 4,
-            "num_key_value_heads": 2,
-            "head_dim": 256,
-            "linear_num_key_heads": 2,
-            "linear_num_value_heads": 4,
-            "linear_key_head_dim": 128,
-            "linear_value_head_dim": 128,
-            "linear_conv_kernel_dim": 4,
-            "num_experts": 32,
-            "num_experts_per_tok": 8,
-            "moe_intermediate_size": 128,
-            "shared_expert_intermediate_size": 128,
-            "layer_types": ["linear_attention", "full_attention"],
-            "indexer_n_heads": 4,
-            "indexer_head_dim": 128,
-            "indexer_compress_ratio": 4,
-            "indexer_budget": 2048,
-            "hc_count": 4,
-            "hc_lowrank_dim": 64,
-            "ple_layer_ids": [],
-            "ngram_size": 3,
-            "heads_per_ngram": 4,
-            "eos_token_id": [255],
-            "rope_parameters": {
-                "partial_rotary_factor": 0.25,
-                "rope_theta": 1_000_000.0
-            }
-        }))
-        .expect("tiny TextConfig")
-    }
-
-    fn write_tiny_qwen4_checkpoint(dir: &Path, seed: u64, with_vision: bool) -> TextConfig {
-        let tc = tiny_text_config();
-        let mut cfg_json = json!({
-            "text_config": {
-                "hidden_size": tc.hidden_size,
-                "num_hidden_layers": tc.num_hidden_layers,
-                "vocab_size": tc.vocab_size,
-                "rms_norm_eps": tc.rms_norm_eps,
-                "num_attention_heads": tc.num_attention_heads,
-                "num_key_value_heads": tc.num_key_value_heads,
-                "head_dim": tc.head_dim,
-                "linear_num_key_heads": tc.linear_num_key_heads,
-                "linear_num_value_heads": tc.linear_num_value_heads,
-                "linear_key_head_dim": tc.linear_key_head_dim,
-                "linear_value_head_dim": tc.linear_value_head_dim,
-                "linear_conv_kernel_dim": tc.linear_conv_kernel_dim,
-                "num_experts": tc.num_experts,
-                "num_experts_per_tok": tc.num_experts_per_tok,
-                "moe_intermediate_size": tc.moe_intermediate_size,
-                "shared_expert_intermediate_size": tc.shared_expert_intermediate_size,
-                "layer_types": tc.layer_types,
-                "indexer_n_heads": tc.indexer_n_heads,
-                "indexer_head_dim": tc.indexer_head_dim,
-                "indexer_compress_ratio": tc.indexer_compress_ratio,
-                "indexer_budget": tc.indexer_budget,
-                "hc_count": tc.hc_count,
-                "hc_lowrank_dim": tc.hc_lowrank_dim,
-                "ple_layer_ids": [],
-                "eos_token_id": [255],
-                "rope_parameters": {
-                    "partial_rotary_factor": 0.25,
-                    "rope_theta": 1_000_000.0
-                }
-            },
-            "image_token_id": 250,
-            "vision_start_token_id": 251,
-            "vision_end_token_id": 252,
-            "quantization": { "bits": 4, "group_size": 64 }
-        });
-
-        let vd = 128_usize;
-        let v_inter = 256_usize;
-        let v_heads = 2_usize;
-        let v_pos = 16_usize; // 4x4 grid
-        let v_patch = 16_usize;
-        let v_tpatch = 2_usize;
-        let v_merge = 2_usize;
-        if with_vision {
-            cfg_json["vision_config"] = json!({
-                "depth": 1,
-                "hidden_size": vd,
-                "intermediate_size": v_inter,
-                "num_heads": v_heads,
-                "in_channels": 3,
-                "patch_size": v_patch,
-                "spatial_merge_size": v_merge,
-                "temporal_patch_size": v_tpatch,
-                "out_hidden_size": tc.hidden_size,
-                "num_position_embeddings": v_pos,
-                "hidden_act": "gelu_pytorch_tanh"
-            });
-        }
-
-        std::fs::write(
-            dir.join("config.json"),
-            serde_json::to_vec(&cfg_json).expect("cfg"),
-        )
-        .expect("write cfg");
-
-        let mut rng = Rng::new(seed);
-        let mut st = SafetensorsBuilder::new();
-        let d = tc.hidden_size as usize;
-        let hc = tc.hc_count as usize;
-        let hc_d = hc * d;
-        let lr = tc.hc_lowrank_dim as usize;
-        let v = tc.vocab_size as usize;
-        let e = tc.num_experts as usize;
-        let moe_i = tc.moe_intermediate_size as usize;
-        let sh_i = tc.shared_expert_intermediate_size as usize;
-
-        st.add_quant_2d("model.embed_tokens", v, d, 4, 64, &mut rng, 0.2);
-        st.add_quant_2d("lm_head", v, d, 6, 64, &mut rng, 0.15);
-
-        let add_hc = |st: &mut SafetensorsBuilder, pfx: &str, emit_inj: bool, rng: &mut Rng| {
-            st.add_bf16(&format!("{pfx}.hc_norm.weight"), &[hc_d], &vec![1.0; hc_d]);
-            st.add_quant_2d(
-                &format!("{pfx}.input_mix_weight_down"),
-                lr,
-                hc_d,
-                8,
-                64,
-                rng,
-                0.08,
-            );
-            if emit_inj {
-                st.add_quant_2d(
-                    &format!("{pfx}.block_inject_weight"),
-                    hc,
-                    hc_d,
-                    8,
-                    64,
-                    rng,
-                    0.08,
-                );
-            }
-            st.add_quant_2d(
-                &format!("{pfx}.input_mix_weight_up"),
-                hc_d,
-                lr,
-                8,
-                64,
-                rng,
-                0.08,
-            );
-        };
-
-        for li in 0..tc.num_hidden_layers {
-            let lp = format!("model.layers.{li}");
-            add_hc(
-                &mut st,
-                &format!("{lp}.attn_hyper_connection"),
-                true,
-                &mut rng,
-            );
-            if tc.is_full_attention(li) {
-                let sp = format!("{lp}.self_attn");
-                let hq = tc.num_attention_heads as usize;
-                let hk = tc.num_key_value_heads as usize;
-                let hd = tc.head_dim as usize;
-                let idx_dim = ((tc.indexer_n_heads + 1) * tc.indexer_head_dim) as usize;
-                st.add_quant_2d(
-                    &format!("{sp}.q_proj"),
-                    2 * hq * hd,
-                    d,
-                    8,
-                    64,
-                    &mut rng,
-                    0.08,
-                );
-                st.add_quant_2d(&format!("{sp}.k_proj"), hk * hd, d, 8, 64, &mut rng, 0.08);
-                st.add_quant_2d(&format!("{sp}.v_proj"), hk * hd, d, 8, 64, &mut rng, 0.08);
-                st.add_quant_2d(
-                    &format!("{sp}.indexer.index_qk_proj"),
-                    idx_dim,
-                    d,
-                    8,
-                    64,
-                    &mut rng,
-                    0.08,
-                );
-                st.add_bf16(&format!("{sp}.q_norm.weight"), &[hd], &vec![1.0; hd]);
-                st.add_bf16(&format!("{sp}.k_norm.weight"), &[hd], &vec![1.0; hd]);
-                let idxd = tc.indexer_head_dim as usize;
-                st.add_bf16(
-                    &format!("{sp}.indexer.q_layernorm.weight"),
-                    &[idxd],
-                    &vec![1.0; idxd],
-                );
-                st.add_bf16(
-                    &format!("{sp}.indexer.k_layernorm.weight"),
-                    &[idxd],
-                    &vec![1.0; idxd],
-                );
-                st.add_quant_2d(&format!("{sp}.o_proj"), d, hq * hd, 8, 64, &mut rng, 0.08);
-            } else {
-                let gp = format!("{lp}.linear_attn");
-                let hk = tc.linear_num_key_heads as usize;
-                let hv = tc.linear_num_value_heads as usize;
-                let kd = tc.linear_key_head_dim as usize;
-                let vd_g = tc.linear_value_head_dim as usize;
-                let conv_dim = (2 * hk + hv) * kd;
-                let conv_k = tc.linear_conv_kernel_dim as usize;
-                st.add_quant_2d(
-                    &format!("{gp}.in_proj_qkv"),
-                    conv_dim,
-                    d,
-                    8,
-                    64,
-                    &mut rng,
-                    0.08,
-                );
-                st.add_quant_2d(
-                    &format!("{gp}.in_proj_z"),
-                    hv * vd_g,
-                    d,
-                    8,
-                    64,
-                    &mut rng,
-                    0.08,
-                );
-                st.add_quant_2d(&format!("{gp}.in_proj_b"), hv, d, 8, 64, &mut rng, 0.08);
-                st.add_quant_2d(&format!("{gp}.in_proj_a"), hv, d, 8, 64, &mut rng, 0.08);
-                let cw = rng.normal(conv_dim * conv_k, 0.1);
-                st.add_bf16(&format!("{gp}.conv1d.weight"), &[conv_dim, conv_k], &cw);
-                st.add_f32(&format!("{gp}.A_log"), &[hv], &vec![-1.0_f32; hv]);
-                st.add_bf16(&format!("{gp}.dt_bias"), &[hv], &vec![0.1_f32; hv]);
-                st.add_bf16(&format!("{gp}.norm.weight"), &[vd_g], &vec![1.0_f32; vd_g]);
-                st.add_quant_2d(
-                    &format!("{gp}.out_proj"),
-                    d,
-                    hv * vd_g,
-                    8,
-                    64,
-                    &mut rng,
-                    0.08,
-                );
-            }
-
-            add_hc(
-                &mut st,
-                &format!("{lp}.mlp_hyper_connection"),
-                true,
-                &mut rng,
-            );
-            let mp = format!("{lp}.mlp");
-            let gw = rng.normal(e * d, 0.1);
-            st.add_bf16(&format!("{mp}.gate.weight"), &[e, d], &gw);
-            st.add_quant_3d(
-                &format!("{mp}.switch_mlp.gate_proj"),
-                e,
-                moe_i,
-                d,
-                4,
-                64,
-                &mut rng,
-                0.08,
-            );
-            st.add_quant_3d(
-                &format!("{mp}.switch_mlp.up_proj"),
-                e,
-                moe_i,
-                d,
-                4,
-                64,
-                &mut rng,
-                0.08,
-            );
-            st.add_quant_3d(
-                &format!("{mp}.switch_mlp.down_proj"),
-                e,
-                d,
-                moe_i,
-                4,
-                64,
-                &mut rng,
-                0.08,
-            );
-            st.add_quant_2d(
-                &format!("{mp}.shared_expert.gate_proj"),
-                sh_i,
-                d,
-                8,
-                64,
-                &mut rng,
-                0.08,
-            );
-            st.add_quant_2d(
-                &format!("{mp}.shared_expert.up_proj"),
-                sh_i,
-                d,
-                8,
-                64,
-                &mut rng,
-                0.08,
-            );
-            st.add_quant_2d(
-                &format!("{mp}.shared_expert.down_proj"),
-                d,
-                sh_i,
-                8,
-                64,
-                &mut rng,
-                0.08,
-            );
-            st.add_quant_2d(
-                &format!("{mp}.shared_expert_gate"),
-                1,
-                d,
-                8,
-                64,
-                &mut rng,
-                0.08,
-            );
-        }
-        add_hc(&mut st, "model.hyper_connection_mixer", false, &mut rng);
-
-        if with_vision {
-            let pfx = "vision_tower";
-            let patch_dim = 3 * v_tpatch * v_patch * v_patch;
-            let pe_w = rng.normal(vd * patch_dim, 0.05);
-            st.add_bf16(
-                &format!("{pfx}.patch_embed.proj.weight"),
-                &[vd, 3, v_tpatch, v_patch, v_patch],
-                &pe_w,
-            );
-            st.add_bf16(
-                &format!("{pfx}.patch_embed.proj.bias"),
-                &[vd],
-                &vec![0.0_f32; vd],
-            );
-            let pos_w = rng.normal(v_pos * vd, 0.05);
-            st.add_bf16(&format!("{pfx}.pos_embed.weight"), &[v_pos, vd], &pos_w);
-
-            let bp = format!("{pfx}.blocks.0");
-            st.add_bf16(&format!("{bp}.norm1.weight"), &[vd], &vec![1.0; vd]);
-            st.add_bf16(&format!("{bp}.norm1.bias"), &[vd], &vec![0.0; vd]);
-            st.add_bf16(&format!("{bp}.norm2.weight"), &[vd], &vec![1.0; vd]);
-            st.add_bf16(&format!("{bp}.norm2.bias"), &[vd], &vec![0.0; vd]);
-            let qkv_w = rng.normal(3 * vd * vd, 0.06);
-            st.add_bf16(&format!("{bp}.attn.qkv.weight"), &[3 * vd, vd], &qkv_w);
-            st.add_bf16(
-                &format!("{bp}.attn.qkv.bias"),
-                &[3 * vd],
-                &vec![0.0; 3 * vd],
-            );
-            let proj_w = rng.normal(vd * vd, 0.06);
-            st.add_bf16(&format!("{bp}.attn.proj.weight"), &[vd, vd], &proj_w);
-            st.add_bf16(&format!("{bp}.attn.proj.bias"), &[vd], &vec![0.0; vd]);
-            let fc1_w = rng.normal(v_inter * vd, 0.06);
-            st.add_bf16(
-                &format!("{bp}.mlp.linear_fc1.weight"),
-                &[v_inter, vd],
-                &fc1_w,
-            );
-            st.add_bf16(
-                &format!("{bp}.mlp.linear_fc1.bias"),
-                &[v_inter],
-                &vec![0.0; v_inter],
-            );
-            let fc2_w = rng.normal(vd * v_inter, 0.06);
-            st.add_bf16(
-                &format!("{bp}.mlp.linear_fc2.weight"),
-                &[vd, v_inter],
-                &fc2_w,
-            );
-            st.add_bf16(&format!("{bp}.mlp.linear_fc2.bias"), &[vd], &vec![0.0; vd]);
-
-            let merger_in = vd * v_merge * v_merge;
-            let mp = format!("{pfx}.merger");
-            st.add_bf16(&format!("{mp}.norm.weight"), &[vd], &vec![1.0; vd]);
-            st.add_bf16(&format!("{mp}.norm.bias"), &[vd], &vec![0.0; vd]);
-            let mfc1_w = rng.normal(merger_in * merger_in, 0.05);
-            st.add_bf16(
-                &format!("{mp}.linear_fc1.weight"),
-                &[merger_in, merger_in],
-                &mfc1_w,
-            );
-            st.add_bf16(
-                &format!("{mp}.linear_fc1.bias"),
-                &[merger_in],
-                &vec![0.0; merger_in],
-            );
-            let mfc2_w = rng.normal(d * merger_in, 0.05);
-            st.add_bf16(&format!("{mp}.linear_fc2.weight"), &[d, merger_in], &mfc2_w);
-            st.add_bf16(&format!("{mp}.linear_fc2.bias"), &[d], &vec![0.0; d]);
-        }
-
-        std::fs::write(dir.join("model.safetensors"), st.finish())
-            .expect("write model.safetensors");
-        tc
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn write_peft_lora_dir(
-        dir: &Path,
-        targets: &[(usize, &str, usize, usize)],
-        rank: usize,
-        lora_alpha: f32,
-        seed: u64,
-    ) {
-        std::fs::write(
-            dir.join("adapter_config.json"),
-            format!(r#"{{"r": {rank}, "lora_alpha": {lora_alpha}}}"#),
-        )
-        .expect("write adapter_config.json");
-        let mut rng = Rng::new(seed);
-        let mut st = SafetensorsBuilder::new();
-        for &(layer_idx, proj, in_dim, out_dim) in targets {
-            let a_vals = rng.normal(rank * in_dim, 0.4);
-            let b_vals = rng.normal(out_dim * rank, 0.4);
-            st.add_f32(
-                &format!("model.layers.{layer_idx}.{proj}.lora_A.weight"),
-                &[rank, in_dim],
-                &a_vals,
-            );
-            st.add_f32(
-                &format!("model.layers.{layer_idx}.{proj}.lora_B.weight"),
-                &[out_dim, rank],
-                &b_vals,
-            );
-        }
-        std::fs::write(dir.join("adapter_model.safetensors"), st.finish())
-            .expect("write adapter_model.safetensors");
-    }
+    use super::common::{
+        ckpt::{write_peft_lora_random as write_peft_lora_dir, write_tiny_qwen4_checkpoint},
+        cosine_sim_f32,
+        image::{img_span, make_image_span},
+        max_abs_diff_f32,
+        metal::{
+            assert_logits_close, collect_stream_tokens, decode_greedy_n,
+            forward_chunks_logits_and_argmax, greedy_slot,
+        },
+    };
 
     struct LockedRef<'a, T> {
         _guard: MutexGuard<'a, ()>,
@@ -2092,6 +1319,18 @@ mod metal_e2e {
         Arc::clone(CTX.get_or_init(|| Arc::new(MetalContext::open().expect("open MetalContext"))))
     }
 
+    fn load_model_with(
+        dir: &Path,
+        configure: impl FnOnce(&mut ModelLoadOptions),
+    ) -> Qwen4Model<MetalContext> {
+        let mut opts = ModelLoadOptions {
+            include_mtp: false,
+            ..Default::default()
+        };
+        configure(&mut opts);
+        Qwen4Model::from_dir_on(shared_metal_ctx(), dir, &opts).expect("load Qwen4Model")
+    }
+
     struct SharedQwen4Fixture {
         dir: tempfile::TempDir,
         model: Qwen4Model<MetalContext>,
@@ -2108,12 +1347,9 @@ mod metal_e2e {
             let _tc = write_tiny_qwen4_checkpoint(dir.path(), 0xD49_0001, false);
             let ctx = shared_metal_ctx();
             let pipes = Qwen4Kernels::load(ctx.as_ref()).expect("load pipes");
-            let opts = ModelLoadOptions {
-                include_mtp: false,
-                kv_snapshot_dir: Some(snapshot_dir.path().to_path_buf()),
-                ..Default::default()
-            };
-            let model = Qwen4Model::from_dir_on(ctx, dir.path(), &opts).expect("load shared model");
+            let model = load_model_with(dir.path(), |o| {
+                o.kv_snapshot_dir = Some(snapshot_dir.path().to_path_buf());
+            });
             SharedQwen4Fixture {
                 dir,
                 model,
@@ -2138,97 +1374,15 @@ mod metal_e2e {
         let inner = FIX.get_or_init(|| {
             let dir = tempfile::tempdir().expect("tempdir shared mm");
             let _tc = write_tiny_qwen4_checkpoint(dir.path(), 0xD49_0002, true);
-            let ctx = shared_metal_ctx();
-            let opts = ModelLoadOptions {
-                include_mtp: false,
-                vision_policy: VisionLoadPolicy::Eager,
-                ..Default::default()
-            };
-            let model = Qwen4Model::from_dir_on(ctx, dir.path(), &opts).expect("load mm model");
+            let model = load_model_with(dir.path(), |o| {
+                o.vision_policy = VisionLoadPolicy::Eager;
+            });
             assert!(model.supports_vision());
             SharedMultimodalFixture { dir, model }
         });
         LockedRef {
             _guard: guard,
             inner,
-        }
-    }
-
-    /// Runs `tokens` through `model` into `cache` in chunks of `chunk_size`, capturing the exact
-    /// final-position BF16 logits (converted to f32) and greedy argmax token ID.
-    fn forward_chunks_logits_and_argmax(
-        model: &Qwen4Model<MetalContext>,
-        pipes: &Qwen4Kernels<MetalContext>,
-        tokens: &[u32],
-        chunk_size: usize,
-        cache: &mut ModelCache<MetalContext>,
-    ) -> (Vec<f32>, u32) {
-        let vocab = model.config().text_config.vocab_size as usize;
-        let max_s = u32::try_from(chunk_size.max(1).min(tokens.len().max(1))).unwrap_or(1);
-        let scratch = model
-            .new_scratch_for_ctx(max_s, cache.max_ctx)
-            .expect("scratch");
-        let mut ids_buf = model
-            .ctx()
-            .alloc_buffer((max_s as usize) * 4, Placement::Host)
-            .expect("ids_buf");
-        let out_tok_buf = model
-            .ctx()
-            .alloc_buffer(4, Placement::Host)
-            .expect("out_tok");
-        let logits_host = model
-            .ctx()
-            .alloc_buffer(vocab * 2, Placement::Host)
-            .expect("logits_host");
-
-        let total_chunks = tokens.chunks(chunk_size.max(1)).len();
-        for (ci, chunk) in tokens.chunks(chunk_size.max(1)).enumerate() {
-            let i32s: Vec<i32> = chunk.iter().map(|&t| t as i32).collect();
-            ids_buf.write_slice(&i32s).expect("write ids");
-            let mut batch = model.ctx().begin_concurrent_batch(true).expect("batch");
-            model
-                .encode_forward_and_argmax(
-                    &mut batch,
-                    ids_buf.view(),
-                    chunk.len() as u32,
-                    cache,
-                    &scratch,
-                    out_tok_buf.view(),
-                    true,
-                )
-                .expect("encode_forward_and_argmax");
-            if ci + 1 == total_chunks {
-                let logits_view = scratch.arena.view(scratch.logits).expect("logits view");
-                pipes
-                    .copy_bf16_slice(
-                        &mut batch,
-                        logits_view,
-                        logits_host.view(),
-                        0,
-                        0,
-                        vocab as u32,
-                    )
-                    .expect("copy logits");
-                batch.barrier().expect("barrier");
-            }
-            batch.commit_and_wait().expect("commit");
-        }
-        let tok = out_tok_buf.to_vec::<u32>().expect("read tok")[0];
-        let logits: Vec<f32> = logits_host
-            .to_vec::<bf16>()
-            .expect("read logits")
-            .into_iter()
-            .map(bf16::to_f32)
-            .collect();
-        (logits, tok)
-    }
-
-    fn greedy_slot<'a>() -> BatchedSlotSampling<'a, MetalContext> {
-        BatchedSlotSampling {
-            sampling: SamplingConfig::default(),
-            step_seed: 0,
-            penalty_bufs: None,
-            grammar_mask: None,
         }
     }
 
@@ -2241,40 +1395,44 @@ mod metal_e2e {
             .expect("prepare_qwen4_rgb_image")
     }
 
-    fn max_abs_diff_f32(a: &[f32], b: &[f32]) -> f32 {
-        assert_eq!(a.len(), b.len());
-        a.iter()
-            .zip(b.iter())
-            .map(|(x, y)| (x - y).abs())
-            .fold(0.0_f32, f32::max)
-    }
-
-    fn cosine_sim_f32(a: &[f32], b: &[f32]) -> f64 {
-        let (mut dot, mut na, mut nb) = (0.0_f64, 0.0_f64, 0.0_f64);
-        for (&x, &y) in a.iter().zip(b.iter()) {
-            let (xf, yf) = (f64::from(x), f64::from(y));
-            dot += xf * yf;
-            na += xf * xf;
-            nb += yf * yf;
-        }
-        dot / (na.sqrt() * nb.sqrt()).max(1e-12)
-    }
-
-    fn decode_greedy_n(
+    fn prefill_prefix(
         model: &Qwen4Model<MetalContext>,
-        pipes: &Qwen4Kernels<MetalContext>,
-        cache: &mut ModelCache<MetalContext>,
-        first_tok: u32,
-        n: usize,
-    ) -> Vec<u32> {
-        let mut out = vec![first_tok];
-        let mut cur = first_tok;
-        for _ in 1..n {
-            let (_, nxt) = forward_chunks_logits_and_argmax(model, pipes, &[cur], 1, cache);
-            out.push(nxt);
-            cur = nxt;
+        prefix: &[u32],
+        ctx_len: u32,
+    ) -> ModelCache<MetalContext> {
+        let mut cache = model.new_contiguous_cache(ctx_len).expect("cache");
+        let cancel = AtomicBool::new(false);
+        model
+            .prefill_only(prefix, &mut cache, &cancel)
+            .expect("prefill");
+        cache
+    }
+
+    fn assert_20cycle_zero_leak<T: PartialEq + std::fmt::Debug>(
+        model: &Qwen4Model<MetalContext>,
+        label: &str,
+        mut body: impl FnMut(usize) -> T,
+    ) {
+        let mut first = None;
+        let mut last = None;
+        let mut warmup_bytes = 0_usize;
+        for cycle in 0..20_usize {
+            let val = body(cycle);
+            if cycle == 0 {
+                first = Some(val);
+            } else if cycle == 19 {
+                last = Some(val);
+            }
+            if cycle == 3 {
+                warmup_bytes = model.current_allocated_bytes();
+            }
         }
-        out
+        let end_bytes = model.current_allocated_bytes();
+        assert_eq!(first, last, "{label}: cycle 20 diverged from cycle 1");
+        assert!(
+            end_bytes <= warmup_bytes.saturating_add(4 * 1024 * 1024),
+            "possible GPU leak in {label}: warmup={warmup_bytes}, end={end_bytes}"
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -2305,18 +1463,8 @@ mod metal_e2e {
         assert!(l_full.iter().all(|v| v.is_finite()));
         assert!(l_step.iter().all(|v| v.is_finite()));
         assert!(l_chk3.iter().all(|v| v.is_finite()));
-        let d_step = max_abs_diff_f32(&l_full, &l_step);
-        let d_chk3 = max_abs_diff_f32(&l_full, &l_chk3);
-        let c_step = cosine_sim_f32(&l_full, &l_step);
-        let c_chk3 = cosine_sim_f32(&l_full, &l_chk3);
-        assert!(
-            d_step < 0.25 && c_step > 0.995,
-            "full vs 1-by-1 logit diff={d_step} cos={c_step} t=({t_full},{t_step})"
-        );
-        assert!(
-            d_chk3 < 0.25 && c_chk3 > 0.995,
-            "full vs chunk3 logit diff={d_chk3} cos={c_chk3} t=({t_full},{t_chk3})"
-        );
+        assert_logits_close(&l_full, &l_step, 0.25, 0.995, "full vs 1-by-1");
+        assert_logits_close(&l_full, &l_chk3, 0.25, 0.995, "full vs chunk3");
         assert_eq!(t_full, t_step, "full vs 1-by-1 greedy token diverged");
         assert_eq!(t_full, t_chk3, "full vs chunk3 greedy token diverged");
     }
@@ -2342,12 +1490,8 @@ mod metal_e2e {
         let (l_chk13, t_chk13) =
             forward_chunks_logits_and_argmax(&fix.model, &fix.pipes, &prompt, 13, &mut c_chk13);
 
-        assert!(
-            max_abs_diff_f32(&l_full, &l_chk7) < 0.25 && cosine_sim_f32(&l_full, &l_chk7) > 0.995
-        );
-        assert!(
-            max_abs_diff_f32(&l_full, &l_chk13) < 0.25 && cosine_sim_f32(&l_full, &l_chk13) > 0.995
-        );
+        assert_logits_close(&l_full, &l_chk7, 0.25, 0.995, "full vs chunk7");
+        assert_logits_close(&l_full, &l_chk13, 0.25, 0.995, "full vs chunk13");
         assert_eq!(t_full, t_chk7);
         assert_eq!(t_full, t_chk13);
     }
@@ -2417,13 +1561,9 @@ mod metal_e2e {
     #[test]
     fn test_metal_qwen4_3way_kv_equiv_gdn_int8_per_row_mode() {
         let fix = shared_text_fixture();
-        let ctx = shared_metal_ctx();
-        let opts = ModelLoadOptions {
-            include_mtp: false,
-            gdn_state_dtype: GdnStateDtype::Int8PerRow,
-            ..Default::default()
-        };
-        let model = Qwen4Model::from_dir_on(ctx, fix.dir.path(), &opts).expect("load int8 model");
+        let model = load_model_with(fix.dir.path(), |o| {
+            o.gdn_state_dtype = GdnStateDtype::Int8PerRow;
+        });
         let prompt: Vec<u32> = (1..=18).map(|i| (i * 9 + 2) % 235 + 1).collect();
 
         let mut c_full = model.new_contiguous_cache(128).expect("int8 full");
@@ -2622,17 +1762,9 @@ mod metal_e2e {
     #[test]
     fn test_metal_qwen4_dense_bits_native_vs_6bit_vs_4bit_quant_error_budget() {
         let fix = shared_text_fixture();
-        let ctx = shared_metal_ctx();
         let prompt = [3_u32, 11, 27, 45, 88, 120];
-
         let run_bits = |bits: DenseBits| -> (Vec<f32>, u32) {
-            let opts = ModelLoadOptions {
-                include_mtp: false,
-                dense_bits: bits,
-                ..Default::default()
-            };
-            let m = Qwen4Model::from_dir_on(Arc::clone(&ctx), fix.dir.path(), &opts)
-                .expect("load dense_bits");
+            let m = load_model_with(fix.dir.path(), |o| o.dense_bits = bits);
             let mut c = m.new_contiguous_cache(64).expect("cache");
             forward_chunks_logits_and_argmax(&m, &fix.pipes, &prompt, prompt.len(), &mut c)
         };
@@ -2677,11 +1809,7 @@ mod metal_e2e {
         let cold_gen_a = decode_greedy_n(&fix.model, &fix.pipes, &mut c_cold_a, cold_tok_a, 5);
 
         // Shared prefix cache primed once.
-        let mut shared_prefix = fix.model.new_contiguous_cache(128).expect("shared");
-        let cancel = AtomicBool::new(false);
-        fix.model
-            .prefill_only(&sys_prefix, &mut shared_prefix, &cancel)
-            .expect("prefill shared");
+        let shared_prefix = prefill_prefix(&fix.model, &sys_prefix, 128);
 
         // 20-turn interleaving across Tenants A, B, C (including mid-turn aborts & resets).
         for turn in 0..20_usize {
@@ -2767,22 +1895,14 @@ mod metal_e2e {
             .expect("after a");
         assert_eq!(after_a.token_ids, base_a.token_ids);
         fix.model.reset_cache(&mut cb, 128).expect("reset cb");
-        let mut streamed = Vec::new();
-        fix.model
-            .generate_streaming_with_cache(
-                &mut cb,
-                &prompt_a,
-                6,
-                &[255],
-                0,
-                SamplingConfig::default(),
-                None,
-                |t| {
-                    streamed.push(t);
-                    ControlFlow::Continue(())
-                },
-            )
-            .expect("stream reused");
+        let (streamed, _) = collect_stream_tokens(
+            &fix.model,
+            &mut cb,
+            &prompt_a,
+            6,
+            &[255],
+            SamplingConfig::default(),
+        );
         assert_eq!(streamed, base_a.token_ids);
     }
 
@@ -2844,11 +1964,7 @@ mod metal_e2e {
         let suf_a = [31_u32, 32, 33, 34];
         let suf_b = [91_u32, 92, 93, 94, 95];
 
-        let mut p_cache = fix.model.new_contiguous_cache(128).expect("p");
-        let cancel = AtomicBool::new(false);
-        fix.model
-            .prefill_only(&prefix, &mut p_cache, &cancel)
-            .expect("prefill");
+        let mut p_cache = prefill_prefix(&fix.model, &prefix, 128);
         let _saved = fix
             .model
             .compress_cache_for_prefix(&mut p_cache)
@@ -2896,11 +2012,7 @@ mod metal_e2e {
         let suffix = [40_u32, 41, 42, 43];
 
         // Uninterrupted run.
-        let mut c_unint = fix.model.new_contiguous_cache(128).expect("unint");
-        let cancel = AtomicBool::new(false);
-        fix.model
-            .prefill_only(&prefix, &mut c_unint, &cancel)
-            .expect("prefill a");
+        let mut c_unint = prefill_prefix(&fix.model, &prefix, 128);
         fix.model
             .save_cache_snapshot(&mut c_unint, &prefix, "tenant_a_d49", true)
             .expect("save snapshot");
@@ -3244,15 +2356,7 @@ mod metal_e2e {
             if pos != "end" {
                 ids.extend_from_slice(&[11, 12, 13]);
             }
-            let span = ImageSpanMeta {
-                token_start,
-                num_tokens: vis_toks,
-                grid_t: prep.grid_t,
-                grid_h: prep.grid_h,
-                grid_w: prep.grid_w,
-                digest: prep.digest,
-            };
-            (ids, vec![span])
+            (ids, vec![make_image_span(token_start, &prep)])
         };
 
         for pos in ["start", "middle", "end"] {
@@ -3281,24 +2385,7 @@ mod metal_e2e {
         let s2 = ids2.len();
         ids2.extend(std::iter::repeat_n(250, p2.num_vision_tokens));
         ids2.extend_from_slice(&[3, 4]);
-        let spans2 = [
-            ImageSpanMeta {
-                token_start: s1,
-                num_tokens: p1.num_vision_tokens,
-                grid_t: p1.grid_t,
-                grid_h: p1.grid_h,
-                grid_w: p1.grid_w,
-                digest: p1.digest,
-            },
-            ImageSpanMeta {
-                token_start: s2,
-                num_tokens: p2.num_vision_tokens,
-                grid_t: p2.grid_t,
-                grid_h: p2.grid_h,
-                grid_w: p2.grid_w,
-                digest: p2.digest,
-            },
-        ];
+        let spans2 = [make_image_span(s1, &p1), make_image_span(s2, &p2)];
         let r2a = mm
             .model
             .generate_with_images_greedy(&ids2, &spans2, &[p1.clone(), p2.clone()], 4)
@@ -3320,30 +2407,9 @@ mod metal_e2e {
         let a3 = ids3.len();
         ids3.extend(std::iter::repeat_n(250, p3.num_vision_tokens));
         let spans3 = [
-            ImageSpanMeta {
-                token_start: a1,
-                num_tokens: p1.num_vision_tokens,
-                grid_t: p1.grid_t,
-                grid_h: p1.grid_h,
-                grid_w: p1.grid_w,
-                digest: p1.digest,
-            },
-            ImageSpanMeta {
-                token_start: a2,
-                num_tokens: p2.num_vision_tokens,
-                grid_t: p2.grid_t,
-                grid_h: p2.grid_h,
-                grid_w: p2.grid_w,
-                digest: p2.digest,
-            },
-            ImageSpanMeta {
-                token_start: a3,
-                num_tokens: p3.num_vision_tokens,
-                grid_t: p3.grid_t,
-                grid_h: p3.grid_h,
-                grid_w: p3.grid_w,
-                digest: p3.digest,
-            },
+            make_image_span(a1, &p1),
+            make_image_span(a2, &p2),
+            make_image_span(a3, &p3),
         ];
         let r3 = mm
             .model
@@ -3432,14 +2498,7 @@ mod metal_e2e {
         let token_start = ids.len();
         ids.extend(std::iter::repeat_n(250, prep.num_vision_tokens));
         ids.extend_from_slice(&[5, 6, 7, 8, 9, 10]);
-        let spans = [ImageSpanMeta {
-            token_start,
-            num_tokens: prep.num_vision_tokens,
-            grid_t: prep.grid_t,
-            grid_h: prep.grid_h,
-            grid_w: prep.grid_w,
-            digest: prep.digest,
-        }];
+        let spans = [make_image_span(token_start, &prep)];
         let mut sampling = SamplingParams::default();
         sampling.temperature = 0.0;
         sampling.max_tokens = 4;
@@ -3473,14 +2532,7 @@ mod metal_e2e {
         prefix_ids.extend_from_slice(&[4, 5]);
         let mut full_ids = prefix_ids.clone();
         full_ids.extend_from_slice(&[6, 7, 8, 9]);
-        let spans = [ImageSpanMeta {
-            token_start,
-            num_tokens: prep.num_vision_tokens,
-            grid_t: prep.grid_t,
-            grid_h: prep.grid_h,
-            grid_w: prep.grid_w,
-            digest: prep.digest,
-        }];
+        let spans = [make_image_span(token_start, &prep)];
         let mut sampling = SamplingParams::default();
         sampling.temperature = 0.0;
         sampling.max_tokens = 4;
@@ -3512,13 +2564,7 @@ mod metal_e2e {
     #[test]
     fn test_metal_qwen4_vision_disabled_off_policy_rejects_image_encoding() {
         let mm = shared_mm_fixture();
-        let ctx = shared_metal_ctx();
-        let opts = ModelLoadOptions {
-            include_mtp: false,
-            vision_policy: VisionLoadPolicy::Off,
-            ..Default::default()
-        };
-        let m_off = Qwen4Model::from_dir_on(ctx, mm.dir.path(), &opts).expect("load off");
+        let m_off = load_model_with(mm.dir.path(), |o| o.vision_policy = VisionLoadPolicy::Off);
         assert!(!m_off.supports_vision());
         assert_eq!(m_off.vision_memory_bytes(), 0);
 
@@ -3530,13 +2576,7 @@ mod metal_e2e {
     #[test]
     fn test_metal_qwen4_vision_unload_tower_frees_memory_and_cancels_cleanly() {
         let mm = shared_mm_fixture();
-        let ctx = shared_metal_ctx();
-        let opts = ModelLoadOptions {
-            include_mtp: false,
-            vision_policy: VisionLoadPolicy::Eager,
-            ..Default::default()
-        };
-        let m = Qwen4Model::from_dir_on(ctx, mm.dir.path(), &opts).expect("load eager");
+        let m = load_model_with(mm.dir.path(), |o| o.vision_policy = VisionLoadPolicy::Eager);
         assert!(m.vision_memory_bytes() > 0);
 
         let vcfg = m.vision_config().expect("vcfg");
@@ -3571,14 +2611,7 @@ mod metal_e2e {
         );
 
         let mut c_contig = mm.model.new_contiguous_cache(64).expect("contig");
-        let bad_spans = [ImageSpanMeta {
-            token_start: 1,
-            num_tokens: 4,
-            grid_t: 1,
-            grid_h: 4,
-            grid_w: 4,
-            digest: [35; 32],
-        }];
+        let bad_spans = [img_span(1, 4, 4, 4, 35)];
         assert!(
             mm.model
                 .prefill_with_visual_embeds(
@@ -3620,12 +2653,7 @@ mod metal_e2e {
     fn test_metal_qwen4_lora_attach_generate_detach_bit_exact_base_restore() {
         let fix = shared_text_fixture();
         let tc = &fix.model.config().text_config;
-        let ctx = shared_metal_ctx();
-        let opts = ModelLoadOptions {
-            include_mtp: false,
-            ..Default::default()
-        };
-        let mut model = Qwen4Model::from_dir_on(ctx, fix.dir.path(), &opts).expect("load");
+        let mut model = load_model_with(fix.dir.path(), |_| {});
         let prompt = [2_u32, 9, 17, 25, 33];
 
         let mut c_base = model.new_contiguous_cache(64).expect("base");
@@ -3685,12 +2713,7 @@ mod metal_e2e {
     fn test_metal_qwen4_lora_hot_swap_adapter_a_to_b_to_detach_no_bleed() {
         let fix = shared_text_fixture();
         let tc = &fix.model.config().text_config;
-        let ctx = shared_metal_ctx();
-        let opts = ModelLoadOptions {
-            include_mtp: false,
-            ..Default::default()
-        };
-        let mut model = Qwen4Model::from_dir_on(ctx, fix.dir.path(), &opts).expect("load");
+        let mut model = load_model_with(fix.dir.path(), |_| {});
         let prompt = [4_u32, 8, 12, 16, 20];
         let d = tc.hidden_size as usize;
         let o_in = (tc.num_attention_heads * tc.head_dim) as usize;
@@ -3733,12 +2756,7 @@ mod metal_e2e {
     fn test_metal_qwen4_lora_attach_preserves_3way_kv_equivalence() {
         let fix = shared_text_fixture();
         let tc = &fix.model.config().text_config;
-        let ctx = shared_metal_ctx();
-        let opts = ModelLoadOptions {
-            include_mtp: false,
-            ..Default::default()
-        };
-        let mut model = Qwen4Model::from_dir_on(ctx, fix.dir.path(), &opts).expect("load");
+        let mut model = load_model_with(fix.dir.path(), |_| {});
         let d = tc.hidden_size as usize;
         let o_in = (tc.num_attention_heads * tc.head_dim) as usize;
         let lora_dir = tempfile::tempdir().expect("lora 3way dir");
@@ -3774,12 +2792,7 @@ mod metal_e2e {
     #[test]
     fn test_metal_qwen4_lora_invalid_rank_or_missing_adapter_dir_rejected_cleanly() {
         let fix = shared_text_fixture();
-        let ctx = shared_metal_ctx();
-        let opts = ModelLoadOptions {
-            include_mtp: false,
-            ..Default::default()
-        };
-        let mut model = Qwen4Model::from_dir_on(ctx, fix.dir.path(), &opts).expect("load");
+        let mut model = load_model_with(fix.dir.path(), |_| {});
         let base = model
             .generate_greedy(&[1, 2, 3, 4], 4, &[255])
             .expect("base");
@@ -3806,22 +2819,10 @@ mod metal_e2e {
     #[test]
     fn test_metal_qwen4_lm_head_4bit_vs_native_6bit_parity_and_determinism() {
         let fix = shared_text_fixture();
-        let ctx = shared_metal_ctx();
         let prompt = [5_u32, 15, 25, 35, 45];
 
-        let opts_nat = ModelLoadOptions {
-            include_mtp: false,
-            lm_head_bits: LmHeadBits::Native,
-            ..Default::default()
-        };
-        let opts_4 = ModelLoadOptions {
-            include_mtp: false,
-            lm_head_bits: LmHeadBits::Bits4,
-            ..Default::default()
-        };
-        let m_nat =
-            Qwen4Model::from_dir_on(Arc::clone(&ctx), fix.dir.path(), &opts_nat).expect("nat");
-        let m_4 = Qwen4Model::from_dir_on(ctx, fix.dir.path(), &opts_4).expect("b4");
+        let m_nat = load_model_with(fix.dir.path(), |o| o.lm_head_bits = LmHeadBits::Native);
+        let m_4 = load_model_with(fix.dir.path(), |o| o.lm_head_bits = LmHeadBits::Bits4);
 
         let mut cn = m_nat.new_contiguous_cache(64).expect("cn");
         let mut c4a = m_4.new_contiguous_cache(64).expect("c4a");
@@ -3847,14 +2848,7 @@ mod metal_e2e {
             p.top_k = 32;
             p.seed = Some(seed);
             let sc = SamplingConfig::from_sampling_params(&p);
-            let mut out = Vec::new();
-            fix.model
-                .generate_streaming_with_cache(&mut c, &prompt, 8, &[255], 0, sc, None, |t| {
-                    out.push(t);
-                    ControlFlow::Continue(())
-                })
-                .expect("stream");
-            out
+            collect_stream_tokens(&fix.model, &mut c, &prompt, 8, &[255], sc).0
         };
 
         let s42_a = run_seed(0.9, 42);
@@ -3884,20 +2878,8 @@ mod metal_e2e {
 
         let mut c1 = fix.model.new_contiguous_cache(64).expect("c1");
         let mut c2 = fix.model.new_contiguous_cache(64).expect("c2");
-        let mut out1 = Vec::new();
-        let mut out2 = Vec::new();
-        fix.model
-            .generate_streaming_with_cache(&mut c1, &prompt, 6, &[255], 0, sc, None, |t| {
-                out1.push(t);
-                ControlFlow::Continue(())
-            })
-            .expect("pen 1");
-        fix.model
-            .generate_streaming_with_cache(&mut c2, &prompt, 6, &[255], 0, sc, None, |t| {
-                out2.push(t);
-                ControlFlow::Continue(())
-            })
-            .expect("pen 2");
+        let (out1, _) = collect_stream_tokens(&fix.model, &mut c1, &prompt, 6, &[255], sc);
+        let (out2, _) = collect_stream_tokens(&fix.model, &mut c2, &prompt, 6, &[255], sc);
         assert_eq!(out1, out2);
         assert!(!out1.is_empty());
     }
@@ -3907,12 +2889,7 @@ mod metal_e2e {
         let fix = shared_text_fixture();
         let prompt = [2_u32, 6, 10, 14, 18, 22];
         let mut cache = fix.model.new_contiguous_cache(128).expect("cache");
-
-        let mut first_out = Vec::new();
-        let mut warmup_bytes = 0_usize;
-        let mut last_out = Vec::new();
-
-        for cycle in 0..20_usize {
+        assert_20cycle_zero_leak(&fix.model, "20 generate/reset cycles", |cycle| {
             let p_var: Vec<u32> = if cycle == 0 || cycle == 19 {
                 prompt.to_vec()
             } else {
@@ -3921,39 +2898,17 @@ mod metal_e2e {
                     .map(|&t| ((t + cycle as u32) % 240) + 1)
                     .collect()
             };
-            let mut toks = Vec::new();
-            fix.model
-                .generate_streaming_with_cache(
-                    &mut cache,
-                    &p_var,
-                    5,
-                    &[255],
-                    0,
-                    SamplingConfig::default(),
-                    None,
-                    |t| {
-                        toks.push(t);
-                        ControlFlow::Continue(())
-                    },
-                )
-                .expect("cycle gen");
-            if cycle == 0 {
-                first_out = toks;
-            } else if cycle == 19 {
-                last_out = toks;
-            }
+            let (toks, _) = collect_stream_tokens(
+                &fix.model,
+                &mut cache,
+                &p_var,
+                5,
+                &[255],
+                SamplingConfig::default(),
+            );
             fix.model.reset_cache(&mut cache, 128).expect("reset");
-            if cycle == 3 {
-                warmup_bytes = fix.model.current_allocated_bytes();
-            }
-        }
-        let end_bytes = fix.model.current_allocated_bytes();
-        assert_eq!(first_out, last_out, "cycle 20 diverged from cycle 1");
-        assert!(
-            end_bytes <= warmup_bytes.saturating_add(4 * 1024 * 1024),
-            "possible GPU memory leak across 20 generate/reset cycles: warmup={warmup_bytes}, \
-             end={end_bytes}"
-        );
+            toks
+        });
     }
 
     #[test]
@@ -3961,17 +2916,8 @@ mod metal_e2e {
         let fix = shared_text_fixture();
         let prefix = [1_u32, 3, 5, 7, 9];
         let suffix = [11_u32, 13, 15];
-        let mut base_cache = fix.model.new_contiguous_cache(64).expect("base");
-        let cancel = AtomicBool::new(false);
-        fix.model
-            .prefill_only(&prefix, &mut base_cache, &cancel)
-            .expect("prefill");
-
-        let mut warmup_bytes = 0_usize;
-        let mut first_tok = 0_u32;
-        let mut last_tok = 0_u32;
-
-        for cycle in 0..20_usize {
+        let base_cache = prefill_prefix(&fix.model, &prefix, 64);
+        assert_20cycle_zero_leak(&fix.model, "20 clone/drop cycles", |_| {
             let mut clone = fix.model.clone_cache(&base_cache).expect("clone");
             let (_, tok) = forward_chunks_logits_and_argmax(
                 &fix.model,
@@ -3981,21 +2927,8 @@ mod metal_e2e {
                 &mut clone,
             );
             drop(clone);
-            if cycle == 0 {
-                first_tok = tok;
-            } else if cycle == 19 {
-                last_tok = tok;
-            }
-            if cycle == 3 {
-                warmup_bytes = fix.model.current_allocated_bytes();
-            }
-        }
-        let end_bytes = fix.model.current_allocated_bytes();
-        assert_eq!(first_tok, last_tok);
-        assert!(
-            end_bytes <= warmup_bytes.saturating_add(4 * 1024 * 1024),
-            "GPU leak in 20 clone/drop cycles: warmup={warmup_bytes}, end={end_bytes}"
-        );
+            tok
+        });
     }
 
     #[test]
@@ -4007,24 +2940,13 @@ mod metal_e2e {
         let token_start = ids.len();
         ids.extend(std::iter::repeat_n(250, prep.num_vision_tokens));
         ids.push(3);
-        let spans = [ImageSpanMeta {
-            token_start,
-            num_tokens: prep.num_vision_tokens,
-            grid_t: prep.grid_t,
-            grid_h: prep.grid_h,
-            grid_w: prep.grid_w,
-            digest: prep.digest,
-        }];
+        let spans = [make_image_span(token_start, &prep)];
         let mut cache = mm.model.new_contiguous_cache(64).expect("c");
         let mut sampling = SamplingParams::default();
         sampling.temperature = 0.0;
         sampling.max_tokens = 2;
 
-        let mut warmup_bytes = 0_usize;
-        let mut first_tok = 0_u32;
-        let mut last_tok = 0_u32;
-
-        for cycle in 0..20_usize {
+        assert_20cycle_zero_leak(&mm.model, "20 multimodal cycles", |_| {
             let vis = mm
                 .model
                 .encode_images_bf16_host(std::slice::from_ref(&prep))
@@ -4034,20 +2956,7 @@ mod metal_e2e {
                 .prefill_with_visual_embeds(&mut cache, &ids, &spans, &vis, &sampling, 64)
                 .expect("prefill");
             mm.model.reset_cache(&mut cache, 64).expect("reset");
-            if cycle == 0 {
-                first_tok = tok;
-            } else if cycle == 19 {
-                last_tok = tok;
-            }
-            if cycle == 3 {
-                warmup_bytes = mm.model.current_allocated_bytes();
-            }
-        }
-        let end_bytes = mm.model.current_allocated_bytes();
-        assert_eq!(first_tok, last_tok);
-        assert!(
-            end_bytes <= warmup_bytes.saturating_add(4 * 1024 * 1024),
-            "GPU leak in 20 multimodal cycles: warmup={warmup_bytes}, end={end_bytes}"
-        );
+            tok
+        });
     }
 }

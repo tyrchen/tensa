@@ -7,6 +7,9 @@
 #![forbid(unsafe_code)]
 #![allow(clippy::expect_used, clippy::cast_precision_loss)]
 
+#[cfg(all(target_os = "macos", not(feature = "cuda")))]
+mod common;
+
 use std::collections::HashMap;
 
 use half::bf16;
@@ -341,55 +344,17 @@ fn gemma_e2e_error_variants_from_conversions_and_display() {
 
 #[cfg(all(target_os = "macos", not(feature = "cuda")))]
 mod metal_e2e {
-    use std::{collections::BTreeMap, fs, path::PathBuf, sync::Arc};
+    use std::{fs, path::PathBuf, sync::Arc};
 
-    use half::bf16;
     use tempfile::TempDir;
     use tensa_ltx::{
         gemma::{GemmaError, GemmaTextEncoder},
         metal_runtime::{MetalContext, MetalOps},
     };
 
-    fn bf16_bytes(vals: &[f32]) -> Vec<u8> {
-        vals.iter()
-            .flat_map(|&v| bf16::from_f32(v).to_bits().to_le_bytes())
-            .collect()
-    }
-
-    fn minimal_wordlevel_tokenizer_json() -> Vec<u8> {
-        serde_json::json!({
-            "version": "1.0",
-            "truncation": null,
-            "padding": null,
-            "added_tokens": [
-                {"id": 0, "content": "<pad>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
-                {"id": 1, "content": "<unk>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
-                {"id": 2, "content": "<bos>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}
-            ],
-            "normalizer": null,
-            "pre_tokenizer": {"type": "Whitespace"},
-            "post_processor": null,
-            "decoder": null,
-            "model": {
-                "type": "WordLevel",
-                "vocab": {
-                    "<pad>": 0,
-                    "<unk>": 1,
-                    "<bos>": 2,
-                    "a": 3,
-                    "red": 4,
-                    "fox": 5,
-                    "runs": 6,
-                    "fast": 7,
-                    "ocean": 8,
-                    "waves": 9
-                },
-                "unk_token": "<unk>"
-            }
-        })
-        .to_string()
-        .into_bytes()
-    }
+    use crate::common::ckpt::{
+        GemmaCkptSpec, LinearMode, minimal_wordlevel_tokenizer_json, write_gemma_ckpt,
+    };
 
     fn write_synthetic_gemma_ckpt(
         dir: &TempDir,
@@ -397,203 +362,23 @@ mod metal_e2e {
         tokenizer_bytes: Option<Vec<u8>>,
         use_convrot: bool,
     ) -> PathBuf {
-        let vocab = 32usize;
-        let hidden = 64usize;
-        let inter = 128usize;
-        let n_heads = 2usize;
-        let v_dim = 64usize;
-        let a_dim = 32usize;
-        let total_in = hidden * 3; // embed + 2 layers
-
-        let gemma_cfg = serde_json::json!({
-            "text_config": {
-                "vocab_size": vocab,
-                "hidden_size": hidden,
-                "intermediate_size": inter,
-                "num_hidden_layers": 2,
-                "num_attention_heads": n_heads,
-                "num_key_value_heads": 2,
-                "head_dim": 32,
-                "global_head_dim": 64,
-                "num_global_key_value_heads": 1,
-                "attention_k_eq_v": true,
-                "sliding_window": 4,
-                "rms_norm_eps": 1e-6,
-                "bos_token_id": 2,
-                "pad_token_id": 0,
-                "layer_types": ["sliding_attention", "full_attention"],
-                "rope_parameters": {
-                    "sliding_attention": {"rope_theta": 10000.0, "rope_type": "default"},
-                    "full_attention": {"rope_theta": 1000000.0, "partial_rotary_factor": 0.25, "rope_type": "proportional"}
-                }
-            }
-        });
-
-        struct Writer {
-            payload: Vec<u8>,
-            header: BTreeMap<String, serde_json::Value>,
-        }
-        impl Writer {
-            fn add(&mut self, name: &str, dtype: &str, shape: Vec<usize>, bytes: Vec<u8>) {
-                let start = self.payload.len();
-                self.payload.extend_from_slice(&bytes);
-                let end = self.payload.len();
-                self.header.insert(
-                    name.to_owned(),
-                    serde_json::json!({"dtype": dtype, "shape": shape, "data_offsets": [start, end]}),
-                );
-            }
-            fn add_linear(&mut self, prefix: &str, out_f: usize, in_f: usize, convrot: bool) {
-                if convrot {
-                    let w: Vec<u8> = (0..out_f * in_f)
-                        .map(|i| (((i * 11 + 5) % 13) as i8 - 6) as u8)
-                        .collect();
-                    let s: Vec<u8> = vec![0.008_f32; out_f]
-                        .into_iter()
-                        .flat_map(f32::to_le_bytes)
-                        .collect();
-                    let cq =
-                        br#"{"format":"int8_tensorwise","convrot":true,"convrot_groupsize":64}"#
-                            .to_vec();
-                    self.add(&format!("{prefix}.weight"), "I8", vec![out_f, in_f], w);
-                    self.add(&format!("{prefix}.weight_scale"), "F32", vec![out_f, 1], s);
-                    self.add(&format!("{prefix}.comfy_quant"), "U8", vec![cq.len()], cq);
-                } else {
-                    let w: Vec<f32> = (0..out_f * in_f)
-                        .map(|i| (((i * 17 + 3) % 19) as f32 - 9.0) * 0.015)
-                        .collect();
-                    self.add(
-                        &format!("{prefix}.weight"),
-                        "BF16",
-                        vec![out_f, in_f],
-                        bf16_bytes(&w),
-                    );
-                }
-            }
-        }
-
-        let mut w = Writer {
-            payload: Vec::new(),
-            header: BTreeMap::new(),
-        };
-        w.header.insert(
-            "__metadata__".to_owned(),
-            serde_json::json!({"gemma_config": gemma_cfg.to_string()}),
-        );
-        if let Some(tb) = tokenizer_bytes {
-            w.add("tokenizer_json", "U8", vec![tb.len()], tb);
-        }
-
-        let emb: Vec<f32> = (0..vocab * hidden)
-            .map(|i| (((i * 23 + 7) % 29) as f32 - 14.0) * 0.025)
-            .collect();
-        w.add(
-            "model.embed_tokens.weight",
-            "BF16",
-            vec![vocab, hidden],
-            bf16_bytes(&emb),
-        );
-
-        for (i, is_full) in [(0usize, false), (1usize, true)] {
-            let hd = if is_full { 64 } else { 32 };
-            let kv_h = if is_full { 1 } else { 2 };
-            let p = format!("model.layers.{i}");
-            for ln in [
-                "input_layernorm",
-                "post_attention_layernorm",
-                "pre_feedforward_layernorm",
-                "post_feedforward_layernorm",
-            ] {
-                w.add(
-                    &format!("{p}.{ln}.weight"),
-                    "BF16",
-                    vec![hidden],
-                    bf16_bytes(&vec![1.0; hidden]),
-                );
-            }
-            w.add(
-                &format!("{p}.self_attn.q_norm.weight"),
-                "BF16",
-                vec![hd],
-                bf16_bytes(&vec![1.0; hd]),
-            );
-            w.add(
-                &format!("{p}.self_attn.k_norm.weight"),
-                "BF16",
-                vec![hd],
-                bf16_bytes(&vec![1.0; hd]),
-            );
-            w.add(
-                &format!("{p}.layer_scalar"),
-                "BF16",
-                vec![1],
-                bf16_bytes(&[0.9]),
-            );
-            w.add_linear(
-                &format!("{p}.self_attn.q_proj"),
-                n_heads * hd,
-                hidden,
-                use_convrot,
-            );
-            w.add_linear(
-                &format!("{p}.self_attn.k_proj"),
-                kv_h * hd,
-                hidden,
-                use_convrot,
-            );
-            if !is_full {
-                w.add_linear(
-                    &format!("{p}.self_attn.v_proj"),
-                    kv_h * hd,
-                    hidden,
-                    use_convrot,
-                );
-            }
-            w.add_linear(
-                &format!("{p}.self_attn.o_proj"),
-                hidden,
-                n_heads * hd,
-                use_convrot,
-            );
-            w.add_linear(&format!("{p}.mlp.gate_proj"), inter, hidden, use_convrot);
-            w.add_linear(&format!("{p}.mlp.up_proj"), inter, hidden, use_convrot);
-            w.add_linear(&format!("{p}.mlp.down_proj"), hidden, inter, use_convrot);
-        }
-
-        w.add(
-            "model.norm.weight",
-            "BF16",
-            vec![hidden],
-            bf16_bytes(&vec![1.0; hidden]),
-        );
-        let pv: Vec<f32> = (0..v_dim * total_in)
-            .map(|i| (((i * 7 + 1) % 11) as f32 - 5.0) * 0.01)
-            .collect();
-        let pa: Vec<f32> = (0..a_dim * total_in)
-            .map(|i| (((i * 5 + 3) % 13) as f32 - 6.0) * 0.01)
-            .collect();
-        w.add(
-            "text_embedding_projection.video_aggregate_embed.weight",
-            "BF16",
-            vec![v_dim, total_in],
-            bf16_bytes(&pv),
-        );
-        w.add(
-            "text_embedding_projection.audio_aggregate_embed.weight",
-            "BF16",
-            vec![a_dim, total_in],
-            bf16_bytes(&pa),
-        );
-
-        let hdr_json = serde_json::to_vec(&w.header).expect("hdr");
-        let mut out = Vec::with_capacity(8 + hdr_json.len() + w.payload.len());
-        out.extend_from_slice(&(hdr_json.len() as u64).to_le_bytes());
-        out.extend_from_slice(&hdr_json);
-        out.extend_from_slice(&w.payload);
-        let path = dir.path().join(filename);
-        #[allow(clippy::disallowed_methods)]
-        fs::write(&path, out).expect("write ckpt");
-        path
+        write_gemma_ckpt(
+            dir,
+            &GemmaCkptSpec {
+                filename,
+                num_layers: 2,
+                v_dim: 64,
+                a_dim: 32,
+                sliding_window: 4,
+                k_eq_v: true,
+                layer_scalar: 0.9,
+                tokenizer_bytes,
+                linear_mode: LinearMode::MatchedSplitMix {
+                    convrot: use_convrot,
+                },
+                full_rank_embed: true,
+            },
+        )
     }
 
     #[test]

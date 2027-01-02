@@ -11,8 +11,15 @@
 #![warn(rust_2024_compatibility, missing_docs, missing_debug_implementations)]
 #![allow(clippy::disallowed_methods)]
 
-use std::{collections::HashMap, num::NonZeroUsize, str::FromStr};
+mod common;
 
+use std::{num::NonZeroUsize, str::FromStr};
+
+use common::{
+    SpeakerStSpec, TestResult, assert_direct_units_invalid, base_director_request,
+    build_byte_level_vocab, default_speaker_meta, make_speaker_context, offline_director,
+    sampling_params, synth_sine,
+};
 use safetensors::{Dtype, tensor::TensorView};
 use secrecy::SecretString;
 use tensa_index_tts::{
@@ -44,48 +51,8 @@ use tensa_index_tts::{
     },
 };
 
-type TestResult = Result<(), Box<dyn std::error::Error>>;
-
 fn make_base_request(script: &str) -> Result<SynthesisRequest, Box<dyn std::error::Error>> {
-    Ok(SynthesisRequest::builder()
-        .text(SynthesisText::new(script)?)
-        .speaker(SpeakerSource::VoiceId(VoiceId::new("narrator_01")?))
-        .build())
-}
-
-fn make_synthetic_speaker_context(
-    frames: usize,
-    seed_offset: f32,
-) -> Result<SpeakerContext, Box<dyn std::error::Error>> {
-    let p = NonZeroUsize::new(frames).ok_or("frames must be non-zero")?;
-    let conds: Vec<f32> = (0..(CONDS_FRAMES * CONDS_DIM))
-        .map(|i| seed_offset + (i as f32) * 1e-4)
-        .collect();
-    let prompt_condition: Vec<f32> = (0..(frames * PROMPT_CONDITION_DIM))
-        .map(|i| seed_offset - (i as f32) * 1e-4)
-        .collect();
-    let ref_mel: Vec<f32> = (0..(REF_MEL_BINS * frames))
-        .map(|i| -4.0 + ((i % 80) as f32) * 0.05)
-        .collect();
-    let style: Vec<f32> = (0..STYLE_DIM)
-        .map(|i| ((i as f32) * 0.07 + seed_offset).sin() * 0.5)
-        .collect();
-    let meta = VoiceMetadata::new("a".repeat(64), EmoAlpha::new(0.85)?);
-    Ok(SpeakerContext::new(
-        conds,
-        prompt_condition,
-        ref_mel,
-        style,
-        p,
-        meta,
-    )?)
-}
-
-fn synth_tone(sample_rate: u32, freq_hz: f32, secs: f32, amp: f32) -> Vec<f32> {
-    let n = (sample_rate as f32 * secs).round() as usize;
-    (0..n)
-        .map(|i| (2.0 * std::f32::consts::PI * freq_hz * i as f32 / sample_rate as f32).sin() * amp)
-        .collect()
+    base_director_request("narrator_01", script)
 }
 
 // ============================================================================
@@ -292,50 +259,21 @@ async fn e2e_director_config_yaml_loading_and_key_redaction() -> TestResult {
 
 #[tokio::test]
 async fn e2e_director_offline_input_validation_guards() -> TestResult {
-    let director = Director::new(
-        DirectorConfig::default(),
-        SecretString::from("sk-offline-test"),
-    )?;
-
-    // All invalid requests must fail locally before any HTTP attempt.
-    assert!(
-        director
-            .direct_units(&[], ReadingStyle::Natural, None)
-            .await
-            .is_err()
-    );
-    assert!(
-        director
-            .direct_units(&["   "], ReadingStyle::Natural, None)
-            .await
-            .is_err()
-    );
-    assert!(
-        director
-            .direct_units(&["contains [[pause=100]]"], ReadingStyle::Natural, None)
-            .await
-            .is_err()
-    );
-    assert!(
-        director
-            .direct_units(&["has\0nul"], ReadingStyle::Natural, None)
-            .await
-            .is_err()
-    );
+    let director = offline_director()?;
     let too_many = vec!["line"; 129];
-    assert!(
-        director
-            .direct_units(&too_many, ReadingStyle::Poetry, None)
-            .await
-            .is_err()
-    );
     let long_brief = "b".repeat(1_025);
-    assert!(
-        director
-            .direct_units(&["valid line"], ReadingStyle::Natural, Some(&long_brief))
-            .await
-            .is_err()
-    );
+    assert_direct_units_invalid(
+        &director,
+        &[
+            (&[], ReadingStyle::Natural, None),
+            (&["   "], ReadingStyle::Natural, None),
+            (&["contains [[pause=100]]"], ReadingStyle::Natural, None),
+            (&["has\0nul"], ReadingStyle::Natural, None),
+            (&too_many, ReadingStyle::Poetry, None),
+            (&["valid line"], ReadingStyle::Natural, Some(&long_brief)),
+        ],
+    )
+    .await;
     assert!(
         director
             .annotate("tagged [[speed=1.0]] text", false)
@@ -476,7 +414,7 @@ fn e2e_speaker_context_build_conds_zero_pads_frames_1_and_2() -> TestResult {
 fn e2e_speaker_context_safetensors_roundtrip_bytes_and_file() -> TestResult {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("speaker_a.itts_voice");
-    let ctx = make_synthetic_speaker_context(12, 0.25)?;
+    let ctx = make_speaker_context(12, 0.25)?;
 
     let bytes = ctx.to_safetensors_bytes()?;
     let from_bytes = SpeakerContext::from_safetensors_bytes(&bytes)?;
@@ -493,61 +431,20 @@ fn e2e_speaker_context_rejects_corrupt_header_bad_version_and_nan_tensors() -> T
     assert!(SpeakerContext::from_safetensors_bytes(b"corrupt header").is_err());
 
     // Build safetensors with unsupported format_version = "2".
-    let conds_b = vec![0u8; CONDS_FRAMES * CONDS_DIM * 4];
-    let prompt_b = vec![0u8; 4 * PROMPT_CONDITION_DIM * 4];
-    let mel_b = vec![0u8; REF_MEL_BINS * 4 * 4];
-    let style_b = vec![0u8; STYLE_DIM * 4];
-    let mut meta = HashMap::new();
-    meta.insert("format_version".to_owned(), "2".to_owned());
-    meta.insert(
-        "model_id".to_owned(),
-        "yunfengwang/IndexTTS-2.5-mlx".to_owned(),
-    );
-    meta.insert("source_audio_blake3".to_owned(), "0".repeat(64));
-    meta.insert("emo_alpha".to_owned(), "1.0".to_owned());
-    let tensors = vec![
-        (
-            "conds",
-            TensorView::new(Dtype::F32, vec![1, CONDS_FRAMES, CONDS_DIM], &conds_b)?,
-        ),
-        (
-            "prompt_condition",
-            TensorView::new(Dtype::F32, vec![1, 4, PROMPT_CONDITION_DIM], &prompt_b)?,
-        ),
-        (
-            "ref_mel",
-            TensorView::new(Dtype::F32, vec![1, REF_MEL_BINS, 4], &mel_b)?,
-        ),
-        (
-            "style",
-            TensorView::new(Dtype::F32, vec![1, STYLE_DIM], &style_b)?,
-        ),
-    ];
-    let bad_ver = safetensors::serialize(tensors, Some(meta.clone()))?;
+    let bad_ver = SpeakerStSpec {
+        meta: Some(default_speaker_meta("2")),
+        ..Default::default()
+    }
+    .serialize()?;
     assert!(SpeakerContext::from_safetensors_bytes(&bad_ver).is_err());
 
     // Mismatched ref_mel frame count (5 vs 4).
-    meta.insert("format_version".to_owned(), "1".to_owned());
-    let mel_mismatch = vec![0u8; REF_MEL_BINS * 5 * 4];
-    let tensors_mm = vec![
-        (
-            "conds",
-            TensorView::new(Dtype::F32, vec![1, CONDS_FRAMES, CONDS_DIM], &conds_b)?,
-        ),
-        (
-            "prompt_condition",
-            TensorView::new(Dtype::F32, vec![1, 4, PROMPT_CONDITION_DIM], &prompt_b)?,
-        ),
-        (
-            "ref_mel",
-            TensorView::new(Dtype::F32, vec![1, REF_MEL_BINS, 5], &mel_mismatch)?,
-        ),
-        (
-            "style",
-            TensorView::new(Dtype::F32, vec![1, STYLE_DIM], &style_b)?,
-        ),
-    ];
-    let bad_mm = safetensors::serialize(tensors_mm, Some(meta))?;
+    let bad_mm = SpeakerStSpec {
+        mel: (vec![1, REF_MEL_BINS, 5], vec![0u8; REF_MEL_BINS * 5 * 4]),
+        meta: Some(default_speaker_meta("1")),
+        ..Default::default()
+    }
+    .serialize()?;
     assert!(SpeakerContext::from_safetensors_bytes(&bad_mm).is_err());
 
     // Non-finite value rejected by constructor.
@@ -575,8 +472,8 @@ fn e2e_voice_store_register_get_inspect_list_and_remove_lifecycle() -> TestResul
     let id_b = VoiceId::new("speaker_b")?;
     let id_a = VoiceId::new("speaker_a")?;
 
-    let ctx_a = make_synthetic_speaker_context(8, 0.1)?;
-    let ctx_b = make_synthetic_speaker_context(16, 0.2)?;
+    let ctx_a = make_speaker_context(8, 0.1)?;
+    let ctx_b = make_speaker_context(16, 0.2)?;
 
     let path_b = store.register(id_b.clone(), ctx_b.clone())?;
     let path_a = store.register(id_a.clone(), ctx_a.clone())?;
@@ -763,12 +660,7 @@ fn e2e_clean_punctuation_and_token_budget_splitter_preserves_atomic_blocks() -> 
     assert!(!cleaned.is_empty());
 
     // Build a minimal valid byte-level Tiktoken vocabulary in memory (ASCII + UTF-8 bytes 0..=255).
-    let mut vocab_lines = String::new();
-    for b in 0u8..=255u8 {
-        let encoded = base64_encode_single_byte(b);
-        vocab_lines.push_str(&format!("{encoded} {}\n", u32::from(b) + 10));
-    }
-    let tok = TiktokenTokenizer::from_vocab_str(&vocab_lines)?;
+    let tok = TiktokenTokenizer::from_vocab_str(&build_byte_level_vocab(10, &[]))?;
     assert_eq!(tok.base_vocab_size(), 256);
 
     let fe = Frontend::new(tok, TextNormalizer::new(false), 602, true);
@@ -783,13 +675,6 @@ fn e2e_clean_punctuation_and_token_budget_splitter_preserves_atomic_blocks() -> 
         "atomic block was broken across segments: {segs:?}"
     );
     Ok(())
-}
-
-fn base64_encode_single_byte(b: u8) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let c0 = TABLE[(b >> 2) as usize] as char;
-    let c1 = TABLE[((b & 0x03) << 4) as usize] as char;
-    format!("{c0}{c1}==")
 }
 
 #[test]
@@ -812,7 +697,7 @@ fn e2e_text_map_myers_diff_maps_verbalized_numbers_and_punctuation_back() {
 fn e2e_dsp_wav_encode_decode_roundtrip_and_truncate_ref_audio() -> TestResult {
     let dir = tempfile::tempdir()?;
     let wav_path = dir.path().join("ref.wav");
-    let tone = synth_tone(22_050, 330.0, 0.4, 0.5);
+    let tone = synth_sine(22_050, 330.0, 0.4, 0.5);
     let pcm = f32_to_pcm_i16(&tone);
     let bytes = encode_wav_i16_bytes(&pcm, 22_050)?;
     let decoded = decode_audio_bytes(&bytes, Some("wav"))?;
@@ -835,7 +720,7 @@ fn e2e_dsp_wav_encode_decode_roundtrip_and_truncate_ref_audio() -> TestResult {
 
 #[test]
 fn e2e_dsp_resample_sinc_hann_length_and_tone_preservation() -> TestResult {
-    let tone_48k = synth_tone(48_000, 440.0, 0.5, 0.6);
+    let tone_48k = synth_sine(48_000, 440.0, 0.5, 0.6);
     let resampled_22k = resample_sinc_hann(&tone_48k, 48_000, 22_050)?;
     assert!((resampled_22k.len() as isize - 11_025).abs() <= 4);
     assert!(resampled_22k.iter().all(|v| v.is_finite()));
@@ -852,8 +737,8 @@ fn e2e_dsp_mel_spectrogram_and_slaney_basis_invariants() -> TestResult {
     assert_eq!(basis.len(), 80 * 513);
     assert!(basis.iter().all(|&v| v >= 0.0 && v.is_finite()));
 
-    let quiet = synth_tone(22_050, 440.0, 0.5, 0.05);
-    let loud = synth_tone(22_050, 440.0, 0.5, 0.5);
+    let quiet = synth_sine(22_050, 440.0, 0.5, 0.05);
+    let loud = synth_sine(22_050, 440.0, 0.5, 0.5);
     let mel_q = mel_spectrogram(&quiet)?;
     let mel_l = mel_spectrogram(&loud)?;
     assert_eq!(mel_q.num_mels, 80);
@@ -874,7 +759,7 @@ fn e2e_dsp_mel_spectrogram_and_slaney_basis_invariants() -> TestResult {
 
 #[test]
 fn e2e_dsp_kaldi_campplus_and_w2v_fbank_invariants() -> TestResult {
-    let audio = synth_tone(16_000, 300.0, 1.0, 0.3);
+    let audio = synth_sine(16_000, 300.0, 1.0, 0.3);
     let povey = kaldi_fbank(&audio, false)?;
     let hamming = kaldi_fbank_windowed(&audio, false, FbankWindow::Hamming)?;
     assert_eq!(povey.num_frames, 98);
@@ -1015,13 +900,7 @@ fn e2e_sample_next_token_greedy_topk_topp_and_temperature_invariants() -> TestRe
     assert_eq!(sample_next_token(&mut logits, &seen, &greedy, &mut rng)?, 2);
 
     // Top-K=2 must only ever draw from indices {2, 3}.
-    let topk2 = SamplingParams::builder()
-        .greedy(false)
-        .top_k(TopK::new(2)?)
-        .top_p(TopP::new(1.0)?)
-        .temperature(Temperature::new(1.0)?)
-        .repetition_penalty(RepetitionPenalty::new(1.0)?)
-        .build();
+    let topk2 = sampling_params(2, 1.0, 1.0)?;
     for _ in 0..32 {
         let mut l = vec![-10.0_f32, -5.0, 2.0, 1.8, -8.0];
         let tok = sample_next_token(&mut l, &seen, &topk2, &mut rng)?;
@@ -1056,158 +935,125 @@ fn e2e_length_regulator_nearest_expand_indices_monotone_and_bounds() {
 
 #[cfg(all(target_os = "macos", not(feature = "cuda")))]
 mod macos_metal_e2e {
-    use tensa_index_tts::metal_runtime::{AudioMetalOps, MetalContext, MetalOps, ops::UnaryAct};
+    use tensa_index_tts::metal_runtime::ops::UnaryAct;
 
-    use super::TestResult;
+    use super::common::{
+        TestResult, assert_f32_close,
+        cpu_ref::{cpu_layernorm_f64, cpu_rmsnorm_f64},
+        metal::gpu,
+    };
 
     #[test]
     fn e2e_index_tts_metal_layernorm_and_rmsnorm_parity() -> TestResult {
-        let ctx = MetalContext::new()?;
-        let ops = MetalOps::new(&ctx)?;
-
-        let rows = 4usize;
-        let cols = 32usize;
-        let eps = 1e-5_f32;
+        let g = gpu();
+        let (rows, cols, eps) = (4usize, 32usize, 1e-5_f32);
         let x: Vec<f32> = (0..(rows * cols))
             .map(|i| ((i as f32) * 0.23).sin() * 1.5)
             .collect();
         let weight: Vec<f32> = (0..cols).map(|c| 0.8 + (c as f32) * 0.01).collect();
         let bias: Vec<f32> = (0..cols).map(|c| -0.2 + (c as f32) * 0.005).collect();
 
-        let x_buf = ctx.buffer_from_slice(&x)?;
-        let w_buf = ctx.buffer_from_slice(&weight)?;
-        let b_buf = ctx.buffer_from_slice(&bias)?;
-        let ln_buf = ctx.alloc_buffer(rows * cols * 4)?;
-        let rms_buf = ctx.alloc_buffer(rows * cols * 4)?;
-
-        let batch = ctx.begin_batch()?;
-        ops.layernorm_f32(
-            &batch,
-            x_buf.as_slice(),
-            Some(w_buf.as_slice()),
-            Some(b_buf.as_slice()),
-            ln_buf.as_slice(),
-            rows,
-            cols,
-            eps,
+        let (x_buf, w_buf, b_buf, ln_buf, rms_buf) = (
+            g.buf(&x)?,
+            g.buf(&weight)?,
+            g.buf(&bias)?,
+            g.alloc_f32(rows * cols)?,
+            g.alloc_f32(rows * cols)?,
         );
-        ops.rmsnorm_f32(
-            &batch,
-            x_buf.as_slice(),
-            Some(w_buf.as_slice()),
-            rms_buf.as_slice(),
-            rows,
-            cols,
-            eps,
+        g.exec(|batch| {
+            g.ops.layernorm_f32(
+                batch,
+                x_buf.as_slice(),
+                Some(w_buf.as_slice()),
+                Some(b_buf.as_slice()),
+                ln_buf.as_slice(),
+                rows,
+                cols,
+                eps,
+            );
+            g.ops.rmsnorm_f32(
+                batch,
+                x_buf.as_slice(),
+                Some(w_buf.as_slice()),
+                rms_buf.as_slice(),
+                rows,
+                cols,
+                eps,
+            );
+        })?;
+        assert_f32_close(
+            &ln_buf.read_vec::<f32>(0, rows * cols)?,
+            &cpu_layernorm_f64(&x, Some(&weight), Some(&bias), (rows, cols, eps)),
+            1e-4,
+            "layernorm",
         );
-        batch.commit_and_wait()?;
-
-        let got_ln: Vec<f32> = ln_buf.read_vec(0, rows * cols)?;
-        let got_rms: Vec<f32> = rms_buf.read_vec(0, rows * cols)?;
-        for r in 0..rows {
-            let row = &x[r * cols..(r + 1) * cols];
-            let mean = row.iter().sum::<f32>() / cols as f32;
-            let var = row.iter().map(|&v| (v - mean) * (v - mean)).sum::<f32>() / cols as f32;
-            let inv_std = 1.0 / (var + eps).sqrt();
-            let rms_inv =
-                1.0 / (row.iter().map(|&v| v * v).sum::<f32>() / cols as f32 + eps).sqrt();
-            for c in 0..cols {
-                let exp_ln = (row[c] - mean) * inv_std * weight[c] + bias[c];
-                let exp_rms = row[c] * rms_inv * weight[c];
-                assert!((got_ln[r * cols + c] - exp_ln).abs() < 1e-4);
-                assert!((got_rms[r * cols + c] - exp_rms).abs() < 1e-4);
-            }
-        }
+        assert_f32_close(
+            &rms_buf.read_vec::<f32>(0, rows * cols)?,
+            &cpu_rmsnorm_f64(&x, Some(&weight), (rows, cols, eps)),
+            1e-4,
+            "rmsnorm",
+        );
         Ok(())
     }
 
     #[test]
     fn e2e_index_tts_metal_silu_and_relu_activation_parity() -> TestResult {
-        let ctx = MetalContext::new()?;
-        let ops = MetalOps::new(&ctx)?;
-
+        let g = gpu();
         let n = 64usize;
         let x: Vec<f32> = (0..n).map(|i| (i as f32 - 32.0) * 0.15).collect();
-        let x_buf = ctx.buffer_from_slice(&x)?;
-        let silu_buf = ctx.alloc_buffer(n * 4)?;
-        let relu_buf = ctx.alloc_buffer(n * 4)?;
-
-        let batch = ctx.begin_batch()?;
-        ops.unary_act_f32(
-            &batch,
-            x_buf.as_slice(),
-            silu_buf.as_slice(),
-            n,
-            UnaryAct::Silu,
-        );
-        ops.unary_act_f32(
-            &batch,
-            x_buf.as_slice(),
-            relu_buf.as_slice(),
-            n,
-            UnaryAct::Relu,
-        );
-        batch.commit_and_wait()?;
-
-        let got_silu: Vec<f32> = silu_buf.read_vec(0, n)?;
-        let got_relu: Vec<f32> = relu_buf.read_vec(0, n)?;
+        let (x_buf, silu_buf, relu_buf) = (g.buf(&x)?, g.alloc_f32(n)?, g.alloc_f32(n)?);
+        g.exec(|batch| {
+            g.ops.unary_act_f32(
+                batch,
+                x_buf.as_slice(),
+                silu_buf.as_slice(),
+                n,
+                UnaryAct::Silu,
+            );
+            g.ops.unary_act_f32(
+                batch,
+                x_buf.as_slice(),
+                relu_buf.as_slice(),
+                n,
+                UnaryAct::Relu,
+            );
+        })?;
+        let (got_silu, got_relu): (Vec<f32>, Vec<f32>) =
+            (silu_buf.read_vec(0, n)?, relu_buf.read_vec(0, n)?);
         for i in 0..n {
-            let exp_silu = x[i] / (1.0 + (-x[i]).exp());
-            let exp_relu = x[i].max(0.0);
-            assert!((got_silu[i] - exp_silu).abs() < 1e-5);
-            assert!((got_relu[i] - exp_relu).abs() < 1e-6);
+            assert!((got_silu[i] - x[i] / (1.0 + (-x[i]).exp())).abs() < 1e-5);
+            assert!((got_relu[i] - x[i].max(0.0)).abs() < 1e-6);
         }
         Ok(())
     }
 
     #[test]
     fn e2e_index_tts_metal_dw_conv1d_audio_ops_parity() -> TestResult {
-        let ctx = MetalContext::new()?;
-        let audio_ops = AudioMetalOps::new(&ctx)?;
-
-        // [B=1, T=8, C=4], kernel_size=3, stride=1, dilation=1, pad_left=1.
-        let b = 1usize;
-        let t_in = 8usize;
-        let t_out = 8usize;
-        let c = 4usize;
-        let k = 3usize;
-        let pad_left = 1_i32;
-
+        let g = gpu();
+        let (b, t_in, t_out, c, k, pad_left) = (1usize, 8usize, 8usize, 4usize, 3usize, 1_i32);
         let x: Vec<f32> = (0..(t_in * c)).map(|i| ((i as f32) * 0.19).sin()).collect();
-        // Depthwise weight layout [C, K] (verify parity against standard [c * k + ki]).
         let w: Vec<f32> = (0..(c * k)).map(|i| 0.25 + (i as f32) * 0.05).collect();
         let bias: Vec<f32> = (0..c).map(|i| -0.1 * (i as f32)).collect();
-
-        let x_buf = ctx.buffer_from_slice(&x)?;
-        let w_buf = ctx.buffer_from_slice(&w)?;
-        let bias_buf = ctx.buffer_from_slice(&bias)?;
-        let y_buf = ctx.alloc_buffer(t_out * c * 4)?;
-
-        let batch = ctx.begin_batch()?;
-        audio_ops.dw_conv1d_f32(
-            &batch,
-            x_buf.as_slice(),
-            w_buf.as_slice(),
-            Some(bias_buf.as_slice()),
-            y_buf.as_slice(),
-            b,
-            t_in,
-            t_out,
-            c,
-            k,
-            1,
-            1,
-            pad_left,
+        let (x_buf, w_buf, bias_buf, y_buf) = (
+            g.buf(&x)?,
+            g.buf(&w)?,
+            g.buf(&bias)?,
+            g.alloc_f32(t_out * c)?,
         );
-        batch.commit_and_wait()?;
-
+        g.exec(|batch| {
+            g.dw_conv1d(
+                batch,
+                (x_buf.as_slice(), w_buf.as_slice(), y_buf.as_slice()),
+                Some(bias_buf.as_slice()),
+                (b, t_in, t_out, c, k, 1, 1, pad_left),
+            );
+        })?;
         let got: Vec<f32> = y_buf.read_vec(0, t_out * c)?;
         assert_eq!(got.len(), t_out * c);
         assert!(got.iter().all(|v| v.is_finite()));
         for t in 0..t_out {
             for ch in 0..c {
-                let mut acc_ck = bias[ch];
-                let mut acc_kc = bias[ch];
+                let (mut acc_ck, mut acc_kc) = (bias[ch], bias[ch]);
                 for ki in 0..k {
                     let src_t = t as i32 + ki as i32 - pad_left;
                     if src_t >= 0 && (src_t as usize) < t_in {

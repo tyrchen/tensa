@@ -1,11 +1,68 @@
 //! Wan 2.2 custom Metal / CUDA compute kernel dispatchers (`WanGpu` op methods).
 #![forbid(unsafe_code)]
 
-use super::{BufferSlice, ScopedBatch, SharedBuffer, WanConv3dParams, WanGpu, WanIm2Col3dParams};
+use tensa_ops::{AdaLnModulateParams, AudioInferNormParams, VisionActivation};
+
+use super::{
+    BufferSlice, ScopedBatch, SharedBuffer, WAN_ZEROS_BF16_ELEMS, WanConv3dParams, WanGpu,
+    WanIm2Col3dParams,
+};
 use crate::core::error::{Result, WanError};
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ElemwiseActParams {
+    count: u32,
+    act_mode: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct AddScaledF32Params {
+    count: u32,
+    alpha: f32,
+    beta: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Resize2dParams {
+    bc_count: u32,
+    h_in: u32,
+    w_in: u32,
+    h_out: u32,
+    w_out: u32,
+    clamp_01: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Vbf16SpatialParams {
+    batch: u32,
+    channels: u32,
+    h: u32,
+    w: u32,
+    scale_factor: u32,
+    beta: f32,
+    _pad0: u32,
+    _pad1: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Vbf16SdpaParams {
+    batch: u32,
+    num_heads: u32,
+    q_len: u32,
+    k_len: u32,
+    head_dim: u32,
+    scale: f32,
+}
+
 impl WanGpu {
-    /// Encodes `wan_layernorm_bf16` over `[rows, d_dim]`.
+    /// Encodes BF16 LayerNorm over `[rows, d_dim]` via `tensa-ops` (`audio_infer_layer_norm_bf16`
+    /// when affine weight/bias are provided, `adaln_modulate_bf16` with zero shift/scale when
+    /// affine-free).
     #[allow(clippy::too_many_arguments)]
     pub fn layernorm_bf16(
         &self,
@@ -21,21 +78,46 @@ impl WanGpu {
         if rows == 0 || d_dim == 0 {
             return Ok(());
         }
+        let rows_u = u32::try_from(rows)
+            .map_err(|_| WanError::InvalidInput("rows overflows u32".to_owned()))?;
         let d_u = u32::try_from(d_dim)
             .map_err(|_| WanError::InvalidInput("d_dim overflows u32".to_owned()))?;
-        let (w_buf, b_buf, has_affine) = match (weight, bias) {
-            (Some(w), Some(b)) => (w, b, 1u32),
-            _ => (&self.dummy_buf, &self.dummy_buf, 0u32),
-        };
-        batch.set_pipeline(&self.layernorm_bf16);
-        batch.set_slice(0, x);
-        batch.set_buffer(1, w_buf, 0);
-        batch.set_buffer(2, b_buf, 0);
-        batch.set_slice(3, out);
-        batch.set_bytes(4, &d_u);
-        batch.set_bytes(5, &eps);
-        batch.set_bytes(6, &has_affine);
-        batch.dispatch_threadgroups((rows, 1, 1), (256, 1, 1));
+        if let (Some(w), Some(b)) = (weight, bias) {
+            let params = AudioInferNormParams {
+                m: rows_u,
+                d: d_u,
+                eps,
+            };
+            batch.set_pipeline(&self.audio_infer_layer_norm_bf16);
+            batch.set_slice(0, x);
+            batch.set_buffer(1, w, 0);
+            batch.set_buffer(2, b, 0);
+            batch.set_slice(3, out);
+            batch.set_bytes(4, &params);
+            batch.dispatch_threadgroups((rows, 1, 1), (32, 1, 1));
+        } else {
+            if d_dim > WAN_ZEROS_BF16_ELEMS {
+                return Err(WanError::InvalidInput(format!(
+                    "layernorm_bf16 d_dim={d_dim} exceeds zero buffer capacity \
+                     {WAN_ZEROS_BF16_ELEMS}"
+                )));
+            }
+            let params = AdaLnModulateParams {
+                num_tokens: rows_u,
+                hidden_dim: d_u,
+                broadcast_cond: 1,
+                use_rmsnorm: 0,
+                eps,
+                pad0: 0,
+            };
+            batch.set_pipeline(&self.shared_adaln_modulate_bf16);
+            batch.set_slice(0, x);
+            batch.set_buffer(1, &self.zeros_bf16, 0);
+            batch.set_buffer(2, &self.zeros_bf16, 0);
+            batch.set_slice(3, out);
+            batch.set_bytes(4, &params);
+            batch.dispatch_threadgroups((rows, 1, 1), (256, 1, 1));
+        }
         Ok(())
     }
 
@@ -184,7 +266,13 @@ impl WanGpu {
         let hd_u = u32::try_from(head_dim)
             .map_err(|_| WanError::InvalidInput("head_dim overflows u32".to_owned()))?;
 
-        // Fast FlashAttention-2 Tensor Core / simdgroup_matrix path for unmasked Wan DiT SDPA.
+        // Fast FlashAttention-2 (Metal 4 NAX / Metal 3 simdgroup / CUDA SM80+ Tensor Core) via
+        // `tensa-ops` for unmasked Wan DiT SDPA (`[l_q, num_heads, head_dim]`).
+        let fa2_kern = if head_dim <= 64 {
+            self.sdpa_fa2_d64.as_ref()
+        } else {
+            self.sdpa_fa2_d128.as_ref()
+        };
         #[cfg(feature = "cuda")]
         let head_dim_ok = head_dim == 64 || head_dim == 128;
         #[cfg(not(feature = "cuda"))]
@@ -194,22 +282,38 @@ impl WanGpu {
             && head_dim_ok
             && (l_q >= 16 || l_k >= 32)
             && self.ops.supports_nax();
-        if use_fa2 {
-            #[cfg(feature = "cuda")]
-            let bq = 64usize;
-            #[cfg(not(feature = "cuda"))]
-            let bq = 32usize;
-            batch.set_pipeline(&self.sdpa_fa2_bf16);
+        if use_fa2 && let Some(kern) = fa2_kern {
+            let lse_bytes = num_heads
+                .checked_mul(l_q)
+                .and_then(|n| n.checked_mul(4))
+                .ok_or_else(|| WanError::InvalidInput("FA2 LSE scratch size overflow".to_owned()))?
+                .max(16);
+            let mut guard = self
+                .fa2_lse_scratch
+                .lock()
+                .map_err(|_| WanError::InvalidInput("fa2_lse_scratch mutex poisoned".to_owned()))?;
+            if guard.last().is_none_or(|b| b.byte_len() < lse_bytes) {
+                guard.push(self.alloc_buffer(lse_bytes)?);
+            }
+            let lse_buf = guard
+                .last()
+                .ok_or_else(|| WanError::InvalidInput("missing fa2_lse_scratch".to_owned()))?;
+            let params = Vbf16SdpaParams {
+                batch: 1,
+                num_heads: nh_u,
+                q_len: lq_u,
+                k_len: lk_u,
+                head_dim: hd_u,
+                scale,
+            };
+            batch.set_pipeline(kern);
             batch.set_slice(0, q);
             batch.set_slice(1, k);
             batch.set_slice(2, v);
             batch.set_slice(3, out);
-            batch.set_bytes(4, &lq_u);
-            batch.set_bytes(5, &lk_u);
-            batch.set_bytes(6, &nh_u);
-            batch.set_bytes(7, &hd_u);
-            batch.set_bytes(8, &scale);
-            batch.dispatch_threadgroups((num_heads, l_q.div_ceil(bq), 1), (128, 1, 1));
+            batch.set_buffer(4, lse_buf, 0);
+            batch.set_bytes(5, &params);
+            batch.dispatch_threadgroups((1, l_q.div_ceil(64), num_heads), (128, 1, 1));
             return Ok(());
         }
 
@@ -261,7 +365,7 @@ impl WanGpu {
         Ok(())
     }
 
-    /// Encodes UMT5 gated GELU `GELU(tanh)(a) * b` in BF16.
+    /// Encodes UMT5 gated GELU `GELU(tanh)(a) * b` in BF16 via `tensa-ops` `geglu_bf16`.
     pub fn gated_gelu_bf16(
         &self,
         batch: &ScopedBatch,
@@ -275,13 +379,12 @@ impl WanGpu {
         }
         let c_u = u32::try_from(count)
             .map_err(|_| WanError::InvalidInput("count overflows u32".to_owned()))?;
-        let vec_threads = count.div_ceil(4);
-        batch.set_pipeline(&self.gated_gelu_bf16);
+        batch.set_pipeline(&self.geglu_bf16);
         batch.set_slice(0, a);
         batch.set_slice(1, b);
         batch.set_slice(2, out);
         batch.set_bytes(3, &c_u);
-        batch.dispatch_threads((vec_threads, 1, 1), (256.min(vec_threads), 1, 1));
+        batch.dispatch_threads((count, 1, 1), (256.min(count), 1, 1));
         Ok(())
     }
 
@@ -331,7 +434,7 @@ impl WanGpu {
         Ok(())
     }
 
-    /// Encodes Wan 3D VAE elementwise SiLU in FP32.
+    /// Encodes Wan 3D VAE elementwise SiLU in FP32 via `tensa-ops` `vision_act_f32`.
     pub fn vae_silu_f32(
         &self,
         batch: &ScopedBatch,
@@ -342,17 +445,20 @@ impl WanGpu {
         if count == 0 {
             return Ok(());
         }
-        let c_u = u32::try_from(count)
-            .map_err(|_| WanError::InvalidInput("count overflows u32".to_owned()))?;
-        batch.set_pipeline(&self.vae_silu_f32);
+        let params = ElemwiseActParams {
+            count: u32::try_from(count)
+                .map_err(|_| WanError::InvalidInput("count overflows u32".to_owned()))?,
+            act_mode: VisionActivation::Silu as u32,
+        };
+        batch.set_pipeline(&self.vision_act_f32);
         batch.set_slice(0, x);
         batch.set_slice(1, out);
-        batch.set_bytes(2, &c_u);
+        batch.set_bytes(2, &params);
         batch.dispatch_threads((count, 1, 1), (256.min(count), 1, 1));
         Ok(())
     }
 
-    /// Encodes Wan 3D VAE elementwise FP32 add `dst = a + b`.
+    /// Encodes Wan 3D VAE elementwise FP32 add `dst = a + b` via `tensa-ops` `add_scaled_f32`.
     pub fn vae_add_f32(
         &self,
         batch: &ScopedBatch,
@@ -364,18 +470,23 @@ impl WanGpu {
         if count == 0 {
             return Ok(());
         }
-        let c_u = u32::try_from(count)
-            .map_err(|_| WanError::InvalidInput("count overflows u32".to_owned()))?;
-        batch.set_pipeline(&self.vae_add_f32);
+        let params = AddScaledF32Params {
+            count: u32::try_from(count)
+                .map_err(|_| WanError::InvalidInput("count overflows u32".to_owned()))?,
+            alpha: 1.0,
+            beta: 1.0,
+        };
+        batch.set_pipeline(&self.add_scaled_f32);
         batch.set_slice(0, a);
         batch.set_slice(1, b);
         batch.set_slice(2, dst);
-        batch.set_bytes(3, &c_u);
+        batch.set_bytes(3, &params);
         batch.dispatch_threads((count, 1, 1), (256.min(count), 1, 1));
         Ok(())
     }
 
-    /// Encodes Wan 3D VAE 2× spatial nearest-neighbor upsampling.
+    /// Encodes Wan 3D VAE 2× spatial nearest-neighbor upsampling via `tensa-ops`
+    /// `upsample_nearest_f32`.
     #[allow(clippy::too_many_arguments)]
     pub fn vae_upsample2d_f32(
         &self,
@@ -387,25 +498,29 @@ impl WanGpu {
         h_in: usize,
         w_in: usize,
     ) -> Result<()> {
-        let total = channels * t_dim * (h_in * 2) * (w_in * 2);
+        let h_out = h_in * 2;
+        let w_out = w_in * 2;
+        let total = channels * t_dim * h_out * w_out;
         if total == 0 {
             return Ok(());
         }
-        let c_u = u32::try_from(channels)
-            .map_err(|_| WanError::InvalidInput("channels overflows u32".to_owned()))?;
-        let t_u = u32::try_from(t_dim)
-            .map_err(|_| WanError::InvalidInput("t_dim overflows u32".to_owned()))?;
-        let h_u = u32::try_from(h_in)
-            .map_err(|_| WanError::InvalidInput("h_in overflows u32".to_owned()))?;
-        let w_u = u32::try_from(w_in)
-            .map_err(|_| WanError::InvalidInput("w_in overflows u32".to_owned()))?;
-        batch.set_pipeline(&self.vae_upsample2d_f32);
+        let params = Resize2dParams {
+            bc_count: u32::try_from(channels * t_dim)
+                .map_err(|_| WanError::InvalidInput("channels*t_dim overflows u32".to_owned()))?,
+            h_in: u32::try_from(h_in)
+                .map_err(|_| WanError::InvalidInput("h_in overflows u32".to_owned()))?,
+            w_in: u32::try_from(w_in)
+                .map_err(|_| WanError::InvalidInput("w_in overflows u32".to_owned()))?,
+            h_out: u32::try_from(h_out)
+                .map_err(|_| WanError::InvalidInput("h_out overflows u32".to_owned()))?,
+            w_out: u32::try_from(w_out)
+                .map_err(|_| WanError::InvalidInput("w_out overflows u32".to_owned()))?,
+            clamp_01: 0,
+        };
+        batch.set_pipeline(&self.upsample_nearest_f32);
         batch.set_slice(0, x);
         batch.set_slice(1, out);
-        batch.set_bytes(2, &c_u);
-        batch.set_bytes(3, &t_u);
-        batch.set_bytes(4, &h_u);
-        batch.set_bytes(5, &w_u);
+        batch.set_bytes(2, &params);
         batch.dispatch_threads((total, 1, 1), (256.min(total), 1, 1));
         Ok(())
     }
@@ -482,7 +597,8 @@ impl WanGpu {
         Ok(())
     }
 
-    /// Encodes nearest-neighbor 2× spatial upsampling in channel-last `[T, H, W, C]` BF16.
+    /// Encodes nearest-neighbor 2× spatial upsampling in channel-last `[T, H, W, C]` BF16 via
+    /// `tensa-ops` `vbf16_upsample_nearest_nhwc_fwd`.
     #[allow(clippy::too_many_arguments)]
     pub fn upsample_2x_nhwc_bf16(
         &self,
@@ -494,26 +610,31 @@ impl WanGpu {
         w_in: usize,
         c_dim: usize,
     ) -> Result<()> {
-        let total = t_dim * (h_in * 2) * (w_in * 2) * c_dim;
-        if total == 0 {
+        if t_dim == 0 || h_in == 0 || w_in == 0 || c_dim == 0 {
             return Ok(());
         }
-        let t_u = u32::try_from(t_dim)
-            .map_err(|_| WanError::InvalidInput("t_dim overflows u32".to_owned()))?;
-        let h_u = u32::try_from(h_in)
-            .map_err(|_| WanError::InvalidInput("h_in overflows u32".to_owned()))?;
-        let w_u = u32::try_from(w_in)
-            .map_err(|_| WanError::InvalidInput("w_in overflows u32".to_owned()))?;
-        let c_u = u32::try_from(c_dim)
-            .map_err(|_| WanError::InvalidInput("c_dim overflows u32".to_owned()))?;
-        batch.set_pipeline(&self.upsample_2x_nhwc_bf16);
+        let params = Vbf16SpatialParams {
+            batch: u32::try_from(t_dim)
+                .map_err(|_| WanError::InvalidInput("t_dim overflows u32".to_owned()))?,
+            channels: u32::try_from(c_dim)
+                .map_err(|_| WanError::InvalidInput("c_dim overflows u32".to_owned()))?,
+            h: u32::try_from(h_in)
+                .map_err(|_| WanError::InvalidInput("h_in overflows u32".to_owned()))?,
+            w: u32::try_from(w_in)
+                .map_err(|_| WanError::InvalidInput("w_in overflows u32".to_owned()))?,
+            scale_factor: 2,
+            beta: 0.0,
+            _pad0: 0,
+            _pad1: 0,
+        };
+        batch.set_pipeline(&self.vbf16_upsample_nearest_nhwc_fwd);
         batch.set_slice(0, x);
         batch.set_slice(1, out);
-        batch.set_bytes(2, &t_u);
-        batch.set_bytes(3, &h_u);
-        batch.set_bytes(4, &w_u);
-        batch.set_bytes(5, &c_u);
-        batch.dispatch_threads((total, 1, 1), (256.min(total), 1, 1));
+        batch.set_bytes(2, &params);
+        batch.dispatch_threads(
+            (c_dim, w_in * 2, t_dim * h_in * 2),
+            (c_dim.min(32), (w_in * 2).min(8), 1),
+        );
         Ok(())
     }
 
@@ -591,10 +712,10 @@ impl WanGpu {
     }
 
     /// Encodes a device-to-device copy of `count` 16-bit elements (`count * 2` bytes) from `src`
-    /// to `dst` using 128-bit vectorized loads/stores when 16-byte aligned.
+    /// to `dst` via `tensa-ops` `infer_copy_bf16`.
     ///
     /// # Errors
-    /// Returns [`WanError::InvalidInput`] if `count` overflows `u64`.
+    /// Returns [`WanError::InvalidInput`] if `count` overflows `u32`.
     pub fn copy_u16(
         &self,
         batch: &ScopedBatch,
@@ -605,14 +726,13 @@ impl WanGpu {
         if count == 0 {
             return Ok(());
         }
-        let count_u = u64::try_from(count)
-            .map_err(|_| WanError::InvalidInput("copy_u16 count overflows u64".to_owned()))?;
-        let vec8_threads = count.div_ceil(8);
-        batch.set_pipeline(&self.copy_u16);
+        let count_u = u32::try_from(count)
+            .map_err(|_| WanError::InvalidInput("copy_u16 count overflows u32".to_owned()))?;
+        batch.set_pipeline(&self.infer_copy_bf16);
         batch.set_slice(0, src);
         batch.set_slice(1, dst);
         batch.set_bytes(2, &count_u);
-        batch.dispatch_threads((vec8_threads, 1, 1), (256.min(vec8_threads), 1, 1));
+        batch.dispatch_threads((count, 1, 1), (256.min(count), 1, 1));
         Ok(())
     }
 }
