@@ -22,7 +22,7 @@ pub use tensa_metal::{
     BufferSlice, ComputePipeline as ActiveKernel, MetalContext as ActiveBackend,
     ModelMetalRuntime as ActiveRuntime, ScopedBatch, SharedBuffer,
 };
-use tensa_ops::SharedBf16Ops;
+use tensa_ops::{SharedBf16Ops, SharedOpsLibrary};
 
 pub use self::{
     linear::{PreloadedLinear, WanLinear},
@@ -135,34 +135,44 @@ pub struct WanIm2Col3dParams {
     pub cache_t: u32,
 }
 
+/// Shared zeroed BF16 buffer width for affine-free LayerNorm routed via `adaln_modulate_bf16`.
+const WAN_ZEROS_BF16_ELEMS: usize = 16_384;
+
 /// Shared Metal / CUDA runtime holding compiled `tensa-ops` + Wan 2.2 custom kernels.
 pub struct WanGpu {
     rt: ActiveRuntime,
     ops: SharedBf16Ops,
     dummy_buf: SharedBuffer,
-    layernorm_bf16: ActiveKernel,
+    zeros_bf16: SharedBuffer,
+    audio_infer_layer_norm_bf16: ActiveKernel,
+    shared_adaln_modulate_bf16: ActiveKernel,
     adaln_modulate_bf16: ActiveKernel,
     gate_residual_bf16: ActiveKernel,
     rope_3d_bf16: ActiveKernel,
     sdpa_bf16: ActiveKernel,
-    sdpa_fa2_bf16: ActiveKernel,
+    sdpa_fa2_d64: Option<ActiveKernel>,
+    sdpa_fa2_d128: Option<ActiveKernel>,
     gelu_tanh_bf16: ActiveKernel,
-    gated_gelu_bf16: ActiveKernel,
+    geglu_bf16: ActiveKernel,
     vae_rmsnorm_f32: ActiveKernel,
-    vae_silu_f32: ActiveKernel,
-    vae_add_f32: ActiveKernel,
-    vae_upsample2d_f32: ActiveKernel,
+    vision_act_f32: ActiveKernel,
+    add_scaled_f32: ActiveKernel,
+    upsample_nearest_f32: ActiveKernel,
     vae_conv3d_causal_f32: ActiveKernel,
     im2col_3d_bf16: ActiveKernel,
     im2col_3d_vec8_bf16: ActiveKernel,
-    upsample_2x_nhwc_bf16: ActiveKernel,
+    vbf16_upsample_nearest_nhwc_fwd: ActiveKernel,
     time_unshuffle_2x_nhwc_bf16: ActiveKernel,
     vae_attn_bf16: ActiveKernel,
     #[cfg(feature = "cuda")]
     vae_attn_fa2_bf16: ActiveKernel,
-    copy_u16: ActiveKernel,
+    infer_copy_bf16: ActiveKernel,
     #[cfg(feature = "cuda")]
     fp8_add_bf16_inplace: ActiveKernel,
+    /// Grow-only FP32 LSE scratch pool for `tensa-ops` FA2 SDPA dispatches (cleared by
+    /// `clear_scratch()`; retaining previous entries avoids dropping a buffer bound to an
+    /// in-flight `ScopedBatch` when sequence length grows mid-batch).
+    fa2_lse_scratch: std::sync::Mutex<Vec<SharedBuffer>>,
     /// Reusable BF16 weight dequantization buffer for SM80 `dequant_fp8 -> cublasLt BF16`
     /// acceleration (allocated lazily only when `!has_native_fp8_tensor_cores()`, cleared by
     /// `clear_scratch()`).
@@ -190,30 +200,35 @@ impl WanGpu {
         #[cfg(all(target_os = "macos", not(feature = "cuda")))]
         let rt = ActiveRuntime::from_shared(shared, &WAN_KERNELS_METALLIB, "wan_sdpa_bf16")?;
 
+        let shared_ops = SharedOpsLibrary::for_runtime(&rt)?;
         let ops = SharedBf16Ops::for_runtime(&rt)?;
         let dummy_buf = rt.alloc_device_buffer(64)?;
+        let zeros_bf16 = rt.alloc_zeroed_device_buffer(WAN_ZEROS_BF16_ELEMS * 2)?;
 
-        let layernorm_bf16 = rt.pipeline("wan_layernorm_bf16")?;
+        let audio_infer_layer_norm_bf16 = shared_ops.pipeline("audio_infer_layer_norm_bf16")?;
+        let shared_adaln_modulate_bf16 = shared_ops.pipeline("adaln_modulate_bf16")?;
         let adaln_modulate_bf16 = rt.pipeline("wan_adaln_modulate_bf16")?;
         let gate_residual_bf16 = rt.pipeline("wan_gate_residual_bf16")?;
         let rope_3d_bf16 = rt.pipeline("wan_rope_3d_bf16")?;
         let sdpa_bf16 = rt.pipeline("wan_sdpa_bf16")?;
-        let sdpa_fa2_bf16 = rt.pipeline("wan_sdpa_fa2_bf16")?;
+        let sdpa_fa2_d64 = shared_ops.pipeline("vbf16_mha_sdpa_fa2_d64_lse").ok();
+        let sdpa_fa2_d128 = shared_ops.pipeline("vbf16_mha_sdpa_fa2_d128_lse").ok();
         let gelu_tanh_bf16 = rt.pipeline("wan_gelu_tanh_bf16")?;
-        let gated_gelu_bf16 = rt.pipeline("wan_gated_gelu_bf16")?;
+        let geglu_bf16 = shared_ops.pipeline("geglu_bf16")?;
         let vae_rmsnorm_f32 = rt.pipeline("wan_vae_rmsnorm_f32")?;
-        let vae_silu_f32 = rt.pipeline("wan_vae_silu_f32")?;
-        let vae_add_f32 = rt.pipeline("wan_vae_add_f32")?;
-        let vae_upsample2d_f32 = rt.pipeline("wan_vae_upsample2d_nearest_f32")?;
+        let vision_act_f32 = shared_ops.pipeline("vision_act_f32")?;
+        let add_scaled_f32 = shared_ops.pipeline("add_scaled_f32")?;
+        let upsample_nearest_f32 = shared_ops.pipeline("upsample_nearest_f32")?;
         let vae_conv3d_causal_f32 = rt.pipeline("wan_vae_conv3d_causal_f32")?;
         let im2col_3d_bf16 = rt.pipeline("wan_im2col_3d_bf16")?;
         let im2col_3d_vec8_bf16 = rt.pipeline("wan_im2col_3d_vec8_bf16")?;
-        let upsample_2x_nhwc_bf16 = rt.pipeline("wan_upsample_2x_nhwc_bf16")?;
+        let vbf16_upsample_nearest_nhwc_fwd =
+            shared_ops.pipeline("vbf16_upsample_nearest_nhwc_fwd")?;
         let time_unshuffle_2x_nhwc_bf16 = rt.pipeline("wan_time_unshuffle_2x_nhwc_bf16")?;
         let vae_attn_bf16 = rt.pipeline("wan_vae_attn_bf16")?;
         #[cfg(feature = "cuda")]
         let vae_attn_fa2_bf16 = rt.pipeline("wan_vae_attn_fa2_bf16")?;
-        let copy_u16 = rt.pipeline("wan_copy_u16")?;
+        let infer_copy_bf16 = shared_ops.pipeline("infer_copy_bf16")?;
         #[cfg(feature = "cuda")]
         let fp8_add_bf16_inplace = rt.pipeline("wan_fp8_add_bf16_inplace")?;
 
@@ -221,29 +236,33 @@ impl WanGpu {
             rt,
             ops,
             dummy_buf,
-            layernorm_bf16,
+            zeros_bf16,
+            audio_infer_layer_norm_bf16,
+            shared_adaln_modulate_bf16,
             adaln_modulate_bf16,
             gate_residual_bf16,
             rope_3d_bf16,
             sdpa_bf16,
-            sdpa_fa2_bf16,
+            sdpa_fa2_d64,
+            sdpa_fa2_d128,
             gelu_tanh_bf16,
-            gated_gelu_bf16,
+            geglu_bf16,
             vae_rmsnorm_f32,
-            vae_silu_f32,
-            vae_add_f32,
-            vae_upsample2d_f32,
+            vision_act_f32,
+            add_scaled_f32,
+            upsample_nearest_f32,
             vae_conv3d_causal_f32,
             im2col_3d_bf16,
             im2col_3d_vec8_bf16,
-            upsample_2x_nhwc_bf16,
+            vbf16_upsample_nearest_nhwc_fwd,
             time_unshuffle_2x_nhwc_bf16,
             vae_attn_bf16,
             #[cfg(feature = "cuda")]
             vae_attn_fa2_bf16,
-            copy_u16,
+            infer_copy_bf16,
             #[cfg(feature = "cuda")]
             fp8_add_bf16_inplace,
+            fa2_lse_scratch: std::sync::Mutex::new(Vec::new()),
             #[cfg(feature = "cuda")]
             fp8_w_scratch: std::sync::Mutex::new(None),
         })
@@ -414,6 +433,9 @@ impl WanGpu {
     /// Releases any lazily-allocated internal GPU scratch buffers (e.g., SM80 FP8->BF16 weight
     /// dequantization staging) so VRAM reclaims cleanly to `0 MiB` on eviction.
     pub fn clear_scratch(&self) {
+        if let Ok(mut guard) = self.fa2_lse_scratch.lock() {
+            guard.clear();
+        }
         #[cfg(feature = "cuda")]
         if let Ok(mut guard) = self.fp8_w_scratch.lock() {
             *guard = None;

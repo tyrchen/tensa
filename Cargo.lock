@@ -8302,6 +8302,7 @@ dependencies = [
  "tensa-cuda",
  "tensa-metal",
  "tensa-metal-build",
+ "tensa-ops",
  "tensa-qwen4-backend",
  "thiserror 2.0.21",
  "tokenizers 0.23.2",
