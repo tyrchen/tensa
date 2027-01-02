@@ -4,7 +4,7 @@
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 use core::arch::wasm32::{
     f32x4, f32x4_abs, f32x4_add, f32x4_div, f32x4_extract_lane, f32x4_lt, f32x4_max, f32x4_min,
-    f32x4_mul, f32x4_neg, f32x4_splat, f32x4_sub, v128, v128_bitselect,
+    f32x4_mul, f32x4_nearest, f32x4_neg, f32x4_splat, f32x4_sub, v128, v128_bitselect,
 };
 
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
@@ -416,11 +416,62 @@ pub fn channel_shuffle_2d_f32(
     }
 }
 
-/// Applies tanh-approximated `gelu_tanh` in place to a slice.
+/// 4-wide branchless SIMD `sin(x)^2` accurate to `< 2e-6` without quadrant branching.
+///
+/// Reduces `x = q * pi + r` with `|r| <= pi / 2` using Cody-Waite split `PI_HI = 3217/1024`
+/// (exact 12-bit binary fraction) + `PI_LO`. Since `sin(q*pi + r) = (-1)^q * sin(r)`, squaring
+/// cancels the sign completely.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+#[must_use]
+fn sin_sq_x4(x: v128) -> v128 {
+    let q = f32x4_nearest(f32x4_mul(x, f32x4_splat(core::f32::consts::FRAC_1_PI)));
+    // PI = 3.1416015625 - 8.9089102e-6 (3217/1024 is exact for |q| <= 4096)
+    let r = fma_x4(
+        q,
+        f32x4_splat(8.908_91e-6),
+        fma_x4(q, f32x4_splat(-3.141_601_6), x),
+    );
+    let r2 = f32x4_mul(r, r);
+    let mut p = fma_x4(
+        r2,
+        f32x4_splat(-2.505_210_8e-8),
+        f32x4_splat(2.755_731_9e-6),
+    );
+    p = fma_x4(r2, p, f32x4_splat(-1.984_127e-4));
+    p = fma_x4(r2, p, f32x4_splat(8.333_334e-3));
+    p = fma_x4(r2, p, f32x4_splat(-0.166_666_67));
+    p = fma_x4(r2, p, f32x4_splat(1.0));
+    let s = f32x4_mul(r, p);
+    f32x4_mul(s, s)
+}
+
+/// Applies tanh-approximated `gelu_tanh` in place to a slice (4-wide SIMD128 on `wasm32`).
 #[inline]
 pub fn gelu_tanh_inplace(x: &mut [f32]) {
-    for v in x.iter_mut() {
-        *v = gelu_tanh(*v);
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        let (chunks, rem) = x.as_chunks_mut::<4>();
+        let half = f32x4_splat(0.5);
+        let one = f32x4_splat(1.0);
+        let c_sqrt = f32x4_splat(0.797_884_6);
+        let c_cube = f32x4_splat(0.044_715);
+        for c in chunks {
+            let vx = f32x4(c[0], c[1], c[2], c[3]);
+            let x3 = f32x4_mul(f32x4_mul(vx, vx), vx);
+            let inner = f32x4_mul(c_sqrt, fma_x4(c_cube, x3, vx));
+            let y = f32x4_mul(f32x4_mul(half, vx), f32x4_add(one, tanh_fast_x4(inner)));
+            store_v4(c, y);
+        }
+        for v in rem {
+            *v = gelu_tanh(*v);
+        }
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        for v in x.iter_mut() {
+            *v = gelu_tanh(*v);
+        }
     }
 }
 
@@ -629,15 +680,35 @@ pub fn prelu_per_channel_2d_inplace(
 }
 
 /// Applies periodic `Snake1d` activation in place over `[channels, len]`:
-/// `x[c, t] += (1 / alpha[c]) * sin(alpha[c] * x[c, t])^2` (SNAC / DAC / BigVGAN).
-#[inline]
+/// `x[c, t] += (1 / alpha[c]) * sin(alpha[c] * x[c, t])^2` (4-wide SIMD128 on `wasm32`,
+/// SNAC / DAC / BigVGAN).
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+#[cfg_attr(not(target_arch = "wasm32"), inline)]
 pub fn snake_1d_inplace(x: &mut [f32], alpha: &[f32], channels: usize, len: usize) {
     for (c, &a) in alpha.iter().enumerate().take(channels) {
         let inv_a = if a.abs() > 1e-12 { 1.0 / a } else { 0.0 };
         let ch = &mut x[c * len..(c + 1) * len];
-        for v in ch.iter_mut() {
-            let (s, _) = crate::math::sin_cos_fast(a * *v);
-            *v = (s * s).mul_add(inv_a, *v);
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        {
+            let va = f32x4_splat(a);
+            let vinv_a = f32x4_splat(inv_a);
+            let (chunks, rem) = ch.as_chunks_mut::<4>();
+            for chunk in chunks {
+                let vx = f32x4(chunk[0], chunk[1], chunk[2], chunk[3]);
+                let s2 = sin_sq_x4(f32x4_mul(va, vx));
+                store_v4(chunk, fma_x4(s2, vinv_a, vx));
+            }
+            for v in rem {
+                let (s, _) = crate::math::sin_cos_fast(a * *v);
+                *v = (s * s).mul_add(inv_a, *v);
+            }
+        }
+        #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+        {
+            for v in ch.iter_mut() {
+                let (s, _) = crate::math::sin_cos_fast(a * *v);
+                *v = (s * s).mul_add(inv_a, *v);
+            }
         }
     }
 }

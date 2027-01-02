@@ -66,6 +66,69 @@ fn transform_and_pack_filter_3x3(
     }
 }
 
+/// Returns the required `f32` buffer length for [`prepack_winograd_3x3_filter`].
+#[must_use]
+pub const fn winograd_3x3_packed_filter_len(out_channels: usize, in_channels: usize) -> usize {
+    16 * packed_rhs_len(out_channels, in_channels)
+}
+
+/// Pre-transforms and packs a static `3×3` convolution weight `[C_out, C_in, 3, 3]` into 16
+/// Winograd `F(2×2, 3×3)` packed GEMM planes once at model load time so
+/// [`conv2d_winograd_3x3_prepacked`] skips all per-inference filter transformation and packing.
+pub fn prepack_winograd_3x3_filter(
+    weight: &[f32],
+    out_channels: usize,
+    in_channels: usize,
+    dst: &mut [f32],
+) {
+    let oc_ic = out_channels * in_channels;
+    let mut u_plane_tmp = vec![0.0f32; 16 * oc_ic];
+    transform_and_pack_filter_3x3(weight, out_channels, in_channels, &mut u_plane_tmp, dst);
+}
+
+/// Runs Winograd `F(2×2, 3×3)` (`groups = 1, stride = 1, pad = 1, dilation = 1`) using a
+/// pre-transformed filter produced by [`prepack_winograd_3x3_filter`].
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+#[allow(clippy::too_many_arguments)]
+pub fn conv2d_winograd_3x3_prepacked(
+    input: &[f32],
+    packed_filter: &[f32],
+    bias: Option<&[f32]>,
+    in_channels: usize,
+    out_channels: usize,
+    h: usize,
+    w: usize,
+    act: EpilogueAct,
+    out: &mut [f32],
+    scratch: &mut Vec<f32>,
+) {
+    if in_channels == 0 || out_channels == 0 || h == 0 || w == 0 {
+        return;
+    }
+    const TILE_BATCH: usize = 64;
+    let v_buf_len = 16 * TILE_BATCH * in_channels;
+    let m_buf_len = 16 * TILE_BATCH * out_channels;
+    let needed = v_buf_len + m_buf_len;
+    if scratch.len() < needed {
+        scratch.resize(needed, 0.0);
+    }
+    let (v_buf, m_rest) = scratch.split_at_mut(v_buf_len);
+    let m_buf = &mut m_rest[..m_buf_len];
+    conv2d_winograd_3x3_with_packed_filter(
+        input,
+        packed_filter,
+        bias,
+        in_channels,
+        out_channels,
+        h,
+        w,
+        act,
+        out,
+        v_buf,
+        m_buf,
+    );
+}
+
 /// Runs Winograd `F(2×2, 3×3)` for `groups == 1, kernel == 3×3, stride == 1, pad == 1,
 /// dilation == 1` with fused epilogue activation.
 #[cfg_attr(target_arch = "wasm32", inline(never))]
@@ -80,13 +143,6 @@ pub(crate) fn conv2d_winograd_3x3_s1_p1(
 ) {
     let c_in = p.in_channels;
     let c_out = p.out_channels;
-    let h = p.in_h;
-    let w = p.in_w;
-    let hw = h * w;
-    let th = h.div_ceil(2);
-    let tw = w.div_ceil(2);
-    let total_tiles = th * tw;
-
     const TILE_BATCH: usize = 64;
     let oc_ic = c_out * c_in;
     let p_len = packed_rhs_len(c_out, c_in);
@@ -105,6 +161,31 @@ pub(crate) fn conv2d_winograd_3x3_s1_p1(
     let m_buf = &mut m_buf[..m_buf_len];
 
     transform_and_pack_filter_3x3(weight, c_out, c_in, u_plane_tmp, u_packed);
+    conv2d_winograd_3x3_with_packed_filter(
+        input, u_packed, bias, c_in, c_out, p.in_h, p.in_w, act, out, v_buf, m_buf,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn conv2d_winograd_3x3_with_packed_filter(
+    input: &[f32],
+    u_packed: &[f32],
+    bias: Option<&[f32]>,
+    c_in: usize,
+    c_out: usize,
+    h: usize,
+    w: usize,
+    act: EpilogueAct,
+    out: &mut [f32],
+    v_buf: &mut [f32],
+    m_buf: &mut [f32],
+) {
+    let hw = h * w;
+    let th = h.div_ceil(2);
+    let tw = w.div_ceil(2);
+    let total_tiles = th * tw;
+    const TILE_BATCH: usize = 64;
+    let p_len = packed_rhs_len(c_out, c_in);
 
     let mut tile_start = 0usize;
     while tile_start < total_tiles {
@@ -113,16 +194,18 @@ pub(crate) fn conv2d_winograd_3x3_s1_p1(
         let m_plane_stride = tb * c_out;
 
         // 1. Input transform V = B^T * d * B for tb tiles -> v_buf[16, tb, c_in]
-        for ti in 0..tb {
-            let tile_idx = tile_start + ti;
-            let ty = tile_idx / tw;
-            let tx = tile_idx % tw;
-            let y0 = (ty * 2) as isize - 1;
-            let x0 = (tx * 2) as isize - 1;
-            let is_interior = y0 >= 0 && x0 >= 0 && (y0 as usize + 3) < h && (x0 as usize + 3) < w;
+        // Loop `ic` outer so each channel's 2D spatial plane stays L1-resident across all tiles.
+        for ic in 0..c_in {
+            let in_c = &input[ic * hw..(ic + 1) * hw];
+            for ti in 0..tb {
+                let tile_idx = tile_start + ti;
+                let ty = tile_idx / tw;
+                let tx = tile_idx % tw;
+                let y0 = (ty * 2) as isize - 1;
+                let x0 = (tx * 2) as isize - 1;
+                let is_interior =
+                    y0 >= 0 && x0 >= 0 && (y0 as usize + 3) < h && (x0 as usize + 3) < w;
 
-            for ic in 0..c_in {
-                let in_c = &input[ic * hw..(ic + 1) * hw];
                 let mut d = [[0.0f32; 4]; 4];
                 if is_interior {
                     let y0u = y0 as usize;
@@ -239,5 +322,67 @@ pub(crate) fn conv2d_winograd_3x3_s1_p1(
         EpilogueAct::Silu => silu_inplace(&mut out[..c_out * hw]),
         EpilogueAct::GeluExact => gelu_exact_inplace(&mut out[..c_out * hw]),
         EpilogueAct::None | EpilogueAct::Relu | EpilogueAct::Relu6 | EpilogueAct::HardSwish => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::conv::{Conv2dParams, conv2d_f32_fused};
+
+    #[test]
+    fn prepacked_winograd_matches_conv2d() {
+        let (c_in, c_out, h, w) = (16usize, 24usize, 7usize, 9usize);
+        let x: Vec<f32> = (0..c_in * h * w)
+            .map(|i| ((i % 29) as f32 - 14.0) * 0.08)
+            .collect();
+        let weight: Vec<f32> = (0..c_out * c_in * 9)
+            .map(|i| ((i % 19) as f32 - 9.0) * 0.05)
+            .collect();
+        let bias: Vec<f32> = (0..c_out).map(|i| (i as f32) * 0.03 - 0.2).collect();
+        let p = Conv2dParams {
+            in_channels: c_in,
+            out_channels: c_out,
+            in_h: h,
+            in_w: w,
+            kernel_h: 3,
+            kernel_w: 3,
+            stride_h: 1,
+            stride_w: 1,
+            pad_h: 1,
+            pad_w: 1,
+            dilation_h: 1,
+            dilation_w: 1,
+            groups: 1,
+        };
+        let mut expected = vec![0.0f32; c_out * h * w];
+        let mut got = vec![0.0f32; c_out * h * w];
+        let mut scratch = Vec::new();
+        conv2d_f32_fused(
+            &x,
+            &weight,
+            Some(&bias),
+            p,
+            EpilogueAct::Relu,
+            &mut expected,
+            &mut scratch,
+        );
+        let mut packed = vec![0.0f32; winograd_3x3_packed_filter_len(c_out, c_in)];
+        prepack_winograd_3x3_filter(&weight, c_out, c_in, &mut packed);
+        conv2d_winograd_3x3_prepacked(
+            &x,
+            &packed,
+            Some(&bias),
+            c_in,
+            c_out,
+            h,
+            w,
+            EpilogueAct::Relu,
+            &mut got,
+            &mut scratch,
+        );
+        for (i, (&e, &g)) in expected.iter().zip(got.iter()).enumerate() {
+            assert!((e - g).abs() < 1e-5, "idx {i}: {e} vs {g}");
+        }
     }
 }
