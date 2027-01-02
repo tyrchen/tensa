@@ -3,7 +3,7 @@
 //! management backed by [`tensa_runtime::ModelManager`] (`clade:RFC-109`).
 #![forbid(unsafe_code)]
 
-use std::{any::Any, path::PathBuf, str::FromStr, sync::Arc, time::Instant};
+use std::{path::PathBuf, str::FromStr, sync::Arc, time::Instant};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use secrecy::SecretString;
@@ -18,11 +18,10 @@ use tensa_index_tts::{
     },
     director::{Director, DirectorConfig, plan_utterances, prepend_silence},
 };
-use tensa_runtime::{
-    LoadedModel, ModelCapability, ModelDescriptor, ModelLoader, Result as RuntimeResult,
-    RuntimeError,
-};
+use tensa_runtime::{ModelCapability, Result as RuntimeResult, RuntimeError};
 use tokio::sync::mpsc;
+
+use crate::media_common::{define_model_loader, i16_pcm_to_s16le, impl_loaded_model};
 
 /// Resident IndexTTS-2.5 synthesis engine registered inside [`tensa_runtime::ModelManager`].
 ///
@@ -64,12 +63,10 @@ impl LoadedIndexTts {
             reason: err.to_string(),
         })?;
         let after = backend.current_allocated_bytes() as u64;
-        let delta = after.saturating_sub(before);
-        let memory_bytes = delta.max(estimated_floor_bytes);
         Ok(Self {
             engine,
             model_id,
-            memory_bytes,
+            memory_bytes: after.saturating_sub(before).max(estimated_floor_bytes),
             capabilities: vec![ModelCapability::Tts],
         })
     }
@@ -91,62 +88,30 @@ impl Drop for LoadedIndexTts {
     }
 }
 
-impl LoadedModel for LoadedIndexTts {
-    fn memory_bytes(&self) -> u64 {
-        self.memory_bytes
-    }
+impl_loaded_model!(LoadedIndexTts, |_s| {
+    std::collections::BTreeMap::from([("engine".to_owned(), "indextts-2.5".to_owned())])
+});
 
-    fn capabilities(&self) -> &[ModelCapability] {
-        &self.capabilities
-    }
-
-    fn runtime_metadata(&self) -> std::collections::BTreeMap<String, String> {
-        std::collections::BTreeMap::from([("engine".to_owned(), "indextts-2.5".to_owned())])
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-}
-
-/// On-demand [`ModelLoader`] for IndexTTS-2.5 sharing a single [`tensa::DefaultBackend`].
-#[derive(Debug)]
-pub struct IndexTtsLoader {
-    backend: Arc<tensa::DefaultBackend>,
-    model_dir: PathBuf,
-    voices_dir: Option<PathBuf>,
-}
-
-impl IndexTtsLoader {
-    /// Creates a new on-demand IndexTTS-2.5 loader sharing `backend`.
-    #[must_use]
-    pub const fn new(
+define_model_loader! {
+    /// On-demand [`tensa_runtime::ModelLoader`] for IndexTTS-2.5 sharing a single
+    /// [`tensa::DefaultBackend`].
+    pub struct IndexTtsLoader {
         backend: Arc<tensa::DefaultBackend>,
         model_dir: PathBuf,
         voices_dir: Option<PathBuf>,
-    ) -> Self {
-        Self {
-            backend,
-            model_dir,
-            voices_dir,
-        }
     }
-}
-
-impl ModelLoader for IndexTtsLoader {
-    fn load(&self, desc: &ModelDescriptor) -> RuntimeResult<Box<dyn LoadedModel>> {
+    load(this, desc) => {
         let dir = desc
             .source_path
             .clone()
-            .unwrap_or_else(|| self.model_dir.clone());
-        let loaded = LoadedIndexTts::spawn_on(
-            Arc::clone(&self.backend),
+            .unwrap_or_else(|| this.model_dir.clone());
+        LoadedIndexTts::spawn_on(
+            Arc::clone(&this.backend),
             desc.id.clone(),
             dir,
-            self.voices_dir.clone(),
+            this.voices_dir.clone(),
             desc.estimated_bytes,
-        )?;
-        Ok(Box::new(loaded))
+        )
     }
 }
 
@@ -223,14 +188,10 @@ pub struct IndexTtsVoiceDto {
 
 /// Lists all saved `.itts_voice` profiles in the default IndexTTS voice directory.
 pub async fn list_indextts_voices() -> Vec<IndexTtsVoiceDto> {
-    let dir = default_voices_dir();
-    let Ok(store) = VoiceStore::new(dir) else {
-        return Vec::new();
-    };
-    let Ok(entries) = store.list() else {
-        return Vec::new();
-    };
-    entries
+    VoiceStore::new(default_voices_dir())
+        .ok()
+        .and_then(|store| store.list().ok())
+        .unwrap_or_default()
         .into_iter()
         .map(|entry| IndexTtsVoiceDto {
             id: entry.voice_id,
@@ -238,6 +199,21 @@ pub async fn list_indextts_voices() -> Vec<IndexTtsVoiceDto> {
             size_bytes: entry.size_bytes,
         })
         .collect()
+}
+
+fn write_temp_wav(
+    prefix: &str,
+    wav_bytes: &[u8],
+) -> Result<(PathBuf, tempfile::NamedTempFile), String> {
+    let mut tmp = tempfile::Builder::new()
+        .prefix(prefix)
+        .suffix(".wav")
+        .tempfile()
+        .map_err(|e| format!("failed to create temp wav: {e}"))?;
+    std::io::Write::write_all(&mut tmp, wav_bytes)
+        .map_err(|e| format!("failed to write temp wav: {e}"))?;
+    let path = tmp.path().to_path_buf();
+    Ok((path, tmp))
 }
 
 struct PreparedIndexTts {
@@ -251,64 +227,43 @@ fn prepare_indextts_request(
     engine: &IndexTtsEngine,
     params: &IndexTtsSynthParams<'_>,
 ) -> Result<PreparedIndexTts, String> {
-    let temp_ref_guard: Option<tempfile::NamedTempFile>;
-    let temp_emo_guard: Option<tempfile::NamedTempFile>;
-
+    let mut temp_ref_guard = None;
     let speaker = if let Some(wav_bytes) = params.ref_wav {
-        let mut tmp = tempfile::Builder::new()
-            .prefix("tensa-itts-ref-")
-            .suffix(".wav")
-            .tempfile()
-            .map_err(|e| format!("failed to create temp ref wav: {e}"))?;
-        std::io::Write::write_all(&mut tmp, wav_bytes)
-            .map_err(|e| format!("failed to write temp ref wav: {e}"))?;
-        let path = tmp.path().to_path_buf();
-        temp_ref_guard = Some(tmp);
+        let (path, guard) = write_temp_wav("tensa-itts-ref-", wav_bytes)?;
+        temp_ref_guard = Some(guard);
         SpeakerSource::ReferenceAudio(path)
     } else if let Some(voice_name) = params.voice.map(str::trim).filter(|s| !s.is_empty()) {
-        temp_ref_guard = None;
-        let vid = VoiceId::new(voice_name).map_err(|e| format!("invalid IndexTTS voice: {e}"))?;
-        SpeakerSource::VoiceId(vid)
+        SpeakerSource::VoiceId(
+            VoiceId::new(voice_name).map_err(|e| format!("invalid IndexTTS voice: {e}"))?,
+        )
     } else {
-        temp_ref_guard = None;
-        let voices = engine
+        let first = engine
             .voice_store()
             .list()
-            .map_err(|e| format!("failed to list IndexTTS voices: {e}"))?;
-        let first = voices.into_iter().next().ok_or_else(|| {
-            "IndexTTS-2.5 requires a saved `.itts_voice` profile (`voice`) or `ref_audio_base64` \
-             reference WAV"
-                .to_owned()
-        })?;
-        let vid = VoiceId::new(first.voice_id)
-            .map_err(|e| format!("invalid default IndexTTS voice: {e}"))?;
-        SpeakerSource::VoiceId(vid)
+            .map_err(|e| format!("failed to list IndexTTS voices: {e}"))?
+            .into_iter()
+            .next()
+            .ok_or_else(|| {
+                "IndexTTS-2.5 requires a saved `.itts_voice` profile (`voice`) or \
+                 `ref_audio_base64` reference WAV"
+                    .to_owned()
+            })?;
+        SpeakerSource::VoiceId(
+            VoiceId::new(first.voice_id)
+                .map_err(|e| format!("invalid default IndexTTS voice: {e}"))?,
+        )
     };
 
-    let emo_audio_path = if let Some(wav_bytes) = params.emo_wav {
-        let mut tmp = tempfile::Builder::new()
-            .prefix("tensa-itts-emo-")
-            .suffix(".wav")
-            .tempfile()
-            .map_err(|e| format!("failed to create temp emo wav: {e}"))?;
-        std::io::Write::write_all(&mut tmp, wav_bytes)
-            .map_err(|e| format!("failed to write temp emo wav: {e}"))?;
-        let path = tmp.path().to_path_buf();
-        temp_emo_guard = Some(tmp);
-        Some(path)
-    } else {
-        temp_emo_guard = None;
-        None
+    let (emo_audio_path, temp_emo_guard) = match params.emo_wav {
+        Some(wav_bytes) => {
+            let (path, guard) = write_temp_wav("tensa-itts-emo-", wav_bytes)?;
+            (Some(path), Some(guard))
+        }
+        None => (None, None),
     };
-
-    let language = parse_indextts_language(params.language, params.text)?;
 
     let duration_factor = DurationFactor::new(params.speed.recip())
         .map_err(|e| format!("invalid speed for IndexTTS: {e}"))?;
-    let cfm = CfmParams::builder()
-        .duration_factor(duration_factor)
-        .build();
-
     let mut sampling = SamplingParams::default();
     sampling.greedy = params.greedy;
     sampling.seed = params.seed;
@@ -331,32 +286,77 @@ fn prepare_indextts_request(
         None => EmoAlpha::default(),
     };
 
-    let sample_rate = match params.sample_rate {
-        Some(48_000) => SampleRate::Hifi,
-        _ => SampleRate::Native,
-    };
-
-    let synth_text = SynthesisText::new(params.text).map_err(|e| e.to_string())?;
     let base_req = SynthesisRequest::builder()
-        .text(synth_text)
+        .text(SynthesisText::new(params.text).map_err(|e| e.to_string())?)
         .speaker(speaker)
-        .language(language)
+        .language(parse_indextts_language(params.language, params.text)?)
         .sampling(sampling)
-        .cfm(cfm)
+        .cfm(
+            CfmParams::builder()
+                .duration_factor(duration_factor)
+                .build(),
+        )
         .emo_audio_path(emo_audio_path)
         .emo_alpha(emo_alpha)
         .emo_vector(emo_vector)
-        .sample_rate(sample_rate)
+        .sample_rate(match params.sample_rate {
+            Some(48_000) => SampleRate::Hifi,
+            _ => SampleRate::Native,
+        })
         .continuity(params.continuity)
         .build();
 
-    let paragraph_pause_ms = params.paragraph_pause_ms.unwrap_or(600).min(5_000);
     Ok(PreparedIndexTts {
         base_req,
-        paragraph_pause_ms,
+        paragraph_pause_ms: params.paragraph_pause_ms.unwrap_or(600).min(5_000),
         _temp_ref_guard: temp_ref_guard,
         _temp_emo_guard: temp_emo_guard,
     })
+}
+
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn pcm_duration_ms(samples: usize, sample_rate: u32) -> u64 {
+    ((samples as f64 / f64::from(sample_rate)) * 1000.0).round() as u64
+}
+
+async fn run_planned_utterances(
+    engine: &IndexTtsEngine,
+    prepared: &PreparedIndexTts,
+    sample_rate: u32,
+    started: Instant,
+    stream_tx: Option<&mpsc::Sender<serde_json::Value>>,
+) -> Result<Vec<i16>, String> {
+    let plan = plan_utterances(&prepared.base_req, prepared.paragraph_pause_ms)
+        .map_err(|e| format!("invalid director script: {e}"))?;
+    let total = plan.utterances.len().max(1);
+    let mut full_pcm = Vec::new();
+    for (idx, part) in plan.utterances.into_iter().enumerate() {
+        let part_text = part.request.text.as_str().to_owned();
+        let mut res = engine
+            .synthesize(part.request)
+            .await
+            .map_err(|e| e.to_string())?;
+        prepend_silence(&mut res.pcm_i16, sample_rate, part.pause_before_ms)
+            .map_err(|e| format!("failed to insert director silence: {e}"))?;
+        let start_secs = full_pcm.len() as f64 / f64::from(sample_rate);
+        full_pcm.extend_from_slice(&res.pcm_i16);
+        if let Some(tx) = stream_tx {
+            let evt = serde_json::json!({
+                "event": "chunk",
+                "pcmBase64": BASE64.encode(i16_pcm_to_s16le(&res.pcm_i16)),
+                "sampleRate": sample_rate,
+                "utteranceIndex": idx + 1,
+                "totalUtterances": total,
+                "elapsedSecs": started.elapsed().as_secs_f64(),
+                "startSecs": start_secs,
+                "text": part_text,
+            });
+            if tx.send(evt).await.is_err() {
+                return Err("client disconnected".to_owned());
+            }
+        }
+    }
+    Ok(full_pcm)
 }
 
 /// Runs expressive synthesis on `engine`, supporting `.itts_voice` profiles, inline reference WAV
@@ -372,57 +372,34 @@ pub async fn synthesize_indextts(
     let started = Instant::now();
     let prepared = prepare_indextts_request(engine, &params)?;
     let sample_rate = prepared.base_req.sample_rate.hz();
-    let mut pcm_i16: Vec<i16> = Vec::new();
 
-    if params.text.contains("[[") || params.text.contains("\n\n") {
-        let plan = plan_utterances(&prepared.base_req, prepared.paragraph_pause_ms)
-            .map_err(|e| format!("invalid director script: {e}"))?;
-        for part in plan.utterances {
-            let mut res = engine
-                .synthesize(part.request)
-                .await
-                .map_err(|e| e.to_string())?;
-            prepend_silence(&mut res.pcm_i16, sample_rate, part.pause_before_ms)
-                .map_err(|e| format!("failed to insert director silence: {e}"))?;
-            pcm_i16.extend_from_slice(&res.pcm_i16);
-        }
+    let pcm_i16 = if params.text.contains("[[") || params.text.contains("\n\n") {
+        run_planned_utterances(engine, &prepared, sample_rate, started, None).await?
     } else {
-        let res = engine
+        engine
             .synthesize(prepared.base_req)
             .await
-            .map_err(|e| e.to_string())?;
-        pcm_i16 = res.pcm_i16;
-    }
+            .map_err(|e| e.to_string())?
+            .pcm_i16
+    };
 
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let duration_ms = ((pcm_i16.len() as f64 / f64::from(sample_rate)) * 1000.0).round() as u64;
+    let duration_ms = pcm_duration_ms(pcm_i16.len(), sample_rate);
     let elapsed_ms = started.elapsed().as_millis() as u64;
-
-    if params.format == "pcm" {
-        let mut payload = Vec::with_capacity(pcm_i16.len().saturating_mul(2));
-        for sample in pcm_i16 {
-            payload.extend_from_slice(&sample.to_le_bytes());
-        }
-        Ok(IndexTtsSynthOutcome {
-            content_type: "audio/pcm",
-            payload,
-            ext: "pcm",
-            sample_rate,
-            duration_ms,
-            elapsed_ms,
-        })
+    let (content_type, payload, ext) = if params.format == "pcm" {
+        ("audio/pcm", i16_pcm_to_s16le(&pcm_i16), "pcm")
     } else {
-        let payload = encode_wav_i16_bytes(&pcm_i16, sample_rate)
+        let wav = encode_wav_i16_bytes(&pcm_i16, sample_rate)
             .map_err(|e| format!("failed to encode IndexTTS WAV: {e}"))?;
-        Ok(IndexTtsSynthOutcome {
-            content_type: "audio/wav",
-            payload,
-            ext: "wav",
-            sample_rate,
-            duration_ms,
-            elapsed_ms,
-        })
-    }
+        ("audio/wav", wav, "wav")
+    };
+    Ok(IndexTtsSynthOutcome {
+        content_type,
+        payload,
+        ext,
+        sample_rate,
+        duration_ms,
+        elapsed_ms,
+    })
 }
 
 /// Streams IndexTTS-2.5 utterances incrementally as NDJSON events (`chunk` / `done` / `error`)
@@ -435,52 +412,16 @@ pub async fn synthesize_indextts_stream(
     let started = Instant::now();
     let prepared = prepare_indextts_request(&engine, &params)?;
     let sample_rate = prepared.base_req.sample_rate.hz();
-
-    let plan = plan_utterances(&prepared.base_req, prepared.paragraph_pause_ms)
-        .map_err(|e| format!("invalid director script: {e}"))?;
-    let total = plan.utterances.len().max(1);
-    let mut full_pcm: Vec<i16> = Vec::new();
-    let mut cumulative_samples: usize = 0;
-
-    for (idx, part) in plan.utterances.into_iter().enumerate() {
-        let part_text = part.request.text.as_str().to_owned();
-        let mut res = engine
-            .synthesize(part.request)
-            .await
-            .map_err(|e| e.to_string())?;
-        prepend_silence(&mut res.pcm_i16, sample_rate, part.pause_before_ms)
-            .map_err(|e| format!("failed to insert director silence: {e}"))?;
-
-        let start_secs = cumulative_samples as f64 / f64::from(sample_rate);
-        cumulative_samples = cumulative_samples.saturating_add(res.pcm_i16.len());
-        full_pcm.extend_from_slice(&res.pcm_i16);
-
-        let mut pcm_bytes = Vec::with_capacity(res.pcm_i16.len().saturating_mul(2));
-        for s in &res.pcm_i16 {
-            pcm_bytes.extend_from_slice(&s.to_le_bytes());
-        }
-        let pcm_b64 = BASE64.encode(&pcm_bytes);
-        let chunk_evt = serde_json::json!({
-            "event": "chunk",
-            "pcmBase64": pcm_b64,
-            "sampleRate": sample_rate,
-            "utteranceIndex": idx + 1,
-            "totalUtterances": total,
-            "elapsedSecs": started.elapsed().as_secs_f64(),
-            "startSecs": start_secs,
-            "text": part_text,
-        });
-        if tx.send(chunk_evt).await.is_err() {
-            return Err("client disconnected".to_owned());
-        }
-    }
-
+    let full_pcm =
+        run_planned_utterances(&engine, &prepared, sample_rate, started, Some(&tx)).await?;
     let wav_bytes = encode_wav_i16_bytes(&full_pcm, sample_rate)
         .map_err(|e| format!("failed to encode IndexTTS WAV: {e}"))?;
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let duration_ms = ((full_pcm.len() as f64 / f64::from(sample_rate)) * 1000.0).round() as u64;
-    let elapsed_ms = started.elapsed().as_millis() as u64;
-    Ok((wav_bytes, sample_rate, duration_ms, elapsed_ms))
+    Ok((
+        wav_bytes,
+        sample_rate,
+        pcm_duration_ms(full_pcm.len(), sample_rate),
+        started.elapsed().as_millis() as u64,
+    ))
 }
 
 /// Annotates reading text with text-preserving `[[emo=...]]`, `[[temp=...]]`, `[[speed=...]]`,
@@ -513,22 +454,20 @@ pub async fn annotate_script(
 }
 
 fn parse_indextts_language(raw: Option<&str>, text: &str) -> Result<Language, String> {
-    let Some(code) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
-        return Ok(infer_language(text));
+    let infer = || {
+        let has_cjk = text.chars().any(|c| {
+            ('\u{4E00}'..='\u{9FFF}').contains(&c) || ('\u{3400}'..='\u{4DBF}').contains(&c)
+        });
+        if has_cjk { Language::Zh } else { Language::En }
     };
-    let lower = code.to_ascii_lowercase();
-    match lower.as_str() {
-        "auto" => Ok(infer_language(text)),
+    let Some(code) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(infer());
+    };
+    match code.to_ascii_lowercase().as_str() {
+        "auto" => Ok(infer()),
         "english" => Ok(Language::En),
         "chinese" | "zh-cn" => Ok(Language::Zh),
-        _ => Language::from_str(&lower)
+        lower => Language::from_str(lower)
             .map_err(|e| format!("invalid IndexTTS language `{code}`: {e}")),
     }
-}
-
-fn infer_language(text: &str) -> Language {
-    let has_cjk = text
-        .chars()
-        .any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c) || ('\u{3400}'..='\u{4DBF}').contains(&c));
-    if has_cjk { Language::Zh } else { Language::En }
 }
