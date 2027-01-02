@@ -3,6 +3,7 @@
 
 mod decider;
 mod lm;
+mod vlm;
 mod workflows;
 
 use std::path::PathBuf;
@@ -10,6 +11,7 @@ use std::path::PathBuf;
 use clap::{Args, Subcommand};
 pub use decider::*;
 pub use lm::*;
+pub use vlm::*;
 pub use workflows::*;
 
 /// Top-level `tensa train` subcommand arguments.
@@ -65,6 +67,10 @@ pub enum TrainMode {
     /// [Speech ASR] Fine-tune multimodal `AuT` (`Qwen3-ASR` style) or Cohere Transcribe 2.0 ASR
     /// models with per-submodule policies (`encoder`, `projector`, `llm`) and KL regularization.
     Asr(TrainAsrArgs),
+    /// [Vision-Language / VLM] Fine-tune multimodal VLMs (`Qwen2.5-VL`, `Qwen3-VL`, `Gemma3`,
+    /// `Pixtral/LLaVA`) with per-submodule policies (`vision`, `projector`, `llm`), `BF16` /
+    /// `FP8` / `Q4`/`Q8` QLoRA / Group-STE QAT, and sealed `tensa.artifact/1` export.
+    VlmSft(TrainVlmSftArgs),
     /// [Reranker] Train a bidirectional cross-encoder listwise candidate reranker with optional
     /// teacher KL distillation and Group-STE QAT.
     Reranker(TrainRerankerArgs),

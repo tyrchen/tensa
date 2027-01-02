@@ -15,6 +15,7 @@ mod session_actor;
 mod sessions;
 mod sweep;
 mod types;
+mod vlm;
 pub(crate) mod workbench;
 
 use axum::{
@@ -44,6 +45,7 @@ pub use self::{
         SaveStateRequest, SaveStateResponse, SequenceInput, SessionInfoResponse, SnapshotRequest,
         SnapshotResponse, StartTrainJobRequest, TrainEvent, TrainJobInfo, TrainManagerConfig,
     },
+    vlm::StartVlmSftJobRequest,
     workbench::{RouterCandidateSpec, WorkbenchCartridgeRecord, WorkbenchRouterRecord},
 };
 use self::{
@@ -232,6 +234,7 @@ pub fn build_train_v1_router(state: TensaServerState) -> Router {
         .route("/train/runs", get(list_train_runs))
         .route("/train/runs/{id}/details", get(get_train_run_details))
         .route("/train/jobs", post(start_train_job).get(list_train_jobs))
+        .route("/train/vlm/sft", post(vlm::start_vlm_sft_job))
         .route(
             "/train/jobs/{id}",
             get(get_train_job).delete(delete_train_job),
