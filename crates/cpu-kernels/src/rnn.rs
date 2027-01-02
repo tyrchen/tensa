@@ -179,6 +179,87 @@ pub fn gru_step_f32(
     }
 }
 
+/// Single-step gated linear recurrence with residual update (SSRU / MinGRU-style `O(1)` step):
+///
+/// ```text
+/// fg = sigmoid(f_gate[i])
+/// state[i] = fg * state[i] + (1 - fg) * candidate[i]
+/// residual[i] += state[i]
+/// ```
+///
+/// Vectorized 4-wide with `wasm32::simd128` FMA on WebAssembly.
+///
+/// # Examples
+///
+/// ```
+/// use tensa_cpu_kernels::rnn::gated_lerp_step_inplace_f32;
+///
+/// let f_gate = [0.0f32; 4]; // sigmoid(0) = 0.5
+/// let cand = [2.0f32; 4];
+/// let mut state = [0.0f32; 4];
+/// let mut residual = [1.0f32; 4];
+/// gated_lerp_step_inplace_f32(&f_gate, &cand, &mut state, &mut residual);
+/// assert!((state[0] - 1.0).abs() < 1e-5);
+/// assert!((residual[0] - 2.0).abs() < 1e-5);
+/// ```
+#[inline]
+pub fn gated_lerp_step_inplace_f32(
+    f_gate: &[f32],
+    candidate: &[f32],
+    state: &mut [f32],
+    residual: &mut [f32],
+) {
+    let n = f_gate
+        .len()
+        .min(candidate.len())
+        .min(state.len())
+        .min(residual.len());
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        let one = f32x4_splat(1.0);
+        let (fc, fr) = f_gate[..n].as_chunks::<4>();
+        let (cc, cr) = candidate[..n].as_chunks::<4>();
+        let (sc, sr) = state[..n].as_chunks_mut::<4>();
+        let (xc, xr) = residual[..n].as_chunks_mut::<4>();
+        for (((fv, cv), sv), xv) in fc
+            .iter()
+            .zip(cc.iter())
+            .zip(sc.iter_mut())
+            .zip(xc.iter_mut())
+        {
+            let fg = sigmoid_x4(f32x4(fv[0], fv[1], fv[2], fv[3]));
+            let vst = f32x4(sv[0], sv[1], sv[2], sv[3]);
+            let vc = f32x4(cv[0], cv[1], cv[2], cv[3]);
+            let st = fma_x4(fg, vst, f32x4_mul(f32x4_sub(one, fg), vc));
+            store_v4(sv, st);
+            store_v4(xv, f32x4_add(f32x4(xv[0], xv[1], xv[2], xv[3]), st));
+        }
+        for (((&fv, &cv), sv), xv) in fr
+            .iter()
+            .zip(cr.iter())
+            .zip(sr.iter_mut())
+            .zip(xr.iter_mut())
+        {
+            let fg = sigmoid(fv);
+            *sv = fg * *sv + (1.0 - fg) * cv;
+            *xv += *sv;
+        }
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        for (((&fv, &cv), sv), xv) in f_gate[..n]
+            .iter()
+            .zip(candidate[..n].iter())
+            .zip(state[..n].iter_mut())
+            .zip(residual[..n].iter_mut())
+        {
+            let fg = sigmoid(fv);
+            *sv = fg * *sv + (1.0 - fg) * cv;
+            *xv += *sv;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
