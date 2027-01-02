@@ -32,11 +32,13 @@ use tensa_cpu_kernels::{
         layer_norm_inplace, rms_norm_inplace, rms_norm_into,
     },
     quant::{
-        QuantizedActivationsI8, dequant_row_q4_group, linear_q4_group_batch,
+        QuantizedActivationsI8, dequant_row_q4_group, dequant_row_q4_packed, linear_q4_group_batch,
         linear_q4_group_batch_prequant, linear_q4_group_batch_prequant_row_range,
-        linear_q4_group_vec, linear_q4_group_vec_prequant, linear_q4_packed_vec,
-        linear_q4_packed_vec_prequant, linear_q8_per_channel_batch_with_scratch,
-        linear_q8_per_channel_vec, pack_q4_rhs_4row, prepare_q4_activations_i8,
+        linear_q4_group_vec, linear_q4_group_vec_prequant, linear_q4_packed_batch,
+        linear_q4_packed_batch_prequant, linear_q4_packed_batch_prequant_row_range,
+        linear_q4_packed_vec, linear_q4_packed_vec_prequant,
+        linear_q8_per_channel_batch_with_scratch, linear_q8_per_channel_vec, pack_q4_rhs_4row,
+        prepare_q4_activations_i8, quantize_activations_group_i8,
     },
     rnn::{gru_step_f32, lstm_step_f32},
     simd::{
@@ -202,6 +204,84 @@ fn check_q4_and_q8_sdot() {
         assert!((got_p[i] - got_pp[i]).abs() < 1e-4);
         assert!((got_v[i] - got_vp[i]).abs() < 1e-4);
     }
+
+    // 2b. dequant_row_q4_packed (bit-exact vs dequant_row_q4_group across all rows incl. tails)
+    let mut deq_packed = vec![0.0f32; in_dim];
+    for r in 0..out_dim {
+        dequant_row_q4_packed(&packed, r, &mut deq_packed);
+        for c in 0..in_dim {
+            assert_eq!(deq_packed[c].to_bits(), w_f32[r * in_dim + c].to_bits());
+        }
+    }
+
+    // 2c. Packed Q4 batch GEMM (prequant, row-range sharding incl. non-4 split, and wrapper)
+    let mut xq_all = QuantizedActivationsI8::default();
+    quantize_activations_group_i8(&x, in_dim, t_len, in_dim, group_size, &mut xq_all);
+    let mut got_pb = vec![0.0f32; t_len * out_dim];
+    linear_q4_packed_batch_prequant(&xq_all, &packed, Some(&bias), &mut got_pb);
+    assert!(cosine_sim(&got_pb, &ref_batch) > 0.999);
+
+    let mut got_pb_shard = vec![0.0f32; t_len * out_dim];
+    linear_q4_packed_batch_prequant_row_range(
+        &xq_all,
+        &packed,
+        Some(&bias),
+        &mut got_pb_shard,
+        0,
+        7,
+    );
+    linear_q4_packed_batch_prequant_row_range(
+        &xq_all,
+        &packed,
+        Some(&bias),
+        &mut got_pb_shard,
+        7,
+        out_dim,
+    );
+    assert_eq!(got_pb, got_pb_shard);
+
+    let mut xq_tmp = QuantizedActivationsI8::default();
+    for &sl in &[1usize, 2, 3, 4, 5, 7, 9] {
+        let mut got_wrap = vec![0.0f32; sl * out_dim];
+        linear_q4_packed_batch(
+            &x[..sl * in_dim],
+            sl,
+            &packed,
+            Some(&bias),
+            &mut got_wrap,
+            &mut xq_tmp,
+        );
+        assert!(cosine_sim(&got_wrap, &ref_batch[..sl * out_dim]) > 0.999);
+    }
+
+    // Test large group_size = 256 (multi-subblock i16 flush on baseline simd128) & seq_len = 65
+    let (sl65, in256, out15, gs256) = (65usize, 256usize, 15usize, 256usize);
+    let w256: Vec<u8> = (0..out15 * (in256 / 2))
+        .map(|i| (((i * 5 + 1) & 0x0f) | (((i * 9 + 7) & 0x0f) << 4)) as u8)
+        .collect();
+    let s256: Vec<f32> = (0..out15).map(|i| 0.02 + (i % 6) as f32 * 0.005).collect();
+    let x65: Vec<f32> = (0..sl65 * in256)
+        .map(|i| ((i % 29) as f32 - 14.0) * 0.12)
+        .collect();
+    let rhs256 = pack_q4_rhs_4row(&w256, &s256, out15, in256, gs256);
+    let mut ref65 = vec![0.0f32; sl65 * out15];
+    linear_q4_group_batch(
+        &x65,
+        in256,
+        sl65,
+        in256,
+        &w256,
+        &s256,
+        gs256,
+        out15,
+        None,
+        &mut ref65,
+        false,
+        &mut scratch,
+    );
+    let mut got65 = vec![0.0f32; sl65 * out15];
+    linear_q4_packed_batch(&x65, sl65, &rhs256, None, &mut got65, &mut xq_tmp);
+    assert!(cosine_sim(&got65, &ref65) > 0.999);
 
     // 3. Per-channel INT8 batch + single-vector SDOT
     let w_i8: Vec<i8> = (0..out_dim * in_dim)
