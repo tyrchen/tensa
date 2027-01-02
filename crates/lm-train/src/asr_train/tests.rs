@@ -29,6 +29,8 @@ fn tiny_spec(
             ffn_dim: d_model * 2,
             num_layers: 1,
             window_size: 4,
+            chunk_size: 100,
+            max_source_positions: 256,
         },
         llm_hidden_size: llm_hidden,
         llm_vocab_size: vocab,

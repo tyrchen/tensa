@@ -23,16 +23,24 @@ mod audio;
 mod decoder;
 mod distill;
 mod io;
+mod mel;
+#[cfg(test)]
+#[allow(clippy::disallowed_methods, clippy::unwrap_used, clippy::expect_used)]
+mod parity_ref_tests;
+#[cfg(test)]
+#[allow(clippy::disallowed_methods, clippy::unwrap_used, clippy::expect_used)]
+mod parity_tests;
 mod plan;
 mod spec;
 #[cfg(test)]
 #[allow(clippy::disallowed_methods, clippy::unwrap_used, clippy::expect_used)]
 mod tests;
+mod tokenizer;
 mod trainer;
 
 pub use audio::{
-    AsrPairExample, AutAsrSample, MultimodalSequence, build_multimodal_sequence,
-    encode_asr_target_tokens, extract_asr_mel_tensor, find_assistant_response_start,
+    AsrPairExample, AutAsrAudioSource, AutAsrSample, MultimodalSequence, build_multimodal_sequence,
+    encode_asr_target_tokens, find_assistant_response_start, format_asr_response_text,
     load_asr_pairs_jsonl, load_asr_samples_for_model_dir, parse_wav_bytes_mono_16k,
     read_wav_mono_16k,
 };
@@ -42,16 +50,21 @@ pub(crate) use io::decode_safetensor_to_f32;
 pub use io::{
     LoraFoldReport, fold_lora_into_parameters, internal_to_adapter_key, internal_to_hf_full_key,
 };
+pub use mel::{
+    WHISPER_HOP_LENGTH, WHISPER_N_FFT, WHISPER_SAMPLE_RATE, WhisperMelExtractor,
+    extract_asr_mel_tensor, extract_whisper_mel_f32,
+};
 pub use plan::{
-    AutAsrEpochMetrics, AutAsrExportDtype, AutAsrExportReport, AutAsrTrainConfig, AutAsrTrainPlan,
-    estimate_aut_asr_plan, format_asr_colt_metric_line,
+    AutAsrEpochMetrics, AutAsrExportDtype, AutAsrExportReport, AutAsrStepMetrics,
+    AutAsrTrainConfig, AutAsrTrainPlan, estimate_aut_asr_plan, format_asr_colt_metric_line,
 };
 pub use spec::{
     AsrArchKind, AutAsrModelSpec, DEFAULT_AUDIO_END_TOKEN_ID, DEFAULT_AUDIO_START_TOKEN_ID,
     DEFAULT_AUDIO_TOKEN_ID, DEFAULT_IM_END_TOKEN_ID, DEFAULT_IM_START_TOKEN_ID, detect_asr_arch,
     parse_submodule_policy,
 };
-pub use trainer::AutAsrTrainer;
+pub use tokenizer::load_asr_tokenizer_from_dir;
+pub use trainer::{AutAsrTrainer, step_warmup_cosine_lr};
 
 use crate::error::LmTrainError;
 

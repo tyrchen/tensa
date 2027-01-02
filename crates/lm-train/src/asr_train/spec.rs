@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     error::{LmTrainError, Result},
-    multimodal::AuTAudioTowerConfig,
+    multimodal::{AuTAudioTowerConfig, aut_feat_out_len_chunked},
     recipe_v2::SubmodulePolicy,
 };
 
@@ -245,6 +245,8 @@ impl AutAsrModelSpec {
                 ffn_dim: 3584,
                 num_layers: 18,
                 window_size: 104,
+                chunk_size: 100,
+                max_source_positions: 1500,
             },
             llm_hidden_size: 1024,
             llm_vocab_size: 151_936,
@@ -279,6 +281,8 @@ impl AutAsrModelSpec {
                 ffn_dim: 4096,
                 num_layers: 24,
                 window_size: 104,
+                chunk_size: 100,
+                max_source_positions: 1500,
             },
             llm_hidden_size: 2048,
             llm_vocab_size: 151_936,
@@ -371,6 +375,9 @@ impl AutAsrModelSpec {
                     "encoder_attention_heads": self.audio.num_heads,
                     "encoder_ffn_dim": self.audio.ffn_dim,
                     "encoder_layers": self.audio.num_layers,
+                    "n_window": (self.audio.chunk_size / 2).max(1),
+                    "chunk_size": self.audio.chunk_size,
+                    "max_source_positions": self.audio.max_source_positions,
                     "window_size": self.audio.window_size,
                     "output_dim": self.llm_hidden_size,
                 },
@@ -501,11 +508,18 @@ impl AutAsrModelSpec {
             d_model.saturating_mul(4),
         );
         let num_layers = get_u(audio, &["encoder_layers", "num_layers", "numLayers"], 18);
+        let chunk_size = get_u_opt(audio, &["chunk_size", "chunkSize"]).unwrap_or_else(|| {
+            get_u(audio, &["n_window", "nWindow"], 50)
+                .saturating_mul(2)
+                .max(1)
+        });
+        let max_source_positions =
+            get_u(audio, &["max_source_positions", "maxSourcePositions"], 1500);
         let n_window_infer = get_u(audio, &["n_window_infer"], 800);
         let window_size = get_u(
             audio,
             &["window_size", "windowSize"],
-            aut_feat_out_len(n_window_infer).max(1),
+            aut_feat_out_len_chunked(n_window_infer, chunk_size).max(1),
         );
         let llm_hidden_size = get_u(
             text,
@@ -626,6 +640,8 @@ impl AutAsrModelSpec {
                 ffn_dim,
                 num_layers,
                 window_size,
+                chunk_size,
+                max_source_positions,
             },
             llm_hidden_size,
             llm_vocab_size,
@@ -648,16 +664,4 @@ impl AutAsrModelSpec {
         spec.validate()?;
         Ok(spec)
     }
-}
-
-const fn aut_feat_out_len(input_len: usize) -> usize {
-    let leave = input_len % 100;
-    let extra = if leave == 0 {
-        0
-    } else {
-        let f1 = (leave - 1) / 2 + 1;
-        let f2 = (f1 - 1) / 2 + 1;
-        (f2 - 1) / 2 + 1
-    };
-    extra + (input_len / 100) * 13
 }

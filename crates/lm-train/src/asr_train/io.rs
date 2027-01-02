@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     path::{Path, PathBuf},
 };
 
@@ -158,9 +158,14 @@ fn discover_safetensors_files(path: &Path) -> Result<Vec<PathBuf>> {
 /// HuggingFace `thinker.*`, unwrapped `audio_tower.*`/`model.*`, and `tensa-qwen3-asr` adapter
 /// key conventions.
 ///
+/// When `strict` is true:
+/// - Fails if 0 tensors matched.
+/// - For base checkpoints (non-adapter `model.safetensors` or sharded `*.safetensors`), asserts
+///   100% of base (non-`.lora_`/non-`.dora_`) model parameters were loaded with zero silent skips.
+///
 /// # Errors
-/// Returns [`LmTrainError::Weight`] on shape mismatch or when `strict` is true and 0 tensors
-/// matched.
+/// Returns [`LmTrainError::Weight`] on shape mismatch or when `strict` is true and required
+/// tensors are missing.
 #[allow(clippy::disallowed_methods)]
 pub fn load_aut_asr_safetensors_dir<B: PrimBackend>(
     params: &BTreeMap<String, Parameter<B>>,
@@ -178,9 +183,16 @@ pub fn load_aut_asr_safetensors_dir<B: PrimBackend>(
         return Ok(0);
     }
 
-    let mut loaded = 0_usize;
-    for file_path in files {
-        let raw = std::fs::read(&file_path)?;
+    let is_adapter_bundle = files.iter().all(|p| {
+        p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+            let lower = n.to_ascii_lowercase();
+            lower.contains("adapter") || lower.contains("lora")
+        })
+    });
+
+    let mut loaded_keys: HashSet<String> = HashSet::new();
+    for file_path in &files {
+        let raw = std::fs::read(file_path)?;
         let st = SafeTensors::deserialize(&raw).map_err(|e| LmTrainError::Weight {
             name: file_path.display().to_string(),
             reason: e.to_string(),
@@ -205,16 +217,62 @@ pub fn load_aut_asr_safetensors_dir<B: PrimBackend>(
             let dev = param.data().device().clone();
             let new_t = Tensor::from_slice_f32(&dev, &f32_vals, expected_shape).map_err(map_t)?;
             param.set_data(new_t);
-            loaded += 1;
+            loaded_keys.insert(name.clone());
         }
     }
-    if strict && loaded == 0 {
+
+    // Refresh DoRA magnitude vectors from newly loaded base weights when loading a base
+    // checkpoint (and `.dora_magnitude` was not itself stored in the checkpoint).
+    if !is_adapter_bundle {
+        for (name, mag_param) in params {
+            if let Some(prefix) = name.strip_suffix(".dora_magnitude")
+                && !loaded_keys.contains(name)
+            {
+                let w_key = format!("{prefix}.weight");
+                if loaded_keys.contains(&w_key)
+                    && let Some(w_param) = params.get(&w_key)
+                {
+                    let row_norm = w_param
+                        .data()
+                        .square()
+                        .map_err(map_t)?
+                        .sum_dim(1, true)
+                        .map_err(map_t)?
+                        .clamp(1e-12, f32::MAX)
+                        .map_err(map_t)?
+                        .sqrt()
+                        .map_err(map_t)?;
+                    mag_param.set_data(row_norm);
+                }
+            }
+        }
+    }
+
+    if strict && loaded_keys.is_empty() {
         return Err(LmTrainError::Weight {
             name: dir.display().to_string(),
             reason: "strict load matched 0 tensors in adapter/checkpoint".to_owned(),
         });
     }
-    Ok(loaded)
+    if strict && !is_adapter_bundle {
+        let missing_base: Vec<&str> = params
+            .keys()
+            .filter(|k| !k.contains(".lora_") && !k.contains(".dora_") && !loaded_keys.contains(*k))
+            .map(String::as_str)
+            .collect();
+        if !missing_base.is_empty() {
+            let preview = &missing_base[..missing_base.len().min(8)];
+            return Err(LmTrainError::Weight {
+                name: dir.display().to_string(),
+                reason: format!(
+                    "strict base checkpoint load missed {} tensor(s) (first {}): {preview:?}",
+                    missing_base.len(),
+                    preview.len()
+                ),
+            });
+        }
+    }
+    Ok(loaded_keys.len())
 }
 
 fn parse_lora_key(key: &str) -> Option<(String, bool)> {

@@ -1,17 +1,21 @@
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use tensa_autograd::{MelSpecConfig, Variable, mel_spectrogram, no_grad};
 use tensa_ops::TrainBackend;
 use tensa_tensor::{Device, PrimBackend, Tensor};
 use tokenizers::Tokenizer;
 
-use super::{map_ag, map_t, spec::AutAsrModelSpec};
+use super::{
+    map_t,
+    mel::{WHISPER_SAMPLE_RATE, extract_asr_mel_tensor},
+    spec::AutAsrModelSpec,
+    tokenizer::load_asr_tokenizer_from_dir,
+};
 use crate::error::{LmTrainError, Result};
 
 const MAX_ASR_JSONL_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_WAV_BYTES: u64 = 128 * 1024 * 1024;
-const TARGET_SAMPLE_RATE: usize = 16_000;
+const TARGET_SAMPLE_RATE: usize = WHISPER_SAMPLE_RATE;
 
 /// One audio-transcript pair loaded from an ASR training JSONL file.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -243,59 +247,65 @@ pub fn parse_wav_bytes_mono_16k(bytes: &[u8]) -> Result<Vec<f32>> {
     Ok(resampled)
 }
 
-/// Converts a 16 kHz mono waveform into a `[1, 1, num_mel_bins, T_mel]` log-Mel spectrogram tensor
-/// suitable for [`crate::multimodal::AuTAudioTower::encode`].
+/// Audio feature backing for an [`AutAsrSample`].
 ///
-/// # Errors
-/// Propagates tensor or mel spectrogram extraction errors.
-pub fn extract_asr_mel_tensor<B: PrimBackend + TrainBackend>(
-    dev: &Device<B>,
-    pcm_16k: &[f32],
-    num_mel_bins: usize,
-) -> Result<Tensor<B>> {
-    let n_fft = 512_usize;
-    let hop = 160_usize;
-    let min_samples = n_fft + 8 * hop;
-    let mut padded = pcm_16k.to_vec();
-    if padded.len() < min_samples {
-        padded.resize(min_samples, 0.0);
-    }
-    let wav_t = Tensor::from_slice_f32(dev, &padded, [1, padded.len()]).map_err(map_t)?;
-    let cfg = MelSpecConfig {
-        sample_rate: TARGET_SAMPLE_RATE,
-        n_fft,
-        hop_length: hop,
-        n_mel: num_mel_bins,
-        fmin: 0.0,
-        fmax: 8_000.0,
-        min_val: 1e-5,
-    };
-    let mel = no_grad(|| mel_spectrogram(&Variable::constant(wav_t), cfg)).map_err(map_ag)?;
-    let dims = mel.dims();
-    if dims.len() != 3 {
-        return Err(LmTrainError::Config(format!(
-            "unexpected mel_spectrogram rank: {dims:?}"
-        )));
-    }
-    // `mel_spectrogram` outputs `[B, T_mel, n_mel]`; transpose to `[B, 1, n_mel, T_mel]`.
-    mel.data()
-        .permute(&[0, 2, 1])
-        .map_err(map_t)?
-        .contiguous()
-        .map_err(map_t)?
-        .reshape([dims[0], 1, dims[2], dims[1]])
-        .map_err(map_t)
+/// Keeps large datasets (`15,000+` clips) off GPU VRAM by lazily decoding WAV files and extracting
+/// Whisper Log-Mel on CPU per micro-step, uploading only the active sample's `[1, 1, F, T]` tensor
+/// to GPU.
+#[derive(Debug)]
+pub enum AutAsrAudioSource<B: PrimBackend> {
+    /// Pre-materialized `[1, 1, num_mel_bins, T_mel]` device tensor.
+    Tensor(Tensor<B>),
+    /// Lazy WAV file decoded and transformed into Whisper Log-Mel on CPU per micro-step.
+    WavPath {
+        /// Resolved `.wav` path.
+        path: PathBuf,
+        /// Target mel filterbank bins (e.g. `128`).
+        num_mel_bins: usize,
+    },
+    /// CPU-resident pre-extracted `[num_mel_bins, num_frames]` row-major `f32` Whisper Log-Mel,
+    /// uploaded to device strictly for the active micro-step.
+    CpuMel {
+        /// Row-major `[num_mel_bins, num_frames]` log-mel data.
+        data: Vec<f32>,
+        /// Number of mel frequency bins.
+        num_mel_bins: usize,
+        /// Number of mel time frames.
+        num_frames: usize,
+    },
 }
 
-/// Pre-extracted multimodal training sample for [`super::AutAsrTrainer`].
+impl<B: PrimBackend> Clone for AutAsrAudioSource<B> {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Tensor(t) => Self::Tensor(t.clone()),
+            Self::WavPath { path, num_mel_bins } => Self::WavPath {
+                path: path.clone(),
+                num_mel_bins: *num_mel_bins,
+            },
+            Self::CpuMel {
+                data,
+                num_mel_bins,
+                num_frames,
+            } => Self::CpuMel {
+                data: data.clone(),
+                num_mel_bins: *num_mel_bins,
+                num_frames: *num_frames,
+            },
+        }
+    }
+}
+
+/// Multimodal training sample for [`super::AutAsrTrainer`].
 #[derive(Debug)]
 pub struct AutAsrSample<B: PrimBackend> {
-    /// Mel spectrogram `[1, 1, num_mel_bins, T_mel]`.
-    pub mel: Tensor<B>,
+    /// Audio backing (pre-resident device tensor, CPU Mel, or lazy WAV path).
+    pub audio: AutAsrAudioSource<B>,
     /// Supervised assistant response token IDs `[L_tgt]` (clamped `< vocab_size`).
     pub target_ids: Vec<u32>,
     /// Optional prompt token IDs placed immediately before the `<|audio_pad|>` span
-    /// (e.g. `<|im_start|>user\n<|audio_start|>`). Empty uses the spec's default framing.
+    /// (e.g. `<|im_start|>system\n...<|im_end|>\n<|im_start|>user\n<|audio_start|>`). Empty uses
+    /// the spec's default framing.
     pub prompt_prefix_ids: Vec<u32>,
     /// Optional prompt token IDs placed immediately after the `<|audio_pad|>` span and ending at
     /// the assistant boundary (e.g. `<|audio_end|><|im_end|>\n<|im_start|>assistant\n`).
@@ -308,7 +318,7 @@ pub struct AutAsrSample<B: PrimBackend> {
 impl<B: PrimBackend> Clone for AutAsrSample<B> {
     fn clone(&self) -> Self {
         Self {
-            mel: self.mel.clone(),
+            audio: self.audio.clone(),
             target_ids: self.target_ids.clone(),
             prompt_prefix_ids: self.prompt_prefix_ids.clone(),
             prompt_suffix_ids: self.prompt_suffix_ids.clone(),
@@ -318,12 +328,46 @@ impl<B: PrimBackend> Clone for AutAsrSample<B> {
 }
 
 impl<B: PrimBackend> AutAsrSample<B> {
-    /// Constructs a standard training sample with default ChatML multimodal framing and KD
-    /// enabled.
+    /// Constructs a training sample backed by an in-memory `[1, 1, F_mel, T_mel]` device tensor.
     #[must_use]
     pub const fn new(mel: Tensor<B>, target_ids: Vec<u32>) -> Self {
         Self {
-            mel,
+            audio: AutAsrAudioSource::Tensor(mel),
+            target_ids,
+            prompt_prefix_ids: Vec::new(),
+            prompt_suffix_ids: Vec::new(),
+            skip_kd: false,
+        }
+    }
+
+    /// Constructs a zero-VRAM lazy training sample backed by a `.wav` file path extracted on CPU
+    /// per micro-step.
+    #[must_use]
+    pub const fn from_wav_path(path: PathBuf, num_mel_bins: usize, target_ids: Vec<u32>) -> Self {
+        Self {
+            audio: AutAsrAudioSource::WavPath { path, num_mel_bins },
+            target_ids,
+            prompt_prefix_ids: Vec::new(),
+            prompt_suffix_ids: Vec::new(),
+            skip_kd: false,
+        }
+    }
+
+    /// Constructs a training sample backed by CPU-resident `[num_mel_bins, num_frames]` Whisper
+    /// log-Mel data uploaded to device only during the active micro-step.
+    #[must_use]
+    pub const fn from_cpu_mel(
+        data: Vec<f32>,
+        num_mel_bins: usize,
+        num_frames: usize,
+        target_ids: Vec<u32>,
+    ) -> Self {
+        Self {
+            audio: AutAsrAudioSource::CpuMel {
+                data,
+                num_mel_bins,
+                num_frames,
+            },
             target_ids,
             prompt_prefix_ids: Vec::new(),
             prompt_suffix_ids: Vec::new(),
@@ -344,6 +388,34 @@ impl<B: PrimBackend> AutAsrSample<B> {
         self.prompt_prefix_ids = prefix_ids;
         self.prompt_suffix_ids = suffix_ids;
         self
+    }
+
+    /// Returns `true` when this sample uses a lazy CPU-to-GPU audio source (`WavPath` or `CpuMel`)
+    /// rather than holding a persistent device tensor.
+    #[must_use]
+    pub const fn is_lazy(&self) -> bool {
+        !matches!(self.audio, AutAsrAudioSource::Tensor(_))
+    }
+
+    /// Materializes this sample's `[1, 1, num_mel_bins, T_mel]` Whisper Log-Mel tensor on `dev`.
+    ///
+    /// # Errors
+    /// Propagates WAV I/O, Whisper Mel extraction, or device upload errors.
+    pub fn materialize_mel(&self, dev: &Device<B>) -> Result<Tensor<B>> {
+        match &self.audio {
+            AutAsrAudioSource::Tensor(t) => Ok(t.clone()),
+            AutAsrAudioSource::WavPath { path, num_mel_bins } => {
+                let pcm = read_wav_mono_16k(path)?;
+                extract_asr_mel_tensor(dev, &pcm, *num_mel_bins)
+            }
+            AutAsrAudioSource::CpuMel {
+                data,
+                num_mel_bins,
+                num_frames,
+            } => {
+                Tensor::from_slice_f32(dev, data, [1, 1, *num_mel_bins, *num_frames]).map_err(map_t)
+            }
+        }
     }
 }
 
@@ -462,6 +534,31 @@ pub fn build_multimodal_sequence<B: PrimBackend>(
     })
 }
 
+/// Formats the assistant response text matching `Qwen3-ASR` production inference:
+/// - Silence / anti-echo records (`text` empty and `skip_kd == true`) -> `"language
+///   None<asr_text>"`
+/// - Records whose `text` already starts with `"language "` -> unchanged
+/// - Records with non-empty `language` -> `"language {lang}<asr_text>{text}"`
+/// - Otherwise -> `pair.text` as-is.
+#[must_use]
+pub fn format_asr_response_text(pair: &AsrPairExample) -> String {
+    if pair.text.trim().is_empty() && pair.skip_kd {
+        return "language None<asr_text>".to_owned();
+    }
+    if pair.text.starts_with("language ") {
+        return pair.text.clone();
+    }
+    if let Some(lang) = pair
+        .language
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return format!("language {lang}<asr_text>{}", pair.text);
+    }
+    pair.text.clone()
+}
+
 /// Tokenizes transcript text using an optional HuggingFace [`Tokenizer`], falling back cleanly to
 /// deterministic UTF-8 byte token IDs modulo `vocab_size` when no tokenizer file is present.
 #[must_use]
@@ -484,72 +581,89 @@ pub fn encode_asr_target_tokens(
     ids
 }
 
-/// Decodes WAV files for `pairs`, extracts log-Mel spectrograms, and builds ChatML-framed
-/// multimodal samples using `model_dir/tokenizer.json` when present (falling back cleanly to
-/// deterministic special-token + byte framing otherwise).
+/// Builds ChatML-framed lazy multimodal samples for `pairs` using `model_dir` (`tokenizer.json` or
+/// HuggingFace `vocab.json` + `merges.txt` + `tokenizer_config.json`), keeping audio off GPU VRAM
+/// (`AutAsrAudioSource::WavPath`) so large datasets (`15,000+` clips) initialize instantaneously
+/// with ~0 GPU memory overhead.
+///
+/// ChatML prefix always includes
+/// `<|im_start|>system\n{sys_prompt}<|im_end|>\n<|im_start|>user\n<|audio_start|>` (even when
+/// `sys_prompt` is empty) to match `Qwen3-ASR` production inference bit-for-bit.
 ///
 /// # Errors
-/// Propagates WAV decoding or mel extraction errors.
+/// Returns [`LmTrainError::Config`] if tokenizer files exist in `model_dir` but fail to load, or
+/// [`LmTrainError::InvalidInput`] if any audio file is missing or cannot be encoded.
 #[allow(clippy::disallowed_methods)]
 pub fn load_asr_samples_for_model_dir<B: PrimBackend + TrainBackend>(
-    dev: &Device<B>,
+    _dev: &Device<B>,
     pairs: &[AsrPairExample],
     spec: &AutAsrModelSpec,
     model_dir: Option<&Path>,
 ) -> Result<(Vec<AutAsrSample<B>>, usize)> {
-    let tokenizer = model_dir.and_then(|d| {
-        let p = d.join("tokenizer.json");
-        p.is_file().then(|| Tokenizer::from_file(&p).ok()).flatten()
-    });
+    let tokenizer = match model_dir {
+        Some(dir) => load_asr_tokenizer_from_dir(dir)?,
+        None => None,
+    };
     let max_id = (spec.llm_vocab_size - 1) as u32;
     let im_end = spec.im_end_token_id.min(max_id);
     let mut samples = Vec::with_capacity(pairs.len());
     let mut total_tokens = 0_usize;
 
+    let cached_suffix_ids = if let Some(ref tok) = tokenizer {
+        let suffix_str = "<|audio_end|><|im_end|>\n<|im_start|>assistant\n";
+        let enc = tok.encode(suffix_str, false).map_err(|e| {
+            LmTrainError::Config(format!("failed to tokenize ASR ChatML suffix: {e}"))
+        })?;
+        enc.get_ids().to_vec()
+    } else {
+        Vec::new()
+    };
+
     for pair in pairs {
-        let pcm = read_wav_mono_16k(&pair.audio_path)?;
-        let mel = extract_asr_mel_tensor(dev, &pcm, spec.audio.num_mel_bins)?;
+        if !pair.audio_path.is_file() {
+            return Err(LmTrainError::InvalidInput(format!(
+                "ASR audio file not found: `{}`",
+                pair.audio_path.display()
+            )));
+        }
 
         let (prefix_ids, suffix_ids) = if let Some(ref tok) = tokenizer {
             let sys_prompt = pair.prompt.as_deref().unwrap_or("");
-            let prefix_str = if sys_prompt.is_empty() {
-                "<|im_start|>user\n<|audio_start|>".to_owned()
-            } else {
-                format!(
-                    "<|im_start|>system\n{sys_prompt}<|im_end|>\n<|im_start|>user\n<|audio_start|>"
-                )
-            };
-            let suffix_str = "<|audio_end|><|im_end|>\n<|im_start|>assistant\n";
-            let p_ids = tok
-                .encode(prefix_str.as_str(), true)
-                .map(|e| e.get_ids().to_vec())
-                .unwrap_or_default();
-            let s_ids = tok
-                .encode(suffix_str, true)
-                .map(|e| e.get_ids().to_vec())
-                .unwrap_or_default();
-            (p_ids, s_ids)
+            let prefix_str = format!(
+                "<|im_start|>system\n{sys_prompt}<|im_end|>\n<|im_start|>user\n<|audio_start|>"
+            );
+            let p_enc = tok.encode(prefix_str.as_str(), false).map_err(|e| {
+                LmTrainError::Config(format!("failed to tokenize ASR ChatML prefix: {e}"))
+            })?;
+            (p_enc.get_ids().to_vec(), cached_suffix_ids.clone())
         } else {
             (Vec::new(), Vec::new())
         };
 
-        let mut target_ids = if pair.text.trim().is_empty() && pair.skip_kd {
-            // Silence / anti-echo record: supervise immediate EOS (`<|im_end|>`) rejection.
-            vec![im_end]
-        } else {
-            let mut ids =
-                encode_asr_target_tokens(&pair.text, tokenizer.as_ref(), spec.llm_vocab_size);
-            if tokenizer.is_some() && ids.last().copied() != Some(im_end) {
+        let mut target_ids = if let Some(ref tok) = tokenizer {
+            let response_text = format_asr_response_text(pair);
+            let enc = tok.encode(response_text.as_str(), false).map_err(|e| {
+                LmTrainError::Config(format!("failed to tokenize ASR target text: {e}"))
+            })?;
+            let mut ids: Vec<u32> = enc.get_ids().iter().map(|&id| id.min(max_id)).collect();
+            if ids.last().copied() != Some(im_end) {
                 ids.push(im_end);
             }
             ids
+        } else if pair.text.trim().is_empty() && pair.skip_kd {
+            vec![im_end]
+        } else {
+            encode_asr_target_tokens(&pair.text, None, spec.llm_vocab_size)
         };
         if target_ids.is_empty() {
             target_ids.push(im_end);
         }
         total_tokens += target_ids.len();
         samples.push(AutAsrSample {
-            mel,
+            audio: AutAsrAudioSource::WavPath {
+                path: pair.audio_path.clone(),
+                num_mel_bins: spec.audio.num_mel_bins,
+            },
             target_ids,
             prompt_prefix_ids: prefix_ids,
             prompt_suffix_ids: suffix_ids,

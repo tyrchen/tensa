@@ -30,6 +30,7 @@ use crate::{
 /// false`) and evaluated strictly under `no_grad`.
 #[derive(Debug)]
 pub struct AutAsrTeacher<B: PrimBackend + TrainBackend> {
+    dev: Device<B>,
     spec: AutAsrModelSpec,
     wrapper: MultimodalWrapper<B, AuTAudioTower<B>>,
     decoder: AutAsrTextDecoder<B>,
@@ -56,6 +57,7 @@ impl<B: PrimBackend + TrainBackend> AutAsrTeacher<B> {
         let wrapper = MultimodalWrapper::new(tower, projector, frozen_cfg.clone());
         let decoder = AutAsrTextDecoder::new(dev, spec.clone(), &frozen_cfg)?;
         Ok(Self {
+            dev: dev.clone(),
             spec,
             wrapper,
             decoder,
@@ -136,6 +138,22 @@ impl<B: PrimBackend + TrainBackend> AutAsrTeacher<B> {
         temperature: f32,
         top_k: usize,
     ) -> Result<(Tensor<B>, Tensor<B>)> {
+        let mel = sample.materialize_mel(&self.dev)?;
+        self.forward_response_topk_with_mel(sample, &mel, temperature, top_k)
+    }
+
+    /// Evaluates the frozen teacher strictly under `no_grad` using an already-materialized device
+    /// `mel` tensor (`[1, 1, F_mel, T_mel]`), avoiding redundant WAV/Mel decoding during training.
+    ///
+    /// # Errors
+    /// Propagates forward pass or validation errors.
+    pub fn forward_response_topk_with_mel(
+        &self,
+        sample: &AutAsrSample<B>,
+        mel: &Tensor<B>,
+        temperature: f32,
+        top_k: usize,
+    ) -> Result<(Tensor<B>, Tensor<B>)> {
         if !temperature.is_finite() || temperature <= 0.0 {
             return Err(LmTrainError::Config(format!(
                 "KD temperature must be positive finite, got {temperature}"
@@ -145,7 +163,7 @@ impl<B: PrimBackend + TrainBackend> AutAsrTeacher<B> {
         no_grad(|| {
             let audio_embeds = self
                 .wrapper
-                .encode_and_project(&Variable::constant(sample.mel.clone()))?;
+                .encode_and_project(&Variable::constant(mel.clone()))?;
             let audio_len = audio_embeds.dims()[1];
             let seq = build_multimodal_sequence(&self.spec, sample, audio_len)?;
             let full_logits = self.decoder.forward_with_audio(

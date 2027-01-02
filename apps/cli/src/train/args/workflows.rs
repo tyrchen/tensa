@@ -149,6 +149,18 @@ pub struct TrainAsrArgs {
     /// Training epochs.
     #[arg(long, default_value_t = 30)]
     pub epochs: usize,
+    /// Gradient accumulation micro-steps per optimizer step (`1` = update every sample).
+    #[arg(long, default_value_t = 1)]
+    pub grad_accum: usize,
+    /// Optional maximum optimizer steps cap across all epochs.
+    #[arg(long)]
+    pub max_steps: Option<usize>,
+    /// Linear LR warmup optimizer steps before cosine decay (`0` disables).
+    #[arg(long, default_value_t = 0)]
+    pub warmup_steps: usize,
+    /// Emit step-level `@@colt-metric` progress every `N` optimizer steps.
+    #[arg(long, default_value_t = 10)]
+    pub log_every: usize,
     /// Peak AdamW learning rate.
     #[arg(long, default_value_t = 3e-3)]
     pub lr: f32,

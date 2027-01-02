@@ -497,6 +497,8 @@ fn run_phase4_suite<B: PrimBackend + TrainBackend>(backend: &Arc<B>) -> TestResu
             ffn_dim: 64,
             num_layers: 2,
             window_size: 2, // forces multi-window FullBidir attention!
+            chunk_size: 100,
+            max_source_positions: 256,
         };
         let tower = AuTAudioTower::new(&dev, tower_cfg, &wcfg)?;
         let proj = MultimodalProjector::new(&dev, 32, 32, &wcfg)?;
