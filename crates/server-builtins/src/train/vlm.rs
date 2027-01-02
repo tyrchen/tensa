@@ -505,10 +505,54 @@ fn run_vlm_sft_worker(
         ));
     }
 
-    let backend = Arc::new(
-        tensa::DefaultBackend::open()
-            .map_err(|e| format!("failed to initialize compute backend: {e}"))?,
-    );
+    match tensa::DefaultBackend::open() {
+        Ok(b) => run_vlm_sft_on_backend(
+            Arc::new(b),
+            spec,
+            model_dir,
+            tok_path_opt.as_deref(),
+            &examples,
+            out_dir,
+            train_cfg,
+            state_arc,
+            cancel_flag,
+            pause_ctrl,
+            events_tx,
+            t0,
+        ),
+        Err(tensa_core::BackendError::NoDevice) => run_vlm_sft_on_backend(
+            Arc::new(tensa::cpu::CpuContext::new()),
+            spec,
+            model_dir,
+            tok_path_opt.as_deref(),
+            &examples,
+            out_dir,
+            train_cfg,
+            state_arc,
+            cancel_flag,
+            pause_ctrl,
+            events_tx,
+            t0,
+        ),
+        Err(e) => Err(format!("failed to initialize compute backend: {e}")),
+    }
+}
+
+#[allow(clippy::too_many_arguments, clippy::disallowed_methods)]
+fn run_vlm_sft_on_backend<B: tensa::tensor::PrimBackend + tensa_ops::TrainBackend + 'static>(
+    backend: Arc<B>,
+    spec: VlmModelSpec,
+    model_dir: Option<&Path>,
+    tok_path_opt: Option<&Path>,
+    examples: &[tensa_lm_train::VlmSftExample],
+    out_dir: &Path,
+    train_cfg: VlmSftConfig,
+    state_arc: &Arc<RwLock<TrainJobInfo>>,
+    cancel_flag: &Arc<AtomicBool>,
+    pause_ctrl: &Arc<PauseControl>,
+    events_tx: &broadcast::Sender<TrainJobEvent>,
+    t0: Instant,
+) -> Result<f32, String> {
     let dev = Device::new(Arc::clone(&backend)).map_err(|e| format!("device init failed: {e}"))?;
     let trainer = VlmSftTrainer::new(&dev, spec, train_cfg)
         .map_err(|e| format!("VLM trainer init failed: {e}"))?;
@@ -520,7 +564,7 @@ fn run_vlm_sft_worker(
 
     let report = trainer
         .fit_with_control(
-            &examples,
+            examples,
             |m| {
                 let elapsed = t0.elapsed().as_secs_f64();
                 let progress = if m.total_steps > 0 {
