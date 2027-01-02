@@ -5,35 +5,32 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 
-use tensa_lm_train::{
-    BatchRequest, CausalLmInferenceEngine, ContinuousBatchEngine, FinishReason, SamplingParams,
-};
+use tensa_lm_train::{BatchRequest, CausalLmInferenceEngine, ContinuousBatchEngine, FinishReason};
 use tokio::sync::{mpsc, oneshot};
 
-use super::{ActorCmd, GenerateResult, StreamTokenEvent};
-use crate::chat_runtime::OwnedIncrementalDecoder;
+use super::{ActorCmd, GenerateRequest, emit_stream_delta, finalize_generation, prepare_or_reject};
+use crate::chat_runtime::{
+    ChatCompletionOutput, ChatFinishReason, ChatStreamEvent, OwnedIncrementalDecoder,
+};
 
 struct ActiveServeRequest {
     prompt_tokens: usize,
     decoder: OwnedIncrementalDecoder,
-    stream_tx: Option<mpsc::UnboundedSender<StreamTokenEvent>>,
-    reply: oneshot::Sender<Result<GenerateResult, String>>,
+    stream_tx: Option<mpsc::UnboundedSender<ChatStreamEvent>>,
+    reply: oneshot::Sender<Result<ChatCompletionOutput, String>>,
 }
 
 fn enqueue_serve_request(
     cb: &mut ContinuousBatchEngine<tensa::DefaultBackend>,
     inflight: &mut HashMap<u64, ActiveServeRequest>,
     prompt_ids: Vec<u32>,
-    params: SamplingParams,
-    seed: u64,
-    stream_tx: Option<mpsc::UnboundedSender<StreamTokenEvent>>,
-    reply: oneshot::Sender<Result<GenerateResult, String>>,
+    req: GenerateRequest,
 ) {
     let prompt_tokens = prompt_ids.len();
     match cb.submit(BatchRequest {
         prompt_ids,
-        params,
-        seed,
+        params: req.params,
+        seed: req.seed,
     }) {
         Ok(req_id) => {
             inflight.insert(
@@ -41,18 +38,28 @@ fn enqueue_serve_request(
                 ActiveServeRequest {
                     prompt_tokens,
                     decoder: OwnedIncrementalDecoder::new(),
-                    stream_tx,
-                    reply,
+                    stream_tx: req.stream_tx,
+                    reply: req.reply,
                 },
             );
         }
         Err(err) => {
-            let _ = reply.send(Err(err.to_string()));
+            let _ = req.reply.send(Err(err.to_string()));
         }
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+fn abort_inflight(
+    cb: &mut ContinuousBatchEngine<tensa::DefaultBackend>,
+    inflight: &mut HashMap<u64, ActiveServeRequest>,
+    msg: &str,
+) {
+    for (req_id, state) in inflight.drain() {
+        let _ = cb.cancel(req_id);
+        let _ = state.reply.send(Err(msg.to_owned()));
+    }
+}
+
 pub(super) fn run_serve_continuous_batch(
     cb: &mut ContinuousBatchEngine<tensa::DefaultBackend>,
     engine: &CausalLmInferenceEngine<tensa::DefaultBackend>,
@@ -60,86 +67,36 @@ pub(super) fn run_serve_continuous_batch(
     deferred_cmds: &mut VecDeque<ActorCmd>,
     stopped: &AtomicBool,
     first_prompt_ids: Vec<u32>,
-    first_params: SamplingParams,
-    first_seed: u64,
-    first_stream_tx: Option<mpsc::UnboundedSender<StreamTokenEvent>>,
-    first_reply: oneshot::Sender<Result<GenerateResult, String>>,
+    first_req: GenerateRequest,
 ) {
     let mut inflight: HashMap<u64, ActiveServeRequest> = HashMap::new();
     let max_model_len = cb.config().max_model_len;
     let max_num_seqs = cb.config().max_num_seqs;
-
-    enqueue_serve_request(
-        cb,
-        &mut inflight,
-        first_prompt_ids,
-        first_params,
-        first_seed,
-        first_stream_tx,
-        first_reply,
-    );
+    enqueue_serve_request(cb, &mut inflight, first_prompt_ids, first_req);
 
     while cb.has_pending() {
-        // Dynamically absorb additional concurrent base-model requests arriving on `rx`.
         while inflight.len() < max_num_seqs {
             let Ok(next_cmd) = rx.try_recv() else {
                 break;
             };
             match next_cmd {
-                ActorCmd::Generate {
-                    messages,
-                    mut params,
-                    adapter,
-                    cartridge,
-                    seed,
-                    ready_tx,
-                    stream_tx,
-                    reply,
-                } if adapter.is_none() && cartridge.is_none() => {
-                    if params.stop_token_ids.is_empty() {
-                        params
-                            .stop_token_ids
-                            .extend_from_slice(&engine.model().config().eos_token_ids);
-                    }
-                    match engine.encode_chat_prompt(&messages) {
-                        Ok(ids) if ids.len() < max_model_len => {
-                            if let Some(rtx) = ready_tx {
-                                let _ = rtx.send(Ok(()));
-                            }
-                            enqueue_serve_request(
-                                cb,
-                                &mut inflight,
-                                ids,
-                                params,
-                                seed,
-                                stream_tx,
-                                reply,
-                            );
+                ActorCmd::Generate(req) if req.adapter.is_none() && req.cartridge.is_none() => {
+                    let Some((ids, mut req)) = prepare_or_reject(engine, req) else {
+                        continue;
+                    };
+                    if ids.len() < max_model_len {
+                        if let Some(rtx) = req.ready_tx.take() {
+                            let _ = rtx.send(Ok(()));
                         }
-                        Ok(_) => {
-                            deferred_cmds.push_back(ActorCmd::Generate {
-                                messages,
-                                params,
-                                adapter,
-                                cartridge,
-                                seed,
-                                ready_tx,
-                                stream_tx,
-                                reply,
-                            });
-                        }
-                        Err(e) => {
-                            let msg = e.to_string();
-                            if let Some(rtx) = ready_tx {
-                                let _ = rtx.send(Err(msg.clone()));
-                            }
-                            let _ = reply.send(Err(msg));
-                        }
+                        enqueue_serve_request(cb, &mut inflight, ids, req);
+                    } else {
+                        deferred_cmds.push_back(ActorCmd::Generate(req));
                     }
                 }
                 other => {
+                    let is_shutdown = matches!(other, ActorCmd::Shutdown);
                     deferred_cmds.push_back(other);
-                    if matches!(deferred_cmds.back(), Some(ActorCmd::Shutdown)) {
+                    if is_shutdown {
                         break;
                     }
                 }
@@ -147,12 +104,7 @@ pub(super) fn run_serve_continuous_batch(
         }
 
         if stopped.load(Ordering::Acquire) {
-            for (req_id, state) in inflight.drain() {
-                let _ = cb.cancel(req_id);
-                let _ = state
-                    .reply
-                    .send(Err("Causal LM service shutting down".to_owned()));
-            }
+            abort_inflight(cb, &mut inflight, "Causal LM service shutting down");
             break;
         }
 
@@ -164,25 +116,14 @@ pub(super) fn run_serve_continuous_batch(
             let Some(state) = inflight.get_mut(&req_id) else {
                 return false;
             };
-            if let Some(ref tx) = state.stream_tx {
-                let delta = state
-                    .decoder
-                    .push(tok_id, |ids| tokenizer.decode(ids, true))
-                    .unwrap_or_default();
-                if delta.is_empty() {
-                    return !tx.is_closed();
-                }
-                return tx
-                    .send(StreamTokenEvent {
-                        delta,
-                        finished: false,
-                        finish_reason: None,
-                        prompt_tokens: state.prompt_tokens,
-                        completion_tokens: 0,
-                    })
-                    .is_ok();
+            if state.stream_tx.is_none() {
+                return true;
             }
-            true
+            let delta = state
+                .decoder
+                .push(tok_id, |ids| tokenizer.decode(ids, true))
+                .unwrap_or_default();
+            emit_stream_delta(state.stream_tx.as_ref(), delta)
         });
 
         match step_res {
@@ -191,39 +132,22 @@ pub(super) fn run_serve_continuous_batch(
                     let Some(state) = inflight.remove(&item.request_id) else {
                         continue;
                     };
-                    let completion_tokens = item.completion_ids.len();
-                    let text_res = tokenizer
-                        .decode(&item.completion_ids, true)
-                        .map_err(|e| e.to_string());
-                    let finish_reason = match item.finish_reason {
-                        FinishReason::Stop => "stop".to_owned(),
-                        FinishReason::Length => "length".to_owned(),
-                        FinishReason::Cancelled => "stop".to_owned(),
+                    let reason = match item.finish_reason {
+                        FinishReason::Length => ChatFinishReason::Length,
+                        FinishReason::Stop | FinishReason::Cancelled => ChatFinishReason::Stop,
                     };
-                    if let Some(ref tx) = state.stream_tx {
-                        let _ = tx.send(StreamTokenEvent {
-                            delta: String::new(),
-                            finished: true,
-                            finish_reason: Some(finish_reason.clone()),
-                            prompt_tokens: state.prompt_tokens,
-                            completion_tokens,
-                        });
-                    }
-                    let res = text_res.map(|text| GenerateResult {
-                        text,
-                        prompt_tokens: state.prompt_tokens,
-                        completion_tokens,
-                        finish_reason,
-                    });
+                    let res = finalize_generation(
+                        engine,
+                        &item.completion_ids,
+                        state.prompt_tokens,
+                        reason,
+                        state.stream_tx.as_ref(),
+                    );
                     let _ = state.reply.send(res);
                 }
             }
             Err(err) => {
-                let msg = err.to_string();
-                for (req_id, state) in inflight.drain() {
-                    let _ = cb.cancel(req_id);
-                    let _ = state.reply.send(Err(msg.clone()));
-                }
+                abort_inflight(cb, &mut inflight, &err.to_string());
                 break;
             }
         }
