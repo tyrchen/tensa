@@ -8,6 +8,16 @@
 #![forbid(unsafe_code)]
 
 mod audio_tower;
+mod vision_tower;
+mod vlm_data;
+mod vlm_decoder;
+mod vlm_deflate;
+mod vlm_image;
+mod vlm_jpeg;
+mod vlm_linear;
+mod vlm_policy;
+mod vlm_spec;
+mod vlm_trainer;
 
 use std::{
     collections::BTreeMap,
@@ -28,6 +38,27 @@ use tensa_core::DType;
 use tensa_nn::Parameter;
 use tensa_ops::{QatScheme, SharedQatOps, TrainBackend};
 use tensa_tensor::{Device, PrimBackend, Tensor};
+pub use vision_tower::{VisionTowerEncoder, build_sinusoidal_2d_pos_emb};
+pub use vlm_data::{
+    HARD_MAX_IMAGES_PER_EXAMPLE, MAX_DATASET_RECORDS, MAX_IMAGE_PATH_BYTES, MAX_JSONL_LINE_BYTES,
+    MAX_MESSAGES_PER_EXAMPLE, MAX_TEXT_CONTENT_BYTES, VlmDataConfig, VlmImageSpan, VlmSftExample,
+    build_mrope_3d_positions, load_vlm_sft_jsonl, load_vlm_sft_jsonl_for_model_dir,
+    parse_vlm_jsonl_line, resolve_image_sandbox_root, validate_and_load_image_source,
+};
+pub use vlm_image::{
+    DecodedRgbImage, HARD_MAX_DECODED_BYTES, HARD_MAX_IMAGE_DIMENSION, HARD_MAX_IMAGE_FILE_BYTES,
+    ImageGridThw, ImagePreprocessConfig, PreprocessedImage, compute_dynamic_resolution,
+    decode_base64, decode_data_uri_image, decode_image_bytes, encode_rgb8_png, preprocess_image,
+};
+pub use vlm_policy::{
+    LlmTrainPolicy, PatchEmbedMode, ProjectorTrainPolicy, VisionArchKind, VisionMlpKind,
+    VisionNormKind, VisionPosEmbKind, VisionTowerConfig, VisionTrainPolicy, VlmSubmoduleConfig,
+};
+pub use vlm_spec::{
+    VlmEpochMetrics, VlmExportReport, VlmModelSpec, VlmSftConfig, VlmStepMetrics, VlmTrainReport,
+    format_vlm_colt_metric_line,
+};
+pub use vlm_trainer::VlmSftTrainer;
 
 use crate::{
     error::{LmTrainError, Result},

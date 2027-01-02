@@ -225,8 +225,17 @@ pub use moe_recipes::{
     DoraLinearLayer, MoeCausalLm, MoeLmConfig, MoeLmForwardOutput, MoeTransformerBlock,
 };
 pub use multimodal::{
-    AuTAudioTower, AuTAudioTowerConfig, ModalityEncoder, MultimodalProjector, MultimodalWrapper,
-    MultimodalWrapperConfig, NamedOptimParam, NamedTrainableParam, PolicyLinear,
+    AuTAudioTower, AuTAudioTowerConfig, DecodedRgbImage, HARD_MAX_IMAGES_PER_EXAMPLE, ImageGridThw,
+    ImagePreprocessConfig, LlmTrainPolicy, ModalityEncoder, MultimodalProjector, MultimodalWrapper,
+    MultimodalWrapperConfig, NamedOptimParam, NamedTrainableParam, PatchEmbedMode, PolicyLinear,
+    PreprocessedImage, ProjectorTrainPolicy, VisionArchKind, VisionMlpKind, VisionNormKind,
+    VisionPosEmbKind, VisionTowerConfig, VisionTowerEncoder, VisionTrainPolicy, VlmDataConfig,
+    VlmEpochMetrics, VlmExportReport, VlmImageSpan, VlmModelSpec, VlmSftConfig, VlmSftExample,
+    VlmSftTrainer, VlmStepMetrics, VlmSubmoduleConfig, VlmTrainReport, build_mrope_3d_positions,
+    build_sinusoidal_2d_pos_emb, compute_dynamic_resolution, decode_base64, decode_data_uri_image,
+    decode_image_bytes, encode_rgb8_png, format_vlm_colt_metric_line, load_vlm_sft_jsonl,
+    load_vlm_sft_jsonl_for_model_dir, parse_vlm_jsonl_line, preprocess_image,
+    resolve_image_sandbox_root, validate_and_load_image_source,
 };
 pub use nemotron_train::{NemotronBlockKind, NemotronTrainConfig, NemotronTrainModel};
 pub use packing::{

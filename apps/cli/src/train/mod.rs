@@ -17,6 +17,7 @@ mod lm;
 mod merge;
 mod recipe;
 mod specialized;
+mod vlm;
 
 use std::{
     io::{self, Write},
@@ -79,6 +80,7 @@ pub fn run_train(args: TrainArgs) -> Result<()> {
         TrainMode::Cartridge(a) => run_train_cartridge(a),
         TrainMode::Merge(a) => run_train_merge(a),
         TrainMode::Asr(a) => run_train_asr(a),
+        TrainMode::VlmSft(a) => vlm::run_train_vlm_sft(a),
         TrainMode::Reranker(a) => run_train_reranker(a),
         TrainMode::Runs(a) => run_train_runs(a),
         TrainMode::TraceImport(a) => run_train_trace_import(a),
