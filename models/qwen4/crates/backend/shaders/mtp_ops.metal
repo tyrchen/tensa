@@ -7,67 +7,7 @@
 using namespace metal;
 
 // ---------------------------------------------------------------------------
-// 1. Full-Vector Vectorized BF16 RMSNorm (`[S, D]` -> `[S, D]`)
-//    Used by `mtp.pre_fc_norm_embedding` (D=2048) and `mtp.pre_fc_norm_hidden` (D=8192).
-//    Grid (threadgroups): (1, S, 1), Threadgroup: (256, 1, 1).
-// ---------------------------------------------------------------------------
-
-struct FullRmsParams {
-    uint S;
-    uint D;
-    float eps;
-};
-
-kernel void rms_norm_full_native(
-    const device bfloat* x [[buffer(0)]],
-    const device bfloat* w [[buffer(1)]],
-    device bfloat* out [[buffer(2)]],
-    constant FullRmsParams& p [[buffer(3)]],
-    uint tid [[thread_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]],
-    uint sg_id [[simdgroup_index_in_threadgroup]],
-    uint2 tgid [[threadgroup_position_in_grid]]
-) {
-    uint s = tgid.y;
-    if (s >= p.S) {
-        return;
-    }
-
-    size_t base = size_t(s) * size_t(p.D);
-    const device bfloat4* x4 = reinterpret_cast<const device bfloat4*>(x + base);
-    const device bfloat4* w4 = reinterpret_cast<const device bfloat4*>(w);
-    device bfloat4* o4 = reinterpret_cast<device bfloat4*>(out + base);
-    uint d4 = p.D >> 2;
-
-    float sq = 0.0f;
-    for (uint i = tid; i < d4; i += 256) {
-        float4 vf = float4(x4[i]);
-        sq = fma(vf.x, vf.x, fma(vf.y, vf.y, fma(vf.z, vf.z, fma(vf.w, vf.w, sq))));
-    }
-
-    threadgroup float sg_sums[8];
-    float sg_sq = simd_sum(sq);
-    if (lane == 0) {
-        sg_sums[sg_id] = sg_sq;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg_id == 0) {
-        float tot = simd_sum((lane < 8) ? sg_sums[lane] : 0.0f);
-        if (lane == 0) {
-            sg_sums[0] = rsqrt(tot / float(p.D) + p.eps);
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    float inv_rms = sg_sums[0];
-
-    for (uint i = tid; i < d4; i += 256) {
-        float4 vf = float4(x4[i]) * inv_rms * float4(w4[i]);
-        o4[i] = bfloat4(bfloat(vf.x), bfloat(vf.y), bfloat(vf.z), bfloat(vf.w));
-    }
-}
-
-// ---------------------------------------------------------------------------
-// 2. MTP Broadcast Residual Fusion:
+// 1. MTP Broadcast Residual Fusion:
 //    `out[s, c, d] = proj_emb[s, d] + proj_hid[s, c, d]` (`[S, HC * D]`)
 //    Grid: (D / 4, HC, S), Threadgroup: (min(D / 4, 256), 1, 1).
 // ---------------------------------------------------------------------------

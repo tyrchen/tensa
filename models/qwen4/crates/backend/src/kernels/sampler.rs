@@ -3,6 +3,7 @@
 use tensa_core::{
     Backend, BackendError, CommandList, DeviceBuffer, KernelEncoder, QuantView, Result,
 };
+use tensa_ops::InferArgmaxParams;
 
 use super::{ARGMAX_MULTIBLOCK_BLOCKS, FUSED_ATOMIC_MAX_S, LM_HEAD_ARGMAX_TILES, Qwen4Kernels};
 use crate::params::{BatchedMtpSampleParams, SampleParams, TreeDeltaPenaltyParams};
@@ -33,7 +34,7 @@ impl<B: Backend> Qwen4Kernels<B> {
     pub const fn can_fuse_lm_head_argmax(&self, s: u32, bits: u32, vocab: u32) -> bool {
         s == 1
             && self.lm_head_argmax_qmv.is_some()
-            && self.argmax_bf16_two_stage.is_some()
+            && self.argmax_bf16_stage2.is_some()
             && self.argmax_partial_vals.is_some()
             && self.argmax_partial_idxs.is_some()
             && matches!(bits, 8 | 6 | 4)
@@ -78,7 +79,7 @@ impl<B: Backend> Qwen4Kernels<B> {
             v: u32,
             use_vocab_map: u32,
         }
-        let Some((_, stage2)) = &self.argmax_bf16_two_stage else {
+        let Some(stage2) = &self.argmax_bf16_stage2 else {
             return Err(BackendError::InvalidArgs {
                 kernel: "lm_head_argmax_affine",
                 reason: "2-stage argmax stage2 kernel unavailable".to_owned(),
@@ -177,30 +178,36 @@ impl<B: Backend> Qwen4Kernels<B> {
             Some(view) => B::reborrow(view),
             None => B::reborrow(self.dummy_vocab_map.view()),
         };
-        if let (Some((stage1, stage2)), Some(pvals), Some(pidxs)) = (
-            &self.argmax_bf16_two_stage,
+        if let (Some(ops), Some(stage2), Some(pvals), Some(pidxs)) = (
+            &self.ops,
+            &self.argmax_bf16_stage2,
             &self.argmax_partial_vals,
             &self.argmax_partial_idxs,
         ) && s > 0
             && s <= FUSED_ATOMIC_MAX_S
             && vocab >= 4096
         {
-            let params = ArgmaxParams {
-                s,
-                v: vocab,
-                use_vocab_map,
+            let stage1_params = InferArgmaxParams {
+                m: s,
+                n: vocab,
+                num_blocks: ARGMAX_MULTIBLOCK_BLOCKS,
             };
-            batch.set_kernel(stage1)?;
+            batch.set_kernel(&ops.argmax_stage1_bf16)?;
             batch.set_buffer(0, logits)?;
             batch.set_buffer(1, pvals.view())?;
             batch.set_buffer(2, pidxs.view())?;
-            batch.set_bytes(3, &params)?;
+            batch.set_bytes(3, &stage1_params)?;
             batch.dispatch_threadgroups(
                 (ARGMAX_MULTIBLOCK_BLOCKS as usize, s as usize, 1),
                 (256, 1, 1),
             )?;
             batch.barrier()?;
 
+            let params = ArgmaxParams {
+                s,
+                v: vocab,
+                use_vocab_map,
+            };
             batch.set_kernel(stage2)?;
             batch.set_buffer(0, pvals.view())?;
             batch.set_buffer(1, pidxs.view())?;

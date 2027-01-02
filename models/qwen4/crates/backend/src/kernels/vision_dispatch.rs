@@ -1,6 +1,6 @@
 //! Vision encoder and M-RoPE / RoPE-offset QSA kernel dispatch wrappers on [`Qwen4Kernels`].
 
-use tensa_core::{Backend, Result};
+use tensa_core::{Backend, BackendError, CommandList, Result};
 
 use super::Qwen4Kernels;
 use crate::params::{
@@ -11,8 +11,9 @@ use crate::params::{
 
 #[allow(clippy::too_many_arguments)]
 impl<B: Backend> Qwen4Kernels<B> {
-    /// Tiled BF16 GEMM + bias + fused epilogue (`none | gelu_tanh | gelu_erf | residual_add`)
-    /// for Qwen4's Vision Tower (`clade:DES-508`).
+    /// Tiled BF16 GEMM + bias + epilogue (`none | gelu_tanh | gelu_erf | residual_add`)
+    /// for Qwen4's Vision Tower (`clade:DES-508`), backed by `tensa-ops`
+    /// `SharedDenseBf16Ops::linear_bf16` (Metal 4 NAX / CUDA SM80+ Tensor Cores).
     ///
     /// # Errors
     ///
@@ -27,8 +28,61 @@ impl<B: Backend> Qwen4Kernels<B> {
         y: B::View<'_>,
         params: VisionGemmParams,
     ) -> Result<()> {
-        self.vision
-            .bf16_gemm_bias(batch, x, w, bias, residual, y, params)
+        if params.m == 0 || params.n == 0 || params.k == 0 {
+            return Err(BackendError::InvalidArgs {
+                kernel: "vision_bf16_gemm_bias",
+                reason: format!(
+                    "zero dimension m={} n={} k={}",
+                    params.m, params.n, params.k
+                ),
+            });
+        }
+        let Some(ops) = &self.ops else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "vision_bf16_gemm_bias",
+                reason: "tensa-ops dense_bf16 library unavailable on this backend".to_owned(),
+            });
+        };
+        let count = params
+            .m
+            .checked_mul(params.n)
+            .ok_or_else(|| BackendError::InvalidArgs {
+                kernel: "vision_bf16_gemm_bias",
+                reason: format!("m * n overflow: m={} n={}", params.m, params.n),
+            })?;
+        ops.dense_bf16.linear_bf16(
+            batch,
+            x,
+            w,
+            Some(bias),
+            B::reborrow(y),
+            params.m as usize,
+            params.k as usize,
+            params.n as usize,
+            true,
+        )?;
+        match params.epilogue {
+            0 => Ok(()),
+            1 | 2 => {
+                batch.barrier()?;
+                self.vision.gelu_bf16(batch, y, count, params.epilogue)
+            }
+            3 => {
+                batch.barrier()?;
+                ops.dense_bf16.add_scaled_bf16(
+                    batch,
+                    B::reborrow(y),
+                    residual,
+                    y,
+                    1.0,
+                    count as usize,
+                )
+            }
+            other => Err(BackendError::InvalidArgs {
+                kernel: "vision_bf16_gemm_bias",
+                reason: format!("unsupported vision epilogue {other}"),
+            }),
+        }
     }
 
     /// 4-tap bilinear `pos_embed` gather + in-place add for Qwen4's Vision Tower

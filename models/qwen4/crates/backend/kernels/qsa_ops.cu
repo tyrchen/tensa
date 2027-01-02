@@ -463,93 +463,28 @@ Q4_KERNEL qsa_indexed_sdpa_gated_native(Q4_GRID_PARAM, const bfloat* __restrict_
                                             sp.base, sp.sel_k, threadgroup_position_in_grid());
 }
 
-// Grid (threadgroups): (1, HK, S), block (256, 1, 1). Requires D == 256 and HQ == 8 * HK.
-Q4_KERNEL qsa_dense_sdpa_prefill_gqa8_native(Q4_GRID_PARAM, const bfloat* __restrict__ q_in,
-                                             const bfloat* __restrict__ k_cache,
-                                             const bfloat* __restrict__ v_cache,
-                                             const bfloat* __restrict__ proj_all,
-                                             bfloat* __restrict__ out,
-                                             const qsa_ops_detail::QsaParams p) {
-    using namespace qsa_ops_detail;
-    (void)q4_threads_per_grid;
-    __shared__ __align__(16) bfloat k_tile[8 * 256];
-    __shared__ __align__(16) bfloat v_tile[8 * 256];
-
-    const uint lane = thread_index_in_simdgroup();
-    const uint sg_id = simdgroup_index_in_threadgroup();
-    const uint3 tgid = threadgroup_position_in_grid();
-    const uint hk = tgid.y;
-    const uint s = tgid.z;
-    if (hk >= p.HK || s >= p.S) {
-        return;  // uniform across the block
-    }
-
-    const uint hq = hk * 8u + sg_id;
-    const uint d_off = lane * 8u;
-    float qv[8];
-    gqa8_load_q(q_in, p, s, hq, d_off, qv);
-
-    float o[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-    float m_max = neg_inf();
-    float l_sum = 0.0f;
-
-    const uint kv_len = p.offset + s + 1u;
-    const usize kv_head_base = usize(hk) * usize(p.max_ctx) * 256u;
-
-    for (uint t0 = 0u; t0 < kv_len; t0 += 8u) {
-        const uint t_load = t0 + sg_id;
-        if (t_load < kv_len) {
-            gqa8_stage_kv(k_cache, v_cache, kv_head_base, t_load, sg_id, d_off, k_tile, v_tile);
-        }
-        threadgroup_barrier_all();
-
-        // Tile-level base-2 softmax: all scores first, then one rescale per 8 tokens.
-        const uint tile_cnt = min(8u, kv_len - t0);
-        float scores[8];
-        float tile_max = neg_inf();
-        for (uint j = 0u; j < tile_cnt; ++j) {
-            const float sc = gqa8_score(qv, k_tile, j, d_off);
-            scores[j] = sc;
-            tile_max = fmaxf(tile_max, sc);
-        }
-
-        const float new_m = fmaxf(m_max, tile_max);
-        gqa8_rescale(o, l_sum, m_max, new_m);
-
-        for (uint j = 0u; j < tile_cnt; ++j) {
-            const float w = qsa_fast_exp2f(scores[j] - new_m);
-            l_sum += w;
-            gqa8_accumulate_v(o, w, v_tile, j, d_off);
-        }
-        threadgroup_barrier_all();
-    }
-
-    gqa8_store_gated(proj_all, out, p, s, hq, d_off, o, l_sum);
-}
-
-// Grid (threadgroups): (1, HK, S), block (256, 1, 1). Requires D == 256 and HQ == 8 * HK.
-Q4_KERNEL qsa_indexed_sdpa_prefill_gqa8_native(Q4_GRID_PARAM, const bfloat* __restrict__ q_in,
-                                               const bfloat* __restrict__ k_cache,
-                                               const bfloat* __restrict__ v_cache,
-                                               const bfloat* __restrict__ proj_all,
-                                               const int* __restrict__ tok_indices,
-                                               bfloat* __restrict__ out,
-                                               const qsa_ops_detail::QsaSparseParams sp) {
-    using namespace qsa_ops_detail;
-    (void)q4_threads_per_grid;
+namespace qsa_ops_detail {
+template <bool INDEXED>
+__device__ __forceinline__ void qsa_sdpa_prefill_gqa8_impl(
+    const bfloat* __restrict__ q_in,
+    const bfloat* __restrict__ k_cache,
+    const bfloat* __restrict__ v_cache,
+    const bfloat* __restrict__ proj_all,
+    const int* __restrict__ tok_indices,
+    bfloat* __restrict__ out,
+    const QsaParams& p,
+    uint sel_k,
+    uint3 tgid
+) {
     __shared__ __align__(16) bfloat k_tile[8 * 256];
     __shared__ __align__(16) bfloat v_tile[8 * 256];
     __shared__ int t_tile[8];
 
-    const QsaParams& p = sp.base;
     const uint lane = thread_index_in_simdgroup();
     const uint sg_id = simdgroup_index_in_threadgroup();
-    const uint3 tgid = threadgroup_position_in_grid();
     const uint hk = tgid.y;
     const uint s = tgid.z;
-    if (hk >= p.HK || s >= p.S) {
-        return;  // uniform across the block
-    }
+    if (hk >= p.HK || s >= p.S) return;
 
     const uint hq = hk * 8u + sg_id;
     const uint d_off = lane * 8u;
@@ -560,42 +495,46 @@ Q4_KERNEL qsa_indexed_sdpa_prefill_gqa8_native(Q4_GRID_PARAM, const bfloat* __re
     float m_max = neg_inf();
     float l_sum = 0.0f;
 
+    const uint total_n = INDEXED ? sel_k : (p.offset + s + 1u);
     const usize kv_head_base = usize(hk) * usize(p.max_ctx) * 256u;
-    const int* idx_row = tok_indices + usize(s) * usize(sp.sel_k);
+    const int* idx_row = INDEXED ? (tok_indices + usize(s) * usize(sel_k)) : nullptr;
 
-    for (uint j0 = 0u; j0 < sp.sel_k; j0 += 8u) {
-        const int t = ((j0 + sg_id) < sp.sel_k) ? idx_row[j0 + sg_id] : -1;
-        if (lane == 0) {
-            t_tile[sg_id] = t;
+    for (uint j0 = 0u; j0 < total_n; j0 += 8u) {
+        int t;
+        if constexpr (INDEXED) {
+            t = ((j0 + sg_id) < sel_k) ? idx_row[j0 + sg_id] : -1;
+            if (lane == 0u) t_tile[sg_id] = t;
+        } else {
+            t = ((j0 + sg_id) < total_n) ? static_cast<int>(j0 + sg_id) : -1;
         }
         if (t >= 0) {
-            gqa8_stage_kv(k_cache, v_cache, kv_head_base, static_cast<uint>(t), sg_id, d_off,
-                          k_tile, v_tile);
+            gqa8_stage_kv(k_cache, v_cache, kv_head_base, static_cast<uint>(t), sg_id, d_off, k_tile, v_tile);
         }
         threadgroup_barrier_all();
 
+        const uint tile_cnt = INDEXED ? 8u : min(8u, total_n - j0);
         float scores[8];
         float tile_max = neg_inf();
-#pragma unroll
-        for (uint j = 0u; j < 8u; ++j) {
-            if (t_tile[j] < 0) {
-                scores[j] = neg_inf();
-                continue;
+        for (uint j = 0u; j < tile_cnt; ++j) {
+            if constexpr (INDEXED) {
+                if (t_tile[j] < 0) {
+                    scores[j] = neg_inf();
+                    continue;
+                }
             }
             const float sc = gqa8_score(qv, k_tile, j, d_off);
             scores[j] = sc;
             tile_max = fmaxf(tile_max, sc);
         }
 
-        if (tile_max > neg_inf()) {
+        if (!INDEXED || tile_max > neg_inf()) {
             const float new_m = fmaxf(m_max, tile_max);
             gqa8_rescale(o, l_sum, m_max, new_m);
-#pragma unroll
-            for (uint j = 0u; j < 8u; ++j) {
-                if (t_tile[j] < 0) {
-                    continue;
+            for (uint j = 0u; j < tile_cnt; ++j) {
+                if constexpr (INDEXED) {
+                    if (t_tile[j] < 0) continue;
                 }
-                const float w = exp2f(scores[j] - new_m);
+                const float w = INDEXED ? exp2f(scores[j] - new_m) : qsa_fast_exp2f(scores[j] - new_m);
                 l_sum += w;
                 gqa8_accumulate_v(o, w, v_tile, j, d_off);
             }
@@ -604,6 +543,33 @@ Q4_KERNEL qsa_indexed_sdpa_prefill_gqa8_native(Q4_GRID_PARAM, const bfloat* __re
     }
 
     gqa8_store_gated(proj_all, out, p, s, hq, d_off, o, l_sum);
+}
+}  // namespace qsa_ops_detail
+
+// Grid (threadgroups): (1, HK, S), block (256, 1, 1). Requires D == 256 and HQ == 8 * HK.
+Q4_KERNEL qsa_dense_sdpa_prefill_gqa8_native(Q4_GRID_PARAM, const bfloat* __restrict__ q_in,
+                                             const bfloat* __restrict__ k_cache,
+                                             const bfloat* __restrict__ v_cache,
+                                             const bfloat* __restrict__ proj_all,
+                                             bfloat* __restrict__ out,
+                                             const qsa_ops_detail::QsaParams p) {
+    (void)q4_threads_per_grid;
+    qsa_ops_detail::qsa_sdpa_prefill_gqa8_impl<false>(
+        q_in, k_cache, v_cache, proj_all, nullptr, out, p, 0u, threadgroup_position_in_grid()
+    );
+}
+
+Q4_KERNEL qsa_indexed_sdpa_prefill_gqa8_native(Q4_GRID_PARAM, const bfloat* __restrict__ q_in,
+                                               const bfloat* __restrict__ k_cache,
+                                               const bfloat* __restrict__ v_cache,
+                                               const bfloat* __restrict__ proj_all,
+                                               const int* __restrict__ tok_indices,
+                                               bfloat* __restrict__ out,
+                                               const qsa_ops_detail::QsaSparseParams sp) {
+    (void)q4_threads_per_grid;
+    qsa_ops_detail::qsa_sdpa_prefill_gqa8_impl<true>(
+        q_in, k_cache, v_cache, proj_all, tok_indices, out, sp.base, sp.sel_k, threadgroup_position_in_grid()
+    );
 }
 
 namespace qsa_ops_detail {
@@ -1766,166 +1732,20 @@ struct QsaSplitKvParams {
 };
 }  // namespace qsa_ops_detail
 
-Q4_KERNEL qsa_dense_sdpa_splitkv_s1_native(
-    Q4_GRID_PARAM,
-    const bfloat* __restrict__ q_in,
-    const bfloat* __restrict__ k_cache,
-    const bfloat* __restrict__ v_cache,
-    float* __restrict__ partial_out,
-    const qsa_ops_detail::QsaSplitKvParams sp
-) {
-    using namespace qsa_ops_detail;
-    (void)q4_threads_per_grid;
-    constexpr uint NSG = 8u;
-    constexpr float LOG2E = 1.4426950408889634f;
-    const QsaParams& p = sp.base;
-    const uint3 tgid = threadgroup_position_in_grid();
-    const uint lane = thread_index_in_simdgroup();
-    const uint sg_id = simdgroup_index_in_threadgroup();
-    const uint split_id = tgid.x;
-    const uint hq = tgid.y;
-    const uint s = tgid.z;
-    if (split_id >= sp.num_splits || hq >= p.HQ || s >= p.S) {
-        return;
-    }
-
-    const uint kv_len = p.offset + s + 1u;
-    const uint chunk = (kv_len + sp.num_splits - 1u) / sp.num_splits;
-    const uint t_start = split_id * chunk;
-    const uint t_end = min(kv_len, t_start + chunk);
-    const usize out_base = (usize(s * p.HQ + hq) * usize(sp.num_splits) + usize(split_id))
-                         * usize(sp.split_stride);
-    if (t_start >= t_end) {
-        if (sg_id == 0u && lane == 0u) {
-            partial_out[out_base + usize(p.D)] = neg_inf();
-            partial_out[out_base + usize(p.D) + 1u] = 0.0f;
-        }
-        return;
-    }
-
-    const uint group = p.HQ / p.HK;
-    const uint hk = hq / group;
-    const uint elems = p.D >> 5;
-    const uint d_off = lane * elems;
-    const float q_scale2 = p.scale * LOG2E;
-
-    const bfloat* q_ptr = q_in + (usize(s) * usize(p.HQ) + usize(hq)) * usize(p.D);
-    float qv[8];
-    float o_acc[8];
-    if (p.D == 256u) {
-        const F4 q0 = load_bf16x4(q_ptr + d_off);
-        const F4 q1 = load_bf16x4(q_ptr + d_off + 4u);
-        qv[0] = q0.x * q_scale2; qv[1] = q0.y * q_scale2;
-        qv[2] = q0.z * q_scale2; qv[3] = q0.w * q_scale2;
-        qv[4] = q1.x * q_scale2; qv[5] = q1.y * q_scale2;
-        qv[6] = q1.z * q_scale2; qv[7] = q1.w * q_scale2;
-#pragma unroll
-        for (uint i = 0u; i < 8u; ++i) o_acc[i] = 0.0f;
-    } else {
-        for (uint i = 0u; i < elems; ++i) {
-            qv[i] = float(q_ptr[d_off + i]) * q_scale2;
-            o_acc[i] = 0.0f;
-        }
-    }
-
-    const usize kv_head_base = usize(hk) * usize(p.max_ctx) * usize(p.D);
-    float m_max = neg_inf();
-    float l_sum = 0.0f;
-
-    for (uint t = t_start + sg_id; t < t_end; t += NSG) {
-        const bfloat* kp = k_cache + kv_head_base + usize(t) * usize(p.D);
-        const bfloat* vp = v_cache + kv_head_base + usize(t) * usize(p.D);
-        float dot = 0.0f;
-        if (p.D == 256u) {
-            const F4 ka = load_bf16x4(kp + d_off);
-            const F4 kb = load_bf16x4(kp + d_off + 4u);
-            dot = fmaf(qv[0], ka.x, fmaf(qv[1], ka.y, fmaf(qv[2], ka.z, fmaf(qv[3], ka.w,
-                  fmaf(qv[4], kb.x, fmaf(qv[5], kb.y, fmaf(qv[6], kb.z, qv[7] * kb.w)))))));
-        } else {
-            for (uint i = 0u; i < elems; ++i) {
-                dot = fmaf(qv[i], float(kp[d_off + i]), dot);
-            }
-        }
-        const float score = simd_sum(dot);
-        const float new_m = fmaxf(m_max, score);
-        const float alpha = (l_sum > 0.0f) ? exp2f(m_max - new_m) : 0.0f;
-        const float w = exp2f(score - new_m);
-        l_sum = fmaf(l_sum, alpha, w);
-        m_max = new_m;
-
-        if (p.D == 256u) {
-            const F4 va = load_bf16x4(vp + d_off);
-            const F4 vb = load_bf16x4(vp + d_off + 4u);
-            o_acc[0] = fmaf(o_acc[0], alpha, w * va.x);
-            o_acc[1] = fmaf(o_acc[1], alpha, w * va.y);
-            o_acc[2] = fmaf(o_acc[2], alpha, w * va.z);
-            o_acc[3] = fmaf(o_acc[3], alpha, w * va.w);
-            o_acc[4] = fmaf(o_acc[4], alpha, w * vb.x);
-            o_acc[5] = fmaf(o_acc[5], alpha, w * vb.y);
-            o_acc[6] = fmaf(o_acc[6], alpha, w * vb.z);
-            o_acc[7] = fmaf(o_acc[7], alpha, w * vb.w);
-        } else {
-            for (uint i = 0u; i < elems; ++i) {
-                o_acc[i] = fmaf(o_acc[i], alpha, w * float(vp[d_off + i]));
-            }
-        }
-    }
-
-    __shared__ float tg_m[NSG];
-    __shared__ float tg_l[NSG];
-    __shared__ float tg_o[NSG][256];
-    if (lane == 0u) {
-        tg_m[sg_id] = m_max;
-        tg_l[sg_id] = l_sum;
-    }
-    for (uint i = 0u; i < elems; ++i) {
-        tg_o[sg_id][d_off + i] = o_acc[i];
-    }
-    threadgroup_barrier_all();
-
-    if (sg_id == 0u) {
-        float g_max = neg_inf();
-#pragma unroll
-        for (uint k = 0u; k < NSG; ++k) {
-            if (tg_l[k] > 0.0f) g_max = fmaxf(g_max, tg_m[k]);
-        }
-        float g_l = 0.0f;
-        float scales[NSG];
-#pragma unroll
-        for (uint k = 0u; k < NSG; ++k) {
-            const float sc = (tg_l[k] > 0.0f) ? exp2f(tg_m[k] - g_max) : 0.0f;
-            scales[k] = sc;
-            g_l = fmaf(tg_l[k], sc, g_l);
-        }
-        for (uint i = 0u; i < elems; ++i) {
-            const uint d = d_off + i;
-            float acc = 0.0f;
-#pragma unroll
-            for (uint k = 0u; k < NSG; ++k) acc = fmaf(tg_o[k][d], scales[k], acc);
-            partial_out[out_base + usize(d)] = acc;
-        }
-        if (lane == 0u) {
-            partial_out[out_base + usize(p.D)] = g_max;
-            partial_out[out_base + usize(p.D) + 1u] = g_l;
-        }
-    }
-}
-
-Q4_KERNEL qsa_indexed_sdpa_splitkv_s1_native(
-    Q4_GRID_PARAM,
+namespace qsa_ops_detail {
+template <bool INDEXED>
+__device__ __forceinline__ void qsa_sdpa_splitkv_s1_impl(
     const bfloat* __restrict__ q_in,
     const bfloat* __restrict__ k_cache,
     const bfloat* __restrict__ v_cache,
     const int* __restrict__ tok_indices,
     float* __restrict__ partial_out,
-    const qsa_ops_detail::QsaSplitKvParams sp
+    const QsaSplitKvParams& sp,
+    uint3 tgid
 ) {
-    using namespace qsa_ops_detail;
-    (void)q4_threads_per_grid;
     constexpr uint NSG = 8u;
     constexpr float LOG2E = 1.4426950408889634f;
     const QsaParams& p = sp.base;
-    const uint3 tgid = threadgroup_position_in_grid();
     const uint lane = thread_index_in_simdgroup();
     const uint sg_id = simdgroup_index_in_threadgroup();
     const uint split_id = tgid.x;
@@ -1935,9 +1755,10 @@ Q4_KERNEL qsa_indexed_sdpa_splitkv_s1_native(
         return;
     }
 
-    const uint chunk = (sp.sel_k + sp.num_splits - 1u) / sp.num_splits;
+    const uint total_n = INDEXED ? sp.sel_k : (p.offset + s + 1u);
+    const uint chunk = (total_n + sp.num_splits - 1u) / sp.num_splits;
     const uint j_start = split_id * chunk;
-    const uint j_end = min(sp.sel_k, j_start + chunk);
+    const uint j_end = min(total_n, j_start + chunk);
     const usize out_base = (usize(s * p.HQ + hq) * usize(sp.num_splits) + usize(split_id))
                          * usize(sp.split_stride);
     if (j_start >= j_end) {
@@ -1974,13 +1795,19 @@ Q4_KERNEL qsa_indexed_sdpa_splitkv_s1_native(
     }
 
     const usize kv_head_base = usize(hk) * usize(p.max_ctx) * usize(p.D);
-    const int* idx_row = tok_indices + usize(s) * usize(sp.sel_k);
+    const int* idx_row = INDEXED ? (tok_indices + usize(s) * usize(sp.sel_k)) : nullptr;
     float m_max = neg_inf();
     float l_sum = 0.0f;
 
     for (uint j = j_start + sg_id; j < j_end; j += NSG) {
-        const int t = idx_row[j];
-        if (t < 0) continue;
+        uint t;
+        if constexpr (INDEXED) {
+            const int ti = idx_row[j];
+            if (ti < 0) continue;
+            t = static_cast<uint>(ti);
+        } else {
+            t = j;
+        }
         const bfloat* kp = k_cache + kv_head_base + usize(t) * usize(p.D);
         const bfloat* vp = v_cache + kv_head_base + usize(t) * usize(p.D);
         float dot = 0.0f;
@@ -1990,9 +1817,7 @@ Q4_KERNEL qsa_indexed_sdpa_splitkv_s1_native(
             dot = fmaf(qv[0], ka.x, fmaf(qv[1], ka.y, fmaf(qv[2], ka.z, fmaf(qv[3], ka.w,
                   fmaf(qv[4], kb.x, fmaf(qv[5], kb.y, fmaf(qv[6], kb.z, qv[7] * kb.w)))))));
         } else {
-            for (uint i = 0u; i < elems; ++i) {
-                dot = fmaf(qv[i], float(kp[d_off + i]), dot);
-            }
+            for (uint i = 0u; i < elems; ++i) dot = fmaf(qv[i], float(kp[d_off + i]), dot);
         }
         const float score = simd_sum(dot);
         const float new_m = fmaxf(m_max, score);
@@ -2013,9 +1838,7 @@ Q4_KERNEL qsa_indexed_sdpa_splitkv_s1_native(
             o_acc[6] = fmaf(o_acc[6], alpha, w * vb.z);
             o_acc[7] = fmaf(o_acc[7], alpha, w * vb.w);
         } else {
-            for (uint i = 0u; i < elems; ++i) {
-                o_acc[i] = fmaf(o_acc[i], alpha, w * float(vp[d_off + i]));
-            }
+            for (uint i = 0u; i < elems; ++i) o_acc[i] = fmaf(o_acc[i], alpha, w * float(vp[d_off + i]));
         }
     }
 
@@ -2026,9 +1849,7 @@ Q4_KERNEL qsa_indexed_sdpa_splitkv_s1_native(
         tg_m[sg_id] = m_max;
         tg_l[sg_id] = l_sum;
     }
-    for (uint i = 0u; i < elems; ++i) {
-        tg_o[sg_id][d_off + i] = o_acc[i];
-    }
+    for (uint i = 0u; i < elems; ++i) tg_o[sg_id][d_off + i] = o_acc[i];
     threadgroup_barrier_all();
 
     if (sg_id == 0u) {
@@ -2057,6 +1878,36 @@ Q4_KERNEL qsa_indexed_sdpa_splitkv_s1_native(
             partial_out[out_base + usize(p.D) + 1u] = g_l;
         }
     }
+}
+}  // namespace qsa_ops_detail
+
+Q4_KERNEL qsa_dense_sdpa_splitkv_s1_native(
+    Q4_GRID_PARAM,
+    const bfloat* __restrict__ q_in,
+    const bfloat* __restrict__ k_cache,
+    const bfloat* __restrict__ v_cache,
+    float* __restrict__ partial_out,
+    const qsa_ops_detail::QsaSplitKvParams sp
+) {
+    (void)q4_threads_per_grid;
+    qsa_ops_detail::qsa_sdpa_splitkv_s1_impl<false>(
+        q_in, k_cache, v_cache, nullptr, partial_out, sp, threadgroup_position_in_grid()
+    );
+}
+
+Q4_KERNEL qsa_indexed_sdpa_splitkv_s1_native(
+    Q4_GRID_PARAM,
+    const bfloat* __restrict__ q_in,
+    const bfloat* __restrict__ k_cache,
+    const bfloat* __restrict__ v_cache,
+    const int* __restrict__ tok_indices,
+    float* __restrict__ partial_out,
+    const qsa_ops_detail::QsaSplitKvParams sp
+) {
+    (void)q4_threads_per_grid;
+    qsa_ops_detail::qsa_sdpa_splitkv_s1_impl<true>(
+        q_in, k_cache, v_cache, tok_indices, partial_out, sp, threadgroup_position_in_grid()
+    );
 }
 
 Q4_KERNEL qsa_sdpa_splitkv_reduce_gated_native(

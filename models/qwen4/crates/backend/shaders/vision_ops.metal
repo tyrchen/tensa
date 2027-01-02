@@ -21,11 +21,9 @@
 
 using namespace metal;
 
-struct VisionGemmParams {
-    uint M;
-    uint N;
-    uint K;
-    uint epilogue; // 0=none, 1=gelu_tanh, 2=gelu_erf, 3=residual_add
+struct VisionGeluParams {
+    uint count;
+    uint mode; // 1=gelu_tanh, 2=gelu_erf
 };
 
 struct VisionPosInterpParams {
@@ -157,19 +155,6 @@ static inline float vision_gelu_erf(float x) {
     return 0.5f * x * (1.0f + vision_erf_approx(x * 0.7071067811865475f));
 }
 
-static inline float vision_apply_epilogue(float v, uint epilogue, float res) {
-    if (epilogue == 1u) {
-        return vision_gelu_tanh(v);
-    }
-    if (epilogue == 2u) {
-        return vision_gelu_erf(v);
-    }
-    if (epilogue == 3u) {
-        return v + res;
-    }
-    return v;
-}
-
 static inline uint mrope_axis_for_pair(uint j, uint s_h, uint s_w) {
     if ((j % 3u) == 1u && j < s_h * 3u) {
         return 1u;
@@ -181,214 +166,21 @@ static inline uint mrope_axis_for_pair(uint j, uint s_h, uint s_w) {
 }
 
 // ---------------------------------------------------------------------------
-// 1. Hardware-Tiled BF16 GEMM + Bias + Fused Epilogue
-//    Y[M, N] = epilogue(X[M, K] @ W[N, K]^T + bias[N], residual[M, N])
-//    Grid (threadgroups): (ceil(N / 64), ceil(M / 64), 1), Threadgroup: (32, 4, 1).
-//    - Metal 4 (M5+ NAX): Zero-SMEM direct-device `mpp::tensor_ops::matmul2d<64, 64, 64>` with
-//      in-register epilogue (0 B threadgroup SRAM, 0 barriers in K-loop).
-//    - Metal 3.1+ (M1-M4): 4 simdgroups `simdgroup_bfloat8x8` with union-aliased SRAM (16 KiB).
+// 1. In-Place Vision GELU Epilogue (`mode: 1 = gelu_tanh, 2 = gelu_erf`)
+//    Paired with `tensa-ops` `SharedDenseBf16Ops::linear_bf16` (Metal 4 NAX / CUDA SM80+ TC).
+//    Grid: (count, 1, 1), Threadgroup: (min(count, 256), 1, 1).
 // ---------------------------------------------------------------------------
 
-kernel void vision_bf16_gemm_bias_native(
-    const device bfloat* x [[buffer(0)]],
-    const device bfloat* w [[buffer(1)]],
-    const device bfloat* bias [[buffer(2)]],
-    const device bfloat* residual [[buffer(3)]],
-    device bfloat* y [[buffer(4)]],
-    constant VisionGemmParams& p [[buffer(5)]],
-    uint lane [[thread_index_in_simdgroup]],
-    uint sg_id [[simdgroup_index_in_threadgroup]],
-    uint2 tgid [[threadgroup_position_in_grid]]
+kernel void vision_gelu_bf16_native(
+    device bfloat* y [[buffer(0)]],
+    constant VisionGeluParams& p [[buffer(1)]],
+    uint gid [[thread_position_in_grid]]
 ) {
-    constexpr uint BM = 64u;
-    constexpr uint BN = 64u;
-
-    uint m_base = tgid.y * BM;
-    uint n_base = tgid.x * BN;
-    if (m_base >= p.M || n_base >= p.N) {
+    if (gid >= p.count) {
         return;
     }
-
-#if __METAL_VERSION__ >= 400
-    constexpr uint BK_NAX = 64u;
-    int m_rem = int(min(BM, p.M - m_base));
-    int n_rem = int(min(BN, p.N - n_base));
-
-    using DevBf16Tensor = metal::tensor<device bfloat, dextents<int, 2>, tensor_inline>;
-    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
-        int(BM),
-        int(BN),
-        int(BK_NAX),
-        false, // transpose_left
-        true,  // transpose_right: W is [N, K] row-major
-        true,  // relaxed_precision for full-rate M5 NAX throughput
-        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate
-    );
-    mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroups<4>> mm;
-    auto cT = mm.template get_destination_cooperative_tensor<DevBf16Tensor, DevBf16Tensor, float>();
-    #pragma clang loop unroll(full)
-    for (ushort i = 0; i < cT.get_capacity(); ++i) {
-        if (cT.is_valid_element(i)) {
-            cT[i] = 0.0f;
-        }
-    }
-
-    device bfloat* x_base = const_cast<device bfloat*>(x) + size_t(m_base) * size_t(p.K);
-    device bfloat* w_base = const_cast<device bfloat*>(w) + size_t(n_base) * size_t(p.K);
-    for (uint k0 = 0u; k0 < p.K; k0 += BK_NAX) {
-        int k_rem = int(min(BK_NAX, p.K - k0));
-        auto tA = DevBf16Tensor(
-            x_base + k0,
-            dextents<int, 2>(k_rem, m_rem),
-            array<int, 2>{1, int(p.K)}
-        );
-        auto tB = DevBf16Tensor(
-            w_base + k0,
-            dextents<int, 2>(k_rem, n_rem),
-            array<int, 2>{1, int(p.K)}
-        );
-        mm.run(tA, tB, cT);
-    }
-
-    #pragma clang loop unroll(full)
-    for (ushort i = 0; i < cT.get_capacity(); ++i) {
-        if (cT.is_valid_element(i)) {
-            auto coord = cT.get_multidimensional_index(i);
-            uint gm = m_base + uint(coord[1]);
-            uint gn = n_base + uint(coord[0]);
-            if (gm < p.M && gn < p.N) {
-                float v = cT[i] + float(bias[gn]);
-                float res =
-                    (p.epilogue == 3u) ? float(residual[size_t(gm) * size_t(p.N) + gn]) : 0.0f;
-                y[size_t(gm) * size_t(p.N) + gn] = bfloat(vision_apply_epilogue(v, p.epilogue, res));
-            }
-        }
-    }
-#else
-    constexpr uint BK = 32u;
-    constexpr uint A_STRIDE = 40u; // 32 + 8 padding to eliminate bank conflicts
-    constexpr uint B_STRIDE = 40u;
-
-    // Alias As/Bs with Cs (never live simultaneously) -> 16 KiB SRAM instead of 26.6 KiB.
-    union SharedTile {
-        struct {
-            bfloat As[BM * A_STRIDE];
-            bfloat Bs[BN * B_STRIDE];
-        } ab;
-        float Cs[BM * BN];
-    };
-    threadgroup SharedTile smem;
-
-    uint sg_m = (sg_id >> 1) * 32u;
-    uint sg_n = (sg_id & 1u) * 32u;
-
-    simdgroup_float8x8 acc[4][4];
-    #pragma clang loop unroll(full)
-    for (uint i = 0u; i < 4u; ++i) {
-        #pragma clang loop unroll(full)
-        for (uint j = 0u; j < 4u; ++j) {
-            acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-        }
-    }
-
-    uint tid = sg_id * 32u + lane; // 0..127
-    uint load_row_base = tid >> 2;
-    uint load_col_base = (tid & 3u) * 8u;
-
-    for (uint k0 = 0u; k0 < p.K; k0 += BK) {
-        bool full_k = (k0 + BK <= p.K);
-        #pragma clang loop unroll(full)
-        for (uint r_step = 0u; r_step < 2u; ++r_step) {
-            uint r = load_row_base + r_step * 32u;
-            uint gm = m_base + r;
-            uint gn = n_base + r;
-            if (full_k && gm < p.M) {
-                const device bfloat4* xp4 = reinterpret_cast<const device bfloat4*>(
-                    x + size_t(gm) * size_t(p.K) + k0 + load_col_base
-                );
-                threadgroup bfloat4* ap4 = reinterpret_cast<threadgroup bfloat4*>(
-                    smem.ab.As + r * A_STRIDE + load_col_base
-                );
-                ap4[0] = xp4[0];
-                ap4[1] = xp4[1];
-            } else {
-                #pragma clang loop unroll(full)
-                for (uint c = 0u; c < 8u; ++c) {
-                    uint gk = k0 + load_col_base + c;
-                    smem.ab.As[r * A_STRIDE + load_col_base + c] =
-                        (gm < p.M && gk < p.K) ? x[size_t(gm) * size_t(p.K) + gk] : bfloat(0.0f);
-                }
-            }
-            if (full_k && gn < p.N) {
-                const device bfloat4* wp4 = reinterpret_cast<const device bfloat4*>(
-                    w + size_t(gn) * size_t(p.K) + k0 + load_col_base
-                );
-                threadgroup bfloat4* bp4 = reinterpret_cast<threadgroup bfloat4*>(
-                    smem.ab.Bs + r * B_STRIDE + load_col_base
-                );
-                bp4[0] = wp4[0];
-                bp4[1] = wp4[1];
-            } else {
-                #pragma clang loop unroll(full)
-                for (uint c = 0u; c < 8u; ++c) {
-                    uint gk = k0 + load_col_base + c;
-                    smem.ab.Bs[r * B_STRIDE + load_col_base + c] =
-                        (gn < p.N && gk < p.K) ? w[size_t(gn) * size_t(p.K) + gk] : bfloat(0.0f);
-                }
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        #pragma clang loop unroll(full)
-        for (uint kk = 0u; kk < BK; kk += 8u) {
-            simdgroup_bfloat8x8 a_frag[4];
-            simdgroup_bfloat8x8 b_frag[4];
-            #pragma clang loop unroll(full)
-            for (uint i = 0u; i < 4u; ++i) {
-                simdgroup_load(a_frag[i], smem.ab.As + (sg_m + i * 8u) * A_STRIDE + kk, A_STRIDE);
-            }
-            #pragma clang loop unroll(full)
-            for (uint j = 0u; j < 4u; ++j) {
-                simdgroup_load(
-                    b_frag[j],
-                    smem.ab.Bs + (sg_n + j * 8u) * B_STRIDE + kk,
-                    B_STRIDE,
-                    ulong2(0, 0),
-                    true
-                );
-            }
-            #pragma clang loop unroll(full)
-            for (uint i = 0u; i < 4u; ++i) {
-                #pragma clang loop unroll(full)
-                for (uint j = 0u; j < 4u; ++j) {
-                    simdgroup_multiply_accumulate(acc[i][j], a_frag[i], b_frag[j], acc[i][j]);
-                }
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-
-    #pragma clang loop unroll(full)
-    for (uint i = 0u; i < 4u; ++i) {
-        #pragma clang loop unroll(full)
-        for (uint j = 0u; j < 4u; ++j) {
-            simdgroup_store(acc[i][j], smem.Cs + (sg_m + i * 8u) * BN + (sg_n + j * 8u), BN);
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    for (uint idx = tid; idx < BM * BN; idx += 128u) {
-        uint r = idx / BN;
-        uint c = idx % BN;
-        uint gm = m_base + r;
-        uint gn = n_base + c;
-        if (gm < p.M && gn < p.N) {
-            float v = smem.Cs[idx] + float(bias[gn]);
-            float res = (p.epilogue == 3u) ? float(residual[size_t(gm) * size_t(p.N) + gn]) : 0.0f;
-            y[size_t(gm) * size_t(p.N) + gn] = bfloat(vision_apply_epilogue(v, p.epilogue, res));
-        }
-    }
-#endif
+    float v = float(y[gid]);
+    y[gid] = bfloat((p.mode == 1u) ? vision_gelu_tanh(v) : vision_gelu_erf(v));
 }
 
 // ---------------------------------------------------------------------------
@@ -968,10 +760,116 @@ kernel void vision_scatter_hc_tile_bf16_native(
 }
 
 // ---------------------------------------------------------------------------
-// 7a. QSA Q/K RMSNorm + 3D Interleaved MRoPE + Direct KV-Cache Write
-//     `pos_ids_3d` has layout `[3, S]` (`T = [0..S]`, `H = [S..2S]`, `W = [2S..3S]`).
-//     Grid: (32, HQ + 2 * HK, S), Threadgroup: (32, 1, 1).
+// 7. QSA Q/K RMSNorm + 3D Interleaved MRoPE or Decoupled 1D RoPE Offset + KV-Cache Write
+//    Grid: (32, HQ + 2 * HK, S), Threadgroup: (32, 1, 1).
 // ---------------------------------------------------------------------------
+
+template <bool MROPE>
+static inline void qsa_qk_norm_rope_kv_write_impl(
+    const device bfloat* proj_all,
+    const device bfloat* q_w,
+    const device bfloat* k_w,
+    const device int* pos_ids_3d,
+    device bfloat* q_out,
+    device bfloat* k_cache,
+    device bfloat* v_cache,
+    QsaBaseParams p,
+    uint mrope_h,
+    uint mrope_w,
+    int rope_pos_base,
+    uint lane,
+    uint3 gid
+) {
+    uint head_slot = gid.y;
+    uint s = gid.z;
+    if (s >= p.S || head_slot >= p.HQ + 2u * p.HK) {
+        return;
+    }
+
+    size_t tok_base = size_t(s) * size_t(p.in_stride);
+    uint kv_pos = p.offset + s;
+
+    if (head_slot >= p.HQ + p.HK) {
+        uint vh = head_slot - (p.HQ + p.HK);
+        const device bfloat* v_in = proj_all + tok_base + p.v_off + size_t(vh) * size_t(p.D);
+        device bfloat* v_dst =
+            v_cache + (size_t(vh) * size_t(p.max_ctx) + size_t(kv_pos)) * size_t(p.D);
+        uint d4 = p.D >> 2;
+        const device bfloat4* vs4 = reinterpret_cast<const device bfloat4*>(v_in);
+        device bfloat4* vd4 = reinterpret_cast<device bfloat4*>(v_dst);
+        for (uint i = lane; i < d4; i += 32u) {
+            vd4[i] = vs4[i];
+        }
+        return;
+    }
+
+    bool is_q = (head_slot < p.HQ);
+    uint h_idx = is_q ? head_slot : (head_slot - p.HQ);
+    const device bfloat* in_ptr = is_q
+        ? (proj_all + tok_base + size_t(h_idx) * size_t(2u * p.D))
+        : (proj_all + tok_base + p.k_off + size_t(h_idx) * size_t(p.D));
+    const device bfloat* w_ptr = is_q ? q_w : k_w;
+    device bfloat* out_ptr = is_q
+        ? (q_out + (size_t(s) * size_t(p.HQ) + size_t(h_idx)) * size_t(p.D))
+        : (k_cache + (size_t(h_idx) * size_t(p.max_ctx) + size_t(kv_pos)) * size_t(p.D));
+
+    float pos3[3];
+    float rope_pos = 0.0f;
+    if (MROPE) {
+        pos3[0] = float(pos_ids_3d[s]);
+        pos3[1] = float(pos_ids_3d[p.S + s]);
+        pos3[2] = float(pos_ids_3d[2u * p.S + s]);
+    } else {
+        rope_pos = float(rope_pos_base + int(s));
+    }
+
+    if (p.D == 256u && p.rotary_dim == 64u) {
+        float xv[8];
+        float sq = 0.0f;
+        #pragma clang loop unroll(full)
+        for (uint i = 0u; i < 8u; ++i) {
+            float v = float(in_ptr[lane + i * 32u]);
+            xv[i] = v;
+            sq = fma(v, v, sq);
+        }
+        float inv_rms = rsqrt(simd_sum(sq) * (1.0f / 256.0f) + p.eps);
+        float x0 = xv[0] * inv_rms * float(w_ptr[lane]);
+        float x1 = xv[1] * inv_rms * float(w_ptr[lane + 32u]);
+        float rp = MROPE ? pos3[mrope_axis_for_pair(lane, mrope_h, mrope_w)] : rope_pos;
+        float angle = rp * exp2(float(lane) * p.log_theta_inv);
+        float c_val;
+        float s_val = sincos(angle, c_val);
+        out_ptr[lane] = bfloat(x0 * c_val - x1 * s_val);
+        out_ptr[lane + 32u] = bfloat(x0 * s_val + x1 * c_val);
+        #pragma clang loop unroll(full)
+        for (uint i = 2u; i < 8u; ++i) {
+            uint d = lane + i * 32u;
+            out_ptr[d] = bfloat(xv[i] * inv_rms * float(w_ptr[d]));
+        }
+        return;
+    }
+
+    float sq = 0.0f;
+    for (uint d = lane; d < p.D; d += 32u) {
+        float v = float(in_ptr[d]);
+        sq = fma(v, v, sq);
+    }
+    float inv_rms = rsqrt(simd_sum(sq) / float(p.D) + p.eps);
+    uint half_rot = p.rotary_dim >> 1;
+    for (uint j = lane; j < half_rot; j += 32u) {
+        float x0 = float(in_ptr[j]) * inv_rms * float(w_ptr[j]);
+        float x1 = float(in_ptr[j + half_rot]) * inv_rms * float(w_ptr[j + half_rot]);
+        float rp = MROPE ? pos3[mrope_axis_for_pair(j, mrope_h, mrope_w)] : rope_pos;
+        float angle = rp * exp2(float(j) * p.log_theta_inv);
+        float c_val;
+        float s_val = sincos(angle, c_val);
+        out_ptr[j] = bfloat(x0 * c_val - x1 * s_val);
+        out_ptr[j + half_rot] = bfloat(x0 * s_val + x1 * c_val);
+    }
+    for (uint d = p.rotary_dim + lane; d < p.D; d += 32u) {
+        out_ptr[d] = bfloat(float(in_ptr[d]) * inv_rms * float(w_ptr[d]));
+    }
+}
 
 kernel void qsa_qk_norm_mrope_kv_write_native(
     const device bfloat* proj_all [[buffer(0)]],
@@ -985,99 +883,11 @@ kernel void qsa_qk_norm_mrope_kv_write_native(
     uint lane [[thread_index_in_simdgroup]],
     uint3 gid [[thread_position_in_grid]]
 ) {
-    QsaBaseParams p = pm.base;
-    uint head_slot = gid.y;
-    uint s = gid.z;
-    if (s >= p.S || head_slot >= p.HQ + 2u * p.HK) {
-        return;
-    }
-
-    size_t tok_base = size_t(s) * size_t(p.in_stride);
-    uint kv_pos = p.offset + s;
-
-    if (head_slot >= p.HQ + p.HK) {
-        uint vh = head_slot - (p.HQ + p.HK);
-        const device bfloat* v_in = proj_all + tok_base + p.v_off + size_t(vh) * size_t(p.D);
-        device bfloat* v_dst =
-            v_cache + (size_t(vh) * size_t(p.max_ctx) + size_t(kv_pos)) * size_t(p.D);
-        uint d4 = p.D >> 2;
-        const device bfloat4* vs4 = reinterpret_cast<const device bfloat4*>(v_in);
-        device bfloat4* vd4 = reinterpret_cast<device bfloat4*>(v_dst);
-        for (uint i = lane; i < d4; i += 32u) {
-            vd4[i] = vs4[i];
-        }
-        return;
-    }
-
-    bool is_q = (head_slot < p.HQ);
-    uint h_idx = is_q ? head_slot : (head_slot - p.HQ);
-    const device bfloat* in_ptr = is_q
-        ? (proj_all + tok_base + size_t(h_idx) * size_t(2u * p.D))
-        : (proj_all + tok_base + p.k_off + size_t(h_idx) * size_t(p.D));
-    const device bfloat* w_ptr = is_q ? q_w : k_w;
-    device bfloat* out_ptr = is_q
-        ? (q_out + (size_t(s) * size_t(p.HQ) + size_t(h_idx)) * size_t(p.D))
-        : (k_cache + (size_t(h_idx) * size_t(p.max_ctx) + size_t(kv_pos)) * size_t(p.D));
-
-    float pos3[3] = {
-        float(pos_ids_3d[s]),
-        float(pos_ids_3d[p.S + s]),
-        float(pos_ids_3d[2u * p.S + s])
-    };
-
-    if (p.D == 256u && p.rotary_dim == 64u) {
-        float xv[8];
-        float sq = 0.0f;
-        #pragma clang loop unroll(full)
-        for (uint i = 0u; i < 8u; ++i) {
-            float v = float(in_ptr[lane + i * 32u]);
-            xv[i] = v;
-            sq = fma(v, v, sq);
-        }
-        float inv_rms = rsqrt(simd_sum(sq) * (1.0f / 256.0f) + p.eps);
-        float x0 = xv[0] * inv_rms * float(w_ptr[lane]);
-        float x1 = xv[1] * inv_rms * float(w_ptr[lane + 32u]);
-        uint ax = mrope_axis_for_pair(lane, pm.mrope_h, pm.mrope_w);
-        float angle = pos3[ax] * exp2(float(lane) * p.log_theta_inv);
-        float c_val;
-        float s_val = sincos(angle, c_val);
-        out_ptr[lane] = bfloat(x0 * c_val - x1 * s_val);
-        out_ptr[lane + 32u] = bfloat(x0 * s_val + x1 * c_val);
-        #pragma clang loop unroll(full)
-        for (uint i = 2u; i < 8u; ++i) {
-            uint d = lane + i * 32u;
-            out_ptr[d] = bfloat(xv[i] * inv_rms * float(w_ptr[d]));
-        }
-        return;
-    }
-
-    float sq = 0.0f;
-    for (uint d = lane; d < p.D; d += 32u) {
-        float v = float(in_ptr[d]);
-        sq = fma(v, v, sq);
-    }
-    float inv_rms = rsqrt(simd_sum(sq) / float(p.D) + p.eps);
-    uint half_rot = p.rotary_dim >> 1;
-    for (uint j = lane; j < half_rot; j += 32u) {
-        float x0 = float(in_ptr[j]) * inv_rms * float(w_ptr[j]);
-        float x1 = float(in_ptr[j + half_rot]) * inv_rms * float(w_ptr[j + half_rot]);
-        uint ax = mrope_axis_for_pair(j, pm.mrope_h, pm.mrope_w);
-        float angle = pos3[ax] * exp2(float(j) * p.log_theta_inv);
-        float c_val;
-        float s_val = sincos(angle, c_val);
-        out_ptr[j] = bfloat(x0 * c_val - x1 * s_val);
-        out_ptr[j + half_rot] = bfloat(x0 * s_val + x1 * c_val);
-    }
-    for (uint d = p.rotary_dim + lane; d < p.D; d += 32u) {
-        out_ptr[d] = bfloat(float(in_ptr[d]) * inv_rms * float(w_ptr[d]));
-    }
+    qsa_qk_norm_rope_kv_write_impl<true>(
+        proj_all, q_w, k_w, pos_ids_3d, q_out, k_cache, v_cache,
+        pm.base, pm.mrope_h, pm.mrope_w, 0, lane, gid
+    );
 }
-
-// ---------------------------------------------------------------------------
-// 7b. QSA Q/K RMSNorm + Decoupled 1D RoPE Offset + Direct KV-Cache Write
-//     Used when `rope_delta != 0` on 1D post-image text chunks, Decode, and MTP.
-//     Grid: (32, HQ + 2 * HK, S), Threadgroup: (32, 1, 1).
-// ---------------------------------------------------------------------------
 
 kernel void qsa_qk_norm_rope_offset_kv_write_native(
     const device bfloat* proj_all [[buffer(0)]],
@@ -1090,242 +900,34 @@ kernel void qsa_qk_norm_rope_offset_kv_write_native(
     uint lane [[thread_index_in_simdgroup]],
     uint3 gid [[thread_position_in_grid]]
 ) {
-    QsaBaseParams p = po.base;
-    uint head_slot = gid.y;
-    uint s = gid.z;
-    if (s >= p.S || head_slot >= p.HQ + 2u * p.HK) {
-        return;
-    }
-
-    size_t tok_base = size_t(s) * size_t(p.in_stride);
-    uint kv_pos = p.offset + s;
-    float rope_pos = float(po.rope_pos_base + int(s));
-
-    if (head_slot >= p.HQ + p.HK) {
-        uint vh = head_slot - (p.HQ + p.HK);
-        const device bfloat* v_in = proj_all + tok_base + p.v_off + size_t(vh) * size_t(p.D);
-        device bfloat* v_dst =
-            v_cache + (size_t(vh) * size_t(p.max_ctx) + size_t(kv_pos)) * size_t(p.D);
-        uint d4 = p.D >> 2;
-        const device bfloat4* vs4 = reinterpret_cast<const device bfloat4*>(v_in);
-        device bfloat4* vd4 = reinterpret_cast<device bfloat4*>(v_dst);
-        for (uint i = lane; i < d4; i += 32u) {
-            vd4[i] = vs4[i];
-        }
-        return;
-    }
-
-    bool is_q = (head_slot < p.HQ);
-    uint h_idx = is_q ? head_slot : (head_slot - p.HQ);
-    const device bfloat* in_ptr = is_q
-        ? (proj_all + tok_base + size_t(h_idx) * size_t(2u * p.D))
-        : (proj_all + tok_base + p.k_off + size_t(h_idx) * size_t(p.D));
-    const device bfloat* w_ptr = is_q ? q_w : k_w;
-    device bfloat* out_ptr = is_q
-        ? (q_out + (size_t(s) * size_t(p.HQ) + size_t(h_idx)) * size_t(p.D))
-        : (k_cache + (size_t(h_idx) * size_t(p.max_ctx) + size_t(kv_pos)) * size_t(p.D));
-
-    if (p.D == 256u && p.rotary_dim == 64u) {
-        float xv[8];
-        float sq = 0.0f;
-        #pragma clang loop unroll(full)
-        for (uint i = 0u; i < 8u; ++i) {
-            float v = float(in_ptr[lane + i * 32u]);
-            xv[i] = v;
-            sq = fma(v, v, sq);
-        }
-        float inv_rms = rsqrt(simd_sum(sq) * (1.0f / 256.0f) + p.eps);
-        float x0 = xv[0] * inv_rms * float(w_ptr[lane]);
-        float x1 = xv[1] * inv_rms * float(w_ptr[lane + 32u]);
-        float angle = rope_pos * exp2(float(lane) * p.log_theta_inv);
-        float c_val;
-        float s_val = sincos(angle, c_val);
-        out_ptr[lane] = bfloat(x0 * c_val - x1 * s_val);
-        out_ptr[lane + 32u] = bfloat(x0 * s_val + x1 * c_val);
-        #pragma clang loop unroll(full)
-        for (uint i = 2u; i < 8u; ++i) {
-            uint d = lane + i * 32u;
-            out_ptr[d] = bfloat(xv[i] * inv_rms * float(w_ptr[d]));
-        }
-        return;
-    }
-
-    float sq = 0.0f;
-    for (uint d = lane; d < p.D; d += 32u) {
-        float v = float(in_ptr[d]);
-        sq = fma(v, v, sq);
-    }
-    float inv_rms = rsqrt(simd_sum(sq) / float(p.D) + p.eps);
-    uint half_rot = p.rotary_dim >> 1;
-    for (uint j = lane; j < half_rot; j += 32u) {
-        float x0 = float(in_ptr[j]) * inv_rms * float(w_ptr[j]);
-        float x1 = float(in_ptr[j + half_rot]) * inv_rms * float(w_ptr[j + half_rot]);
-        float angle = rope_pos * exp2(float(j) * p.log_theta_inv);
-        float c_val;
-        float s_val = sincos(angle, c_val);
-        out_ptr[j] = bfloat(x0 * c_val - x1 * s_val);
-        out_ptr[j + half_rot] = bfloat(x0 * s_val + x1 * c_val);
-    }
-    for (uint d = p.rotary_dim + lane; d < p.D; d += 32u) {
-        out_ptr[d] = bfloat(float(in_ptr[d]) * inv_rms * float(w_ptr[d]));
-    }
+    qsa_qk_norm_rope_kv_write_impl<false>(
+        proj_all, q_w, k_w, nullptr, q_out, k_cache, v_cache,
+        po.base, 0u, 0u, po.rope_pos_base, lane, gid
+    );
 }
 
 // ---------------------------------------------------------------------------
-// 8a. QSA Indexer Block Update with Group-Start 3D Interleaved MRoPE
-//     `block_pos0[new_blocks, 3]` holds the exact `(T, H, W)` coordinates of the 0th token of
-//     each newly completed `r`-token block (matching `Qwen4MoeTextQSAIndexer`).
-//     Grid: (32, max(new_blocks, 1), 1), Threadgroup: (32, 1, 1).
+// 8. QSA Indexer Block Update & Query Prep (3D MRoPE / Decoupled 1D Offset)
 // ---------------------------------------------------------------------------
 
-kernel void qsa_indexer_update_blocks_mrope_native(
-    const device bfloat* proj_all [[buffer(0)]],
-    const device bfloat* k_norm_w [[buffer(1)]],
-    const device int* block_pos0 [[buffer(2)]],
-    device bfloat* pending_k [[buffer(3)]],
-    device bfloat* block_keys [[buffer(4)]],
-    constant IndexerMropeParams& pm [[buffer(5)]],
-    uint lane [[thread_index_in_simdgroup]],
-    uint2 gid [[thread_position_in_grid]]
+template <bool MROPE>
+static inline void qsa_indexer_update_blocks_impl(
+    const device bfloat* proj_all,
+    const device bfloat* k_norm_w,
+    const device int* block_pos0,
+    device bfloat* pending_k,
+    device bfloat* block_keys,
+    IndexerBaseParams p,
+    uint mrope_h,
+    uint mrope_w,
+    int rope_delta,
+    uint straddle_block,
+    int straddle_pos_t,
+    int straddle_pos_h,
+    int straddle_pos_w,
+    uint lane,
+    uint2 gid
 ) {
-    IndexerBaseParams p = pm.base;
-    uint prev_blocks = p.prev_offset / p.r;
-    uint new_blocks = p.n_blocks - prev_blocks;
-    uint k_col_off = p.idx_off + p.n_heads * p.head_dim;
-    uint elems = p.head_dim >> 5; // 4 for head_dim=128
-
-    uint b_rel = gid.y;
-    if (b_rel < new_blocks) {
-        uint block_idx = prev_blocks + b_rel;
-        uint first_tok = block_idx * p.r;
-        float pooled[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        float inv_r = 1.0f / float(p.r);
-
-        for (uint j = 0u; j < p.r; ++j) {
-            uint global_t = first_tok + j;
-            const device bfloat* src_ptr;
-            if (global_t < p.prev_offset) {
-                uint pend_slot = global_t - prev_blocks * p.r;
-                src_ptr = pending_k + size_t(pend_slot) * size_t(p.head_dim);
-            } else {
-                uint local_s = global_t - p.prev_offset;
-                src_ptr = proj_all + size_t(local_s) * size_t(p.in_stride) + k_col_off;
-            }
-            for (uint i = 0u; i < elems; ++i) {
-                pooled[i] += float(src_ptr[lane + i * 32u]) * inv_r;
-            }
-        }
-
-        float sq = 0.0f;
-        for (uint i = 0u; i < elems; ++i) {
-            sq = fma(pooled[i], pooled[i], sq);
-        }
-        float inv_rms = rsqrt(simd_sum(sq) / float(p.head_dim) + p.eps);
-
-        device bfloat* dst = block_keys + size_t(block_idx) * size_t(p.head_dim);
-        float n0 = pooled[0] * inv_rms * float(k_norm_w[lane]);
-        float n1 = pooled[1] * inv_rms * float(k_norm_w[lane + 32u]);
-        float n2 = pooled[2] * inv_rms * float(k_norm_w[lane + 64u]);
-        float n3 = pooled[3] * inv_rms * float(k_norm_w[lane + 96u]);
-
-        uint ax = mrope_axis_for_pair(lane, pm.mrope_h, pm.mrope_w);
-        float pos = float(block_pos0[b_rel * 3u + ax]);
-        float angle = pos * exp2(float(lane) * p.log_theta_inv);
-        float cv;
-        float sv = sincos(angle, cv);
-        dst[lane]       = bfloat(n0 * cv - n1 * sv);
-        dst[lane + 32u] = bfloat(n0 * sv + n1 * cv);
-        dst[lane + 64u] = bfloat(n2);
-        dst[lane + 96u] = bfloat(n3);
-    }
-
-    if (b_rel == 0u) {
-        uint new_offset = p.prev_offset + p.S;
-        uint tail_start = p.n_blocks * p.r;
-        uint tail_len = new_offset - tail_start;
-        for (uint j = 0u; j < tail_len; ++j) {
-            uint global_t = tail_start + j;
-            if (global_t >= p.prev_offset) {
-                uint local_s = global_t - p.prev_offset;
-                const device bfloat* src_ptr =
-                    proj_all + size_t(local_s) * size_t(p.in_stride) + k_col_off;
-                device bfloat* dst_p = pending_k + size_t(j) * size_t(p.head_dim);
-                for (uint i = 0u; i < elems; ++i) {
-                    dst_p[lane + i * 32u] = src_ptr[lane + i * 32u];
-                }
-            }
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// 8b. QSA Indexer Query Prep with 3D Interleaved MRoPE
-//     `pos_ids_3d` has layout `[3, S]`.
-//     Grid: (32, n_heads, S), Threadgroup: (32, 4, 1).
-// ---------------------------------------------------------------------------
-
-kernel void qsa_indexer_prep_q_mrope_native(
-    const device bfloat* proj_all [[buffer(0)]],
-    const device bfloat* q_norm_w [[buffer(1)]],
-    const device int* pos_ids_3d [[buffer(2)]],
-    device bfloat* q_idx_out [[buffer(3)]],
-    constant IndexerMropeParams& pm [[buffer(4)]],
-    uint lane [[thread_index_in_simdgroup]],
-    uint3 gid [[thread_position_in_grid]]
-) {
-    IndexerBaseParams p = pm.base;
-    uint h = gid.y;
-    uint s = gid.z;
-    if (h >= p.n_heads || s >= p.S) {
-        return;
-    }
-
-    const device bfloat* qh =
-        proj_all + size_t(s) * size_t(p.in_stride) + p.idx_off + size_t(h) * size_t(p.head_dim);
-    float x0 = float(qh[lane]);
-    float x1 = float(qh[lane + 32u]);
-    float x2 = float(qh[lane + 64u]);
-    float x3 = float(qh[lane + 96u]);
-    float sq = fma(x0, x0, fma(x1, x1, fma(x2, x2, x3 * x3)));
-    float inv_rms = rsqrt(simd_sum(sq) / float(p.head_dim) + p.eps);
-
-    float n0 = x0 * inv_rms * float(q_norm_w[lane]) * p.scale;
-    float n1 = x1 * inv_rms * float(q_norm_w[lane + 32u]) * p.scale;
-    float n2 = x2 * inv_rms * float(q_norm_w[lane + 64u]) * p.scale;
-    float n3 = x3 * inv_rms * float(q_norm_w[lane + 96u]) * p.scale;
-
-    uint ax = mrope_axis_for_pair(lane, pm.mrope_h, pm.mrope_w);
-    float pos = float(pos_ids_3d[ax * p.S + s]);
-    float angle = pos * exp2(float(lane) * p.log_theta_inv);
-    float cv;
-    float sv = sincos(angle, cv);
-
-    device bfloat* dst =
-        q_idx_out + (size_t(s) * size_t(p.n_heads) + size_t(h)) * size_t(p.head_dim);
-    dst[lane]       = bfloat(n0 * cv - n1 * sv);
-    dst[lane + 32u] = bfloat(n0 * sv + n1 * cv);
-    dst[lane + 64u] = bfloat(n2);
-    dst[lane + 96u] = bfloat(n3);
-}
-
-// ---------------------------------------------------------------------------
-// 8c. QSA Indexer Block Update with Decoupled Logical Offset + Straddling 3D Anchor
-//     Preserves exact 3D `(T, H, W)` rotation for `straddle_block` (a block whose 0th token
-//     originated inside multimodal prefill) and applies 1D shifted logical position
-//     `int(block_idx * r) + rope_delta` for all subsequent post-image blocks.
-//     Grid: (32, max(new_blocks, 1), 1), Threadgroup: (32, 1, 1).
-// ---------------------------------------------------------------------------
-
-kernel void qsa_indexer_update_blocks_rope_offset_native(
-    const device bfloat* proj_all [[buffer(0)]],
-    const device bfloat* k_norm_w [[buffer(1)]],
-    device bfloat* pending_k [[buffer(2)]],
-    device bfloat* block_keys [[buffer(3)]],
-    constant IndexerRopeOffsetParams& po [[buffer(4)]],
-    uint lane [[thread_index_in_simdgroup]],
-    uint2 gid [[thread_position_in_grid]]
-) {
-    IndexerBaseParams p = po.base;
     uint prev_blocks = p.prev_offset / p.r;
     uint new_blocks = p.n_blocks - prev_blocks;
     uint k_col_off = p.idx_off + p.n_heads * p.head_dim;
@@ -1366,13 +968,15 @@ kernel void qsa_indexer_update_blocks_rope_offset_native(
         float n3 = pooled[3] * inv_rms * float(k_norm_w[lane + 96u]);
 
         float pos;
-        if (block_idx == po.straddle_block) {
-            uint ax = mrope_axis_for_pair(lane, po.mrope_h, po.mrope_w);
-            int p3 = (ax == 0u) ? po.straddle_pos_t
-                   : ((ax == 1u) ? po.straddle_pos_h : po.straddle_pos_w);
+        if (MROPE) {
+            uint ax = mrope_axis_for_pair(lane, mrope_h, mrope_w);
+            pos = float(block_pos0[b_rel * 3u + ax]);
+        } else if (block_idx == straddle_block) {
+            uint ax = mrope_axis_for_pair(lane, mrope_h, mrope_w);
+            int p3 = (ax == 0u) ? straddle_pos_t : ((ax == 1u) ? straddle_pos_h : straddle_pos_w);
             pos = float(p3);
         } else {
-            pos = float(int(first_tok) + po.rope_delta);
+            pos = float(int(first_tok) + rope_delta);
         }
         float angle = pos * exp2(float(lane) * p.log_theta_inv);
         float cv;
@@ -1402,20 +1006,19 @@ kernel void qsa_indexer_update_blocks_rope_offset_native(
     }
 }
 
-// ---------------------------------------------------------------------------
-// 8d. QSA Indexer Query Prep with Decoupled 1D Logical Position (`prev_offset + s + rope_delta`)
-//     Grid: (32, n_heads, S), Threadgroup: (32, 4, 1).
-// ---------------------------------------------------------------------------
-
-kernel void qsa_indexer_prep_q_rope_offset_native(
-    const device bfloat* proj_all [[buffer(0)]],
-    const device bfloat* q_norm_w [[buffer(1)]],
-    device bfloat* q_idx_out [[buffer(2)]],
-    constant IndexerRopeOffsetParams& po [[buffer(3)]],
-    uint lane [[thread_index_in_simdgroup]],
-    uint3 gid [[thread_position_in_grid]]
+template <bool MROPE>
+static inline void qsa_indexer_prep_q_impl(
+    const device bfloat* proj_all,
+    const device bfloat* q_norm_w,
+    const device int* pos_ids_3d,
+    device bfloat* q_idx_out,
+    IndexerBaseParams p,
+    uint mrope_h,
+    uint mrope_w,
+    int rope_delta,
+    uint lane,
+    uint3 gid
 ) {
-    IndexerBaseParams p = po.base;
     uint h = gid.y;
     uint s = gid.z;
     if (h >= p.n_heads || s >= p.S) {
@@ -1436,7 +1039,13 @@ kernel void qsa_indexer_prep_q_rope_offset_native(
     float n2 = x2 * inv_rms * float(q_norm_w[lane + 64u]) * p.scale;
     float n3 = x3 * inv_rms * float(q_norm_w[lane + 96u]) * p.scale;
 
-    float pos = float(int(p.prev_offset + s) + po.rope_delta);
+    float pos;
+    if (MROPE) {
+        uint ax = mrope_axis_for_pair(lane, mrope_h, mrope_w);
+        pos = float(pos_ids_3d[ax * p.S + s]);
+    } else {
+        pos = float(int(p.prev_offset + s) + rope_delta);
+    }
     float angle = pos * exp2(float(lane) * p.log_theta_inv);
     float cv;
     float sv = sincos(angle, cv);
@@ -1447,4 +1056,63 @@ kernel void qsa_indexer_prep_q_rope_offset_native(
     dst[lane + 32u] = bfloat(n0 * sv + n1 * cv);
     dst[lane + 64u] = bfloat(n2);
     dst[lane + 96u] = bfloat(n3);
+}
+
+kernel void qsa_indexer_update_blocks_mrope_native(
+    const device bfloat* proj_all [[buffer(0)]],
+    const device bfloat* k_norm_w [[buffer(1)]],
+    const device int* block_pos0 [[buffer(2)]],
+    device bfloat* pending_k [[buffer(3)]],
+    device bfloat* block_keys [[buffer(4)]],
+    constant IndexerMropeParams& pm [[buffer(5)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    qsa_indexer_update_blocks_impl<true>(
+        proj_all, k_norm_w, block_pos0, pending_k, block_keys,
+        pm.base, pm.mrope_h, pm.mrope_w, 0, 0u, 0, 0, 0, lane, gid
+    );
+}
+
+kernel void qsa_indexer_prep_q_mrope_native(
+    const device bfloat* proj_all [[buffer(0)]],
+    const device bfloat* q_norm_w [[buffer(1)]],
+    const device int* pos_ids_3d [[buffer(2)]],
+    device bfloat* q_idx_out [[buffer(3)]],
+    constant IndexerMropeParams& pm [[buffer(4)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint3 gid [[thread_position_in_grid]]
+) {
+    qsa_indexer_prep_q_impl<true>(
+        proj_all, q_norm_w, pos_ids_3d, q_idx_out, pm.base, pm.mrope_h, pm.mrope_w, 0, lane, gid
+    );
+}
+
+kernel void qsa_indexer_update_blocks_rope_offset_native(
+    const device bfloat* proj_all [[buffer(0)]],
+    const device bfloat* k_norm_w [[buffer(1)]],
+    device bfloat* pending_k [[buffer(2)]],
+    device bfloat* block_keys [[buffer(3)]],
+    constant IndexerRopeOffsetParams& po [[buffer(4)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    qsa_indexer_update_blocks_impl<false>(
+        proj_all, k_norm_w, nullptr, pending_k, block_keys, po.base, po.mrope_h, po.mrope_w,
+        po.rope_delta, po.straddle_block, po.straddle_pos_t, po.straddle_pos_h, po.straddle_pos_w,
+        lane, gid
+    );
+}
+
+kernel void qsa_indexer_prep_q_rope_offset_native(
+    const device bfloat* proj_all [[buffer(0)]],
+    const device bfloat* q_norm_w [[buffer(1)]],
+    device bfloat* q_idx_out [[buffer(2)]],
+    constant IndexerRopeOffsetParams& po [[buffer(3)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint3 gid [[thread_position_in_grid]]
+) {
+    qsa_indexer_prep_q_impl<false>(
+        proj_all, q_norm_w, nullptr, q_idx_out, po.base, 0u, 0u, po.rope_delta, lane, gid
+    );
 }

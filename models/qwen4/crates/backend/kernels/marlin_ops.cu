@@ -821,7 +821,7 @@ __device__ __forceinline__ void marlin_smem_mma_k64_2n(
 // 3. Dense 3-Stage cp.async Marlin GEMM (BN=64, BK=64, BM in {16, 32}, deterministic Split-K)
 // -----------------------------------------------------------------------------------------------
 
-template <int BITS, uint BM>
+template <int BITS, uint BM, bool FUSED_SWIGLU = false>
 __device__ __forceinline__ void qmm_marlin_impl(
     const bfloat* __restrict__ x,
     const uint4* __restrict__ w_marlin,
@@ -833,7 +833,7 @@ __device__ __forceinline__ void qmm_marlin_impl(
     uint3 tgid
 ) {
     constexpr uint STAGES = 3u;
-    constexpr uint BN = 64u;
+    constexpr uint BN = FUSED_SWIGLU ? 32u : 64u;
     constexpr uint BK = 64u;
     constexpr uint M_TILES = BM / 16u;
     constexpr uint W_STRIDE_U4 = (BITS == 4) ? 32u : 64u;
@@ -843,8 +843,8 @@ __device__ __forceinline__ void qmm_marlin_impl(
     __shared__ __align__(16) uint sSB[STAGES][4u][16u];
     __shared__ uint s_is_last;
 
-    const uint m_tile = tgid.x;
-    const uint n_tile = tgid.y;
+    const uint m_tile = FUSED_SWIGLU ? tgid.y : tgid.x;
+    const uint n_tile = FUSED_SWIGLU ? tgid.x : tgid.y;
     const uint m_block = m_tile * BM;
     const uint n_block = n_tile * BN;
     if (m_block >= p.M || n_block >= p.N) {
@@ -874,7 +874,7 @@ __device__ __forceinline__ void qmm_marlin_impl(
     const uint a_c4_off = mat >> 1;
 
     const uint n_tile_warp = n_tile * 4u + sg_id;
-    const uint n_tiles_total = (p.N + 15u) >> 4;
+    const uint n_tiles_total = FUSED_SWIGLU ? ((p.N + 7u) >> 3) : ((p.N + 15u) >> 4);
     const bool warp_valid = n_tile_warp < n_tiles_total;
     const size_t warp_tile_base =
         static_cast<size_t>(warp_valid ? n_tile_warp : 0u) * static_cast<size_t>(k_tiles);
@@ -959,7 +959,6 @@ __device__ __forceinline__ void qmm_marlin_impl(
 
     const uint gid = lane >> 2;
     const uint tid4 = lane & 3u;
-    const uint warp_n = sg_id * 16u;
 
     auto store_pair = [&](uint r_local, uint col_local, float v0, float v1) {
         const uint gm = m_block + r_local;
@@ -981,39 +980,104 @@ __device__ __forceinline__ void qmm_marlin_impl(
         }
     };
 
-    if (BM > 32u || split_k == 1u) {
+    if constexpr (!FUSED_SWIGLU) {
+        const uint warp_n = sg_id * 16u;
+        if (BM > 32u || split_k == 1u) {
 #pragma unroll
-        for (uint mi = 0u; mi < M_TILES; ++mi) {
-            const uint r0 = mi * 16u + gid;
-            const uint r1 = r0 + 8u;
+            for (uint mi = 0u; mi < M_TILES; ++mi) {
+                const uint r0 = mi * 16u + gid;
+                const uint r1 = r0 + 8u;
 #pragma unroll
-            for (uint ni = 0u; ni < 2u; ++ni) {
-                const uint col_local = warp_n + ni * 8u + tid4 * 2u;
-                store_pair(r0, col_local, c[mi][ni][0], c[mi][ni][1]);
-                store_pair(r1, col_local, c[mi][ni][2], c[mi][ni][3]);
+                for (uint ni = 0u; ni < 2u; ++ni) {
+                    const uint col_local = warp_n + ni * 8u + tid4 * 2u;
+                    store_pair(r0, col_local, c[mi][ni][0], c[mi][ni][1]);
+                    store_pair(r1, col_local, c[mi][ni][2], c[mi][ni][3]);
+                }
+            }
+            return;
+        }
+        if constexpr (BM <= 32u) {
+            constexpr uint ELEMS = BM * BN;
+            const uint grid_n = (p.N + BN - 1u) / BN;
+            const uint tile_id = m_tile * grid_n + n_tile;
+            const size_t split_base = (static_cast<size_t>(tile_id) * static_cast<size_t>(split_k) + static_cast<size_t>(tgid.z)) *
+                                      static_cast<size_t>(ELEMS);
+#pragma unroll
+            for (uint mi = 0u; mi < M_TILES; ++mi) {
+                const uint r0 = mi * 16u + gid;
+                const uint r1 = r0 + 8u;
+#pragma unroll
+                for (uint ni = 0u; ni < 2u; ++ni) {
+                    const uint col_local = warp_n + ni * 8u + tid4 * 2u;
+                    *reinterpret_cast<float2*>(partial + split_base + r0 * BN + col_local) =
+                        make_float2(c[mi][ni][0], c[mi][ni][1]);
+                    *reinterpret_cast<float2*>(partial + split_base + r1 * BN + col_local) =
+                        make_float2(c[mi][ni][2], c[mi][ni][3]);
+                }
+            }
+            threadgroup_barrier_all();
+            __threadfence();
+
+            if (tid == 0u) {
+                const uint prev = atomicAdd(done + tile_id, 1u);
+                const uint last = (prev == split_k - 1u) ? 1u : 0u;
+                s_is_last = last;
+                if (last != 0u) done[tile_id] = 0u;
+            }
+            threadgroup_barrier_all();
+
+            if (s_is_last != 0u) {
+                const size_t tile_base = static_cast<size_t>(tile_id) * static_cast<size_t>(split_k) * static_cast<size_t>(ELEMS);
+#pragma unroll
+                for (uint mi = 0u; mi < M_TILES; ++mi) {
+                    const uint r0 = mi * 16u + gid;
+                    const uint r1 = r0 + 8u;
+#pragma unroll
+                    for (uint ni = 0u; ni < 2u; ++ni) {
+                        const uint col_local = warp_n + ni * 8u + tid4 * 2u;
+                        float s00 = 0.0f, s01 = 0.0f, s10 = 0.0f, s11 = 0.0f;
+                        for (uint sp = 0u; sp < split_k; ++sp) {
+                            const size_t base = tile_base + static_cast<size_t>(sp) * static_cast<size_t>(ELEMS);
+                            const float2 v0 = marlin_ldcg_f32x2(partial + base + r0 * BN + col_local);
+                            const float2 v1 = marlin_ldcg_f32x2(partial + base + r1 * BN + col_local);
+                            s00 += v0.x; s01 += v0.y; s10 += v1.x; s11 += v1.y;
+                        }
+                        store_pair(r0, col_local, s00, s01);
+                        store_pair(r1, col_local, s10, s11);
+                    }
+                }
             }
         }
-        return;
-    }
-
-    if constexpr (BM <= 32u) {
-        constexpr uint ELEMS = BM * BN;
-        const uint grid_n = (p.N + BN - 1u) / BN;
-        const uint tile_id = m_tile * grid_n + n_tile;
+    } else {
+        const uint col_local = sg_id * 8u + tid4 * 2u;
+        if (split_k == 1u) {
+#pragma unroll
+            for (uint mi = 0u; mi < M_TILES; ++mi) {
+                const uint r0 = mi * 16u + gid;
+                const uint r1 = r0 + 8u;
+                store_pair(r0, col_local, q4_silu(c[mi][0][0]) * c[mi][1][0], q4_silu(c[mi][0][1]) * c[mi][1][1]);
+                store_pair(r1, col_local, q4_silu(c[mi][0][2]) * c[mi][1][2], q4_silu(c[mi][0][3]) * c[mi][1][3]);
+            }
+            return;
+        }
+        constexpr uint HALF_ELEMS = BM * BN;
+        constexpr uint ELEMS = HALF_ELEMS * 2u;
+        const uint grid_x = (p.N + BN - 1u) / BN;
+        const uint tile_id = m_tile * grid_x + n_tile;
         const size_t split_base = (static_cast<size_t>(tile_id) * static_cast<size_t>(split_k) + static_cast<size_t>(tgid.z)) *
                                   static_cast<size_t>(ELEMS);
 #pragma unroll
         for (uint mi = 0u; mi < M_TILES; ++mi) {
             const uint r0 = mi * 16u + gid;
             const uint r1 = r0 + 8u;
-#pragma unroll
-            for (uint ni = 0u; ni < 2u; ++ni) {
-                const uint col_local = warp_n + ni * 8u + tid4 * 2u;
-                *reinterpret_cast<float2*>(partial + split_base + r0 * BN + col_local) =
-                    make_float2(c[mi][ni][0], c[mi][ni][1]);
-                *reinterpret_cast<float2*>(partial + split_base + r1 * BN + col_local) =
-                    make_float2(c[mi][ni][2], c[mi][ni][3]);
-            }
+            *reinterpret_cast<float2*>(partial + split_base + r0 * BN + col_local) =
+                make_float2(c[mi][0][0], c[mi][0][1]);
+            *reinterpret_cast<float2*>(partial + split_base + r1 * BN + col_local) =
+                make_float2(c[mi][0][2], c[mi][0][3]);
+            *reinterpret_cast<float2*>(partial + split_base + HALF_ELEMS + r0 * BN + col_local) =
+                make_float2(c[mi][1][0], c[mi][1][1]);
+            *reinterpret_cast<float2*>(partial + split_base + HALF_ELEMS + r1 * BN + col_local) =
+                make_float2(c[mi][1][2], c[mi][1][3]);
         }
         threadgroup_barrier_all();
         __threadfence();
@@ -1022,9 +1086,7 @@ __device__ __forceinline__ void qmm_marlin_impl(
             const uint prev = atomicAdd(done + tile_id, 1u);
             const uint last = (prev == split_k - 1u) ? 1u : 0u;
             s_is_last = last;
-            if (last != 0u) {
-                done[tile_id] = 0u;
-            }
+            if (last != 0u) done[tile_id] = 0u;
         }
         threadgroup_barrier_all();
 
@@ -1034,257 +1096,20 @@ __device__ __forceinline__ void qmm_marlin_impl(
             for (uint mi = 0u; mi < M_TILES; ++mi) {
                 const uint r0 = mi * 16u + gid;
                 const uint r1 = r0 + 8u;
-#pragma unroll
-                for (uint ni = 0u; ni < 2u; ++ni) {
-                    const uint col_local = warp_n + ni * 8u + tid4 * 2u;
-                    float s00 = 0.0f, s01 = 0.0f, s10 = 0.0f, s11 = 0.0f;
-                    for (uint sp = 0u; sp < split_k; ++sp) {
-                        const size_t base = tile_base + static_cast<size_t>(sp) * static_cast<size_t>(ELEMS);
-                        const float2 v0 = marlin_ldcg_f32x2(partial + base + r0 * BN + col_local);
-                        const float2 v1 = marlin_ldcg_f32x2(partial + base + r1 * BN + col_local);
-                        s00 += v0.x;
-                        s01 += v0.y;
-                        s10 += v1.x;
-                        s11 += v1.y;
-                    }
-                    store_pair(r0, col_local, s00, s01);
-                    store_pair(r1, col_local, s10, s11);
+                float g00 = 0.0f, g01 = 0.0f, g10 = 0.0f, g11 = 0.0f;
+                float u00 = 0.0f, u01 = 0.0f, u10 = 0.0f, u11 = 0.0f;
+                for (uint sp = 0u; sp < split_k; ++sp) {
+                    const size_t base = tile_base + static_cast<size_t>(sp) * static_cast<size_t>(ELEMS);
+                    const float2 vg0 = marlin_ldcg_f32x2(partial + base + r0 * BN + col_local);
+                    const float2 vg1 = marlin_ldcg_f32x2(partial + base + r1 * BN + col_local);
+                    const float2 vu0 = marlin_ldcg_f32x2(partial + base + HALF_ELEMS + r0 * BN + col_local);
+                    const float2 vu1 = marlin_ldcg_f32x2(partial + base + HALF_ELEMS + r1 * BN + col_local);
+                    g00 += vg0.x; g01 += vg0.y; g10 += vg1.x; g11 += vg1.y;
+                    u00 += vu0.x; u01 += vu0.y; u10 += vu1.x; u11 += vu1.y;
                 }
+                store_pair(r0, col_local, q4_silu(g00) * u00, q4_silu(g01) * u01);
+                store_pair(r1, col_local, q4_silu(g10) * u10, q4_silu(g11) * u11);
             }
-        }
-    }
-}
-
-// -----------------------------------------------------------------------------------------------
-// 4. Fused Shared Gate+Up+SwiGLU 3-Stage cp.async Marlin (BN_OUT=32, 4 warps x 8 pairs, Split-K)
-// -----------------------------------------------------------------------------------------------
-
-template <int BITS, uint BM>
-__device__ __forceinline__ void qmm_marlin_swiglu_impl(
-    const bfloat* __restrict__ x,
-    const uint4* __restrict__ gu_marlin,
-    const uint* __restrict__ sb_marlin,
-    bfloat* __restrict__ y,
-    float* __restrict__ partial,
-    uint* __restrict__ done,
-    const MarlinGemmParams& p,
-    uint3 tgid
-) {
-    constexpr uint STAGES = 3u;
-    constexpr uint BN_OUT = 32u;
-    constexpr uint BK = 64u;
-    constexpr uint M_TILES = BM / 16u;
-    constexpr uint W_STRIDE_U4 = (BITS == 4) ? 32u : 64u;
-
-    __shared__ uint4 sA[STAGES][2][BM * 4u];
-    __shared__ uint4 sW[STAGES][4u][W_STRIDE_U4];
-    __shared__ __align__(16) uint sSB[STAGES][4u][16u];
-    __shared__ uint s_is_last;
-
-    const uint m_block = tgid.y * BM;
-    const uint n_block = tgid.x * BN_OUT;
-    if (m_block >= p.M || n_block >= p.N) {
-        return;
-    }
-
-    const uint K = p.K;
-    const uint k_tiles = K >> 6;
-    const uint split_k = p.split_k;
-    const uint kt_per_split = (k_tiles + split_k - 1u) / split_k;
-    const uint kt_start = tgid.z * kt_per_split;
-    const uint kt_end = min(kt_start + kt_per_split, k_tiles);
-    const uint kt_len = (kt_end > kt_start) ? (kt_end - kt_start) : 0u;
-
-    const uint lane = thread_index_in_simdgroup();
-    const uint sg_id = simdgroup_index_in_threadgroup();
-    const uint tid = sg_id * 32u + lane;
-
-    const uint a_r0 = tid >> 3;
-    const uint a_c8 = tid & 7u;
-    const uint a_ks = a_c8 >> 2;
-    const uint a_c4 = a_c8 & 3u;
-
-    const uint mat = lane >> 3;
-    const uint lane8 = lane & 7u;
-    const uint a_row_off = lane8 + ((mat & 1u) << 3);
-    const uint a_c4_off = mat >> 1;
-
-    const uint pair_warp = tgid.x * 4u + sg_id;
-    const uint pair_total = (p.N + 7u) >> 3;
-    const bool warp_valid = pair_warp < pair_total;
-    const size_t warp_tile_base =
-        static_cast<size_t>(warp_valid ? pair_warp : 0u) * static_cast<size_t>(k_tiles);
-
-    const bool x_aligned16 = ((reinterpret_cast<size_t>(x) & 15u) == 0u);
-    const bool y_aligned4 = ((p.N & 1u) == 0u) && ((reinterpret_cast<size_t>(y) & 3u) == 0u);
-
-    float c[M_TILES][2][4];
-#pragma unroll
-    for (uint mi = 0u; mi < M_TILES; ++mi) {
-#pragma unroll
-        for (uint ni = 0u; ni < 2u; ++ni) {
-            c[mi][ni][0] = 0.0f;
-            c[mi][ni][1] = 0.0f;
-            c[mi][ni][2] = 0.0f;
-            c[mi][ni][3] = 0.0f;
-        }
-    }
-
-    auto issue_stage = [&](uint stage, uint kt) {
-        const uint gk_a = kt * BK + (a_c8 << 3);
-        if (x_aligned16) {
-#pragma unroll
-            for (uint mi = 0u; mi < M_TILES; ++mi) {
-                const uint ar = mi * 16u + a_r0;
-                const uint gm = m_block + ar;
-                const bool pred = (gm < p.M);
-                const bfloat* src = pred ? (x + static_cast<size_t>(gm) * static_cast<size_t>(K) + gk_a) : x;
-                q4_cp_async_16(&sA[stage][a_ks][swizzle_c4(ar, a_c4)], src, pred);
-            }
-        } else {
-#pragma unroll
-            for (uint mi = 0u; mi < M_TILES; ++mi) {
-                const uint ar = mi * 16u + a_r0;
-                const uint gm = m_block + ar;
-                uint4 v = make_uint4(0u, 0u, 0u, 0u);
-                if (gm < p.M) {
-                    const uint* up = reinterpret_cast<const uint*>(x + static_cast<size_t>(gm) * static_cast<size_t>(K) + gk_a);
-                    v = make_uint4(up[0], up[1], up[2], up[3]);
-                }
-                sA[stage][a_ks][swizzle_c4(ar, a_c4)] = v;
-            }
-        }
-        const size_t tile_idx = warp_tile_base + static_cast<size_t>(kt);
-        cp_async_compressed_w_sb<BITS>(
-            sW[stage][sg_id],
-            sSB[stage][sg_id],
-            gu_marlin + tile_idx * W_STRIDE_U4,
-            sb_marlin + tile_idx * 16u,
-            lane,
-            warp_valid
-        );
-        q4_cp_async_commit();
-    };
-
-    if (kt_len > 0u) {
-        const uint pre = min(kt_len, STAGES - 1u);
-#pragma unroll
-        for (uint i = 0u; i < STAGES - 1u; ++i) {
-            if (i < pre) {
-                issue_stage(i, kt_start + i);
-            }
-        }
-        for (uint step = 0u; step < kt_len; ++step) {
-            const uint cur = step % STAGES;
-            if (step + 1u < kt_len) {
-                q4_cp_async_wait1();
-            } else {
-                q4_cp_async_wait0();
-            }
-            threadgroup_barrier_all();
-
-            if (step + (STAGES - 1u) < kt_len) {
-                issue_stage((step + (STAGES - 1u)) % STAGES, kt_start + step + (STAGES - 1u));
-            }
-            if (warp_valid) {
-                marlin_smem_mma_k64<BITS, M_TILES>(
-                    sA[cur], sW[cur][sg_id], sSB[cur][sg_id], lane, a_row_off, a_c4_off, c);
-            }
-        }
-    }
-
-    const uint gid = lane >> 2;
-    const uint tid4 = lane & 3u;
-    const uint col_local = sg_id * 8u + tid4 * 2u;
-
-    auto store_swiglu_pair = [&](uint r_local, float g0, float u0, float g1, float u1) {
-        const uint gm = m_block + r_local;
-        const uint gn = n_block + col_local;
-        if (gm >= p.M || gn >= p.N) return;
-        const float o0 = q4_silu(g0) * u0;
-        const float o1 = q4_silu(g1) * u1;
-        bfloat* dst = y + static_cast<size_t>(gm) * static_cast<size_t>(p.N) + gn;
-        if (gn + 1u < p.N) {
-            const uint packed = q4_f32x2_to_bf16x2(o0, o1);
-            if (y_aligned4) {
-                *reinterpret_cast<uint*>(dst) = packed;
-            } else {
-                dst[0].bits = static_cast<ushort>(packed & 0xffffu);
-                dst[1].bits = static_cast<ushort>(packed >> 16);
-            }
-        } else {
-            dst[0] = bfloat(o0);
-        }
-    };
-
-    if (split_k == 1u) {
-#pragma unroll
-        for (uint mi = 0u; mi < M_TILES; ++mi) {
-            const uint r0 = mi * 16u + gid;
-            const uint r1 = r0 + 8u;
-            store_swiglu_pair(r0, c[mi][0][0], c[mi][1][0], c[mi][0][1], c[mi][1][1]);
-            store_swiglu_pair(r1, c[mi][0][2], c[mi][1][2], c[mi][0][3], c[mi][1][3]);
-        }
-        return;
-    }
-
-    constexpr uint HALF_ELEMS = BM * BN_OUT;
-    constexpr uint ELEMS = HALF_ELEMS * 2u;
-    const uint grid_x = (p.N + BN_OUT - 1u) / BN_OUT;
-    const uint tile_id = tgid.y * grid_x + tgid.x;
-    const size_t split_base = (static_cast<size_t>(tile_id) * static_cast<size_t>(split_k) + static_cast<size_t>(tgid.z)) *
-                              static_cast<size_t>(ELEMS);
-#pragma unroll
-    for (uint mi = 0u; mi < M_TILES; ++mi) {
-        const uint r0 = mi * 16u + gid;
-        const uint r1 = r0 + 8u;
-        *reinterpret_cast<float2*>(partial + split_base + r0 * BN_OUT + col_local) =
-            make_float2(c[mi][0][0], c[mi][0][1]);
-        *reinterpret_cast<float2*>(partial + split_base + r1 * BN_OUT + col_local) =
-            make_float2(c[mi][0][2], c[mi][0][3]);
-        *reinterpret_cast<float2*>(partial + split_base + HALF_ELEMS + r0 * BN_OUT + col_local) =
-            make_float2(c[mi][1][0], c[mi][1][1]);
-        *reinterpret_cast<float2*>(partial + split_base + HALF_ELEMS + r1 * BN_OUT + col_local) =
-            make_float2(c[mi][1][2], c[mi][1][3]);
-    }
-    threadgroup_barrier_all();
-    __threadfence();
-
-    if (tid == 0u) {
-        const uint prev = atomicAdd(done + tile_id, 1u);
-        const uint last = (prev == split_k - 1u) ? 1u : 0u;
-        s_is_last = last;
-        if (last != 0u) {
-            done[tile_id] = 0u;
-        }
-    }
-    threadgroup_barrier_all();
-
-    if (s_is_last != 0u) {
-        const size_t tile_base = static_cast<size_t>(tile_id) * static_cast<size_t>(split_k) * static_cast<size_t>(ELEMS);
-#pragma unroll
-        for (uint mi = 0u; mi < M_TILES; ++mi) {
-            const uint r0 = mi * 16u + gid;
-            const uint r1 = r0 + 8u;
-            float g00 = 0.0f, g01 = 0.0f, g10 = 0.0f, g11 = 0.0f;
-            float u00 = 0.0f, u01 = 0.0f, u10 = 0.0f, u11 = 0.0f;
-            for (uint sp = 0u; sp < split_k; ++sp) {
-                const size_t base = tile_base + static_cast<size_t>(sp) * static_cast<size_t>(ELEMS);
-                const float2 vg0 = marlin_ldcg_f32x2(partial + base + r0 * BN_OUT + col_local);
-                const float2 vg1 = marlin_ldcg_f32x2(partial + base + r1 * BN_OUT + col_local);
-                const float2 vu0 = marlin_ldcg_f32x2(partial + base + HALF_ELEMS + r0 * BN_OUT + col_local);
-                const float2 vu1 = marlin_ldcg_f32x2(partial + base + HALF_ELEMS + r1 * BN_OUT + col_local);
-                g00 += vg0.x;
-                g01 += vg0.y;
-                g10 += vg1.x;
-                g11 += vg1.y;
-                u00 += vu0.x;
-                u01 += vu0.y;
-                u10 += vu1.x;
-                u11 += vu1.y;
-            }
-            store_swiglu_pair(r0, g00, u00, g01, u01);
-            store_swiglu_pair(r1, g10, u10, g11, u11);
         }
     }
 }
@@ -3472,19 +3297,19 @@ Q4_KERNEL_BOUNDS(128, 4) qmm_marlin32_8b(MARLIN_GEMM_ARGS) {
 
 Q4_KERNEL_BOUNDS(128, 6) qmm_marlin_swiglu16_4b(MARLIN_GEMM_ARGS) {
     (void)q4_threads_per_grid;
-    marlin_detail::qmm_marlin_swiglu_impl<4, 16u>(x, w_marlin, sb_marlin, y, partial, done, p, threadgroup_position_in_grid());
+    marlin_detail::qmm_marlin_impl<4, 16u, true>(x, w_marlin, sb_marlin, y, partial, done, p, threadgroup_position_in_grid());
 }
 Q4_KERNEL_BOUNDS(128, 4) qmm_marlin_swiglu32_4b(MARLIN_GEMM_ARGS) {
     (void)q4_threads_per_grid;
-    marlin_detail::qmm_marlin_swiglu_impl<4, 32u>(x, w_marlin, sb_marlin, y, partial, done, p, threadgroup_position_in_grid());
+    marlin_detail::qmm_marlin_impl<4, 32u, true>(x, w_marlin, sb_marlin, y, partial, done, p, threadgroup_position_in_grid());
 }
 Q4_KERNEL_BOUNDS(128, 4) qmm_marlin_swiglu16_8b(MARLIN_GEMM_ARGS) {
     (void)q4_threads_per_grid;
-    marlin_detail::qmm_marlin_swiglu_impl<8, 16u>(x, w_marlin, sb_marlin, y, partial, done, p, threadgroup_position_in_grid());
+    marlin_detail::qmm_marlin_impl<8, 16u, true>(x, w_marlin, sb_marlin, y, partial, done, p, threadgroup_position_in_grid());
 }
 Q4_KERNEL_BOUNDS(128, 4) qmm_marlin_swiglu32_8b(MARLIN_GEMM_ARGS) {
     (void)q4_threads_per_grid;
-    marlin_detail::qmm_marlin_swiglu_impl<8, 32u>(x, w_marlin, sb_marlin, y, partial, done, p, threadgroup_position_in_grid());
+    marlin_detail::qmm_marlin_impl<8, 32u, true>(x, w_marlin, sb_marlin, y, partial, done, p, threadgroup_position_in_grid());
 }
 
 Q4_KERNEL_BOUNDS(128, 4) hc_up_post_mix_marlin16_4b(MARLIN_HC_UP_ARGS) {
@@ -3784,71 +3609,28 @@ MARLIN_STUB_GEMM(qmv_marlin_swiglu_8b)
 MARLIN_STUB_HC(hc_up_post_mix_marlin_gemv_4b)
 MARLIN_STUB_HC(hc_up_post_mix_marlin_gemv_8b)
 
-Q4_KERNEL hc_inject_norm_down_marlin_4b(
-    Q4_GRID_PARAM, const bfloat* __restrict__ a, bfloat* __restrict__ b, const void* __restrict__ c,
-    const bfloat* __restrict__ d, const bfloat* __restrict__ e, bfloat* __restrict__ f,
-    const uint4* __restrict__ g, const uint* __restrict__ h, bfloat* __restrict__ i,
-    const marlin_detail::MarlinHcInjectNormDownParams p
-) { (void)q4_threads_per_grid; (void)q4_block_offset; (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)g; (void)h; (void)i; (void)p; }
+#define MARLIN_STUB_HC_INJ(NAME) \
+    Q4_KERNEL NAME(Q4_GRID_PARAM, const bfloat* __restrict__, bfloat* __restrict__, const void* __restrict__, const bfloat* __restrict__, const bfloat* __restrict__, bfloat* __restrict__, const uint4* __restrict__, const uint* __restrict__, bfloat* __restrict__, const marlin_detail::MarlinHcInjectNormDownParams) { (void)q4_threads_per_grid; (void)q4_block_offset; }
+#define MARLIN_STUB_MOE_GU(NAME) \
+    Q4_KERNEL NAME(Q4_GRID_PARAM, const bfloat* __restrict__, const uint* __restrict__, const uint2* __restrict__, const uint* __restrict__, const uint4* __restrict__, const uint* __restrict__, bfloat* __restrict__, const marlin_detail::MarlinMoeParams) { (void)q4_threads_per_grid; (void)q4_block_offset; }
+#define MARLIN_STUB_MOE_DN(NAME, OUT_T) \
+    Q4_KERNEL NAME(Q4_GRID_PARAM, const bfloat* __restrict__, const uint* __restrict__, const float* __restrict__, const uint2* __restrict__, const uint* __restrict__, const uint4* __restrict__, const uint* __restrict__, OUT_T* __restrict__, const marlin_detail::MarlinMoeParams) { (void)q4_threads_per_grid; (void)q4_block_offset; }
 
-Q4_KERNEL hc_inject_norm_down_marlin_8b(
-    Q4_GRID_PARAM, const bfloat* __restrict__ a, bfloat* __restrict__ b, const void* __restrict__ c,
-    const bfloat* __restrict__ d, const bfloat* __restrict__ e, bfloat* __restrict__ f,
-    const uint4* __restrict__ g, const uint* __restrict__ h, bfloat* __restrict__ i,
-    const marlin_detail::MarlinHcInjectNormDownParams p
-) { (void)q4_threads_per_grid; (void)q4_block_offset; (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)g; (void)h; (void)i; (void)p; }
+MARLIN_STUB_HC_INJ(hc_inject_norm_down_marlin_4b)
+MARLIN_STUB_HC_INJ(hc_inject_norm_down_marlin_8b)
+Q4_KERNEL moe_marlin_gemv_gate_up_swiglu_4b(Q4_GRID_PARAM, const bfloat* __restrict__, const int* __restrict__, const uint4* __restrict__, const uint* __restrict__, bfloat* __restrict__, const marlin_detail::MarlinMoeParams) { (void)q4_threads_per_grid; (void)q4_block_offset; }
+Q4_KERNEL moe_marlin_gemv_down_combine_4b(Q4_GRID_PARAM, const bfloat* __restrict__, const int* __restrict__, const float* __restrict__, const uint4* __restrict__, const uint* __restrict__, const bfloat* __restrict__, const bfloat* __restrict__, bfloat* __restrict__, const marlin_detail::MarlinMoeParams) { (void)q4_threads_per_grid; (void)q4_block_offset; }
+Q4_KERNEL moe_build_marlin_tasks_native(Q4_GRID_PARAM, const int* __restrict__, uint* __restrict__, uint* __restrict__, uint2* __restrict__, uint* __restrict__, const marlin_detail::MarlinMoeParams) { (void)q4_threads_per_grid; (void)q4_block_offset; }
+MARLIN_STUB_MOE_GU(moe_marlin_gate_up_swiglu_4b)
+MARLIN_STUB_MOE_DN(moe_marlin_down_4b, bfloat)
+MARLIN_STUB_MOE_DN(moe_marlin_down_f32_4b, float)
+MARLIN_STUB_MOE_GU(moe_marlin_gate_up_small_4b)
+MARLIN_STUB_MOE_DN(moe_marlin_down_small_f32_4b, float)
+Q4_KERNEL moe_seed_accum_f32_native(Q4_GRID_PARAM, const bfloat* __restrict__, const bfloat* __restrict__, float* __restrict__, const marlin_detail::MarlinMoeParams) { (void)q4_threads_per_grid; (void)q4_block_offset; }
 
-Q4_KERNEL moe_marlin_gemv_gate_up_swiglu_4b(
-    Q4_GRID_PARAM, const bfloat* __restrict__ a, const int* __restrict__ b, const uint4* __restrict__ c,
-    const uint* __restrict__ d, bfloat* __restrict__ e, const marlin_detail::MarlinMoeParams p
-) { (void)q4_threads_per_grid; (void)q4_block_offset; (void)a; (void)b; (void)c; (void)d; (void)e; (void)p; }
-
-Q4_KERNEL moe_marlin_gemv_down_combine_4b(
-    Q4_GRID_PARAM, const bfloat* __restrict__ a, const int* __restrict__ b, const float* __restrict__ c,
-    const uint4* __restrict__ d, const uint* __restrict__ e, const bfloat* __restrict__ f,
-    const bfloat* __restrict__ g, bfloat* __restrict__ h, const marlin_detail::MarlinMoeParams p
-) { (void)q4_threads_per_grid; (void)q4_block_offset; (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)g; (void)h; (void)p; }
-
-Q4_KERNEL moe_build_marlin_tasks_native(
-    Q4_GRID_PARAM, const int* __restrict__ a, uint* __restrict__ b, uint* __restrict__ c,
-    uint2* __restrict__ d, uint* __restrict__ e, const marlin_detail::MarlinMoeParams p
-) { (void)q4_threads_per_grid; (void)q4_block_offset; (void)a; (void)b; (void)c; (void)d; (void)e; (void)p; }
-
-Q4_KERNEL moe_marlin_gate_up_swiglu_4b(
-    Q4_GRID_PARAM, const bfloat* __restrict__ a, const uint* __restrict__ b, const uint2* __restrict__ c,
-    const uint* __restrict__ d, const uint4* __restrict__ e, const uint* __restrict__ f,
-    bfloat* __restrict__ g, const marlin_detail::MarlinMoeParams p
-) { (void)q4_threads_per_grid; (void)q4_block_offset; (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)g; (void)p; }
-
-Q4_KERNEL moe_marlin_down_4b(
-    Q4_GRID_PARAM, const bfloat* __restrict__ a, const uint* __restrict__ b, const float* __restrict__ c,
-    const uint2* __restrict__ d, const uint* __restrict__ e, const uint4* __restrict__ f,
-    const uint* __restrict__ g, bfloat* __restrict__ h, const marlin_detail::MarlinMoeParams p
-) { (void)q4_threads_per_grid; (void)q4_block_offset; (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)g; (void)h; (void)p; }
-
-Q4_KERNEL moe_marlin_down_f32_4b(
-    Q4_GRID_PARAM, const bfloat* __restrict__ a, const uint* __restrict__ b, const float* __restrict__ c,
-    const uint2* __restrict__ d, const uint* __restrict__ e, const uint4* __restrict__ f,
-    const uint* __restrict__ g, float* __restrict__ h, const marlin_detail::MarlinMoeParams p
-) { (void)q4_threads_per_grid; (void)q4_block_offset; (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)g; (void)h; (void)p; }
-
-Q4_KERNEL moe_marlin_gate_up_small_4b(
-    Q4_GRID_PARAM, const bfloat* __restrict__ a, const uint* __restrict__ b, const uint2* __restrict__ c,
-    const uint* __restrict__ d, const uint4* __restrict__ e, const uint* __restrict__ f,
-    bfloat* __restrict__ g, const marlin_detail::MarlinMoeParams p
-) { (void)q4_threads_per_grid; (void)q4_block_offset; (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)g; (void)p; }
-
-Q4_KERNEL moe_marlin_down_small_f32_4b(
-    Q4_GRID_PARAM, const bfloat* __restrict__ a, const uint* __restrict__ b, const float* __restrict__ c,
-    const uint2* __restrict__ d, const uint* __restrict__ e, const uint4* __restrict__ f,
-    const uint* __restrict__ g, float* __restrict__ h, const marlin_detail::MarlinMoeParams p
-) { (void)q4_threads_per_grid; (void)q4_block_offset; (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)g; (void)h; (void)p; }
-
-Q4_KERNEL moe_seed_accum_f32_native(
-    Q4_GRID_PARAM, const bfloat* __restrict__ a, const bfloat* __restrict__ b, float* __restrict__ c,
-    const marlin_detail::MarlinMoeParams p
-) { (void)q4_threads_per_grid; (void)q4_block_offset; (void)a; (void)b; (void)c; (void)p; }
-
+#undef MARLIN_STUB_MOE_DN
+#undef MARLIN_STUB_MOE_GU
+#undef MARLIN_STUB_HC_INJ
 #undef MARLIN_STUB_HC
 #undef MARLIN_STUB_GEMM
 #endif

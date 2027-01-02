@@ -4,14 +4,14 @@ use tensa_core::{Backend, BackendError, KernelEncoder, KernelLibrary, Result};
 
 use crate::params::{
     IndexerMropeParams, IndexerRopeOffsetParams, QsaMropeParams, QsaRopeOffsetParams,
-    VisionAttnParams, VisionGemmParams, VisionNormParams, VisionPosInterpParams,
-    VisionRope2dParams, VisionScatterParams,
+    VisionAttnParams, VisionNormParams, VisionPosInterpParams, VisionRope2dParams,
+    VisionScatterParams,
 };
 
 /// Compiled Metal / CUDA pipelines for Qwen4's Vision Tower and 3D Interleaved MRoPE.
 #[derive(Debug)]
 pub(crate) struct VisionKernels<B: Backend> {
-    bf16_gemm_bias: B::Kernel,
+    gelu_bf16: B::Kernel,
     pos_interp_add: B::Kernel,
     layernorm: B::Kernel,
     qkv_rope2d_split: B::Kernel,
@@ -29,7 +29,7 @@ pub(crate) struct VisionKernels<B: Backend> {
 impl<B: Backend> VisionKernels<B> {
     pub(crate) fn load(lib: &B::Library) -> Result<Self> {
         Ok(Self {
-            bf16_gemm_bias: lib.kernel("vision_bf16_gemm_bias_native")?,
+            gelu_bf16: lib.kernel("vision_gelu_bf16_native")?,
             pos_interp_add: lib.kernel("vision_pos_interp_add_bf16_native")?,
             layernorm: lib.kernel("vision_layernorm_bf16_native")?,
             qkv_rope2d_split: lib.kernel("vision_qkv_rope2d_split_bf16_native")?,
@@ -45,40 +45,27 @@ impl<B: Backend> VisionKernels<B> {
         })
     }
 
-    pub(crate) fn bf16_gemm_bias(
+    pub(crate) fn gelu_bf16(
         &self,
         batch: &mut B::Batch,
-        x: B::View<'_>,
-        w: B::View<'_>,
-        bias: B::View<'_>,
-        residual: B::View<'_>,
         y: B::View<'_>,
-        params: VisionGemmParams,
+        count: u32,
+        mode: u32,
     ) -> Result<()> {
-        if params.m == 0 || params.n == 0 || params.k == 0 {
-            return Err(BackendError::InvalidArgs {
-                kernel: "vision_bf16_gemm_bias_native",
-                reason: format!(
-                    "zero dimension m={} n={} k={}",
-                    params.m, params.n, params.k
-                ),
-            });
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct VisionGeluParams {
+            count: u32,
+            mode: u32,
         }
-        batch.set_kernel(&self.bf16_gemm_bias)?;
-        batch.set_buffer(0, x)?;
-        batch.set_buffer(1, w)?;
-        batch.set_buffer(2, bias)?;
-        batch.set_buffer(3, residual)?;
-        batch.set_buffer(4, y)?;
-        batch.set_bytes(5, &params)?;
-        batch.dispatch_threadgroups(
-            (
-                (params.n as usize).div_ceil(64),
-                (params.m as usize).div_ceil(64),
-                1,
-            ),
-            (32, 4, 1),
-        )
+        if count == 0 {
+            return Ok(());
+        }
+        batch.set_kernel(&self.gelu_bf16)?;
+        batch.set_buffer(0, y)?;
+        batch.set_bytes(1, &VisionGeluParams { count, mode })?;
+        let n = count as usize;
+        batch.dispatch_threads((n, 1, 1), (n.min(256), 1, 1))
     }
 
     pub(crate) fn pos_interp_add(

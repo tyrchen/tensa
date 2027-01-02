@@ -303,28 +303,6 @@ kernel void hc_inject_add_native(
 //    Grid: (I, S, 1), Threadgroup: (min(I, 256), 1, 1).
 // ---------------------------------------------------------------------------
 
-struct SwigluParams {
-    uint S;
-    uint I;
-};
-
-kernel void swiglu_split_last_native(
-    const device bfloat* gate_up [[buffer(0)]],
-    device bfloat* out [[buffer(1)]],
-    constant SwigluParams& p [[buffer(2)]],
-    uint2 gid [[thread_position_in_grid]]
-) {
-    uint col = gid.x;
-    uint s = gid.y;
-    if (col >= p.I || s >= p.S) {
-        return;
-    }
-    size_t row = size_t(s) * size_t(2 * p.I);
-    float g = float(gate_up[row + col]);
-    float u = float(gate_up[row + p.I + col]);
-    out[size_t(s) * size_t(p.I) + col] = bfloat((g / (1.0f + exp(-g))) * u);
-}
-
 // ---------------------------------------------------------------------------
 // 8. MEGA-FUSED S=1 Hyper-Connections `scale_silu + up_proj + post_mix + inject`!
 //    Eliminates 162 dispatches/token (81x hc_scale_silu + 81x hc_post_mix) AND eliminates

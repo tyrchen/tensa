@@ -28,14 +28,15 @@ impl<B: Backend> Qwen4Kernels<B> {
         params: MoeParams,
     ) -> Result<()> {
         let gguf = self
-            .gguf_moe
+            .ops
             .as_ref()
+            .and_then(|o| o.gguf_moe.as_ref())
             .ok_or_else(|| BackendError::Pipeline {
                 name: "gguf_moe".to_owned(),
                 reason: "GGUF MoE pipelines not loaded (use Qwen4Kernels::load_with_gguf_moe)"
                     .to_owned(),
             })?;
-        gguf.ops.moe_gate_up_swiglu_bf16(
+        gguf.moe_gate_up_swiglu_bf16(
             batch,
             x,
             top_idx,
@@ -69,14 +70,15 @@ impl<B: Backend> Qwen4Kernels<B> {
         params: MoeParams,
     ) -> Result<()> {
         let gguf = self
-            .gguf_moe
+            .ops
             .as_ref()
+            .and_then(|o| o.gguf_moe.as_ref())
             .ok_or_else(|| BackendError::Pipeline {
                 name: "gguf_moe".to_owned(),
                 reason: "GGUF MoE pipelines not loaded (use Qwen4Kernels::load_with_gguf_moe)"
                     .to_owned(),
             })?;
-        gguf.ops.moe_down_weighted_sum_bf16(
+        gguf.moe_down_weighted_sum_bf16(
             batch,
             inter_in,
             top_idx,

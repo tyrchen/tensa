@@ -3,6 +3,7 @@
 use tensa_core::{
     Backend, BackendError, CommandList, KernelEncoder, QuantView, QuantWeight, Result,
 };
+use tensa_ops::{InferLoraDownParams, InferLoraUpAddParams};
 
 use super::Qwen4Kernels;
 use crate::params::{EmbedParams, LoraParams, MoeParams, RequantParams};
@@ -302,13 +303,12 @@ impl<B: Backend> Qwen4Kernels<B> {
         batch.dispatch_threads((params.d as usize, params.s as usize, 1), (tg_x, 1, 1))
     }
 
-    /// Encodes Stage 1 of dynamic LoRA hot-mount projection (`mid[S, R] = x[S, K] @ A[R, K]^T`,
-    /// FP32 accumulation, `clade:DES-478` V5-P4).
+    /// Encodes Stage 1 of dynamic LoRA hot-mount projection (`mid[S, R] = scale * x[S, K] @
+    /// A[R, K]^T`, FP32 accumulation) via `tensa-ops` `SharedInferOps::lora_down`.
     ///
     /// # Errors
     ///
-    /// Returns [`BackendError::InvalidArgs`] if LoRA kernels are unavailable or dimensions are
-    /// zero.
+    /// Returns [`BackendError::InvalidArgs`] if `tensa-ops` is unavailable or dimensions are zero.
     pub fn lora_project_a_bf16(
         &self,
         batch: &mut B::Batch,
@@ -317,36 +317,41 @@ impl<B: Backend> Qwen4Kernels<B> {
         mid: B::View<'_>,
         params: LoraParams,
     ) -> Result<()> {
-        let Some(k) = &self.p4.lora_project_a_bf16 else {
+        let Some(ops) = &self.ops else {
             return Err(BackendError::InvalidArgs {
-                kernel: "lora_project_a_bf16_native",
+                kernel: "lora_project_a_bf16",
                 reason: "LoRA kernels unavailable on this backend".to_owned(),
             });
         };
         if params.s == 0 || params.in_dim == 0 || params.rank == 0 {
             return Err(BackendError::InvalidArgs {
-                kernel: "lora_project_a_bf16_native",
+                kernel: "lora_project_a_bf16",
                 reason: format!(
                     "invalid LoRA A shape s={} in_dim={} rank={}",
                     params.s, params.in_dim, params.rank
                 ),
             });
         }
-        batch.set_kernel(k)?;
-        batch.set_buffer(0, x)?;
-        batch.set_buffer(1, a)?;
-        batch.set_buffer(2, mid)?;
-        batch.set_bytes(3, &params)?;
-        let grid_y = (params.rank as usize).div_ceil(4);
-        batch.dispatch_threadgroups((1, grid_y, params.s as usize), (32, 4, 1))
+        ops.infer_bf16.lora_down(
+            batch,
+            x,
+            a,
+            mid,
+            InferLoraDownParams {
+                m: params.s,
+                k: params.in_dim,
+                r: params.rank,
+                scale: params.scale,
+            },
+        )
     }
 
-    /// Encodes Stage 2 of dynamic LoRA hot-mount projection (`y[s, col_offset..+N] += scale *
-    /// mid[s, :] @ B[N, R]^T`, in-place BF16 add, `clade:DES-478` V5-P4).
+    /// Encodes Stage 2 of dynamic LoRA hot-mount projection (`y[s, col_offset..+N] += mid[s, :] @
+    /// B[N, R]^T`, in-place BF16 add) via `tensa-ops` `SharedInferOps::lora_up_add`.
     ///
     /// # Errors
     ///
-    /// Returns [`BackendError::InvalidArgs`] if LoRA kernels are unavailable or output slice
+    /// Returns [`BackendError::InvalidArgs`] if `tensa-ops` is unavailable or output slice
     /// exceeds `out_stride`.
     pub fn lora_add_b_bf16(
         &self,
@@ -356,9 +361,9 @@ impl<B: Backend> Qwen4Kernels<B> {
         y: B::View<'_>,
         params: LoraParams,
     ) -> Result<()> {
-        let Some(k) = &self.p4.lora_add_b_bf16 else {
+        let Some(ops) = &self.ops else {
             return Err(BackendError::InvalidArgs {
-                kernel: "lora_add_b_bf16_native",
+                kernel: "lora_add_b_bf16",
                 reason: "LoRA kernels unavailable on this backend".to_owned(),
             });
         };
@@ -368,19 +373,26 @@ impl<B: Backend> Qwen4Kernels<B> {
             || params.col_offset.saturating_add(params.out_dim) > params.out_stride
         {
             return Err(BackendError::InvalidArgs {
-                kernel: "lora_add_b_bf16_native",
+                kernel: "lora_add_b_bf16",
                 reason: format!(
                     "invalid LoRA B shape s={} rank={} out_dim={} col_offset={} out_stride={}",
                     params.s, params.rank, params.out_dim, params.col_offset, params.out_stride
                 ),
             });
         }
-        batch.set_kernel(k)?;
-        batch.set_buffer(0, mid)?;
-        batch.set_buffer(1, b)?;
-        batch.set_buffer(2, y)?;
-        batch.set_bytes(3, &params)?;
-        let grid_x = (params.out_dim as usize).div_ceil(256);
-        batch.dispatch_threadgroups((grid_x, params.s as usize, 1), (256, 1, 1))
+        ops.infer_bf16.lora_up_add(
+            batch,
+            mid,
+            b,
+            y,
+            InferLoraUpAddParams {
+                m: params.s,
+                n: params.out_dim,
+                r: params.rank,
+                out_row_stride: params.out_stride,
+                col_offset: params.col_offset,
+                col_stride: 1,
+            },
+        )
     }
 }
