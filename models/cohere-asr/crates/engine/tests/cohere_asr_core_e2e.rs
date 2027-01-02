@@ -26,8 +26,11 @@
 #![forbid(unsafe_code)]
 #![allow(clippy::disallowed_methods)]
 
+mod common;
+
 use std::{f64::consts::PI, str::FromStr};
 
+use common::{build_wav, dft_magnitude, sine_wave, wt};
 use tempfile::tempdir;
 use tensa_cohere_asr::core::{
     AlignResult, AlignmentParams, CoreError, CtcSpan, DiffKind, DualTranscribeResult, Language,
@@ -39,91 +42,6 @@ use tensa_cohere_asr::core::{
     is_cjk_or_kana_char, is_cjk_or_kana_script, merge_ctc_tokens, place_word_boundaries,
     resample_to_16k, slaney_mel_filter_bank, split_audio_chunks_energy,
 };
-
-// ---------------------------------------------------------------------------
-// Pure-Rust RIFF/WAVE & DSP test helpers
-// ---------------------------------------------------------------------------
-
-fn build_wav(
-    audio_format: u16,
-    channels: u16,
-    sample_rate: u32,
-    bits_per_sample: u16,
-    pcm_data: &[u8],
-    extra_prefix_chunk: Option<(&[u8; 4], &[u8])>,
-) -> Vec<u8> {
-    let block_align = channels * (bits_per_sample / 8);
-    let byte_rate = sample_rate.saturating_mul(u32::from(block_align));
-    let mut body = Vec::new();
-    body.extend_from_slice(b"WAVE");
-
-    if let Some((tag, payload)) = extra_prefix_chunk {
-        body.extend_from_slice(tag);
-        body.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-        body.extend_from_slice(payload);
-        if payload.len() % 2 == 1 {
-            body.push(0);
-        }
-    }
-
-    // fmt chunk (16 bytes)
-    body.extend_from_slice(b"fmt ");
-    body.extend_from_slice(&16_u32.to_le_bytes());
-    body.extend_from_slice(&audio_format.to_le_bytes());
-    body.extend_from_slice(&channels.to_le_bytes());
-    body.extend_from_slice(&sample_rate.to_le_bytes());
-    body.extend_from_slice(&byte_rate.to_le_bytes());
-    body.extend_from_slice(&block_align.to_le_bytes());
-    body.extend_from_slice(&bits_per_sample.to_le_bytes());
-
-    // data chunk
-    body.extend_from_slice(b"data");
-    body.extend_from_slice(&(pcm_data.len() as u32).to_le_bytes());
-    body.extend_from_slice(pcm_data);
-    if pcm_data.len() % 2 == 1 {
-        body.push(0);
-    }
-
-    let mut out = Vec::with_capacity(8 + body.len());
-    out.extend_from_slice(b"RIFF");
-    out.extend_from_slice(&(body.len() as u32).to_le_bytes());
-    out.extend_from_slice(&body);
-    out
-}
-
-fn sine_wave(freq_hz: f64, sr: u32, duration_s: f64, amp: f32) -> Vec<f32> {
-    let n = (duration_s * f64::from(sr)).round() as usize;
-    (0..n)
-        .map(|i| {
-            let t = (i as f64) / f64::from(sr);
-            ((2.0 * PI * freq_hz * t).sin() as f32) * amp
-        })
-        .collect()
-}
-
-fn dft_magnitude(samples: &[f32], sr: u32, freq_hz: f64) -> f64 {
-    if samples.is_empty() {
-        return 0.0;
-    }
-    let mut re = 0.0_f64;
-    let mut im = 0.0_f64;
-    let omega = 2.0 * PI * freq_hz / f64::from(sr);
-    for (i, &s) in samples.iter().enumerate() {
-        let p = omega * (i as f64);
-        re += f64::from(s) * p.cos();
-        im -= f64::from(s) * p.sin();
-    }
-    (re * re + im * im).sqrt() / (samples.len() as f64)
-}
-
-fn wt(text: &str, start: f64, end: f64) -> WordTimestamp {
-    WordTimestamp {
-        text: text.to_owned(),
-        start,
-        end,
-        score: None,
-    }
-}
 
 // ===========================================================================
 // 1. Audio Decoding (Tests 1-7)

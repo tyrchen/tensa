@@ -8,8 +8,14 @@
 #![warn(rust_2024_compatibility, missing_docs, missing_debug_implementations)]
 #![allow(clippy::disallowed_methods)]
 
+mod common;
+
 use std::{collections::HashSet, io::Cursor, path::Path};
 
+use common::{
+    TestResult, ckpt::MINIMAL_VALID_CONFIG_JSON, estimate_dominant_hz, make_sine_wav_bytes, rms,
+    synth_sine, voice_input,
+};
 use hound::{SampleFormat, WavSpec, WavWriter};
 use tensa_voxcpm::core::{
     BUILTIN_PRESETS, ClipId, ClipQuality, DatasetName, DatasetStore, RecordingStyle,
@@ -25,65 +31,6 @@ use tensa_voxcpm::core::{
     text::{chunk_text, normalize_text},
     tokenizer::VoxCpmTokenizer,
 };
-
-type TestResult = Result<(), Box<dyn std::error::Error>>;
-
-fn synth_sine(sample_rate: u32, freq_hz: f32, secs: f32, amp: f32) -> Vec<f32> {
-    let n = (sample_rate as f32 * secs).round() as usize;
-    (0..n)
-        .map(|i| {
-            let t = i as f32 / sample_rate as f32;
-            (2.0 * std::f32::consts::PI * freq_hz * t).sin() * amp
-        })
-        .collect()
-}
-
-fn estimate_dominant_hz(samples: &[f32], sample_rate: u32) -> f32 {
-    let start = samples.len() / 5;
-    let end = samples.len() * 4 / 5;
-    let slice = &samples[start..end];
-    let mut crossings = 0usize;
-    for pair in slice.windows(2) {
-        if pair[0] <= 0.0 && pair[1] > 0.0 {
-            crossings += 1;
-        }
-    }
-    (crossings as f32) * (sample_rate as f32) / (slice.len().max(1) as f32)
-}
-
-fn rms(samples: &[f32]) -> f32 {
-    if samples.is_empty() {
-        return 0.0;
-    }
-    let sum_sq: f64 = samples.iter().map(|&s| f64::from(s) * f64::from(s)).sum();
-    (sum_sq / samples.len() as f64).sqrt() as f32
-}
-
-fn minimal_valid_config_json() -> &'static str {
-    r#"{
-        "lm_config": {
-            "hidden_size": 512,
-            "num_hidden_layers": 4,
-            "num_attention_heads": 8,
-            "num_key_value_heads": 2,
-            "intermediate_size": 1536,
-            "vocab_size": 1024
-        },
-        "encoder_config": {
-            "hidden_dim": 256,
-            "ffn_dim": 512,
-            "num_heads": 4,
-            "num_layers": 2
-        },
-        "dit_config": {
-            "hidden_dim": 256,
-            "ffn_dim": 512,
-            "num_heads": 4,
-            "num_layers": 2
-        },
-        "audio_vae_config": {}
-    }"#
-}
 
 // ============================================================================
 // 1. Text Normalization, Chunking & Synthetic Tokenizer (9 tests)
@@ -269,20 +216,20 @@ fn e2e_voice_store_save_get_list_load_and_delete_roundtrip() -> TestResult {
     let store = VoiceStore::open(dir.path().join("voices"))?;
     assert!(store.root().is_dir());
 
-    let ref_wav = encode_wav_pcm16_bytes(&synth_sine(16_000, 220.0, 1.0, 0.4), 16_000)?;
-    let prompt_wav = encode_wav_pcm16_bytes(&synth_sine(16_000, 330.0, 0.5, 0.3), 16_000)?;
+    let ref_wav = make_sine_wav_bytes(16_000, 220.0, 1.0, 0.4)?;
+    let prompt_wav = make_sine_wav_bytes(16_000, 330.0, 0.5, 0.3)?;
 
     let v_b = VoiceName::parse("zeta_speaker")?;
     let v_a = VoiceName::parse("alpha-host")?;
 
     let meta_b = store.save(SaveVoiceInput {
-        name: v_b.clone(),
         description: Some("Bilingual narrator".into()),
         instruct: Some("warm steady tone".into()),
         ref_wav_bytes: Some(ref_wav),
         prompt_wav_bytes: Some(prompt_wav),
         prompt_text: Some("Hello continuation prompt.".into()),
         trim_silence_vad: false,
+        ..voice_input(v_b.clone())
     })?;
     assert!(meta_b.has_ref_audio);
     assert!(meta_b.has_prompt_audio);
@@ -299,13 +246,8 @@ fn e2e_voice_store_save_get_list_load_and_delete_roundtrip() -> TestResult {
     assert!(!meta_b.trim_silence_vad);
 
     let _ = store.save(SaveVoiceInput {
-        name: v_a.clone(),
-        description: None,
         instruct: Some("bright lively voice".into()),
-        ref_wav_bytes: None,
-        prompt_wav_bytes: None,
-        prompt_text: None,
-        trim_silence_vad: true,
+        ..voice_input(v_a.clone())
     })?;
 
     // list() returns profiles sorted alphabetically by VoiceName.
@@ -339,13 +281,8 @@ fn e2e_voice_store_save_get_list_load_and_delete_roundtrip() -> TestResult {
 
     // Overwriting v_b without prompt_wav removes prompt.wav cleanly.
     let updated = store.save(SaveVoiceInput {
-        name: v_b.clone(),
-        description: None,
         instruct: Some("instruct only".into()),
-        ref_wav_bytes: None,
-        prompt_wav_bytes: None,
-        prompt_text: None,
-        trim_silence_vad: true,
+        ..voice_input(v_b.clone())
     })?;
     assert!(!updated.has_ref_audio);
     assert!(!updated.has_prompt_audio);
@@ -383,93 +320,44 @@ fn e2e_voice_store_rejects_invalid_names_oversized_fields_and_missing_inputs() -
     let dir = tempfile::tempdir()?;
     let store = VoiceStore::open(dir.path())?;
     let name = VoiceName::parse("valid_voice")?;
-    let good_wav = encode_wav_pcm16_bytes(&synth_sine(16_000, 220.0, 0.2, 0.3), 16_000)?;
+    let good_wav = make_sine_wav_bytes(16_000, 220.0, 0.2, 0.3)?;
 
-    // Empty profile (no audio and no instruct).
-    assert!(
-        store
-            .save(SaveVoiceInput {
-                name: name.clone(),
-                description: None,
-                instruct: Some("   ".into()),
-                ref_wav_bytes: None,
-                prompt_wav_bytes: None,
-                prompt_text: None,
-                trim_silence_vad: true,
-            })
-            .is_err()
-    );
-
-    // prompt_audio without prompt_text.
-    assert!(
-        store
-            .save(SaveVoiceInput {
-                name: name.clone(),
-                description: None,
-                instruct: None,
-                ref_wav_bytes: None,
-                prompt_wav_bytes: Some(good_wav),
-                prompt_text: Some("   ".into()),
-                trim_silence_vad: true,
-            })
-            .is_err()
-    );
-
-    // Oversized description / instruct / prompt_text.
-    assert!(
-        store
-            .save(SaveVoiceInput {
-                name: name.clone(),
-                description: Some("d".repeat(513)),
-                instruct: Some("ok".into()),
-                ref_wav_bytes: None,
-                prompt_wav_bytes: None,
-                prompt_text: None,
-                trim_silence_vad: true,
-            })
-            .is_err()
-    );
-    assert!(
-        store
-            .save(SaveVoiceInput {
-                name: name.clone(),
-                description: None,
-                instruct: Some("i".repeat(1_025)),
-                ref_wav_bytes: None,
-                prompt_wav_bytes: None,
-                prompt_text: None,
-                trim_silence_vad: true,
-            })
-            .is_err()
-    );
-    assert!(
-        store
-            .save(SaveVoiceInput {
-                name: name.clone(),
-                description: None,
-                instruct: Some("ok".into()),
-                ref_wav_bytes: None,
-                prompt_wav_bytes: None,
-                prompt_text: Some("p".repeat(4_097)),
-                trim_silence_vad: true,
-            })
-            .is_err()
-    );
-
-    // Corrupt WAV payload rejected.
-    assert!(
-        store
-            .save(SaveVoiceInput {
-                name,
-                description: None,
-                instruct: None,
-                ref_wav_bytes: Some(b"NOT_A_WAV_FILE".to_vec()),
-                prompt_wav_bytes: None,
-                prompt_text: None,
-                trim_silence_vad: true,
-            })
-            .is_err()
-    );
+    let invalid_inputs = [
+        // Empty profile (no audio and no instruct).
+        SaveVoiceInput {
+            instruct: Some("   ".into()),
+            ..voice_input(name.clone())
+        },
+        // prompt_audio without prompt_text.
+        SaveVoiceInput {
+            prompt_wav_bytes: Some(good_wav),
+            prompt_text: Some("   ".into()),
+            ..voice_input(name.clone())
+        },
+        // Oversized description / instruct / prompt_text.
+        SaveVoiceInput {
+            description: Some("d".repeat(513)),
+            instruct: Some("ok".into()),
+            ..voice_input(name.clone())
+        },
+        SaveVoiceInput {
+            instruct: Some("i".repeat(1_025)),
+            ..voice_input(name.clone())
+        },
+        SaveVoiceInput {
+            instruct: Some("ok".into()),
+            prompt_text: Some("p".repeat(4_097)),
+            ..voice_input(name.clone())
+        },
+        // Corrupt WAV payload rejected.
+        SaveVoiceInput {
+            ref_wav_bytes: Some(b"NOT_A_WAV_FILE".to_vec()),
+            ..voice_input(name)
+        },
+    ];
+    for input in invalid_inputs {
+        assert!(store.save(input).is_err());
+    }
     Ok(())
 }
 
@@ -697,7 +585,7 @@ fn e2e_builtin_presets_hub_shorthands_and_local_resolution() -> TestResult {
     let d_str = dir.path().to_str().ok_or("non-utf8 tempdir")?;
     assert!(resolve_model_files(d_str).is_err());
 
-    std::fs::write(dir.path().join("config.json"), minimal_valid_config_json())?;
+    std::fs::write(dir.path().join("config.json"), MINIMAL_VALID_CONFIG_JSON)?;
     assert!(resolve_model_files(d_str).is_err());
 
     std::fs::write(dir.path().join("tokenizer.json"), "{}")?;
@@ -729,7 +617,7 @@ fn e2e_builtin_presets_hub_shorthands_and_local_resolution() -> TestResult {
 fn e2e_config_parses_defaults_and_derived_subconfigs() -> TestResult {
     let dir = tempfile::tempdir()?;
     let cfg_path = dir.path().join("config.json");
-    std::fs::write(&cfg_path, minimal_valid_config_json())?;
+    std::fs::write(&cfg_path, MINIMAL_VALID_CONFIG_JSON)?;
 
     let cfg = VoxCpmConfig::from_file(&cfg_path)?;
     assert_eq!(cfg.architecture, "voxcpm2");
@@ -759,36 +647,25 @@ fn e2e_config_parses_defaults_and_derived_subconfigs() -> TestResult {
 
 #[test]
 fn e2e_config_rejects_invalid_invariants() -> TestResult {
-    let base: VoxCpmConfig = serde_json::from_str(minimal_valid_config_json())?;
+    let base: VoxCpmConfig = serde_json::from_str(MINIMAL_VALID_CONFIG_JSON)?;
 
-    let mut c = base.clone();
-    c.patch_size = 0;
-    assert!(c.validate().is_err());
-
-    let mut c = base.clone();
-    c.feat_dim = 0;
-    assert!(c.validate().is_err());
-
-    let mut c = base.clone();
-    c.lm_config.num_attention_heads = 0;
-    assert!(c.validate().is_err());
-
-    let mut c = base.clone();
-    c.lm_config.num_key_value_heads = 0;
-    assert!(c.validate().is_err());
-
-    let mut c = base.clone();
-    c.lm_config.num_attention_heads = 15;
-    c.lm_config.num_key_value_heads = 4;
-    assert!(c.validate().is_err());
-
-    let mut c = base.clone();
-    c.audio_vae_config.encoder_rates.clear();
-    assert!(c.validate().is_err());
-
-    let mut c = base;
-    c.audio_vae_config.decoder_rates.clear();
-    assert!(c.validate().is_err());
+    let mutations: Vec<fn(&mut VoxCpmConfig)> = vec![
+        |c| c.patch_size = 0,
+        |c| c.feat_dim = 0,
+        |c| c.lm_config.num_attention_heads = 0,
+        |c| c.lm_config.num_key_value_heads = 0,
+        |c| {
+            c.lm_config.num_attention_heads = 15;
+            c.lm_config.num_key_value_heads = 4;
+        },
+        |c| c.audio_vae_config.encoder_rates.clear(),
+        |c| c.audio_vae_config.decoder_rates.clear(),
+    ];
+    for mutate in mutations {
+        let mut c = base.clone();
+        mutate(&mut c);
+        assert!(c.validate().is_err());
+    }
 
     let dir = tempfile::tempdir()?;
     let bad_path = dir.path().join("bad.json");
@@ -802,15 +679,11 @@ fn e2e_synthesis_request_validation_bounds_and_preset_voice_composition() -> Tes
     let dir = tempfile::tempdir()?;
     let store = VoiceStore::open(dir.path())?;
     let vname = VoiceName::parse("studio_ref")?;
-    let ref_wav = encode_wav_pcm16_bytes(&synth_sine(16_000, 220.0, 0.5, 0.3), 16_000)?;
+    let ref_wav = make_sine_wav_bytes(16_000, 220.0, 0.5, 0.3)?;
     store.save(SaveVoiceInput {
-        name: vname.clone(),
-        description: None,
         instruct: Some("default store instruct".into()),
         ref_wav_bytes: Some(ref_wav),
-        prompt_wav_bytes: None,
-        prompt_text: None,
-        trim_silence_vad: true,
+        ..voice_input(vname.clone())
     })?;
 
     // Explicit instruct must win over saved voice default instruct and preset instruct.
@@ -839,132 +712,68 @@ fn e2e_synthesis_request_validation_bounds_and_preset_voice_composition() -> Tes
     );
 
     // Boundary rejections.
-    assert!(
-        SynthesisRequest::builder()
-            .text("   ")
-            .build()
-            .validate()
-            .is_err()
-    );
-    assert!(
-        SynthesisRequest::builder()
-            .text("a".repeat(32_769))
-            .build()
-            .validate()
-            .is_err()
-    );
-    assert!(
-        SynthesisRequest::builder()
-            .text("ok")
-            .instruct("i".repeat(1_025))
-            .build()
-            .validate()
-            .is_err()
-    );
-    assert!(
-        SynthesisRequest::builder()
-            .text("ok")
-            .inference_timesteps(0)
-            .build()
-            .validate()
-            .is_err()
-    );
-    assert!(
-        SynthesisRequest::builder()
-            .text("ok")
-            .inference_timesteps(101)
-            .build()
-            .validate()
-            .is_err()
-    );
-    assert!(
-        SynthesisRequest::builder()
-            .text("ok")
-            .cfg_value(-0.1)
-            .build()
-            .validate()
-            .is_err()
-    );
-    assert!(
-        SynthesisRequest::builder()
-            .text("ok")
-            .cfg_value(f32::NAN)
-            .build()
-            .validate()
-            .is_err()
-    );
-    assert!(
-        SynthesisRequest::builder()
-            .text("ok")
-            .temperature(5.1)
-            .build()
-            .validate()
-            .is_err()
-    );
-    assert!(
-        SynthesisRequest::builder()
-            .text("ok")
-            .speed(MIN_SPEED - 0.1)
-            .build()
-            .validate()
-            .is_err()
-    );
-    assert!(
-        SynthesisRequest::builder()
-            .text("ok")
-            .speed(MAX_SPEED + 0.1)
-            .build()
-            .validate()
-            .is_err()
-    );
-    assert!(
-        SynthesisRequest::builder()
-            .text("ok")
-            .pitch_semitones(MIN_PITCH_SEMITONES - 0.1)
-            .build()
-            .validate()
-            .is_err()
-    );
-    assert!(
-        SynthesisRequest::builder()
-            .text("ok")
-            .pitch_semitones(MAX_PITCH_SEMITONES + 0.1)
-            .build()
-            .validate()
-            .is_err()
-    );
-    assert!(
-        SynthesisRequest::builder()
-            .text("ok")
-            .max_tokens(0)
-            .build()
-            .validate()
-            .is_err()
-    );
-    assert!(
-        SynthesisRequest::builder()
-            .text("ok")
-            .max_tokens(8193)
-            .build()
-            .validate()
-            .is_err()
-    );
-
-    // prompt_audio without prompt_text rejected.
     let bad_vp = VoicePrompt {
         ref_audio: None,
         prompt_audio: Some((vec![0.1; 100], 16_000)),
         prompt_text: None,
         trim_silence_vad: true,
     };
-    assert!(
+    let invalid_reqs = [
+        SynthesisRequest::builder().text("   ").build(),
+        SynthesisRequest::builder().text("a".repeat(32_769)).build(),
+        SynthesisRequest::builder()
+            .text("ok")
+            .instruct("i".repeat(1_025))
+            .build(),
+        SynthesisRequest::builder()
+            .text("ok")
+            .inference_timesteps(0)
+            .build(),
+        SynthesisRequest::builder()
+            .text("ok")
+            .inference_timesteps(101)
+            .build(),
+        SynthesisRequest::builder()
+            .text("ok")
+            .cfg_value(-0.1)
+            .build(),
+        SynthesisRequest::builder()
+            .text("ok")
+            .cfg_value(f32::NAN)
+            .build(),
+        SynthesisRequest::builder()
+            .text("ok")
+            .temperature(5.1)
+            .build(),
+        SynthesisRequest::builder()
+            .text("ok")
+            .speed(MIN_SPEED - 0.1)
+            .build(),
+        SynthesisRequest::builder()
+            .text("ok")
+            .speed(MAX_SPEED + 0.1)
+            .build(),
+        SynthesisRequest::builder()
+            .text("ok")
+            .pitch_semitones(MIN_PITCH_SEMITONES - 0.1)
+            .build(),
+        SynthesisRequest::builder()
+            .text("ok")
+            .pitch_semitones(MAX_PITCH_SEMITONES + 0.1)
+            .build(),
+        SynthesisRequest::builder().text("ok").max_tokens(0).build(),
+        SynthesisRequest::builder()
+            .text("ok")
+            .max_tokens(8193)
+            .build(),
         SynthesisRequest::builder()
             .text("ok")
             .voice_prompt(bad_vp)
-            .build()
-            .validate()
-            .is_err()
-    );
+            .build(),
+    ];
+    for req in invalid_reqs {
+        assert!(req.validate().is_err());
+    }
     Ok(())
 }
 
@@ -1238,17 +1047,14 @@ fn e2e_timepitch_rejects_invalid_sample_rate_speed_and_pitch_bounds() {
 
 #[cfg(all(target_os = "macos", not(feature = "cuda")))]
 mod macos_metal_e2e {
-    use std::sync::Arc;
-
     use half::bf16;
-    use tensa_voxcpm::metal_runtime::{AudioVaeOps, MetalContext, MetalOps};
 
-    use super::TestResult;
+    use super::{TestResult, common::metal::harness};
 
     #[test]
     fn e2e_voxcpm_metal_fsq_and_cfm_euler_step_parity() -> TestResult {
-        let ctx = Arc::new(MetalContext::new()?);
-        let ops = MetalOps::new(Arc::clone(&ctx))?;
+        let h = harness();
+        let (ctx, ops) = (&h.ctx, &h.ops);
 
         // 1. FSQ tanh-round parity: out[i] = rint(tanh(x[i]) * scale) / scale
         let n = 64usize;
@@ -1295,8 +1101,8 @@ mod macos_metal_e2e {
 
     #[test]
     fn e2e_voxcpm_metal_vae_snake1d_and_sr_cond_parity() -> TestResult {
-        let ctx = Arc::new(MetalContext::new()?);
-        let vae = AudioVaeOps::new(Arc::clone(&ctx))?;
+        let h = harness();
+        let (ctx, vae) = (&h.ctx, &h.vae);
 
         let t_len = 8usize;
         let channels = 16usize;

@@ -43,290 +43,51 @@
 #![forbid(unsafe_code)]
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
+mod common;
+
 use std::{
     collections::HashSet,
     f32::consts::PI,
     path::Path,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, atomic::Ordering},
 };
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use common::{
+    TestResult, absorb_parser_events, assert_parser_step_invariance,
+    audio::{assert_mel_window_close, tri_tone_16k},
+    ckpt::{build_synthetic_tokenizer, compact_atd_config, compact_thinker_config},
+    collect_parser_chunked,
+    duplex::{
+        MockStreamingTalker, assert_response_done, extract_start_gen, find_response_done,
+        talker_chunk,
+    },
+    probs_with, run_chunker_stepped,
+};
 use tempfile::tempdir;
 use tensa_fish_realtime::{
     atd::{
-        AggregatorParams, AtdRopeParams, DecodeDefaults, EVENT_TOKENS, FishAtdConfig, FishAtdError,
-        FishAtdTextConfig, SessionResetPolicy, StateTokenIds, TurnDetectionConfig,
+        AggregatorParams, EVENT_TOKENS, FishAtdConfig, FishAtdError, SessionResetPolicy,
         TurnStateMachine, TurnToken, TwoChunkAggregator,
     },
     audio_encoder::{
-        CHUNK_FRAMES, CHUNK_OVERHANG_SAMPLES, CHUNK_SAMPLES, FishAudioEncoderConfig,
-        FishAudioError, LogMelSpectrogram, MelCalibration, N_MELS, SAMPLE_RATE, StreamingLogMel,
+        CHUNK_FRAMES, CHUNK_OVERHANG_SAMPLES, CHUNK_SAMPLES, FishAudioError, LogMelSpectrogram,
+        MelCalibration, N_MELS, SAMPLE_RATE, StreamingLogMel,
     },
     duplex::{
         ClientEvent, DuplexAction, DuplexPhase, DuplexSession, PlayoutSynchronizer,
-        SentenceChunker, ServerEvent, SessionUpdatePayload, TalkerAudioChunk, TalkerStream,
-        WireAudioFormat, decimate_48k_to_24k, decode_wire_audio, f32_to_ulaw, resample_linear,
-        ulaw_to_f32,
+        SentenceChunker, ServerEvent, SessionUpdatePayload, TalkerStream, WireAudioFormat,
+        decimate_48k_to_24k, decode_wire_audio, f32_to_ulaw, resample_linear, ulaw_to_f32,
     },
     thinker::{
-        FishThinkerConfig, FishThinkerError, FishThinkerTextConfig, ParsedToolCall, ThinkerMessage,
-        ThinkerRopeParams, ThinkerStreamEvent, ThinkerStreamParser, render_thinker_prompt,
+        FishThinkerConfig, FishThinkerError, ThinkerMessage, ThinkerStreamParser,
+        render_thinker_prompt,
     },
 };
-use tokenizers::Tokenizer;
 use tokio::sync::mpsc;
 
-type TestResult = Result<(), Box<dyn std::error::Error>>;
-
-// ---------------------------------------------------------------------------
-// Cross-platform helpers
-// ---------------------------------------------------------------------------
-
 fn multi_tone_16k(n_samples: usize) -> Vec<f32> {
-    (0..n_samples)
-        .map(|i| {
-            let t = (i as f32) / (SAMPLE_RATE as f32);
-            0.35 * (2.0 * PI * 370.0 * t).sin()
-                + 0.25 * (2.0 * PI * 1_250.0 * t).cos()
-                + 0.15 * (2.0 * PI * 3_100.0 * t).sin()
-        })
-        .collect()
-}
-
-fn probs_with(entries: &[(TurnToken, f32)]) -> [f32; 8] {
-    let mut p = [0.0_f32; 8];
-    for &(tok, val) in entries {
-        p[tok.index()] = val;
-    }
-    p
-}
-
-fn collect_parser_chunked(
-    input: &str,
-    start_in_thinking: bool,
-    char_step: usize,
-) -> (String, String, Vec<ParsedToolCall>) {
-    let mut parser = ThinkerStreamParser::new_with_thinking(start_in_thinking);
-    let mut thinking = String::new();
-    let mut speak = String::new();
-    let mut calls = Vec::new();
-    let chars: Vec<char> = input.chars().collect();
-    let mut idx = 0_usize;
-    while idx < chars.len() {
-        let end = (idx + char_step).min(chars.len());
-        let piece: String = chars[idx..end].iter().collect();
-        for ev in parser.push(&piece) {
-            match ev {
-                ThinkerStreamEvent::ThinkingDelta(s) => thinking.push_str(&s),
-                ThinkerStreamEvent::SpeakDelta(s) => speak.push_str(&s),
-                ThinkerStreamEvent::ToolCall(c) => calls.push(c),
-            }
-        }
-        idx = end;
-    }
-    for ev in parser.finish() {
-        match ev {
-            ThinkerStreamEvent::ThinkingDelta(s) => thinking.push_str(&s),
-            ThinkerStreamEvent::SpeakDelta(s) => speak.push_str(&s),
-            ThinkerStreamEvent::ToolCall(c) => calls.push(c),
-        }
-    }
-    (thinking, speak, calls)
-}
-
-fn tiny_atd_config() -> FishAtdConfig {
-    FishAtdConfig {
-        audio_encoder_config: FishAudioEncoderConfig {
-            num_mel_bins: 128,
-            d_model: 128,
-            encoder_layers: 1,
-            encoder_attention_heads: 2,
-            encoder_ffn_dim: 256,
-            downsample_hidden_size: 8,
-            output_dim: 256,
-            proj_hidden_dim: Some(128),
-            n_window: 50,
-            n_window_infer: 800,
-            max_source_positions: 4096,
-            pe_mode: "rope".to_owned(),
-            rope_base: 10_000,
-            attention_segment_mode: "sample".to_owned(),
-            attention_window_size: Some([255, 0]),
-            first_layer_attention_window_size: None,
-            conv_block_limit: 500,
-            scale_embedding: false,
-        },
-        text_config: FishAtdTextConfig {
-            hidden_size: 256,
-            intermediate_size: 512,
-            num_hidden_layers: 2,
-            num_attention_heads: 4,
-            num_key_value_heads: 2,
-            head_dim: 256,
-            vocab_size: 32,
-            layer_types: vec!["linear_attention".to_owned(), "full_attention".to_owned()],
-            linear_num_key_heads: 2,
-            linear_num_value_heads: 4,
-            linear_key_head_dim: 128,
-            linear_value_head_dim: 128,
-            linear_conv_kernel_dim: 4,
-            attn_output_gate: true,
-            layernorm_zero_centered_gamma: true,
-            use_qk_norm: true,
-            rms_norm_eps: 1e-6,
-            rope_parameters: AtdRopeParams::default(),
-            tie_word_embeddings: true,
-        },
-        turn_detection: TurnDetectionConfig {
-            chunk_duration_sec: 0.32,
-            tokens_per_chunk: 8,
-            audio_slots_per_chunk: 4,
-            chunk_frames: 300,
-            chunk_encoder_frames: [35, 39],
-            preroll_chunks: 4,
-            max_chunks: 64,
-            turn_token_ids: (0..8).collect(),
-            state_token_ids: StateTokenIds {
-                playing: 10,
-                idle: 11,
-            },
-            turn_slot_token_id: 12,
-            audio_start_token_id: 13,
-            audio_end_token_id: 14,
-            audio_pad_token_id: 15,
-            mel_calibration: MelCalibration::default(),
-            decode_defaults: DecodeDefaults {
-                soft_reset_chunks: 20,
-                hard_reset_chunks: 64,
-                ..DecodeDefaults::default()
-            },
-        },
-    }
-}
-
-fn tiny_thinker_config() -> FishThinkerConfig {
-    FishThinkerConfig {
-        audio_encoder_config: FishAudioEncoderConfig {
-            num_mel_bins: 128,
-            d_model: 128,
-            encoder_layers: 1,
-            encoder_attention_heads: 2,
-            encoder_ffn_dim: 256,
-            downsample_hidden_size: 8,
-            output_dim: 256,
-            proj_hidden_dim: Some(128),
-            n_window: 50,
-            n_window_infer: 800,
-            max_source_positions: 4096,
-            pe_mode: "rope".to_owned(),
-            rope_base: 10_000,
-            attention_segment_mode: "sample".to_owned(),
-            attention_window_size: Some([255, 0]),
-            first_layer_attention_window_size: None,
-            conv_block_limit: 500,
-            scale_embedding: false,
-        },
-        text_config: FishThinkerTextConfig {
-            hidden_size: 256,
-            num_hidden_layers: 2,
-            num_attention_heads: 4,
-            num_key_value_heads: 2,
-            head_dim: 256,
-            vocab_size: 64,
-            layer_types: vec!["linear_attention".to_owned(), "full_attention".to_owned()],
-            linear_num_key_heads: 2,
-            linear_num_value_heads: 4,
-            linear_key_head_dim: 128,
-            linear_value_head_dim: 128,
-            linear_conv_kernel_dim: 4,
-            num_experts: 32,
-            num_experts_per_tok: 8,
-            moe_intermediate_size: 128,
-            shared_expert_intermediate_size: 128,
-            attn_output_gate: true,
-            layernorm_zero_centered_gamma: true,
-            rms_norm_eps: 1e-6,
-            rope_parameters: ThinkerRopeParams::default(),
-            tie_word_embeddings: false,
-        },
-        audio_pad_token_id: 50,
-        eos_token_id: 63,
-        pad_token_id: 62,
-    }
-}
-
-fn thinker_tokenizer_json() -> String {
-    let specials = [
-        ("<unk>", 0_u32),
-        ("<|im_start|>", 1),
-        ("<|im_end|>", 2),
-        ("<|audio_start|>", 48),
-        ("<|audio_end|>", 49),
-        ("<|audio_pad|>", 50),
-        ("<think>", 51),
-        ("</think>", 52),
-        ("<tool_call>", 53),
-        ("</tool_call>", 54),
-        ("<|pad|>", 62),
-        ("<|eos|>", 63),
-    ];
-    let mut vocab = serde_json::Map::new();
-    for &(tok, id) in &specials {
-        vocab.insert(tok.to_owned(), serde_json::Value::from(id));
-    }
-    let words = [
-        ("system", 3_u32),
-        ("user", 4),
-        ("assistant", 5),
-        ("hello", 6),
-        ("world", 7),
-        ("tool", 8),
-        ("done.", 9),
-        ("ok", 10),
-        ("你好", 11),
-    ];
-    for &(tok, id) in &words {
-        vocab.insert(tok.to_owned(), serde_json::Value::from(id));
-    }
-    for id in 12..48_u32 {
-        vocab.insert(format!("w{id}"), serde_json::Value::from(id));
-    }
-    for id in 55..62_u32 {
-        vocab.insert(format!("w{id}"), serde_json::Value::from(id));
-    }
-    let added: Vec<serde_json::Value> = specials
-        .iter()
-        .map(|&(tok, id)| {
-            serde_json::json!({
-                "id": id,
-                "content": tok,
-                "single_word": false,
-                "lstrip": false,
-                "rstrip": false,
-                "normalized": false,
-                "special": true
-            })
-        })
-        .collect();
-    serde_json::json!({
-        "version": "1.0",
-        "truncation": null,
-        "padding": null,
-        "added_tokens": added,
-        "normalizer": null,
-        "pre_tokenizer": { "type": "WhitespaceSplit" },
-        "post_processor": null,
-        "decoder": null,
-        "model": {
-            "type": "WordLevel",
-            "vocab": vocab,
-            "unk_token": "<unk>"
-        }
-    })
-    .to_string()
+    tri_tone_16k(n_samples, 370.0, 1_250.0, 3_100.0)
 }
 
 // ===========================================================================
@@ -415,20 +176,9 @@ fn chaos_20_turn_alternating_barge_in_silence_timeout_and_false_starts() -> Test
                 );
                 assert_eq!(t_e, TurnToken::EvEager);
                 assert_eq!(duplex.phase(), DuplexPhase::EagerDrafting);
-                let g_draft = a_e
-                    .iter()
-                    .find_map(|a| match a {
-                        DuplexAction::StartGeneration {
-                            generation_id,
-                            response_id,
-                            ..
-                        } => {
-                            assert!(seen_response_ids.insert(response_id.clone()));
-                            Some(*generation_id)
-                        }
-                        _ => None,
-                    })
-                    .unwrap_or_else(|| panic!("turn {turn} draft start missing"));
+                let draft = extract_start_gen(&a_e);
+                assert!(seen_response_ids.insert(draft.response_id));
+                let g_draft = draft.generation_id;
                 assert!(g_draft > last_gen_id);
                 last_gen_id = g_draft;
 
@@ -456,32 +206,21 @@ fn chaos_20_turn_alternating_barge_in_silence_timeout_and_false_starts() -> Test
                 );
                 assert_eq!(t_end, TurnToken::EvTurnEnd);
                 assert_eq!(duplex.phase(), DuplexPhase::AssistantSpeaking);
-                let g_live = a_end
-                    .iter()
-                    .find_map(|a| match a {
-                        DuplexAction::StartGeneration { generation_id, .. } => Some(*generation_id),
-                        _ => None,
-                    })
-                    .unwrap_or_else(|| panic!("turn {turn} live start missing"));
+                let g_live = extract_start_gen(&a_end).generation_id;
                 assert!(g_live > last_gen_id);
                 last_gen_id = g_live;
 
-                let _ = duplex.on_talker_chunk(TalkerAudioChunk {
-                    generation_id: g_live,
-                    sentence_text: Some(format!("Turn {turn} answer.")),
-                    pcm_24k: vec![0.1; 1_200],
-                    is_sentence_end: true,
-                });
+                let expected_ans = format!("Turn {turn} answer.");
+                let _ = duplex.on_talker_chunk(talker_chunk(
+                    g_live,
+                    Some(&expected_ans),
+                    1_200,
+                    0.1,
+                    true,
+                ));
                 let done = duplex.on_generation_complete(g_live);
                 assert_eq!(duplex.phase(), DuplexPhase::Idle);
-                assert!(done.iter().any(|a| matches!(
-                    a,
-                    DuplexAction::SendEvent(ServerEvent::ResponseDone {
-                        status: "completed",
-                        heard_transcript,
-                        ..
-                    }) if heard_transcript == &format!("Turn {turn} answer.")
-                )));
+                let _ = assert_response_done(&done, "completed", Some(&expected_ans));
             }
             1 => {
                 // Silence timeout forces EvTurnEnd after 3 silent chunks -> mid-speech barge-in!
@@ -504,34 +243,18 @@ fn chaos_20_turn_alternating_barge_in_silence_timeout_and_false_starts() -> Test
                     }
                 }
                 assert_eq!(duplex.phase(), DuplexPhase::AssistantSpeaking);
-                let g = end_actions
-                    .iter()
-                    .find_map(|a| match a {
-                        DuplexAction::StartGeneration { generation_id, .. } => Some(*generation_id),
-                        _ => None,
-                    })
-                    .unwrap_or_else(|| panic!("turn {turn} timeout start missing"));
+                let g = extract_start_gen(&end_actions).generation_id;
                 assert!(g > last_gen_id);
                 last_gen_id = g;
 
-                let _ = duplex.on_talker_chunk(TalkerAudioChunk {
-                    generation_id: g,
-                    sentence_text: Some(format!("Turn {turn} long spoken sentence interrupted.")),
-                    pcm_24k: vec![0.15; 4_800],
-                    is_sentence_end: true,
-                });
+                let msg = format!("Turn {turn} long spoken sentence interrupted.");
+                let _ = duplex.on_talker_chunk(talker_chunk(g, Some(&msg), 4_800, 0.15, true));
                 assert!(duplex.is_assistant_playing());
                 // Explicit client cancel cleans up to Idle.
                 let cancel_acts = duplex.on_client_cancel();
                 assert_eq!(duplex.phase(), DuplexPhase::Idle);
                 assert!(!duplex.is_assistant_playing());
-                assert!(cancel_acts.iter().any(|a| matches!(
-                    a,
-                    DuplexAction::SendEvent(ServerEvent::ResponseDone {
-                        status: "cancelled",
-                        ..
-                    })
-                )));
+                let _ = assert_response_done(&cancel_acts, "cancelled", None);
             }
             2 => {
                 // Eager -> confirmed turn end (2 quiet chunks) -> immediate promotion & barge-in
@@ -546,21 +269,11 @@ fn chaos_20_turn_alternating_barge_in_silence_timeout_and_false_starts() -> Test
                     &mut n_no_onset_idle,
                 );
                 assert_eq!(t_e, TurnToken::EvEager);
-                let g = a_e
-                    .iter()
-                    .find_map(|a| match a {
-                        DuplexAction::StartGeneration { generation_id, .. } => Some(*generation_id),
-                        _ => None,
-                    })
-                    .unwrap_or_else(|| panic!("turn {turn} eager missing"));
+                let g = extract_start_gen(&a_e).generation_id;
                 assert!(g > last_gen_id);
                 last_gen_id = g;
-                let _ = duplex.on_talker_chunk(TalkerAudioChunk {
-                    generation_id: g,
-                    sentence_text: Some(format!("Turn {turn} eager promoted.")),
-                    pcm_24k: vec![0.1; 4_800],
-                    is_sentence_end: true,
-                });
+                let msg = format!("Turn {turn} eager promoted.");
+                let _ = duplex.on_talker_chunk(talker_chunk(g, Some(&msg), 4_800, 0.1, true));
                 // 2 quiet chunks confirm eager -> AssistantSpeaking.
                 for _ in 0..2 {
                     let _ = feed_atd(
@@ -586,13 +299,7 @@ fn chaos_20_turn_alternating_barge_in_silence_timeout_and_false_starts() -> Test
                 );
                 assert_eq!(t_barge, TurnToken::EvTaken);
                 assert_eq!(duplex.phase(), DuplexPhase::UserSpeaking);
-                assert!(barge_acts.iter().any(|a| matches!(
-                    a,
-                    DuplexAction::SendEvent(ServerEvent::ResponseDone {
-                        status: "cancelled",
-                        ..
-                    })
-                )));
+                let _ = assert_response_done(&barge_acts, "cancelled", None);
                 // End barged-in user turn cleanly so next iteration starts clean.
                 let _ = feed_atd(
                     TurnToken::EvTurnEnd,
@@ -630,21 +337,11 @@ fn chaos_20_turn_alternating_barge_in_silence_timeout_and_false_starts() -> Test
                     &mut n_no_onset_idle,
                 );
                 assert_eq!(t_end, TurnToken::EvTurnEnd);
-                let g = a_end
-                    .iter()
-                    .find_map(|a| match a {
-                        DuplexAction::StartGeneration { generation_id, .. } => Some(*generation_id),
-                        _ => None,
-                    })
-                    .unwrap_or_else(|| panic!("turn {turn} start missing"));
+                let g = extract_start_gen(&a_end).generation_id;
                 assert!(g > last_gen_id);
                 last_gen_id = g;
-                let _ = duplex.on_talker_chunk(TalkerAudioChunk {
-                    generation_id: g,
-                    sentence_text: Some(format!("Turn {turn} clean.")),
-                    pcm_24k: vec![0.1; 1_000],
-                    is_sentence_end: true,
-                });
+                let msg = format!("Turn {turn} clean.");
+                let _ = duplex.on_talker_chunk(talker_chunk(g, Some(&msg), 1_000, 0.1, true));
                 let _ = duplex.on_generation_complete(g);
                 assert_eq!(duplex.phase(), DuplexPhase::Idle);
             }
@@ -694,23 +391,14 @@ fn chaos_rapid_oscillation_50_steps_every_event_combination_no_illegal_state() {
         prev_clock = sess.clock_ms();
 
         if active_gen > 0 && step % 3 == 0 {
-            let _ = sess.on_talker_chunk(TalkerAudioChunk {
-                generation_id: active_gen,
-                sentence_text: Some(format!("s{step}.")),
-                pcm_24k: vec![0.1; 960],
-                is_sentence_end: true,
-            });
+            let msg = format!("s{step}.");
+            let _ = sess.on_talker_chunk(talker_chunk(active_gen, Some(&msg), 960, 0.1, true));
         }
         if active_gen > 1 && step % 5 == 0 {
             // Stale chunk MUST emit zero actions.
             assert!(
-                sess.on_talker_chunk(TalkerAudioChunk {
-                    generation_id: active_gen - 1,
-                    sentence_text: Some("stale".to_owned()),
-                    pcm_24k: vec![0.1; 960],
-                    is_sentence_end: true,
-                })
-                .is_empty()
+                sess.on_talker_chunk(talker_chunk(active_gen - 1, Some("stale"), 960, 0.1, true))
+                    .is_empty()
             );
         }
         if step % 7 == 0 {
@@ -881,40 +569,14 @@ fn chaos_duplex_barge_in_at_exact_0_percent_and_100_percent_playout_boundaries()
     assert!(!sess.is_assistant_playing());
 
     let barge0 = sess.on_atd_token(TurnToken::EvTaken);
-    let heard0 = barge0.iter().find_map(|a| match a {
-        DuplexAction::SendEvent(ServerEvent::ResponseDone {
-            status: "cancelled",
-            heard_transcript,
-            ..
-        }) => Some(heard_transcript.as_str()),
-        _ => None,
-    });
-    assert_eq!(heard0, Some(""));
+    assert_eq!(find_response_done(&barge0), Some(("cancelled", "")));
 
     // 2. Zero-length PCM chunk queued with sentence_text must not divide by zero on barge-in.
     let start2 = sess.on_atd_token(TurnToken::EvTurnEnd);
-    let g2 = start2
-        .iter()
-        .find_map(|a| match a {
-            DuplexAction::StartGeneration { generation_id, .. } => Some(*generation_id),
-            _ => None,
-        })
-        .unwrap_or(0);
-    let _ = sess.on_talker_chunk(TalkerAudioChunk {
-        generation_id: g2,
-        sentence_text: Some("Silent zero len.".to_owned()),
-        pcm_24k: Vec::new(),
-        is_sentence_end: true,
-    });
+    let g2 = extract_start_gen(&start2).generation_id;
+    let _ = sess.on_talker_chunk(talker_chunk(g2, Some("Silent zero len."), 0, 0.0, true));
     let barge_zero = sess.on_atd_token(TurnToken::EvTaken);
-    assert!(barge_zero.iter().any(|a| matches!(
-        a,
-        DuplexAction::SendEvent(ServerEvent::ResponseDone {
-            status: "cancelled",
-            heard_transcript,
-            ..
-        }) if heard_transcript.is_empty()
-    )));
+    let _ = assert_response_done(&barge_zero, "cancelled", Some(""));
 }
 
 #[test]
@@ -922,23 +584,12 @@ fn chaos_duplex_eager_complete_before_turn_end_immediate_drain_to_idle() {
     let (mut sess, _) = DuplexSession::new("fish");
     let _ = sess.on_atd_token(TurnToken::EvTaken);
     let a_e = sess.on_atd_token(TurnToken::EvEager);
-    let g = a_e
-        .iter()
-        .find_map(|a| match a {
-            DuplexAction::StartGeneration { generation_id, .. } => Some(*generation_id),
-            _ => None,
-        })
-        .unwrap_or(0);
+    let g = extract_start_gen(&a_e).generation_id;
 
     // Short utterance (<= 1920 samples) finishes completely during EagerDrafting.
     assert!(
-        sess.on_talker_chunk(TalkerAudioChunk {
-            generation_id: g,
-            sentence_text: Some("Yes!".to_owned()),
-            pcm_24k: vec![0.1; 1_000],
-            is_sentence_end: true,
-        })
-        .is_empty()
+        sess.on_talker_chunk(talker_chunk(g, Some("Yes!"), 1_000, 0.1, true))
+            .is_empty()
     );
     assert!(sess.on_generation_complete(g).is_empty());
 
@@ -959,14 +610,7 @@ fn chaos_duplex_eager_complete_before_turn_end_immediate_drain_to_idle() {
         a,
         DuplexAction::SendEvent(ServerEvent::ResponseAudioDelta { .. })
     )));
-    assert!(promote.iter().any(|a| matches!(
-        a,
-        DuplexAction::SendEvent(ServerEvent::ResponseDone {
-            status: "completed",
-            heard_transcript,
-            ..
-        }) if heard_transcript == "Yes!"
-    )));
+    let _ = assert_response_done(&promote, "completed", Some("Yes!"));
 }
 
 #[test]
@@ -997,19 +641,8 @@ fn chaos_duplex_mid_turn_format_switching_pcm16_to_ulaw_and_back() -> TestResult
         let _ = sess.on_atd_token(TurnToken::EvTaken);
         let _ = sess.ingest_caller_audio(&vec![0.1_f32; chunk_len]);
         let start = sess.on_atd_token(TurnToken::EvTurnEnd);
-        let g = start
-            .iter()
-            .find_map(|a| match a {
-                DuplexAction::StartGeneration { generation_id, .. } => Some(*generation_id),
-                _ => None,
-            })
-            .unwrap_or(0);
-        let acts = sess.on_talker_chunk(TalkerAudioChunk {
-            generation_id: g,
-            sentence_text: Some("Switch test.".to_owned()),
-            pcm_24k: vec![0.2; 960],
-            is_sentence_end: true,
-        });
+        let g = extract_start_gen(&start).generation_id;
+        let acts = sess.on_talker_chunk(talker_chunk(g, Some("Switch test."), 960, 0.2, true));
         let b64 = acts
             .iter()
             .find_map(|a| match a {
@@ -1041,12 +674,7 @@ fn chaos_duplex_playout_multi_sentence_utf8_cjk_emoji_proportional_truncation() 
     for text in sentences {
         for &played in &[1_usize, 33, 50, 99] {
             let mut sync = PlayoutSynchronizer::new();
-            sync.push_chunk(TalkerAudioChunk {
-                generation_id: 1,
-                sentence_text: Some(text.to_owned()),
-                pcm_24k: vec![0.1; 100],
-                is_sentence_end: true,
-            });
+            sync.push_chunk(talker_chunk(1, Some(text), 100, 0.1, true));
             let _ = sync.pull_samples(played);
             let heard = sync.interrupt_and_collect_heard();
             assert!(!heard.is_empty());
@@ -1058,63 +686,30 @@ fn chaos_duplex_playout_multi_sentence_utf8_cjk_emoji_proportional_truncation() 
     }
 }
 
-#[derive(Debug)]
-struct StormMockTalker;
-
-impl TalkerStream for StormMockTalker {
-    fn synthesize_sentence(
-        &self,
-        generation_id: u64,
-        sentence: String,
-        _voice: Option<String>,
-        cancel: Arc<AtomicBool>,
-        tx: mpsc::Sender<TalkerAudioChunk>,
-    ) {
-        tokio::spawn(async move {
-            for idx in 0..8_usize {
-                if cancel.load(Ordering::Acquire) {
-                    break;
-                }
-                let chunk = TalkerAudioChunk {
-                    generation_id,
-                    sentence_text: (idx == 0).then(|| sentence.clone()),
-                    pcm_24k: vec![0.1; 480],
-                    is_sentence_end: idx == 7,
-                };
-                if tx.send(chunk).await.is_err() {
-                    break;
-                }
-                tokio::task::yield_now().await;
-            }
-        });
-    }
-}
-
 #[tokio::test]
 async fn chaos_duplex_async_multiple_concurrent_talker_streams_barge_in_storm() {
-    let talker = StormMockTalker;
+    let talker = MockStreamingTalker {
+        chunks_per_sentence: 8,
+        samples_per_chunk: 480,
+    };
     let (mut sess, _) = DuplexSession::new("fish-storm");
     let (tx, mut rx) = mpsc::channel(64);
     let mut final_gen = 0_u64;
     let mut cancels = Vec::new();
 
-    for turn in 0..10_usize {
+    for _turn in 0..10_usize {
         let _ = sess.on_atd_token(TurnToken::EvTaken);
         let acts = sess.on_atd_token(TurnToken::EvTurnEnd);
-        let (g, cancel) = acts
-            .iter()
-            .find_map(|a| match a {
-                DuplexAction::StartGeneration {
-                    generation_id,
-                    cancel,
-                    ..
-                } => Some((*generation_id, Arc::clone(cancel))),
-                _ => None,
-            })
-            .unwrap_or_else(|| panic!("turn {turn} start missing"));
-        final_gen = g;
-        cancels.push(Arc::clone(&cancel));
-        talker.synthesize_sentence(g, format!("Gen {g}."), None, cancel, tx.clone());
+        let started = extract_start_gen(&acts);
+        final_gen = started.generation_id;
+        cancels.push(Arc::clone(&started.cancel));
+        talker.synthesize_sentence(
+            started.generation_id,
+            format!("Gen {}.", started.generation_id),
+            None,
+            started.cancel,
+            tx.clone(),
+        );
         tokio::task::yield_now().await;
     }
     drop(tx);
@@ -1140,14 +735,7 @@ async fn chaos_duplex_async_multiple_concurrent_talker_streams_barge_in_storm() 
     let _ = sess.ingest_caller_audio(&vec![0.0_f32; 8_000]);
     let done = sess.on_generation_complete(final_gen);
     assert_eq!(sess.phase(), DuplexPhase::Idle);
-    assert!(done.iter().any(|a| matches!(
-        a,
-        DuplexAction::SendEvent(ServerEvent::ResponseDone {
-            status: "completed",
-            heard_transcript,
-            ..
-        }) if heard_transcript == "Gen 10."
-    )));
+    let _ = assert_response_done(&done, "completed", Some("Gen 10."));
 }
 
 // ===========================================================================
@@ -1163,20 +751,12 @@ fn parser_1char_2char_prime_chunk_invariance_cjk_emoji_zwj_rtl() {
          tool_call>",
         "稍等片刻🚀。"
     );
-    let single = collect_parser_chunked(payload, false, payload.chars().count());
+    let single = assert_parser_step_invariance(payload, false, &[1, 2, 3, 5, 7, 13]);
     assert_eq!(single.0, "分析中文👩‍💻与العربية以及👨‍👩‍👧‍👦组合");
     assert_eq!(single.1, "好的，马上为您查询🎉！稍等片刻🚀。");
     assert_eq!(single.2.len(), 1);
     assert_eq!(single.2[0].name, "lookup_city");
     assert_eq!(single.2[0].arguments["q"], "北京👨‍👩‍👧‍👦العربية");
-
-    for step in [1_usize, 2, 3, 5, 7, 13] {
-        let chunked = collect_parser_chunked(payload, false, step);
-        assert_eq!(
-            chunked, single,
-            "parser diverged from single-shot at char_step={step}"
-        );
-    }
 }
 
 #[test]
@@ -1200,13 +780,12 @@ fn parser_utf8_byte_buffer_streaming_1byte_2byte_3byte_reassembly_invariance() {
             loop {
                 match std::str::from_utf8(&pending) {
                     Ok(valid) => {
-                        for ev in parser.push(valid) {
-                            match ev {
-                                ThinkerStreamEvent::ThinkingDelta(s) => thinking.push_str(&s),
-                                ThinkerStreamEvent::SpeakDelta(s) => speak.push_str(&s),
-                                ThinkerStreamEvent::ToolCall(c) => calls.push(c),
-                            }
-                        }
+                        absorb_parser_events(
+                            parser.push(valid),
+                            &mut thinking,
+                            &mut speak,
+                            &mut calls,
+                        );
                         pending.clear();
                         break;
                     }
@@ -1214,13 +793,12 @@ fn parser_utf8_byte_buffer_streaming_1byte_2byte_3byte_reassembly_invariance() {
                         let up_to = e.valid_up_to();
                         if up_to > 0 {
                             let valid = std::str::from_utf8(&pending[..up_to]).unwrap_or("");
-                            for ev in parser.push(valid) {
-                                match ev {
-                                    ThinkerStreamEvent::ThinkingDelta(s) => thinking.push_str(&s),
-                                    ThinkerStreamEvent::SpeakDelta(s) => speak.push_str(&s),
-                                    ThinkerStreamEvent::ToolCall(c) => calls.push(c),
-                                }
-                            }
+                            absorb_parser_events(
+                                parser.push(valid),
+                                &mut thinking,
+                                &mut speak,
+                                &mut calls,
+                            );
                             pending.drain(..up_to);
                         } else {
                             break;
@@ -1230,13 +808,7 @@ fn parser_utf8_byte_buffer_streaming_1byte_2byte_3byte_reassembly_invariance() {
             }
         }
         assert!(pending.is_empty(), "leftover undecoded bytes");
-        for ev in parser.finish() {
-            match ev {
-                ThinkerStreamEvent::ThinkingDelta(s) => thinking.push_str(&s),
-                ThinkerStreamEvent::SpeakDelta(s) => speak.push_str(&s),
-                ThinkerStreamEvent::ToolCall(c) => calls.push(c),
-            }
-        }
+        absorb_parser_events(parser.finish(), &mut thinking, &mut speak, &mut calls);
         assert_eq!(
             (thinking, speak, calls),
             expected,
@@ -1248,7 +820,7 @@ fn parser_utf8_byte_buffer_streaming_1byte_2byte_3byte_reassembly_invariance() {
 #[test]
 fn parser_nested_json_braces_escaped_quotes_and_angle_brackets_in_tool_call() {
     let payload = r#"Before <tool_call>{"name":"complex_query","arguments":{"a":{"b":[{"c":"escaped \"quote\" \\ and <not_a_tag> {braces}"}]},"n":42}}</tool_call> After."#;
-    let single = collect_parser_chunked(payload, false, payload.chars().count());
+    let single = assert_parser_step_invariance(payload, false, &[1, 2, 7]);
     assert_eq!(single.1, "Before  After.");
     assert_eq!(single.2.len(), 1);
     assert_eq!(single.2[0].name, "complex_query");
@@ -1257,10 +829,6 @@ fn parser_nested_json_braces_escaped_quotes_and_angle_brackets_in_tool_call() {
         "escaped \"quote\" \\ and <not_a_tag> {braces}"
     );
     assert_eq!(single.2[0].arguments["n"], 42);
-
-    for step in [1_usize, 2, 7] {
-        assert_eq!(collect_parser_chunked(payload, false, step), single);
-    }
 }
 
 #[test]
@@ -1274,7 +842,7 @@ fn parser_xml_tool_call_with_nested_json_escaped_quotes_and_cjk_params() {
         "</function>\n",
         "</tool_call>"
     );
-    let single = collect_parser_chunked(payload, false, payload.chars().count());
+    let single = assert_parser_step_invariance(payload, false, &[1, 5, 11]);
     assert_eq!(single.2.len(), 1);
     assert_eq!(single.2[0].name, "search");
     assert_eq!(single.2[0].arguments["filter"]["tags"][0], "中文");
@@ -1284,10 +852,6 @@ fn parser_xml_tool_call_with_nested_json_escaped_quotes_and_cjk_params() {
         serde_json::json!([true, false, null])
     );
     assert_eq!(single.2[0].arguments["note"], "line1\nline2");
-
-    for step in [1_usize, 5, 11] {
-        assert_eq!(collect_parser_chunked(payload, false, step), single);
-    }
 }
 
 #[test]
@@ -1297,7 +861,7 @@ fn parser_partial_and_false_alarm_tag_prefixes_inside_think_and_speak() {
         "<think>inner </ </t </th </thi </thinkx </th🚀 ok</think>\n",
         "tail <tool_calx <function_no_eq"
     );
-    let single = collect_parser_chunked(payload, false, payload.chars().count());
+    let single = assert_parser_step_invariance(payload, false, &[1, 2, 3]);
     assert_eq!(single.0, "inner </ </t </th </thi </thinkx </th🚀 ok");
     assert_eq!(
         single.1,
@@ -1305,10 +869,6 @@ fn parser_partial_and_false_alarm_tag_prefixes_inside_think_and_speak() {
          <function_no_eq"
     );
     assert!(single.2.is_empty());
-
-    for step in [1_usize, 2, 3] {
-        assert_eq!(collect_parser_chunked(payload, false, step), single);
-    }
 }
 
 #[test]
@@ -1320,16 +880,12 @@ fn parser_interleaved_multiple_think_and_tool_call_blocks_with_crlf() {
         "<function=fn2><parameter=k>v</parameter></function>",
         "Speak3."
     );
-    let single = collect_parser_chunked(payload, false, payload.chars().count());
+    let single = assert_parser_step_invariance(payload, false, &[1, 2, 5, 11]);
     assert_eq!(single.0, "step1step2");
     assert_eq!(single.1, "Speak1.Speak2.Speak3.");
     assert_eq!(single.2.len(), 2);
     assert_eq!(single.2[0].name, "fn1");
     assert_eq!(single.2[1].name, "fn2");
-
-    for step in [1_usize, 2, 5, 11] {
-        assert_eq!(collect_parser_chunked(payload, false, step), single);
-    }
 }
 
 #[test]
@@ -1364,31 +920,15 @@ fn parser_unclosed_think_and_unclosed_tool_call_at_eof_recovery() {
 #[test]
 fn chunker_1char_vs_batch_streaming_invariance_bilingual_and_emoji() {
     let text = "Hello world! 这是第一句中文测试，然后第二句包含表情🎉🚀！Final clause: ok.";
-    let run = |input: &str, step: usize| -> Vec<String> {
-        let mut c = SentenceChunker::default();
-        let mut out = Vec::new();
-        let chars: Vec<char> = input.chars().collect();
-        let mut i = 0_usize;
-        while i < chars.len() {
-            let end = (i + step).min(chars.len());
-            let s: String = chars[i..end].iter().collect();
-            out.extend(c.push(&s));
-            i = end;
-        }
-        if let Some(tail) = c.flush() {
-            out.push(tail);
-        }
-        out
-    };
-    let batch = run(text, text.chars().count());
-    assert_eq!(run(text, 1), batch);
-    assert_eq!(run(text, 3), batch);
-    assert_eq!(run(text, 7), batch);
+    let batch = run_chunker_stepped(text, text.chars().count());
+    assert_eq!(run_chunker_stepped(text, 1), batch);
+    assert_eq!(run_chunker_stepped(text, 3), batch);
+    assert_eq!(run_chunker_stepped(text, 7), batch);
 
     // Regression lock (`chunker.rs`): decimal/version numbers like `v3.14` split right after `.`
     // in 1-char streaming wait for lookahead and stay identical to batch chunking.
-    let dec_batch = run("Hello v3.14 world!", 100);
-    let dec_1char = run("Hello v3.14 world!", 1);
+    let dec_batch = run_chunker_stepped("Hello v3.14 world!", 100);
+    let dec_1char = run_chunker_stepped("Hello v3.14 world!", 1);
     assert_eq!(dec_batch, vec!["Hello v3.14 world!"]);
     assert_eq!(dec_1char, dec_batch);
 }
@@ -1452,16 +992,17 @@ fn rolling_stream_128_chunks_trim_before_zero_drift_matches_offline() -> TestRes
                 .unwrap_or_else(|| panic!("chunk {chunk_idx} missing"));
             let valid = hi - keep_from;
             let pad_left = 300 - valid;
-            for m in 0..N_MELS {
-                for dt in 0..valid {
-                    let s_val = win[m * 300 + pad_left + dt];
-                    let o_val = off_mel[m * off_frames + keep_from + dt];
-                    assert!(
-                        (s_val - o_val).abs() < 1e-6,
-                        "drift at chunk={chunk_idx} mel={m} dt={dt}: {s_val} vs {o_val}"
-                    );
-                }
-            }
+            assert_mel_window_close(
+                &win,
+                300,
+                pad_left,
+                valid,
+                &off_mel,
+                off_frames,
+                keep_from,
+                1e-6,
+                &format!("chunk={chunk_idx}"),
+            );
         }
     }
     assert_eq!(stream.samples_seen(), total_samples);
@@ -1500,11 +1041,17 @@ fn rolling_stream_prime_sized_packet_jitter_over_110_chunks_matches_offline() ->
     let win = stream
         .history_window(last_chunk, 300, lo)?
         .unwrap_or_else(|| panic!("missing final chunk"));
-    for m in 0..N_MELS {
-        for dt in 0..300 {
-            assert!((win[m * 300 + dt] - off_mel[m * off_frames + lo + dt]).abs() < 1e-6);
-        }
-    }
+    assert_mel_window_close(
+        &win,
+        300,
+        0,
+        300,
+        &off_mel,
+        off_frames,
+        lo,
+        1e-6,
+        "prime jitter",
+    );
     Ok(())
 }
 
@@ -1758,7 +1305,7 @@ fn security_atd_config_cwe22_paths_corrupt_json_and_all_invalid_numeric_fields()
         Err(FishAtdError::Json(_))
     ));
 
-    let base = tiny_atd_config();
+    let base = compact_atd_config();
     let mut bad_cases = Vec::new();
     // 1. Mismatched audio output_dim != text hidden_size
     let mut c = base.clone();
@@ -1802,7 +1349,7 @@ fn security_thinker_config_cwe22_paths_and_invalid_moe_rope_layer_fields() -> Te
         Err(FishThinkerError::Io(_))
     ));
 
-    let base = tiny_thinker_config();
+    let base = compact_thinker_config();
     let mut bad_cases = Vec::new();
     // 1. Mismatched audio output_dim != text hidden_size
     let mut c = base.clone();
@@ -1875,8 +1422,7 @@ fn security_mel_calibration_cwe22_path_and_non_finite_json_fields() -> TestResul
 
 #[test]
 fn security_prompt_render_extreme_unicode_tools_and_empty_audio_clips() -> TestResult {
-    let tok = Tokenizer::from_bytes(thinker_tokenizer_json().as_bytes())
-        .map_err(|e| format!("tokenizer: {e}"))?;
+    let tok = build_synthetic_tokenizer()?;
     let messages = vec![
         ThinkerMessage::System(String::new()),
         ThinkerMessage::UserAudio {
@@ -1964,708 +1510,37 @@ fn security_duplex_session_update_partial_overwrite_preserves_unspecified_fields
 
 #[cfg(target_os = "macos")]
 mod metal_e2e {
-    use std::{
-        collections::BTreeMap,
-        sync::{
-            Arc, OnceLock,
-            atomic::{AtomicBool, Ordering},
-        },
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
     };
 
     use half::bf16;
-    use safetensors::{Dtype, tensor::TensorView};
-    use tempfile::{TempDir, tempdir};
-    use tensa_core::{Backend, SafetensorsRepo};
+    use tensa_core::Backend;
     use tensa_fish_realtime::{
-        atd::{AtdSessionOptions, AtdStreamingSession, FishAtdError, FishAtdModel, TurnToken},
+        atd::{AtdSessionOptions, AtdStreamingSession, FishAtdError, TurnToken},
         audio_encoder::{
-            CHUNK_OVERHANG_SAMPLES, CHUNK_SAMPLES, FishAudioEncoder, FishAudioError,
-            FishAudioKernels, LogMelSpectrogram, MelCalibration, N_MELS, feat_extract_output_len,
-            frames_available,
+            CHUNK_OVERHANG_SAMPLES, CHUNK_SAMPLES, FishAudioError, LogMelSpectrogram,
+            MelCalibration, feat_extract_output_len, frames_available,
         },
         duplex::{
-            DuplexAction, DuplexPhase, DuplexSession, SentenceChunker, ServerEvent,
-            SessionUpdatePayload, TalkerAudioChunk, WireAudioFormat,
+            DuplexPhase, DuplexSession, SentenceChunker, SessionUpdatePayload, WireAudioFormat,
         },
-        thinker::{
-            FishThinkerError, FishThinkerModel, GenerateOptions, ThinkerCache, ThinkerStreamEvent,
-        },
+        thinker::{FishThinkerError, GenerateOptions, ThinkerCache, ThinkerStreamEvent},
     };
-    use tensa_metal::MetalContext;
-    use tensa_qwen4_backend::Qwen4Kernels;
 
     use super::{
-        TestResult, multi_tone_16k, thinker_tokenizer_json, tiny_atd_config, tiny_thinker_config,
+        common::{
+            TestResult,
+            audio::slice_mel_prefix,
+            ckpt::compact_thinker_config,
+            duplex::{
+                assert_response_done, extract_start_gen, make_multimodal_prompt, talker_chunk,
+            },
+            metal::shared_metal_rig as rig,
+        },
+        multi_tone_16k,
     };
-
-    struct SharedMetalRig {
-        _atd_dir: TempDir,
-        _thinker_dir: TempDir,
-        dev: Arc<MetalContext>,
-        audio_k: FishAudioKernels<MetalContext>,
-        qwen_k: Qwen4Kernels<MetalContext>,
-        atd_model: Arc<FishAtdModel<MetalContext>>,
-        thinker_model: Arc<FishThinkerModel<MetalContext>>,
-        standalone_encoder: FishAudioEncoder<MetalContext>,
-    }
-
-    fn bf16_bytes(count: usize, seed: f32) -> Vec<u8> {
-        let mut out = Vec::with_capacity(count * 2);
-        for i in 0..count {
-            let v = (((i as f32) * 0.019 + seed).sin()) * 0.025;
-            out.extend_from_slice(&bf16::from_f32(v).to_le_bytes());
-        }
-        out
-    }
-
-    fn f32_bytes(count: usize, val: f32) -> Vec<u8> {
-        let mut out = Vec::with_capacity(count * 4);
-        for _ in 0..count {
-            out.extend_from_slice(&val.to_le_bytes());
-        }
-        out
-    }
-
-    fn u32_bytes(count: usize, val: u32) -> Vec<u8> {
-        let mut out = Vec::with_capacity(count * 4);
-        for _ in 0..count {
-            out.extend_from_slice(&val.to_le_bytes());
-        }
-        out
-    }
-
-    fn insert_audio_encoder_tensors(
-        storage: &mut BTreeMap<String, (Dtype, Vec<usize>, Vec<u8>)>,
-        d_model: usize,
-        ds: usize,
-        output_dim: usize,
-    ) {
-        let conv_out_in = ds * 16;
-        let mut add = |name: &str, shape: Vec<usize>, seed: f32| {
-            let elems: usize = shape.iter().product();
-            storage.insert(
-                name.to_owned(),
-                (Dtype::BF16, shape, bf16_bytes(elems, seed)),
-            );
-        };
-        add("audio_encoder.conv2d1.weight", vec![ds, 1, 3, 3], 0.1);
-        add("audio_encoder.conv2d1.bias", vec![ds], 0.2);
-        add("audio_encoder.conv2d2.weight", vec![ds, ds, 3, 3], 0.3);
-        add("audio_encoder.conv2d2.bias", vec![ds], 0.4);
-        add("audio_encoder.conv2d3.weight", vec![ds, ds, 3, 3], 0.5);
-        add("audio_encoder.conv2d3.bias", vec![ds], 0.6);
-        add(
-            "audio_encoder.conv_out.weight",
-            vec![d_model, conv_out_in],
-            0.7,
-        );
-        add(
-            "audio_encoder.layers.0.self_attn_layer_norm.weight",
-            vec![d_model],
-            0.8,
-        );
-        add(
-            "audio_encoder.layers.0.self_attn_layer_norm.bias",
-            vec![d_model],
-            0.9,
-        );
-        add(
-            "audio_encoder.layers.0.self_attn.q_proj.weight",
-            vec![d_model, d_model],
-            1.0,
-        );
-        add(
-            "audio_encoder.layers.0.self_attn.q_proj.bias",
-            vec![d_model],
-            1.1,
-        );
-        add(
-            "audio_encoder.layers.0.self_attn.k_proj.weight",
-            vec![d_model, d_model],
-            1.2,
-        );
-        add(
-            "audio_encoder.layers.0.self_attn.k_proj.bias",
-            vec![d_model],
-            1.3,
-        );
-        add(
-            "audio_encoder.layers.0.self_attn.v_proj.weight",
-            vec![d_model, d_model],
-            1.4,
-        );
-        add(
-            "audio_encoder.layers.0.self_attn.v_proj.bias",
-            vec![d_model],
-            1.5,
-        );
-        add(
-            "audio_encoder.layers.0.self_attn.out_proj.weight",
-            vec![d_model, d_model],
-            1.6,
-        );
-        add(
-            "audio_encoder.layers.0.self_attn.out_proj.bias",
-            vec![d_model],
-            1.7,
-        );
-        add(
-            "audio_encoder.layers.0.final_layer_norm.weight",
-            vec![d_model],
-            1.8,
-        );
-        add(
-            "audio_encoder.layers.0.final_layer_norm.bias",
-            vec![d_model],
-            1.9,
-        );
-        add("audio_encoder.layers.0.fc1.weight", vec![256, d_model], 2.0);
-        add("audio_encoder.layers.0.fc1.bias", vec![256], 2.1);
-        add("audio_encoder.layers.0.fc2.weight", vec![d_model, 256], 2.2);
-        add("audio_encoder.layers.0.fc2.bias", vec![d_model], 2.3);
-        add("audio_encoder.ln_post.weight", vec![d_model], 2.4);
-        add("audio_encoder.ln_post.bias", vec![d_model], 2.5);
-        add("audio_encoder.proj1.weight", vec![d_model, d_model], 2.6);
-        add("audio_encoder.proj1.bias", vec![d_model], 2.7);
-        add("audio_encoder.proj2.weight", vec![output_dim, d_model], 2.8);
-        add("audio_encoder.proj2.bias", vec![output_dim], 2.9);
-    }
-
-    fn write_safetensors(dir: &TempDir, storage: &BTreeMap<String, (Dtype, Vec<usize>, Vec<u8>)>) {
-        let views: BTreeMap<String, TensorView<'_>> = storage
-            .iter()
-            .map(|(k, (dt, shape, bytes))| {
-                let tv = TensorView::new(*dt, shape.clone(), bytes)
-                    .unwrap_or_else(|e| panic!("TensorView {k}: {e}"));
-                (k.clone(), tv)
-            })
-            .collect();
-        safetensors::serialize_to_file(&views, None, &dir.path().join("model.safetensors"))
-            .unwrap_or_else(|e| panic!("serialize safetensors: {e}"));
-    }
-
-    fn build_atd_dir() -> TempDir {
-        let dir = tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
-        let cfg = tiny_atd_config();
-        std::fs::write(
-            dir.path().join("config.json"),
-            serde_json::to_string_pretty(&cfg).unwrap_or_else(|e| panic!("{e}")),
-        )
-        .unwrap_or_else(|e| panic!("{e}"));
-
-        let hidden = cfg.text_config.hidden_size;
-        let inter = cfg.text_config.intermediate_size;
-        let vocab = cfg.text_config.vocab_size;
-
-        let mut storage = BTreeMap::new();
-        insert_audio_encoder_tensors(&mut storage, 128, 8, hidden);
-        let add = |s: &mut BTreeMap<String, (Dtype, Vec<usize>, Vec<u8>)>,
-                   name: &str,
-                   shape: Vec<usize>,
-                   seed: f32| {
-            let elems: usize = shape.iter().product();
-            s.insert(
-                name.to_owned(),
-                (Dtype::BF16, shape, bf16_bytes(elems, seed)),
-            );
-        };
-
-        let mut embed = bf16_bytes(vocab * hidden, 3.0);
-        for c in 0..hidden {
-            let p_val = bf16::from_f32(0.5 * ((c as f32) * 0.1).cos()).to_le_bytes();
-            let i_val = bf16::from_f32(-0.5 * ((c as f32) * 0.1).sin()).to_le_bytes();
-            let po = (10 * hidden + c) * 2;
-            let io = (11 * hidden + c) * 2;
-            embed[po..po + 2].copy_from_slice(&p_val);
-            embed[io..io + 2].copy_from_slice(&i_val);
-        }
-        storage.insert(
-            "model.language_model.embed_tokens.weight".to_owned(),
-            (Dtype::BF16, vec![vocab, hidden], embed),
-        );
-        add(
-            &mut storage,
-            "model.language_model.norm.weight",
-            vec![hidden],
-            3.1,
-        );
-
-        let qkv_dim = (2 * 2 + 4) * 128;
-        let z_dim = 4 * 128;
-        add(
-            &mut storage,
-            "model.language_model.layers.0.input_layernorm.weight",
-            vec![hidden],
-            3.2,
-        );
-        add(
-            &mut storage,
-            "model.language_model.layers.0.linear_attn.in_proj_qkv.weight",
-            vec![qkv_dim, hidden],
-            3.3,
-        );
-        add(
-            &mut storage,
-            "model.language_model.layers.0.linear_attn.in_proj_z.weight",
-            vec![z_dim, hidden],
-            3.4,
-        );
-        add(
-            &mut storage,
-            "model.language_model.layers.0.linear_attn.in_proj_b.weight",
-            vec![4, hidden],
-            3.5,
-        );
-        add(
-            &mut storage,
-            "model.language_model.layers.0.linear_attn.in_proj_a.weight",
-            vec![4, hidden],
-            3.6,
-        );
-        add(
-            &mut storage,
-            "model.language_model.layers.0.linear_attn.conv1d.weight",
-            vec![qkv_dim, 1, 4],
-            3.7,
-        );
-        storage.insert(
-            "model.language_model.layers.0.linear_attn.A_log".to_owned(),
-            (Dtype::F32, vec![4], f32_bytes(4, 0.0)),
-        );
-        add(
-            &mut storage,
-            "model.language_model.layers.0.linear_attn.dt_bias",
-            vec![4],
-            3.8,
-        );
-        add(
-            &mut storage,
-            "model.language_model.layers.0.linear_attn.norm.weight",
-            vec![128],
-            3.9,
-        );
-        add(
-            &mut storage,
-            "model.language_model.layers.0.linear_attn.out_proj.weight",
-            vec![hidden, z_dim],
-            4.0,
-        );
-        add(
-            &mut storage,
-            "model.language_model.layers.0.post_attention_layernorm.weight",
-            vec![hidden],
-            4.1,
-        );
-        add(
-            &mut storage,
-            "model.language_model.layers.0.mlp.gate_proj.weight",
-            vec![inter, hidden],
-            4.2,
-        );
-        add(
-            &mut storage,
-            "model.language_model.layers.0.mlp.up_proj.weight",
-            vec![inter, hidden],
-            4.3,
-        );
-        add(
-            &mut storage,
-            "model.language_model.layers.0.mlp.down_proj.weight",
-            vec![hidden, inter],
-            4.4,
-        );
-
-        add(
-            &mut storage,
-            "model.language_model.layers.1.input_layernorm.weight",
-            vec![hidden],
-            4.5,
-        );
-        add(
-            &mut storage,
-            "model.language_model.layers.1.self_attn.q_proj.weight",
-            vec![4 * 256 * 2, hidden],
-            4.6,
-        );
-        add(
-            &mut storage,
-            "model.language_model.layers.1.self_attn.k_proj.weight",
-            vec![2 * 256, hidden],
-            4.7,
-        );
-        add(
-            &mut storage,
-            "model.language_model.layers.1.self_attn.v_proj.weight",
-            vec![2 * 256, hidden],
-            4.8,
-        );
-        add(
-            &mut storage,
-            "model.language_model.layers.1.self_attn.q_norm.weight",
-            vec![256],
-            4.9,
-        );
-        add(
-            &mut storage,
-            "model.language_model.layers.1.self_attn.k_norm.weight",
-            vec![256],
-            5.0,
-        );
-        add(
-            &mut storage,
-            "model.language_model.layers.1.self_attn.o_proj.weight",
-            vec![hidden, 4 * 256],
-            5.1,
-        );
-        add(
-            &mut storage,
-            "model.language_model.layers.1.post_attention_layernorm.weight",
-            vec![hidden],
-            5.2,
-        );
-        add(
-            &mut storage,
-            "model.language_model.layers.1.mlp.gate_proj.weight",
-            vec![inter, hidden],
-            5.3,
-        );
-        add(
-            &mut storage,
-            "model.language_model.layers.1.mlp.up_proj.weight",
-            vec![inter, hidden],
-            5.4,
-        );
-        add(
-            &mut storage,
-            "model.language_model.layers.1.mlp.down_proj.weight",
-            vec![hidden, inter],
-            5.5,
-        );
-
-        write_safetensors(&dir, &storage);
-        dir
-    }
-
-    fn build_thinker_dir() -> TempDir {
-        let dir = tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
-        let cfg = tiny_thinker_config();
-        std::fs::write(
-            dir.path().join("config.json"),
-            serde_json::to_string_pretty(&cfg).unwrap_or_else(|e| panic!("{e}")),
-        )
-        .unwrap_or_else(|e| panic!("{e}"));
-        std::fs::write(dir.path().join("tokenizer.json"), thinker_tokenizer_json())
-            .unwrap_or_else(|e| panic!("{e}"));
-
-        let hidden = cfg.text_config.hidden_size;
-        let vocab = cfg.text_config.vocab_size;
-        let num_experts = cfg.text_config.num_experts;
-        let moe_inter = cfg.text_config.moe_intermediate_size;
-        let shared_inter = cfg.text_config.shared_expert_intermediate_size;
-
-        let mut storage = BTreeMap::new();
-        insert_audio_encoder_tensors(&mut storage, 128, 8, hidden);
-        let add_bf16 = |s: &mut BTreeMap<String, (Dtype, Vec<usize>, Vec<u8>)>,
-                        name: &str,
-                        shape: Vec<usize>,
-                        seed: f32| {
-            let elems: usize = shape.iter().product();
-            s.insert(
-                name.to_owned(),
-                (Dtype::BF16, shape, bf16_bytes(elems, seed)),
-            );
-        };
-
-        let lm = "language_model.model";
-        add_bf16(
-            &mut storage,
-            &format!("{lm}.embed_tokens.weight"),
-            vec![vocab, hidden],
-            3.0,
-        );
-        add_bf16(
-            &mut storage,
-            &format!("{lm}.norm.weight"),
-            vec![hidden],
-            3.1,
-        );
-        add_bf16(
-            &mut storage,
-            "language_model.lm_head.weight",
-            vec![vocab, hidden],
-            3.2,
-        );
-
-        let add_moe =
-            |s: &mut BTreeMap<String, (Dtype, Vec<usize>, Vec<u8>)>, lp: &str, seed: f32| {
-                add_bf16(
-                    s,
-                    &format!("{lp}.mlp.gate.weight"),
-                    vec![num_experts, hidden],
-                    seed,
-                );
-                s.insert(
-                    format!("{lp}.mlp.switch_mlp.gate_proj.weight"),
-                    (
-                        Dtype::U32,
-                        vec![num_experts, moe_inter, hidden / 8],
-                        u32_bytes(num_experts * moe_inter * (hidden / 8), 0x8888_8888),
-                    ),
-                );
-                add_bf16(
-                    s,
-                    &format!("{lp}.mlp.switch_mlp.gate_proj.scales"),
-                    vec![num_experts, moe_inter, hidden / 64],
-                    seed + 0.1,
-                );
-                add_bf16(
-                    s,
-                    &format!("{lp}.mlp.switch_mlp.gate_proj.biases"),
-                    vec![num_experts, moe_inter, hidden / 64],
-                    seed + 0.2,
-                );
-                s.insert(
-                    format!("{lp}.mlp.switch_mlp.up_proj.weight"),
-                    (
-                        Dtype::U32,
-                        vec![num_experts, moe_inter, hidden / 8],
-                        u32_bytes(num_experts * moe_inter * (hidden / 8), 0x7777_7777),
-                    ),
-                );
-                add_bf16(
-                    s,
-                    &format!("{lp}.mlp.switch_mlp.up_proj.scales"),
-                    vec![num_experts, moe_inter, hidden / 64],
-                    seed + 0.3,
-                );
-                add_bf16(
-                    s,
-                    &format!("{lp}.mlp.switch_mlp.up_proj.biases"),
-                    vec![num_experts, moe_inter, hidden / 64],
-                    seed + 0.4,
-                );
-                s.insert(
-                    format!("{lp}.mlp.switch_mlp.down_proj.weight"),
-                    (
-                        Dtype::U32,
-                        vec![num_experts, hidden, moe_inter / 8],
-                        u32_bytes(num_experts * hidden * (moe_inter / 8), 0x6666_6666),
-                    ),
-                );
-                add_bf16(
-                    s,
-                    &format!("{lp}.mlp.switch_mlp.down_proj.scales"),
-                    vec![num_experts, hidden, moe_inter / 64],
-                    seed + 0.5,
-                );
-                add_bf16(
-                    s,
-                    &format!("{lp}.mlp.switch_mlp.down_proj.biases"),
-                    vec![num_experts, hidden, moe_inter / 64],
-                    seed + 0.6,
-                );
-                add_bf16(
-                    s,
-                    &format!("{lp}.mlp.shared_expert.gate_proj.weight"),
-                    vec![shared_inter, hidden],
-                    seed + 0.7,
-                );
-                add_bf16(
-                    s,
-                    &format!("{lp}.mlp.shared_expert.up_proj.weight"),
-                    vec![shared_inter, hidden],
-                    seed + 0.8,
-                );
-                add_bf16(
-                    s,
-                    &format!("{lp}.mlp.shared_expert.down_proj.weight"),
-                    vec![hidden, shared_inter],
-                    seed + 0.9,
-                );
-                add_bf16(
-                    s,
-                    &format!("{lp}.mlp.shared_expert_gate.weight"),
-                    vec![1, hidden],
-                    seed + 1.0,
-                );
-            };
-
-        let l0 = format!("{lm}.layers.0");
-        let qkv_dim = (2 * 2 + 4) * 128;
-        let z_dim = 4 * 128;
-        add_bf16(
-            &mut storage,
-            &format!("{l0}.input_layernorm.weight"),
-            vec![hidden],
-            4.0,
-        );
-        add_bf16(
-            &mut storage,
-            &format!("{l0}.linear_attn.in_proj_qkv.weight"),
-            vec![qkv_dim, hidden],
-            4.1,
-        );
-        add_bf16(
-            &mut storage,
-            &format!("{l0}.linear_attn.in_proj_z.weight"),
-            vec![z_dim, hidden],
-            4.2,
-        );
-        add_bf16(
-            &mut storage,
-            &format!("{l0}.linear_attn.in_proj_b.weight"),
-            vec![4, hidden],
-            4.3,
-        );
-        add_bf16(
-            &mut storage,
-            &format!("{l0}.linear_attn.in_proj_a.weight"),
-            vec![4, hidden],
-            4.4,
-        );
-        add_bf16(
-            &mut storage,
-            &format!("{l0}.linear_attn.conv1d.weight"),
-            vec![qkv_dim, 1, 4],
-            4.5,
-        );
-        storage.insert(
-            format!("{l0}.linear_attn.A_log"),
-            (Dtype::F32, vec![4], f32_bytes(4, 0.0)),
-        );
-        add_bf16(
-            &mut storage,
-            &format!("{l0}.linear_attn.dt_bias"),
-            vec![4],
-            4.6,
-        );
-        add_bf16(
-            &mut storage,
-            &format!("{l0}.linear_attn.norm.weight"),
-            vec![128],
-            4.7,
-        );
-        add_bf16(
-            &mut storage,
-            &format!("{l0}.linear_attn.out_proj.weight"),
-            vec![hidden, z_dim],
-            4.8,
-        );
-        add_bf16(
-            &mut storage,
-            &format!("{l0}.post_attention_layernorm.weight"),
-            vec![hidden],
-            4.9,
-        );
-        add_moe(&mut storage, &l0, 5.0);
-
-        let l1 = format!("{lm}.layers.1");
-        add_bf16(
-            &mut storage,
-            &format!("{l1}.input_layernorm.weight"),
-            vec![hidden],
-            6.0,
-        );
-        add_bf16(
-            &mut storage,
-            &format!("{l1}.self_attn.q_proj.weight"),
-            vec![4 * 256 * 2, hidden],
-            6.1,
-        );
-        add_bf16(
-            &mut storage,
-            &format!("{l1}.self_attn.k_proj.weight"),
-            vec![2 * 256, hidden],
-            6.2,
-        );
-        add_bf16(
-            &mut storage,
-            &format!("{l1}.self_attn.v_proj.weight"),
-            vec![2 * 256, hidden],
-            6.3,
-        );
-        add_bf16(
-            &mut storage,
-            &format!("{l1}.self_attn.q_norm.weight"),
-            vec![256],
-            6.4,
-        );
-        add_bf16(
-            &mut storage,
-            &format!("{l1}.self_attn.k_norm.weight"),
-            vec![256],
-            6.5,
-        );
-        add_bf16(
-            &mut storage,
-            &format!("{l1}.self_attn.o_proj.weight"),
-            vec![hidden, 4 * 256],
-            6.6,
-        );
-        add_bf16(
-            &mut storage,
-            &format!("{l1}.post_attention_layernorm.weight"),
-            vec![hidden],
-            6.7,
-        );
-        add_moe(&mut storage, &l1, 7.0);
-
-        write_safetensors(&dir, &storage);
-        dir
-    }
-
-    fn rig() -> &'static SharedMetalRig {
-        static RIG: OnceLock<SharedMetalRig> = OnceLock::new();
-        RIG.get_or_init(|| {
-            let atd_dir = build_atd_dir();
-            let thinker_dir = build_thinker_dir();
-            let dev = Arc::new(MetalContext::new().unwrap_or_else(|e| panic!("MetalContext: {e}")));
-            let audio_k = FishAudioKernels::load(dev.as_ref()).unwrap_or_else(|e| panic!("{e}"));
-            let qwen_k = Qwen4Kernels::load(dev.as_ref()).unwrap_or_else(|e| panic!("{e}"));
-            let atd_model = Arc::new(
-                FishAtdModel::load(Arc::clone(&dev), atd_dir.path())
-                    .unwrap_or_else(|e| panic!("atd load: {e}")),
-            );
-            let thinker_model = Arc::new(
-                FishThinkerModel::load(Arc::clone(&dev), thinker_dir.path())
-                    .unwrap_or_else(|e| panic!("thinker load: {e}")),
-            );
-            let repo = SafetensorsRepo::open(atd_dir.path()).unwrap_or_else(|e| panic!("{e}"));
-            let standalone_encoder = FishAudioEncoder::load(
-                dev.as_ref(),
-                &repo,
-                tiny_atd_config().audio_encoder_config,
-                "audio_encoder",
-            )
-            .unwrap_or_else(|e| panic!("encoder load: {e}"));
-
-            SharedMetalRig {
-                _atd_dir: atd_dir,
-                _thinker_dir: thinker_dir,
-                dev,
-                audio_k,
-                qwen_k,
-                atd_model,
-                thinker_model,
-                standalone_encoder,
-            }
-        })
-    }
-
-    fn make_multimodal_prompt(clips: &[&[f32]]) -> Vec<u32> {
-        let mut prompt = vec![1_u32, 4];
-        for (idx, clip) in clips.iter().enumerate() {
-            let n_audio = feat_extract_output_len(frames_available(clip.len()));
-            prompt.push(48);
-            prompt.extend(std::iter::repeat_n(50_u32, n_audio));
-            prompt.push(49);
-            if idx + 1 < clips.len() {
-                prompt.extend_from_slice(&[6, 7]);
-            }
-        }
-        prompt.extend_from_slice(&[2, 1, 5]);
-        prompt
-    }
 
     #[test]
     fn e2e_metal_thinker_audio_text_splice_parity_across_chunk_boundaries() -> TestResult {
@@ -2673,7 +1548,7 @@ mod metal_e2e {
         let clip_a = multi_tone_16k(8_000);
         let clip_b = multi_tone_16k(6_400);
         let prompt = make_multimodal_prompt(&[&clip_a, &clip_b]);
-        let tc = &tiny_thinker_config().text_config;
+        let tc = &compact_thinker_config().text_config;
 
         let cancel = AtomicBool::new(false);
         let opts = GenerateOptions {
@@ -3320,17 +2195,8 @@ mod metal_e2e {
         let pcm = multi_tone_16k(50_000); // > 300 frames
         let (full_mel, n_frames) = mel.forward_mel_major(&pcm)?;
 
-        let slice_mel = |len: usize| -> Vec<f32> {
-            let mut buf = vec![0.0_f32; N_MELS * len];
-            for m in 0..N_MELS {
-                buf[m * len..(m + 1) * len]
-                    .copy_from_slice(&full_mel[m * n_frames..m * n_frames + len]);
-            }
-            buf
-        };
-
         for &len in &[32_usize, 64, 100, 150, 300] {
-            let m = slice_mel(len);
+            let m = slice_mel_prefix(&full_mel, n_frames, len);
             let enc = r.standalone_encoder.encode_mel_segments(
                 r.dev.as_ref(),
                 &r.audio_k,
@@ -3356,7 +2222,7 @@ mod metal_e2e {
 
         // Packed heterogeneous multi-segment batch [32, 64, 100].
         let total = 32 + 64 + 100;
-        let packed = slice_mel(total);
+        let packed = slice_mel_prefix(&full_mel, n_frames, total);
         let enc_multi = r.standalone_encoder.encode_mel_segments(
             r.dev.as_ref(),
             &r.audio_k,
@@ -3395,38 +2261,21 @@ mod metal_e2e {
         let _ = atd.step(&chunks1[0], duplex.is_assistant_playing())?;
 
         let a_eager = duplex.on_atd_token(TurnToken::EvEager);
-        let cancel1 = a_eager
-            .iter()
-            .find_map(|a| match a {
-                DuplexAction::StartGeneration { cancel, .. } => Some(Arc::clone(cancel)),
-                _ => None,
-            })
-            .unwrap_or_else(|| panic!("turn 1 eager missing"));
+        let cancel1 = extract_start_gen(&a_eager).cancel;
         let _ = duplex.on_atd_token(TurnToken::EvResumed);
         assert!(cancel1.load(Ordering::Acquire));
         assert_eq!(duplex.phase(), DuplexPhase::UserSpeaking);
 
         // Turn 2: EvEager -> Thinker Metal decode -> EvTurnEnd promotion -> completed.
         let a_e2 = duplex.on_atd_token(TurnToken::EvEager);
-        let (g2, audio2, cancel2) = a_e2
-            .iter()
-            .find_map(|a| match a {
-                DuplexAction::StartGeneration {
-                    generation_id,
-                    caller_audio_16k,
-                    cancel,
-                    ..
-                } => Some((*generation_id, caller_audio_16k.clone(), Arc::clone(cancel))),
-                _ => None,
-            })
-            .unwrap_or_else(|| panic!("turn 2 eager missing"));
-        let p2 = if frames_available(audio2.len()) > 0 {
-            make_multimodal_prompt(&[audio2.as_slice()])
+        let gen2 = extract_start_gen(&a_e2);
+        let p2 = if frames_available(gen2.caller_audio_16k.len()) > 0 {
+            make_multimodal_prompt(&[gen2.caller_audio_16k.as_slice()])
         } else {
             vec![1, 4, 6, 2, 1, 5]
         };
-        let clips2: Vec<&[f32]> = if frames_available(audio2.len()) > 0 {
-            vec![audio2.as_slice()]
+        let clips2: Vec<&[f32]> = if frames_available(gen2.caller_audio_16k.len()) > 0 {
+            vec![gen2.caller_audio_16k.as_slice()]
         } else {
             Vec::new()
         };
@@ -3439,20 +2288,21 @@ mod metal_e2e {
                 max_new_tokens: 3,
                 ..GenerateOptions::default()
             },
-            &cancel2,
+            &gen2.cancel,
             |ev| {
                 if let ThinkerStreamEvent::SpeakDelta(s) = ev {
                     let _ = chunker.push(&s);
                 }
             },
         )?;
-        let _ = duplex.on_talker_chunk(TalkerAudioChunk {
-            generation_id: g2,
-            sentence_text: Some("Promoted reply.".to_owned()),
-            pcm_24k: vec![0.1; 1_200],
-            is_sentence_end: true,
-        });
-        let _ = duplex.on_generation_complete(g2);
+        let _ = duplex.on_talker_chunk(talker_chunk(
+            gen2.generation_id,
+            Some("Promoted reply."),
+            1_200,
+            0.1,
+            true,
+        ));
+        let _ = duplex.on_generation_complete(gen2.generation_id);
         let _ = duplex.on_atd_token(TurnToken::EvTurnEnd);
         assert_eq!(duplex.phase(), DuplexPhase::Idle);
 
@@ -3463,57 +2313,28 @@ mod metal_e2e {
         });
         let _ = duplex.on_atd_token(TurnToken::EvTaken);
         let a3 = duplex.on_atd_token(TurnToken::EvTurnEnd);
-        let g3 = a3
-            .iter()
-            .find_map(|a| match a {
-                DuplexAction::StartGeneration { generation_id, .. } => Some(*generation_id),
-                _ => None,
-            })
-            .unwrap_or(0);
-        let _ = duplex.on_talker_chunk(TalkerAudioChunk {
-            generation_id: g3,
-            sentence_text: Some("Interrupted ulaw sentence.".to_owned()),
-            pcm_24k: vec![0.1; 4_800],
-            is_sentence_end: true,
-        });
+        let g3 = extract_start_gen(&a3).generation_id;
+        let _ = duplex.on_talker_chunk(talker_chunk(
+            g3,
+            Some("Interrupted ulaw sentence."),
+            4_800,
+            0.1,
+            true,
+        ));
         let (chunks3, _) = duplex.ingest_caller_audio(&vec![0.05_f32; 7_680]);
         assert_eq!(chunks3.len(), 1);
         let _ = atd.step(&chunks3[0], duplex.is_assistant_playing())?;
         let barge = duplex.on_atd_token(TurnToken::EvTaken);
-        assert!(barge.iter().any(|a| matches!(
-            a,
-            DuplexAction::SendEvent(ServerEvent::ResponseDone {
-                status: "cancelled",
-                ..
-            })
-        )));
+        let _ = assert_response_done(&barge, "cancelled", None);
 
         // Turn 4: Clean recovery after barge-in + cache reset.
         thinker_cache.reset(r.dev.as_ref())?;
         let a4 = duplex.on_atd_token(TurnToken::EvTurnEnd);
-        let g4 = a4
-            .iter()
-            .find_map(|a| match a {
-                DuplexAction::StartGeneration { generation_id, .. } => Some(*generation_id),
-                _ => None,
-            })
-            .unwrap_or(0);
-        let _ = duplex.on_talker_chunk(TalkerAudioChunk {
-            generation_id: g4,
-            sentence_text: Some("Clean finish.".to_owned()),
-            pcm_24k: vec![0.1; 960],
-            is_sentence_end: true,
-        });
+        let g4 = extract_start_gen(&a4).generation_id;
+        let _ = duplex.on_talker_chunk(talker_chunk(g4, Some("Clean finish."), 960, 0.1, true));
         let done4 = duplex.on_generation_complete(g4);
         assert_eq!(duplex.phase(), DuplexPhase::Idle);
-        assert!(done4.iter().any(|a| matches!(
-            a,
-            DuplexAction::SendEvent(ServerEvent::ResponseDone {
-                status: "completed",
-                heard_transcript,
-                ..
-            }) if heard_transcript == "Clean finish."
-        )));
+        let _ = assert_response_done(&done4, "completed", Some("Clean finish."));
         Ok(())
     }
 

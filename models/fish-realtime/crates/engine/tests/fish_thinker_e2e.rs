@@ -11,166 +11,22 @@
 #![warn(rust_2024_compatibility, missing_docs, missing_debug_implementations)]
 #![allow(clippy::disallowed_methods)]
 
+mod common;
+
+use common::{
+    TestResult,
+    ckpt::{build_synthetic_tokenizer, compact_thinker_config},
+    collect_parsed_chunks as collect_parsed, collect_parser_chunked,
+};
 use serde_json::json;
 use tensa_fish_realtime::{
-    audio_encoder::{FishAudioEncoderConfig, feat_extract_output_len, frames_available},
+    audio_encoder::{feat_extract_output_len, frames_available},
     thinker::{
         AUDIO_END_TOKEN_ID, AUDIO_START_TOKEN_ID, DEFAULT_PREFILL_CHUNK, FishThinkerConfig,
-        FishThinkerError, FishThinkerTextConfig, GenerateOptions, ParsedToolCall, ThinkerMessage,
-        ThinkerRopeParams, ThinkerStreamEvent, ThinkerStreamParser, render_thinker_prompt,
+        FishThinkerError, GenerateOptions, ParsedToolCall, ThinkerMessage, ThinkerStreamEvent,
+        ThinkerStreamParser, render_thinker_prompt,
     },
 };
-use tokenizers::Tokenizer;
-
-type TestResult = Result<(), Box<dyn std::error::Error>>;
-
-fn build_synthetic_tokenizer() -> Result<Tokenizer, Box<dyn std::error::Error>> {
-    let specials = [
-        ("<unk>", 0_u32),
-        ("<|im_start|>", 1),
-        ("<|im_end|>", 2),
-        ("<|audio_start|>", 48),
-        ("<|audio_end|>", 49),
-        ("<|audio_pad|>", 50),
-        ("<think>", 51),
-        ("</think>", 52),
-        ("<tool_call>", 53),
-        ("</tool_call>", 54),
-        ("<|pad|>", 62),
-        ("<|eos|>", 63),
-    ];
-    let mut vocab = serde_json::Map::new();
-    for &(tok, id) in &specials {
-        vocab.insert(tok.to_owned(), json!(id));
-    }
-    let words = [
-        ("system", 3_u32),
-        ("user", 4),
-        ("assistant", 5),
-        ("hello", 6),
-        ("world", 7),
-        ("weather", 8),
-        ("sunny", 9),
-        ("today", 10),
-        ("ok", 11),
-        ("check", 12),
-    ];
-    for &(tok, id) in &words {
-        vocab.insert(tok.to_owned(), json!(id));
-    }
-    for id in 13..48_u32 {
-        vocab.insert(format!("w{id}"), json!(id));
-    }
-    for id in 55..62_u32 {
-        vocab.insert(format!("w{id}"), json!(id));
-    }
-    let added: Vec<serde_json::Value> = specials
-        .iter()
-        .map(|&(tok, id)| {
-            json!({
-                "id": id,
-                "content": tok,
-                "single_word": false,
-                "lstrip": false,
-                "rstrip": false,
-                "normalized": false,
-                "special": true
-            })
-        })
-        .collect();
-    let raw = json!({
-        "version": "1.0",
-        "truncation": null,
-        "padding": null,
-        "added_tokens": added,
-        "normalizer": null,
-        "pre_tokenizer": { "type": "WhitespaceSplit" },
-        "post_processor": null,
-        "decoder": null,
-        "model": {
-            "type": "WordLevel",
-            "vocab": vocab,
-            "unk_token": "<unk>"
-        }
-    })
-    .to_string();
-    Ok(Tokenizer::from_bytes(raw.as_bytes()).map_err(|e| format!("tokenizer build: {e}"))?)
-}
-
-fn collect_parsed(
-    start_in_thinking: bool,
-    chunks: &[&str],
-) -> (String, String, Vec<ParsedToolCall>) {
-    let mut p = ThinkerStreamParser::new_with_thinking(start_in_thinking);
-    let mut thinking = String::new();
-    let mut speak = String::new();
-    let mut tools = Vec::new();
-    let mut absorb = |evs: Vec<ThinkerStreamEvent>| {
-        for ev in evs {
-            match ev {
-                ThinkerStreamEvent::ThinkingDelta(s) => thinking.push_str(&s),
-                ThinkerStreamEvent::SpeakDelta(s) => speak.push_str(&s),
-                ThinkerStreamEvent::ToolCall(tc) => tools.push(tc),
-            }
-        }
-    };
-    for &ch in chunks {
-        absorb(p.push(ch));
-    }
-    absorb(p.finish());
-    (thinking, speak, tools)
-}
-
-fn valid_compact_thinker_config() -> FishThinkerConfig {
-    FishThinkerConfig {
-        audio_encoder_config: FishAudioEncoderConfig {
-            num_mel_bins: 128,
-            d_model: 128,
-            encoder_layers: 1,
-            encoder_attention_heads: 2,
-            encoder_ffn_dim: 256,
-            downsample_hidden_size: 8,
-            output_dim: 256,
-            proj_hidden_dim: Some(128),
-            n_window: 50,
-            n_window_infer: 800,
-            max_source_positions: 4096,
-            pe_mode: "rope".to_owned(),
-            rope_base: 10_000,
-            attention_segment_mode: "sample".to_owned(),
-            attention_window_size: Some([255, 0]),
-            first_layer_attention_window_size: None,
-            conv_block_limit: 500,
-            scale_embedding: false,
-        },
-        text_config: FishThinkerTextConfig {
-            hidden_size: 256,
-            num_hidden_layers: 2,
-            num_attention_heads: 4,
-            num_key_value_heads: 2,
-            head_dim: 256,
-            vocab_size: 64,
-            layer_types: vec!["linear_attention".to_owned(), "full_attention".to_owned()],
-            linear_num_key_heads: 2,
-            linear_num_value_heads: 4,
-            linear_key_head_dim: 128,
-            linear_value_head_dim: 128,
-            linear_conv_kernel_dim: 4,
-            num_experts: 32,
-            num_experts_per_tok: 8,
-            moe_intermediate_size: 128,
-            shared_expert_intermediate_size: 128,
-            attn_output_gate: true,
-            layernorm_zero_centered_gamma: true,
-            rms_norm_eps: 1e-6,
-            rope_parameters: ThinkerRopeParams::default(),
-            tie_word_embeddings: false,
-        },
-        audio_pad_token_id: 50,
-        eos_token_id: 63,
-        pad_token_id: 62,
-    }
-}
 
 // ============================================================================
 // A. ThinkerStreamParser Regression Locks, Edge Cases & UTF-8 (8)
@@ -199,27 +55,12 @@ fn e2e_parser_post_think_newline_stripping_across_1char_2char_and_random_splits(
         assert_eq!(bt, exp_think);
         assert_eq!(bs, exp_speak);
 
-        // 1-char streaming.
-        let chars_owned: Vec<String> = raw.chars().map(|c| c.to_string()).collect();
-        let chars_ref: Vec<&str> = chars_owned.iter().map(String::as_str).collect();
-        let (t1, s1, _) = collect_parsed(true, &chars_ref);
+        // 1-char and 2-char streaming.
+        let (t1, s1, _) = collect_parser_chunked(raw, true, 1);
         assert_eq!(t1, exp_think, "1-char thinking mismatch on {raw:?}");
         assert_eq!(s1, exp_speak, "1-char speak mismatch on {raw:?}");
 
-        // 2-char streaming.
-        let mut chunks2: Vec<String> = Vec::new();
-        let mut cur = String::new();
-        for ch in raw.chars() {
-            cur.push(ch);
-            if cur.chars().count() == 2 {
-                chunks2.push(std::mem::take(&mut cur));
-            }
-        }
-        if !cur.is_empty() {
-            chunks2.push(cur);
-        }
-        let ref2: Vec<&str> = chunks2.iter().map(String::as_str).collect();
-        let (t2, s2, _) = collect_parsed(true, &ref2);
+        let (t2, s2, _) = collect_parser_chunked(raw, true, 2);
         assert_eq!(t2, exp_think);
         assert_eq!(s2, exp_speak);
 
@@ -274,9 +115,7 @@ fn e2e_parser_xml_tool_call_all_param_types_and_multiline_strings() {
         "</function>\n",
         "</tool_call>"
     );
-    let chars: Vec<String> = raw.chars().map(|c| c.to_string()).collect();
-    let refs: Vec<&str> = chars.iter().map(String::as_str).collect();
-    let (t, s, calls) = collect_parsed(false, &refs);
+    let (t, s, calls) = collect_parser_chunked(raw, false, 1);
     assert!(t.is_empty());
     assert!(s.is_empty());
     assert_eq!(calls.len(), 1);
@@ -295,9 +134,7 @@ fn e2e_parser_xml_tool_call_all_param_types_and_multiline_strings() {
 fn e2e_parser_bare_function_tag_without_tool_call_wrapper_and_multi_calls() {
     // 1. Bare `<function=...>...</function>` (when special `<tool_call>` tokens are stripped).
     let bare = "Checking <function=ping><parameter=host>localhost</parameter></function> done.";
-    let chars: Vec<String> = bare.chars().map(|c| c.to_string()).collect();
-    let refs: Vec<&str> = chars.iter().map(String::as_str).collect();
-    let (_, speak, calls) = collect_parsed(false, &refs);
+    let (_, speak, calls) = collect_parser_chunked(bare, false, 1);
     assert_eq!(speak, "Checking  done.");
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0].name, "ping");
@@ -325,9 +162,7 @@ fn e2e_parser_json_tool_call_with_and_without_arguments_and_nested_braces() {
         "<tool_call>{\"name\":\"schedule\",\"arguments\":{\"nested\":{\"msg\":\"hi \
          \\\"bob\\\"\",\"arr\":[1,2]}}}</tool_call>"
     );
-    let chars: Vec<String> = raw.chars().map(|c| c.to_string()).collect();
-    let refs: Vec<&str> = chars.iter().map(String::as_str).collect();
-    let (_, speak, calls) = collect_parsed(false, &refs);
+    let (_, speak, calls) = collect_parser_chunked(raw, false, 1);
     assert_eq!(speak, " and ");
     assert_eq!(calls.len(), 2);
     assert_eq!(calls[0].name, "get_time");
@@ -369,10 +204,7 @@ fn e2e_parser_malformed_and_partial_tool_calls_graceful_recovery() {
 fn e2e_parser_cjk_emoji_multibyte_utf8_and_false_tag_prefixes() {
     let raw =
         "你好世界🚀 <think>思考中🎧 a < b && c > d</think>\n\n<tool不是标签 <func测试 完成！🔥";
-    let chars: Vec<String> = raw.chars().map(|c| c.to_string()).collect();
-    let refs: Vec<&str> = chars.iter().map(String::as_str).collect();
-
-    let (t1, s1, c1) = collect_parsed(false, &refs);
+    let (t1, s1, c1) = collect_parser_chunked(raw, false, 1);
     let (tb, sb, cb) = collect_parsed(false, &[raw]);
     assert_eq!(t1, tb);
     assert_eq!(s1, sb);
@@ -548,7 +380,7 @@ fn e2e_thinker_config_validation_all_error_paths_and_defaults() -> TestResult {
     assert!(FishThinkerConfig::load_from_dir(dir.path()).is_err());
 
     // Omitting optional top-level token IDs populates exact Fish Thinker defaults.
-    let base = valid_compact_thinker_config();
+    let base = compact_thinker_config();
     let minimal = json!({
         "audio_encoder_config": base.audio_encoder_config,
         "text_config": base.text_config
@@ -618,16 +450,8 @@ fn e2e_thinker_generate_options_and_parsed_tool_call_serde() -> TestResult {
 
 #[cfg(all(target_os = "macos", not(feature = "cuda")))]
 mod metal_e2e {
-    use std::{
-        collections::BTreeMap,
-        sync::{
-            Arc,
-            atomic::{AtomicBool, Ordering},
-        },
-    };
+    use std::sync::atomic::{AtomicBool, Ordering};
 
-    use half::bf16;
-    use safetensors::{Dtype, tensor::TensorView};
     use tempfile::TempDir;
     use tensa_fish_realtime::{
         audio_encoder::{feat_extract_output_len, frames_available},
@@ -638,476 +462,11 @@ mod metal_e2e {
     };
     use tensa_metal::MetalContext;
 
-    type TestResult = Result<(), Box<dyn std::error::Error>>;
-
-    fn bf16_bytes(count: usize, seed: f32) -> Vec<u8> {
-        let mut out = Vec::with_capacity(count * 2);
-        for i in 0..count {
-            let v = (((i as f32) * 0.019 + seed).sin()) * 0.02;
-            out.extend_from_slice(&bf16::from_f32(v).to_le_bytes());
-        }
-        out
-    }
-
-    fn u32_bytes(count: usize, val: u32) -> Vec<u8> {
-        let mut out = Vec::with_capacity(count * 4);
-        for _ in 0..count {
-            out.extend_from_slice(&val.to_le_bytes());
-        }
-        out
-    }
-
-    fn f32_bytes(count: usize, val: f32) -> Vec<u8> {
-        let mut out = Vec::with_capacity(count * 4);
-        for _ in 0..count {
-            out.extend_from_slice(&val.to_le_bytes());
-        }
-        out
-    }
-
-    fn build_synthetic_thinker_checkpoint() -> Result<TempDir, Box<dyn std::error::Error>> {
-        let dir = tempfile::tempdir()?;
-        let cfg = super::valid_compact_thinker_config();
-        std::fs::write(
-            dir.path().join("config.json"),
-            serde_json::to_string_pretty(&cfg)?,
-        )?;
-        // Also persist tokenizer.json so FishThinkerModel::load loads `model.tokenizer() == Some`.
-        let tok = super::build_synthetic_tokenizer()?;
-        tok.save(dir.path().join("tokenizer.json"), false)
-            .map_err(|e| format!("save tokenizer: {e}"))?;
-
-        let d_model = cfg.audio_encoder_config.d_model;
-        let ds = cfg.audio_encoder_config.downsample_hidden_size;
-        let conv_out_in = cfg.audio_encoder_config.conv_out_in_dim();
-        let hidden_size = cfg.text_config.hidden_size;
-        let num_experts = cfg.text_config.num_experts;
-        let moe_inter = cfg.text_config.moe_intermediate_size;
-        let shared_inter = cfg.text_config.shared_expert_intermediate_size;
-        let vocab_size = cfg.text_config.vocab_size;
-
-        let mut storage: BTreeMap<String, (Dtype, Vec<usize>, Vec<u8>)> = BTreeMap::new();
-        let add_bf16 = |s: &mut BTreeMap<String, (Dtype, Vec<usize>, Vec<u8>)>,
-                        name: &str,
-                        shape: Vec<usize>,
-                        seed: f32| {
-            let elems: usize = shape.iter().product();
-            s.insert(
-                name.to_owned(),
-                (Dtype::BF16, shape, bf16_bytes(elems, seed)),
-            );
-        };
-
-        // Audio encoder.
-        add_bf16(
-            &mut storage,
-            "audio_encoder.conv2d1.weight",
-            vec![ds, 1, 3, 3],
-            0.1,
-        );
-        add_bf16(&mut storage, "audio_encoder.conv2d1.bias", vec![ds], 0.2);
-        add_bf16(
-            &mut storage,
-            "audio_encoder.conv2d2.weight",
-            vec![ds, ds, 3, 3],
-            0.3,
-        );
-        add_bf16(&mut storage, "audio_encoder.conv2d2.bias", vec![ds], 0.4);
-        add_bf16(
-            &mut storage,
-            "audio_encoder.conv2d3.weight",
-            vec![ds, ds, 3, 3],
-            0.5,
-        );
-        add_bf16(&mut storage, "audio_encoder.conv2d3.bias", vec![ds], 0.6);
-        add_bf16(
-            &mut storage,
-            "audio_encoder.conv_out.weight",
-            vec![d_model, conv_out_in],
-            0.7,
-        );
-        add_bf16(
-            &mut storage,
-            "audio_encoder.layers.0.self_attn_layer_norm.weight",
-            vec![d_model],
-            0.8,
-        );
-        add_bf16(
-            &mut storage,
-            "audio_encoder.layers.0.self_attn_layer_norm.bias",
-            vec![d_model],
-            0.9,
-        );
-        add_bf16(
-            &mut storage,
-            "audio_encoder.layers.0.self_attn.q_proj.weight",
-            vec![d_model, d_model],
-            1.0,
-        );
-        add_bf16(
-            &mut storage,
-            "audio_encoder.layers.0.self_attn.q_proj.bias",
-            vec![d_model],
-            1.1,
-        );
-        add_bf16(
-            &mut storage,
-            "audio_encoder.layers.0.self_attn.k_proj.weight",
-            vec![d_model, d_model],
-            1.2,
-        );
-        add_bf16(
-            &mut storage,
-            "audio_encoder.layers.0.self_attn.k_proj.bias",
-            vec![d_model],
-            1.3,
-        );
-        add_bf16(
-            &mut storage,
-            "audio_encoder.layers.0.self_attn.v_proj.weight",
-            vec![d_model, d_model],
-            1.4,
-        );
-        add_bf16(
-            &mut storage,
-            "audio_encoder.layers.0.self_attn.v_proj.bias",
-            vec![d_model],
-            1.5,
-        );
-        add_bf16(
-            &mut storage,
-            "audio_encoder.layers.0.self_attn.out_proj.weight",
-            vec![d_model, d_model],
-            1.6,
-        );
-        add_bf16(
-            &mut storage,
-            "audio_encoder.layers.0.self_attn.out_proj.bias",
-            vec![d_model],
-            1.7,
-        );
-        add_bf16(
-            &mut storage,
-            "audio_encoder.layers.0.final_layer_norm.weight",
-            vec![d_model],
-            1.8,
-        );
-        add_bf16(
-            &mut storage,
-            "audio_encoder.layers.0.final_layer_norm.bias",
-            vec![d_model],
-            1.9,
-        );
-        add_bf16(
-            &mut storage,
-            "audio_encoder.layers.0.fc1.weight",
-            vec![256, d_model],
-            2.0,
-        );
-        add_bf16(
-            &mut storage,
-            "audio_encoder.layers.0.fc1.bias",
-            vec![256],
-            2.1,
-        );
-        add_bf16(
-            &mut storage,
-            "audio_encoder.layers.0.fc2.weight",
-            vec![d_model, 256],
-            2.2,
-        );
-        add_bf16(
-            &mut storage,
-            "audio_encoder.layers.0.fc2.bias",
-            vec![d_model],
-            2.3,
-        );
-        add_bf16(
-            &mut storage,
-            "audio_encoder.ln_post.weight",
-            vec![d_model],
-            2.4,
-        );
-        add_bf16(
-            &mut storage,
-            "audio_encoder.ln_post.bias",
-            vec![d_model],
-            2.5,
-        );
-        add_bf16(
-            &mut storage,
-            "audio_encoder.proj1.weight",
-            vec![d_model, d_model],
-            2.6,
-        );
-        add_bf16(&mut storage, "audio_encoder.proj1.bias", vec![d_model], 2.7);
-        add_bf16(
-            &mut storage,
-            "audio_encoder.proj2.weight",
-            vec![hidden_size, d_model],
-            2.8,
-        );
-        add_bf16(
-            &mut storage,
-            "audio_encoder.proj2.bias",
-            vec![hidden_size],
-            2.9,
-        );
-
-        let lm = "language_model.model";
-        add_bf16(
-            &mut storage,
-            &format!("{lm}.embed_tokens.weight"),
-            vec![vocab_size, hidden_size],
-            3.0,
-        );
-        add_bf16(
-            &mut storage,
-            &format!("{lm}.norm.weight"),
-            vec![hidden_size],
-            3.1,
-        );
-        add_bf16(
-            &mut storage,
-            "language_model.lm_head.weight",
-            vec![vocab_size, hidden_size],
-            3.2,
-        );
-
-        let add_moe =
-            |s: &mut BTreeMap<String, (Dtype, Vec<usize>, Vec<u8>)>, lp: &str, seed: f32| {
-                add_bf16(
-                    s,
-                    &format!("{lp}.mlp.gate.weight"),
-                    vec![num_experts, hidden_size],
-                    seed,
-                );
-                s.insert(
-                    format!("{lp}.mlp.switch_mlp.gate_proj.weight"),
-                    (
-                        Dtype::U32,
-                        vec![num_experts, moe_inter, hidden_size / 8],
-                        u32_bytes(num_experts * moe_inter * (hidden_size / 8), 0x8888_8888),
-                    ),
-                );
-                add_bf16(
-                    s,
-                    &format!("{lp}.mlp.switch_mlp.gate_proj.scales"),
-                    vec![num_experts, moe_inter, hidden_size / 64],
-                    seed + 0.1,
-                );
-                add_bf16(
-                    s,
-                    &format!("{lp}.mlp.switch_mlp.gate_proj.biases"),
-                    vec![num_experts, moe_inter, hidden_size / 64],
-                    seed + 0.2,
-                );
-                s.insert(
-                    format!("{lp}.mlp.switch_mlp.up_proj.weight"),
-                    (
-                        Dtype::U32,
-                        vec![num_experts, moe_inter, hidden_size / 8],
-                        u32_bytes(num_experts * moe_inter * (hidden_size / 8), 0x7777_7777),
-                    ),
-                );
-                add_bf16(
-                    s,
-                    &format!("{lp}.mlp.switch_mlp.up_proj.scales"),
-                    vec![num_experts, moe_inter, hidden_size / 64],
-                    seed + 0.3,
-                );
-                add_bf16(
-                    s,
-                    &format!("{lp}.mlp.switch_mlp.up_proj.biases"),
-                    vec![num_experts, moe_inter, hidden_size / 64],
-                    seed + 0.4,
-                );
-                s.insert(
-                    format!("{lp}.mlp.switch_mlp.down_proj.weight"),
-                    (
-                        Dtype::U32,
-                        vec![num_experts, hidden_size, moe_inter / 8],
-                        u32_bytes(num_experts * hidden_size * (moe_inter / 8), 0x6666_6666),
-                    ),
-                );
-                add_bf16(
-                    s,
-                    &format!("{lp}.mlp.switch_mlp.down_proj.scales"),
-                    vec![num_experts, hidden_size, moe_inter / 64],
-                    seed + 0.5,
-                );
-                add_bf16(
-                    s,
-                    &format!("{lp}.mlp.switch_mlp.down_proj.biases"),
-                    vec![num_experts, hidden_size, moe_inter / 64],
-                    seed + 0.6,
-                );
-                add_bf16(
-                    s,
-                    &format!("{lp}.mlp.shared_expert.gate_proj.weight"),
-                    vec![shared_inter, hidden_size],
-                    seed + 0.7,
-                );
-                add_bf16(
-                    s,
-                    &format!("{lp}.mlp.shared_expert.up_proj.weight"),
-                    vec![shared_inter, hidden_size],
-                    seed + 0.8,
-                );
-                add_bf16(
-                    s,
-                    &format!("{lp}.mlp.shared_expert.down_proj.weight"),
-                    vec![hidden_size, shared_inter],
-                    seed + 0.9,
-                );
-                add_bf16(
-                    s,
-                    &format!("{lp}.mlp.shared_expert_gate.weight"),
-                    vec![1, hidden_size],
-                    seed + 1.0,
-                );
-            };
-
-        // Layer 0: GDN + MoE.
-        let l0 = format!("{lm}.layers.0");
-        let qkv_dim = (2 * 2 + 4) * 128;
-        let z_dim = 4 * 128;
-        add_bf16(
-            &mut storage,
-            &format!("{l0}.input_layernorm.weight"),
-            vec![hidden_size],
-            4.0,
-        );
-        add_bf16(
-            &mut storage,
-            &format!("{l0}.linear_attn.in_proj_qkv.weight"),
-            vec![qkv_dim, hidden_size],
-            4.1,
-        );
-        add_bf16(
-            &mut storage,
-            &format!("{l0}.linear_attn.in_proj_z.weight"),
-            vec![z_dim, hidden_size],
-            4.2,
-        );
-        add_bf16(
-            &mut storage,
-            &format!("{l0}.linear_attn.in_proj_b.weight"),
-            vec![4, hidden_size],
-            4.3,
-        );
-        add_bf16(
-            &mut storage,
-            &format!("{l0}.linear_attn.in_proj_a.weight"),
-            vec![4, hidden_size],
-            4.4,
-        );
-        add_bf16(
-            &mut storage,
-            &format!("{l0}.linear_attn.conv1d.weight"),
-            vec![qkv_dim, 1, 4],
-            4.5,
-        );
-        storage.insert(
-            format!("{l0}.linear_attn.A_log"),
-            (Dtype::F32, vec![4], f32_bytes(4, 0.0)),
-        );
-        add_bf16(
-            &mut storage,
-            &format!("{l0}.linear_attn.dt_bias"),
-            vec![4],
-            4.6,
-        );
-        add_bf16(
-            &mut storage,
-            &format!("{l0}.linear_attn.norm.weight"),
-            vec![128],
-            4.7,
-        );
-        add_bf16(
-            &mut storage,
-            &format!("{l0}.linear_attn.out_proj.weight"),
-            vec![hidden_size, z_dim],
-            4.8,
-        );
-        add_bf16(
-            &mut storage,
-            &format!("{l0}.post_attention_layernorm.weight"),
-            vec![hidden_size],
-            4.9,
-        );
-        add_moe(&mut storage, &l0, 5.0);
-
-        // Layer 1: GQA + MoE.
-        let l1 = format!("{lm}.layers.1");
-        add_bf16(
-            &mut storage,
-            &format!("{l1}.input_layernorm.weight"),
-            vec![hidden_size],
-            6.0,
-        );
-        add_bf16(
-            &mut storage,
-            &format!("{l1}.self_attn.q_proj.weight"),
-            vec![4 * 256 * 2, hidden_size],
-            6.1,
-        );
-        add_bf16(
-            &mut storage,
-            &format!("{l1}.self_attn.k_proj.weight"),
-            vec![2 * 256, hidden_size],
-            6.2,
-        );
-        add_bf16(
-            &mut storage,
-            &format!("{l1}.self_attn.v_proj.weight"),
-            vec![2 * 256, hidden_size],
-            6.3,
-        );
-        add_bf16(
-            &mut storage,
-            &format!("{l1}.self_attn.q_norm.weight"),
-            vec![256],
-            6.4,
-        );
-        add_bf16(
-            &mut storage,
-            &format!("{l1}.self_attn.k_norm.weight"),
-            vec![256],
-            6.5,
-        );
-        add_bf16(
-            &mut storage,
-            &format!("{l1}.self_attn.o_proj.weight"),
-            vec![hidden_size, 4 * 256],
-            6.6,
-        );
-        add_bf16(
-            &mut storage,
-            &format!("{l1}.post_attention_layernorm.weight"),
-            vec![hidden_size],
-            6.7,
-        );
-        add_moe(&mut storage, &l1, 7.0);
-
-        let views: BTreeMap<String, TensorView<'_>> = storage
-            .iter()
-            .map(|(k, (dt, shape, bytes))| {
-                let tv = TensorView::new(*dt, shape.clone(), bytes)
-                    .unwrap_or_else(|e| panic!("view {k}: {e}"));
-                (k.clone(), tv)
-            })
-            .collect();
-        safetensors::serialize_to_file(&views, None, &dir.path().join("model.safetensors"))?;
-        Ok(dir)
-    }
+    use super::common::{TestResult, metal::load_synthetic_thinker_model};
 
     fn load_model() -> Result<(TempDir, FishThinkerModel<MetalContext>), Box<dyn std::error::Error>>
     {
-        let dir = build_synthetic_thinker_checkpoint()?;
-        let dev = Arc::new(MetalContext::new()?);
-        let model = FishThinkerModel::load(dev, dir.path())?;
-        Ok((dir, model))
+        load_synthetic_thinker_model(true)
     }
 
     #[test]

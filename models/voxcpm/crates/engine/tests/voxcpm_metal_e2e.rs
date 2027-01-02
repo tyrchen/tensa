@@ -10,126 +10,29 @@
 #![warn(rust_2024_compatibility, missing_docs, missing_debug_implementations)]
 #![allow(clippy::disallowed_methods)]
 
-use std::{path::Path, sync::Arc};
+mod common;
 
+use common::{
+    TestResult, bf16_bytes as bf16_to_le_bytes,
+    ckpt::write_safetensors,
+    cpu_ref::{
+        assert_bf16_close, assert_f32_close, cpu_add_rmsnorm_f64, cpu_cfm_cfg_euler_f64,
+        cpu_conv_transpose1d_f64, cpu_conv1d_f64, cpu_gemm_bf16_f64, cpu_rmsnorm_f64,
+        cpu_sdpa_causal_f64, cpu_sdpa_full_f64,
+    },
+    det_f32, f16_bytes as f16_to_le_bytes, f32_bytes as f32_to_le_bytes,
+    i32_bytes as i32_to_le_bytes, i64_bytes as i64_to_le_bytes,
+    metal::harness,
+    pack_mlx_affine_u32, to_bf16,
+};
 use half::{bf16, f16};
 use tensa_voxcpm::metal_runtime::{
-    AudioVaeOps, EmbeddingWeight, LinearWeight, LoraWeights, MetalContext, MetalError, MetalOps,
-    MetalTier, SafetensorsReader, ScratchArena,
+    EmbeddingWeight, LinearWeight, LoraWeights, MetalContext, MetalError, MetalTier,
+    SafetensorsReader, ScratchArena,
 };
 
-type TestResult = Result<(), Box<dyn std::error::Error>>;
-
-fn det_f32(len: usize, scale: f32, seed: u64) -> Vec<f32> {
-    let mut s = 0x517c_c1b7_2722_0a95_u64 ^ seed;
-    (0..len)
-        .map(|_| {
-            s = s
-                .wrapping_mul(6_364_136_223_846_793_005)
-                .wrapping_add(1_442_695_040_888_963_407);
-            let u = (((s >> 32) as u32) as f32) / (u32::MAX as f32) * 2.0 - 1.0;
-            u * scale
-        })
-        .collect()
-}
-
-fn to_bf16(vals: &[f32]) -> Vec<bf16> {
-    vals.iter().map(|&v| bf16::from_f32(v)).collect()
-}
-
-fn f32_to_le_bytes(vals: &[f32]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(vals.len() * 4);
-    for &v in vals {
-        out.extend_from_slice(&v.to_le_bytes());
-    }
-    out
-}
-
-fn bf16_to_le_bytes(vals: &[bf16]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(vals.len() * 2);
-    for &v in vals {
-        out.extend_from_slice(&v.to_le_bytes());
-    }
-    out
-}
-
-fn f16_to_le_bytes(vals: &[f16]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(vals.len() * 2);
-    for &v in vals {
-        out.extend_from_slice(&v.to_le_bytes());
-    }
-    out
-}
-
-fn i32_to_le_bytes(vals: &[i32]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(vals.len() * 4);
-    for &v in vals {
-        out.extend_from_slice(&v.to_le_bytes());
-    }
-    out
-}
-
-fn i64_to_le_bytes(vals: &[i64]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(vals.len() * 8);
-    for &v in vals {
-        out.extend_from_slice(&v.to_le_bytes());
-    }
-    out
-}
-
-/// Minimal pure-Rust `.safetensors` serializer supporting any dtype and shape.
-fn write_safetensors(
-    path: &Path,
-    tensors: &[(&str, &str, Vec<usize>, Vec<u8>)],
-) -> Result<(), std::io::Error> {
-    let mut header = String::from("{");
-    let mut data = Vec::new();
-    for (idx, (name, dtype, shape, bytes)) in tensors.iter().enumerate() {
-        if idx > 0 {
-            header.push(',');
-        }
-        let start = data.len();
-        data.extend_from_slice(bytes);
-        let end = data.len();
-        let shape_str = shape
-            .iter()
-            .map(usize::to_string)
-            .collect::<Vec<_>>()
-            .join(",");
-        header.push_str(&format!(
-            "\"{name}\":{{\"dtype\":\"{dtype}\",\"shape\":[{shape_str}],\"data_offsets\":[{start},\
-             {end}]}}"
-        ));
-    }
-    header.push('}');
-    let hbytes = header.as_bytes();
-    let mut file_bytes = Vec::with_capacity(8 + hbytes.len() + data.len());
-    file_bytes.extend_from_slice(&(hbytes.len() as u64).to_le_bytes());
-    file_bytes.extend_from_slice(hbytes);
-    file_bytes.extend_from_slice(&data);
-    std::fs::write(path, file_bytes)
-}
-
-/// Pack quantized unsigned integers into MLX `U32` little-endian bytes (`bits` in `{4, 8}`).
-fn pack_mlx_affine_u32(rows: usize, cols: usize, bits: usize, seed: usize) -> (Vec<u8>, Vec<u8>) {
-    let packed_bytes_per_row = (cols * bits) / 8;
-    let mut packed = vec![0u8; rows * packed_bytes_per_row];
-    let mut raw_q = vec![0u8; rows * cols];
-    let mask = if bits == 8 { 0xFFu8 } else { 0x0Fu8 };
-    for r in 0..rows {
-        for c in 0..cols {
-            let q = ((r.wrapping_mul(19) + c.wrapping_mul(37) + seed) as u8) & mask;
-            raw_q[r * cols + c] = q;
-            if bits == 8 {
-                packed[r * packed_bytes_per_row + c] = q;
-            } else if c % 2 == 0 {
-                packed[r * packed_bytes_per_row + c / 2] |= q;
-            } else {
-                packed[r * packed_bytes_per_row + c / 2] |= q << 4;
-            }
-        }
-    }
-    (packed, raw_q)
+fn assert_shape_err<T>(res: Result<T, MetalError>) {
+    assert!(matches!(res, Err(MetalError::Shape(_))));
 }
 
 // ============================================================================
@@ -379,26 +282,36 @@ fn e2e_linear_weight_load_and_load_fused_bf16_and_quantized() -> TestResult {
     assert_eq!(fused_q4.out_features(), n1 + n2);
 
     // Reject empty parts, mismatched quant bit widths, and wrong shapes.
-    assert!(matches!(
-        LinearWeight::load_fused(&reader, &[], k, false, None, None, &ctx, None),
-        Err(MetalError::Shape(_))
+    assert_shape_err(LinearWeight::load_fused(
+        &reader,
+        &[],
+        k,
+        false,
+        None,
+        None,
+        &ctx,
+        None,
     ));
-    assert!(matches!(
-        LinearWeight::load_fused(
-            &reader,
-            &[("q1", n1), ("q8", n2)],
-            k,
-            false,
-            None,
-            None,
-            &ctx,
-            None
-        ),
-        Err(MetalError::Shape(_))
+    assert_shape_err(LinearWeight::load_fused(
+        &reader,
+        &[("q1", n1), ("q8", n2)],
+        k,
+        false,
+        None,
+        None,
+        &ctx,
+        None,
     ));
-    assert!(matches!(
-        LinearWeight::load(&reader, "p1", k, n1 + 1, false, None, None, &ctx, None),
-        Err(MetalError::Shape(_))
+    assert_shape_err(LinearWeight::load(
+        &reader,
+        "p1",
+        k,
+        n1 + 1,
+        false,
+        None,
+        None,
+        &ctx,
+        None,
     ));
     Ok(())
 }
@@ -463,8 +376,7 @@ fn e2e_embedding_weight_load_and_lookup_bf16_and_affine_quant() -> TestResult {
         ],
     )?;
 
-    let ctx = Arc::new(MetalContext::new()?);
-    let ops = MetalOps::new(Arc::clone(&ctx))?;
+    let (ctx, ops) = (&harness().ctx, &harness().ops);
     let reader = SafetensorsReader::open_file(&st_path)?;
 
     let ids: Vec<i32> = (0..seq_len).map(|i| ((i * 7 + 3) % vocab) as i32).collect();
@@ -472,7 +384,7 @@ fn e2e_embedding_weight_load_and_lookup_bf16_and_affine_quant() -> TestResult {
     let out_buf = ctx.alloc_buffer(seq_len * dim * 2)?;
 
     // Dense BF16 embedding
-    let emb_bf = EmbeddingWeight::load(&reader, "emb_bf", vocab, dim, None, None, &ctx, None)?;
+    let emb_bf = EmbeddingWeight::load(&reader, "emb_bf", vocab, dim, None, None, ctx, None)?;
     assert_eq!(emb_bf.embed_dim(), dim);
     let batch = ctx.begin_batch()?;
     ops.embed_lookup(
@@ -498,7 +410,7 @@ fn e2e_embedding_weight_load_and_lookup_bf16_and_affine_quant() -> TestResult {
 
     // Quantized Q4 and Q8 embeddings
     for (prefix, raw_q) in [("emb_q4", &q4_raw), ("emb_q8", &q8_raw)] {
-        let emb_q = EmbeddingWeight::load(&reader, prefix, vocab, dim, None, None, &ctx, None)?;
+        let emb_q = EmbeddingWeight::load(&reader, prefix, vocab, dim, None, None, ctx, None)?;
         let batch = ctx.begin_batch()?;
         ops.embed_lookup(
             &batch,
@@ -528,17 +440,22 @@ fn e2e_embedding_weight_load_and_lookup_bf16_and_affine_quant() -> TestResult {
     }
 
     // Wrong shape rejected.
-    assert!(matches!(
-        EmbeddingWeight::load(&reader, "emb_bf", vocab + 1, dim, None, None, &ctx, None),
-        Err(MetalError::Shape(_))
+    assert_shape_err(EmbeddingWeight::load(
+        &reader,
+        "emb_bf",
+        vocab + 1,
+        dim,
+        None,
+        None,
+        ctx,
+        None,
     ));
     Ok(())
 }
 
 #[test]
 fn e2e_dense_bf16_linear_prime_dims_with_and_without_bias() -> TestResult {
-    let ctx = Arc::new(MetalContext::new()?);
-    let ops = MetalOps::new(Arc::clone(&ctx))?;
+    let (ctx, ops) = (&harness().ctx, &harness().ops);
 
     let k = 53usize;
     let n = 41usize;
@@ -552,11 +469,7 @@ fn e2e_dense_bf16_linear_prime_dims_with_and_without_bias() -> TestResult {
             let y_buf = ctx.alloc_buffer(m * n * 2)?;
             let lw = LinearWeight::Bf16 {
                 weight: ctx.buffer_from_slice(&w_b)?,
-                bias: if with_bias {
-                    Some(ctx.buffer_from_slice(&b_b)?)
-                } else {
-                    None
-                },
+                bias: with_bias.then(|| ctx.buffer_from_slice(&b_b)).transpose()?,
                 in_features: k,
                 out_features: n,
             };
@@ -566,25 +479,12 @@ fn e2e_dense_bf16_linear_prime_dims_with_and_without_bias() -> TestResult {
             batch.commit_and_wait()?;
 
             let got: Vec<bf16> = y_buf.read_vec(0, m * n)?;
-            let mut max_err = 0.0_f64;
-            for r in 0..m {
-                for c in 0..n {
-                    let mut acc = if with_bias {
-                        f64::from(b_b[c].to_f32())
-                    } else {
-                        0.0
-                    };
-                    for kk in 0..k {
-                        acc += f64::from(x_b[r * k + kk].to_f32())
-                            * f64::from(w_b[c * k + kk].to_f32());
-                    }
-                    let err = (f64::from(got[r * n + c].to_f32()) - acc).abs();
-                    max_err = max_err.max(err);
-                }
-            }
-            assert!(
-                max_err < 0.04,
-                "bf16 linear M={m} K={k} N={n} bias={with_bias}: max_err={max_err}"
+            let exp = cpu_gemm_bf16_f64(&x_b, &w_b, with_bias.then_some(&b_b), m, k, n);
+            assert_bf16_close(
+                &got,
+                &exp,
+                0.04,
+                &format!("bf16 linear M={m} K={k} N={n} bias={with_bias}"),
             );
         }
     }
@@ -593,8 +493,7 @@ fn e2e_dense_bf16_linear_prime_dims_with_and_without_bias() -> TestResult {
 
 #[test]
 fn e2e_affine_quantized_linear_4bit_8bit_all_group_sizes() -> TestResult {
-    let ctx = Arc::new(MetalContext::new()?);
-    let ops = MetalOps::new(Arc::clone(&ctx))?;
+    let (ctx, ops) = (&harness().ctx, &harness().ops);
 
     let m = 7usize;
     let k = 128usize;
@@ -662,9 +561,8 @@ fn e2e_affine_quantized_linear_4bit_8bit_all_group_sizes() -> TestResult {
 
 #[test]
 fn e2e_add_lora_prime_dims_and_zero_noop() -> TestResult {
-    let ctx = Arc::new(MetalContext::new()?);
-    let ops = MetalOps::new(Arc::clone(&ctx))?;
-    let arena = ScratchArena::new(&ctx, 1024 * 1024)?;
+    let (ctx, ops) = (&harness().ctx, &harness().ops);
+    let arena = ScratchArena::new(ctx, 1024 * 1024)?;
 
     let m = 7usize;
     let in_f = 43usize;
@@ -695,31 +593,23 @@ fn e2e_add_lora_prime_dims_and_zero_noop() -> TestResult {
     batch.commit_and_wait()?;
 
     let got: Vec<bf16> = y_buf.read_vec(0, m * out_f)?;
-    for r in 0..m {
-        let mut h = vec![0.0_f64; rank];
-        for k in 0..rank {
-            for c in 0..in_f {
-                h[k] +=
-                    f64::from(x_b[r * in_f + c].to_f32()) * f64::from(a_b[k * in_f + c].to_f32());
-            }
-        }
-        for o in 0..out_f {
-            let mut delta = 0.0_f64;
-            for k in 0..rank {
-                delta += h[k] * f64::from(b_b[o * rank + k].to_f32());
-            }
-            let exp = f64::from(y0_b[r * out_f + o].to_f32()) + f64::from(scale) * delta;
-            let err = (f64::from(got[r * out_f + o].to_f32()) - exp).abs();
-            assert!(err < 0.06, "lora ({r},{o}): err={err}");
-        }
-    }
+    let mid: Vec<bf16> = cpu_gemm_bf16_f64(&x_b, &a_b, None, m, in_f, rank)
+        .into_iter()
+        .map(|v| bf16::from_f32(v as f32))
+        .collect();
+    let delta = cpu_gemm_bf16_f64(&mid, &b_b, None, m, rank, out_f);
+    let exp: Vec<f64> = y0_b
+        .iter()
+        .zip(delta.iter())
+        .map(|(y, &d)| f64::from(y.to_f32()) + f64::from(scale) * d)
+        .collect();
+    assert_bf16_close(&got, &exp, 0.06, "add_lora");
     Ok(())
 }
 
 #[test]
 fn e2e_rmsnorm_bf16_prime_rows_and_dims() -> TestResult {
-    let ctx = Arc::new(MetalContext::new()?);
-    let ops = MetalOps::new(Arc::clone(&ctx))?;
+    let (ctx, ops) = (&harness().ctx, &harness().ops);
 
     for (rows, d, eps) in [(11usize, 37usize, 1e-5_f32), (5, 131, 1e-3)] {
         let x_b = to_bf16(&det_f32(rows * d, 1.4, 501 + d as u64));
@@ -741,29 +631,15 @@ fn e2e_rmsnorm_bf16_prime_rows_and_dims() -> TestResult {
         batch.commit_and_wait()?;
 
         let got: Vec<bf16> = y_buf.read_vec(0, rows * d)?;
-        for r in 0..rows {
-            let mean_sq: f64 = (0..d)
-                .map(|c| {
-                    let v = f64::from(x_b[r * d + c].to_f32());
-                    v * v
-                })
-                .sum::<f64>()
-                / (d as f64);
-            let inv = 1.0 / (mean_sq + f64::from(eps)).sqrt();
-            for c in 0..d {
-                let exp = f64::from(x_b[r * d + c].to_f32()) * inv * f64::from(w_b[c].to_f32());
-                let err = (f64::from(got[r * d + c].to_f32()) - exp).abs();
-                assert!(err < 0.03, "rmsnorm ({rows}x{d}) at ({r},{c}): err={err}");
-            }
-        }
+        let exp = cpu_rmsnorm_f64(&x_b, &w_b, rows, d, eps);
+        assert_bf16_close(&got, &exp, 0.03, &format!("rmsnorm ({rows}x{d})"));
     }
     Ok(())
 }
 
 #[test]
 fn e2e_add_rmsnorm_bf16_fused_residual_and_norm_parity() -> TestResult {
-    let ctx = Arc::new(MetalContext::new()?);
-    let ops = MetalOps::new(Arc::clone(&ctx))?;
+    let (ctx, ops) = (&harness().ctx, &harness().ops);
 
     let rows = 7usize;
     let d = 67usize;
@@ -797,34 +673,15 @@ fn e2e_add_rmsnorm_bf16_fused_residual_and_norm_parity() -> TestResult {
 
     let got_res: Vec<bf16> = res_buf.read_vec(0, rows * d)?;
     let got_norm: Vec<bf16> = norm_buf.read_vec(0, rows * d)?;
-    for r in 0..rows {
-        let mut res_row = Vec::with_capacity(d);
-        for c in 0..d {
-            let rv = f64::from(a_b[r * d + c].to_f32())
-                + f64::from(scale) * f64::from(b_b[r * d + c].to_f32());
-            assert!(
-                (f64::from(got_res[r * d + c].to_f32()) - rv).abs() < 0.03,
-                "res mismatch at ({r},{c})"
-            );
-            res_row.push(rv);
-        }
-        let mean_sq = res_row.iter().map(|v| v * v).sum::<f64>() / (d as f64);
-        let inv = 1.0 / (mean_sq + f64::from(eps)).sqrt();
-        for c in 0..d {
-            let exp_n = res_row[c] * inv * f64::from(w_b[c].to_f32());
-            assert!(
-                (f64::from(got_norm[r * d + c].to_f32()) - exp_n).abs() < 0.04,
-                "norm mismatch at ({r},{c})"
-            );
-        }
-    }
+    let (exp_res, exp_norm) = cpu_add_rmsnorm_f64(&a_b, &b_b, &w_b, scale, rows, d, eps);
+    assert_bf16_close(&got_res, &exp_res, 0.03, "add_rmsnorm.res");
+    assert_bf16_close(&got_norm, &exp_norm, 0.04, "add_rmsnorm.norm");
     Ok(())
 }
 
 #[test]
 fn e2e_swiglu_split_swiglu_and_silu_bf16_prime_dims() -> TestResult {
-    let ctx = Arc::new(MetalContext::new()?);
-    let ops = MetalOps::new(Arc::clone(&ctx))?;
+    let (ctx, ops) = (&harness().ctx, &harness().ops);
 
     let rows = 7usize;
     let inter = 53usize;
@@ -875,8 +732,7 @@ fn e2e_swiglu_split_swiglu_and_silu_bf16_prime_dims() -> TestResult {
 
 #[test]
 fn e2e_fsq_tanh_round_bf16_saturation_and_scales() -> TestResult {
-    let ctx = Arc::new(MetalContext::new()?);
-    let ops = MetalOps::new(Arc::clone(&ctx))?;
+    let (ctx, ops) = (&harness().ctx, &harness().ops);
 
     let mut vals = det_f32(134, 3.0, 610);
     vals.extend_from_slice(&[-100.0, -50.0, 0.0, 50.0, 100.0]);
@@ -910,8 +766,7 @@ fn e2e_fsq_tanh_round_bf16_saturation_and_scales() -> TestResult {
 
 #[test]
 fn e2e_add_scaled_bf16_out_of_place_and_inplace() -> TestResult {
-    let ctx = Arc::new(MetalContext::new()?);
-    let ops = MetalOps::new(Arc::clone(&ctx))?;
+    let (ctx, ops) = (&harness().ctx, &harness().ops);
 
     let count = 211usize;
     let a_b = to_bf16(&det_f32(count, 1.0, 620));
@@ -955,8 +810,7 @@ fn e2e_add_scaled_bf16_out_of_place_and_inplace() -> TestResult {
 
 #[test]
 fn e2e_masked_blend_and_mask_rows_bf16_prime_dims() -> TestResult {
-    let ctx = Arc::new(MetalContext::new()?);
-    let ops = MetalOps::new(Arc::clone(&ctx))?;
+    let (ctx, ops) = (&harness().ctx, &harness().ops);
 
     let rows = 13usize;
     let cols = 47usize;
@@ -1021,8 +875,7 @@ fn e2e_masked_blend_and_mask_rows_bf16_prime_dims() -> TestResult {
 
 #[test]
 fn e2e_concat_last_dim_bf16_prime_dims() -> TestResult {
-    let ctx = Arc::new(MetalContext::new()?);
-    let ops = MetalOps::new(Arc::clone(&ctx))?;
+    let (ctx, ops) = (&harness().ctx, &harness().ops);
 
     let rows = 11usize;
     let d1 = 29usize;
@@ -1057,8 +910,7 @@ fn e2e_concat_last_dim_bf16_prime_dims() -> TestResult {
 
 #[test]
 fn e2e_prepend_cls_token_and_gather_seq_pos_bf16() -> TestResult {
-    let ctx = Arc::new(MetalContext::new()?);
-    let ops = MetalOps::new(Arc::clone(&ctx))?;
+    let (ctx, ops) = (&harness().ctx, &harness().ops);
 
     let batch_n = 3usize;
     let body_len = 5usize;
@@ -1133,8 +985,7 @@ fn e2e_prepend_cls_token_and_gather_seq_pos_bf16() -> TestResult {
 
 #[test]
 fn e2e_f32_bf16_roundtrip() -> TestResult {
-    let ctx = Arc::new(MetalContext::new()?);
-    let ops = MetalOps::new(Arc::clone(&ctx))?;
+    let (ctx, ops) = (&harness().ctx, &harness().ops);
 
     // F32 <-> BF16 cast parity on prime count.
     let count = 173usize;
@@ -1158,8 +1009,7 @@ fn e2e_f32_bf16_roundtrip() -> TestResult {
 
 #[test]
 fn e2e_f32_euler_step_multistep_ode_accuracy() -> TestResult {
-    let ctx = Arc::new(MetalContext::new()?);
-    let ops = MetalOps::new(Arc::clone(&ctx))?;
+    let (ctx, ops) = (&harness().ctx, &harness().ops);
 
     let count = 257usize;
     let x0 = det_f32(count, 1.5, 670);
@@ -1186,8 +1036,7 @@ fn e2e_f32_euler_step_multistep_ode_accuracy() -> TestResult {
 
 #[test]
 fn e2e_cfm_cfg_euler_step_standard_and_zero_star_multibatch() -> TestResult {
-    let ctx = Arc::new(MetalContext::new()?);
-    let ops = MetalOps::new(Arc::clone(&ctx))?;
+    let (ctx, ops) = (&harness().ctx, &harness().ops);
 
     let batch_n = 3usize;
     let count_per_batch = 193usize;
@@ -1219,41 +1068,24 @@ fn e2e_cfm_cfg_euler_step_standard_and_zero_star_multibatch() -> TestResult {
         batch.commit_and_wait()?;
 
         let got: Vec<f32> = x_buf.read_vec(0, total)?;
-        for b in 0..batch_n {
-            let off = b * count_per_batch;
-            let st_star = if use_zero_star {
-                let mut dot = 0.0_f64;
-                let mut sq = 0.0_f64;
-                for i in 0..count_per_batch {
-                    let pv = f64::from(pos_b[off + i].to_f32());
-                    let nv = f64::from(neg_b[off + i].to_f32());
-                    dot += pv * nv;
-                    sq += nv * nv;
-                }
-                dot / (sq + 1e-8)
-            } else {
-                1.0_f64
-            };
-            for i in 0..count_per_batch {
-                let pv = f64::from(pos_b[off + i].to_f32());
-                let nv = f64::from(neg_b[off + i].to_f32()) * st_star;
-                let guided = nv + f64::from(cfg) * (pv - nv);
-                let exp = f64::from(x0[off + i]) - f64::from(dt) * guided;
-                assert!(
-                    (f64::from(got[off + i]) - exp).abs() < 1e-4,
-                    "cfm zs={use_zero_star} b={b} i={i}: got={} exp={exp}",
-                    got[off + i]
-                );
-            }
-        }
+        let exp = cpu_cfm_cfg_euler_f64(
+            &x0,
+            &pos_b,
+            &neg_b,
+            batch_n,
+            count_per_batch,
+            cfg,
+            dt,
+            use_zero_star,
+        );
+        assert_f32_close(&got, &exp, 1e-4, &format!("cfm zs={use_zero_star}"));
     }
     Ok(())
 }
 
 #[test]
 fn e2e_assemble_dit_tokens_and_slice_seq_tail_bf16() -> TestResult {
-    let ctx = Arc::new(MetalContext::new()?);
-    let ops = MetalOps::new(Arc::clone(&ctx))?;
+    let (ctx, ops) = (&harness().ctx, &harness().ops);
 
     let batch_n = 2usize;
     let num_mu = 3usize;
@@ -1332,8 +1164,7 @@ fn e2e_assemble_dit_tokens_and_slice_seq_tail_bf16() -> TestResult {
 
 #[test]
 fn e2e_apply_rope_bf16_multibatch_offset_and_norm_preservation() -> TestResult {
-    let ctx = Arc::new(MetalContext::new()?);
-    let ops = MetalOps::new(Arc::clone(&ctx))?;
+    let (ctx, ops) = (&harness().ctx, &harness().ops);
 
     let batch_n = 3usize;
     let seq_len = 7usize;
@@ -1408,8 +1239,7 @@ fn e2e_apply_rope_bf16_multibatch_offset_and_norm_preservation() -> TestResult {
 
 #[test]
 fn e2e_kv_cache_write_and_split_qkv_rope_parity() -> TestResult {
-    let ctx = Arc::new(MetalContext::new()?);
-    let ops = MetalOps::new(Arc::clone(&ctx))?;
+    let (ctx, ops) = (&harness().ctx, &harness().ops);
 
     let seq_len = 5usize;
     let h_q = 6usize;
@@ -1529,8 +1359,7 @@ fn e2e_kv_cache_write_and_split_qkv_rope_parity() -> TestResult {
 
 #[test]
 fn e2e_sdpa_causal_gqa_prefill_plus_incremental_decode_parity() -> TestResult {
-    let ctx = Arc::new(MetalContext::new()?);
-    let ops = MetalOps::new(Arc::clone(&ctx))?;
+    let (ctx, ops) = (&harness().ctx, &harness().ops);
 
     let h_q = 6usize;
     let h_kv = 2usize;
@@ -1642,42 +1471,14 @@ fn e2e_sdpa_causal_gqa_prefill_plus_incremental_decode_parity() -> TestResult {
     got_all.extend(out_d5.read_vec::<bf16>(0, h_q * hd)?);
     got_all.extend(out_d6.read_vec::<bf16>(0, h_q * hd)?);
 
-    let mut max_err = 0.0_f64;
-    for qp in 0..total_len {
-        for h in 0..h_q {
-            let kvh = h / (h_q / h_kv);
-            let mut scores = Vec::with_capacity(qp + 1);
-            let mut m_val = f64::NEG_INFINITY;
-            for kp in 0..=qp {
-                let mut dot = 0.0_f64;
-                for d in 0..hd {
-                    dot += f64::from(q_all[(qp * h_q + h) * hd + d].to_f32())
-                        * f64::from(k_all[(kp * h_kv + kvh) * hd + d].to_f32());
-                }
-                let sc = dot * f64::from(scale);
-                m_val = m_val.max(sc);
-                scores.push(sc);
-            }
-            let exps: Vec<f64> = scores.iter().map(|s| (s - m_val).exp()).collect();
-            let sum: f64 = exps.iter().sum();
-            for d in 0..hd {
-                let mut acc = 0.0_f64;
-                for kp in 0..=qp {
-                    acc += (exps[kp] / sum) * f64::from(v_all[(kp * h_kv + kvh) * hd + d].to_f32());
-                }
-                let g = f64::from(got_all[(qp * h_q + h) * hd + d].to_f32());
-                max_err = max_err.max((g - acc).abs());
-            }
-        }
-    }
-    assert!(max_err < 0.02, "causal GQA incremental max_err={max_err}");
+    let exp = cpu_sdpa_causal_f64(&q_all, &k_all, &v_all, total_len, h_q, h_kv, hd, scale);
+    assert_bf16_close(&got_all, &exp, 0.02, "causal GQA incremental");
     Ok(())
 }
 
 #[test]
 fn e2e_sdpa_full_bf16_bidirectional_multibatch_gqa() -> TestResult {
-    let ctx = Arc::new(MetalContext::new()?);
-    let ops = MetalOps::new(Arc::clone(&ctx))?;
+    let (ctx, ops) = (&harness().ctx, &harness().ops);
 
     let batch_n = 3usize;
     let seq_len = 7usize;
@@ -1712,39 +1513,8 @@ fn e2e_sdpa_full_bf16_bidirectional_multibatch_gqa() -> TestResult {
     batch.commit_and_wait()?;
 
     let got: Vec<bf16> = out_buf.read_vec(0, q_b.len())?;
-    let mut max_err = 0.0_f64;
-    for b in 0..batch_n {
-        for qp in 0..seq_len {
-            for h in 0..h_q {
-                let kvh = h / (h_q / h_kv);
-                let mut scores = Vec::with_capacity(seq_len);
-                let mut m_val = f64::NEG_INFINITY;
-                for kp in 0..seq_len {
-                    let mut dot = 0.0_f64;
-                    for d in 0..hd {
-                        let qv = q_b[((b * seq_len + qp) * h_q + h) * hd + d].to_f32();
-                        let kv = k_b[((b * seq_len + kp) * h_kv + kvh) * hd + d].to_f32();
-                        dot += f64::from(qv) * f64::from(kv);
-                    }
-                    let sc = dot * f64::from(scale);
-                    m_val = m_val.max(sc);
-                    scores.push(sc);
-                }
-                let exps: Vec<f64> = scores.iter().map(|s| (s - m_val).exp()).collect();
-                let sum: f64 = exps.iter().sum();
-                for d in 0..hd {
-                    let mut acc = 0.0_f64;
-                    for kp in 0..seq_len {
-                        let vv = v_b[((b * seq_len + kp) * h_kv + kvh) * hd + d].to_f32();
-                        acc += (exps[kp] / sum) * f64::from(vv);
-                    }
-                    let g = f64::from(got[((b * seq_len + qp) * h_q + h) * hd + d].to_f32());
-                    max_err = max_err.max((g - acc).abs());
-                }
-            }
-        }
-    }
-    assert!(max_err < 0.02, "bidirectional sdpa_full max_err={max_err}");
+    let exp = cpu_sdpa_full_f64(&q_b, &k_b, &v_b, batch_n, seq_len, h_q, h_kv, hd, scale);
+    assert_bf16_close(&got, &exp, 0.02, "bidirectional sdpa_full");
     Ok(())
 }
 
@@ -1754,8 +1524,7 @@ fn e2e_sdpa_full_bf16_bidirectional_multibatch_gqa() -> TestResult {
 
 #[test]
 fn e2e_vae_pad_or_concat_left_and_slice_time_f32() -> TestResult {
-    let ctx = Arc::new(MetalContext::new()?);
-    let vae = AudioVaeOps::new(Arc::clone(&ctx))?;
+    let (ctx, vae) = (&harness().ctx, &harness().vae);
 
     let left_len = 7usize;
     let t_in = 13usize;
@@ -1814,8 +1583,7 @@ fn e2e_vae_pad_or_concat_left_and_slice_time_f32() -> TestResult {
 
 #[test]
 fn e2e_vae_conv1d_depthwise_dilated_and_bias_parity() -> TestResult {
-    let ctx = Arc::new(MetalContext::new()?);
-    let vae = AudioVaeOps::new(Arc::clone(&ctx))?;
+    let (ctx, vae) = (&harness().ctx, &harness().vae);
 
     let c = 37usize;
     let t_in = 41usize;
@@ -1850,19 +1618,23 @@ fn e2e_vae_conv1d_depthwise_dilated_and_bias_parity() -> TestResult {
         batch.commit_and_wait()?;
 
         let got: Vec<f32> = y_buf.read_vec(0, t_out * c)?;
-        let mut max_err = 0.0_f64;
-        for t in 0..t_out {
-            for ch in 0..c {
-                let mut acc = if with_bias { f64::from(bias[ch]) } else { 0.0 };
-                for ki in 0..k {
-                    acc += f64::from(x[(t + ki * dilation) * c + ch]) * f64::from(w[ch * k + ki]);
-                }
-                max_err = max_err.max((f64::from(got[t * c + ch]) - acc).abs());
-            }
-        }
-        assert!(
-            max_err < 1e-4,
-            "dw_conv1d d={dilation} bias={with_bias}: max_err={max_err}"
+        let exp = cpu_conv1d_f64(
+            &x,
+            &w,
+            with_bias.then_some(&bias),
+            t_in,
+            c,
+            c,
+            k,
+            1,
+            dilation,
+            c,
+        );
+        assert_f32_close(
+            &got,
+            &exp,
+            1e-4,
+            &format!("dw_conv1d d={dilation} bias={with_bias}"),
         );
     }
     Ok(())
@@ -1870,8 +1642,7 @@ fn e2e_vae_conv1d_depthwise_dilated_and_bias_parity() -> TestResult {
 
 #[test]
 fn e2e_vae_conv1d_pointwise_small_and_tiled_sg_parity() -> TestResult {
-    let ctx = Arc::new(MetalContext::new()?);
-    let vae = AudioVaeOps::new(Arc::clone(&ctx))?;
+    let (ctx, vae) = (&harness().ctx, &harness().vae);
 
     // Case 1 hits `conv1d_k1_f32` (c_in < 16); Case 2 & 3 hit `conv1d_k1_sg_f32` with prime dims.
     for (t_in, c_in, c_out, with_bias) in [
@@ -1907,19 +1678,23 @@ fn e2e_vae_conv1d_pointwise_small_and_tiled_sg_parity() -> TestResult {
         batch.commit_and_wait()?;
 
         let got: Vec<f32> = y_buf.read_vec(0, t_in * c_out)?;
-        let mut max_err = 0.0_f64;
-        for t in 0..t_in {
-            for co in 0..c_out {
-                let mut acc = if with_bias { f64::from(bias[co]) } else { 0.0 };
-                for ci in 0..c_in {
-                    acc += f64::from(x[t * c_in + ci]) * f64::from(w[co * c_in + ci]);
-                }
-                max_err = max_err.max((f64::from(got[t * c_out + co]) - acc).abs());
-            }
-        }
-        assert!(
-            max_err < 1e-4,
-            "k1 conv ({t_in}x{c_in}->{c_out} bias={with_bias}): max_err={max_err}"
+        let exp = cpu_conv1d_f64(
+            &x,
+            &w,
+            with_bias.then_some(&bias),
+            t_in,
+            c_in,
+            c_out,
+            1,
+            1,
+            1,
+            1,
+        );
+        assert_f32_close(
+            &got,
+            &exp,
+            1e-4,
+            &format!("k1 conv ({t_in}x{c_in}->{c_out} bias={with_bias})"),
         );
     }
     Ok(())
@@ -1927,8 +1702,7 @@ fn e2e_vae_conv1d_pointwise_small_and_tiled_sg_parity() -> TestResult {
 
 #[test]
 fn e2e_vae_conv1d_general_grouped_strided_dilated_parity() -> TestResult {
-    let ctx = Arc::new(MetalContext::new()?);
-    let vae = AudioVaeOps::new(Arc::clone(&ctx))?;
+    let (ctx, vae) = (&harness().ctx, &harness().vae);
 
     let t_in = 43usize;
     let groups = 3usize;
@@ -1939,11 +1713,9 @@ fn e2e_vae_conv1d_general_grouped_strided_dilated_parity() -> TestResult {
     let dilation = 2usize;
     let eff_k = (k - 1) * dilation + 1;
     let t_out_exp = (t_in - eff_k) / stride + 1;
-    let c_in_g = c_in / groups;
-    let c_out_g = c_out / groups;
 
     let x = det_f32(t_in * c_in, 1.0, 830);
-    let w = det_f32(c_out * k * c_in_g, 0.5, 831);
+    let w = det_f32(c_out * k * (c_in / groups), 0.5, 831);
     let bias = det_f32(c_out, 0.3, 832);
 
     let x_buf = ctx.buffer_from_slice(&x)?;
@@ -1970,31 +1742,25 @@ fn e2e_vae_conv1d_general_grouped_strided_dilated_parity() -> TestResult {
     batch.commit_and_wait()?;
 
     let got: Vec<f32> = y_buf.read_vec(0, t_out * c_out)?;
-    let mut max_err = 0.0_f64;
-    for to in 0..t_out {
-        for co in 0..c_out {
-            let g = co / c_out_g;
-            let ci_base = g * c_in_g;
-            let mut acc = f64::from(bias[co]);
-            for ki in 0..k {
-                let ti = to * stride + ki * dilation;
-                for ci in 0..c_in_g {
-                    let xv = x[ti * c_in + ci_base + ci];
-                    let wv = w[(co * k + ki) * c_in_g + ci];
-                    acc += f64::from(xv) * f64::from(wv);
-                }
-            }
-            max_err = max_err.max((f64::from(got[to * c_out + co]) - acc).abs());
-        }
-    }
-    assert!(max_err < 1e-4, "general grouped conv1d max_err={max_err}");
+    let exp = cpu_conv1d_f64(
+        &x,
+        &w,
+        Some(&bias),
+        t_in,
+        c_in,
+        c_out,
+        k,
+        stride,
+        dilation,
+        groups,
+    );
+    assert_f32_close(&got, &exp, 1e-4, "general grouped conv1d");
     Ok(())
 }
 
 #[test]
 fn e2e_vae_conv_transpose1d_general_and_tiled_with_left_skip() -> TestResult {
-    let ctx = Arc::new(MetalContext::new()?);
-    let vae = AudioVaeOps::new(Arc::clone(&ctx))?;
+    let (ctx, vae) = (&harness().ctx, &harness().vae);
 
     // Case 1: general kernel (c_in < 16); Case 2 & 3: tiled simdgroup kernel with prime dims.
     for (t_in, c_in, c_out, k, stride, left_skip, with_bias) in [
@@ -2032,31 +1798,23 @@ fn e2e_vae_conv_transpose1d_general_and_tiled_with_left_skip() -> TestResult {
         batch.commit_and_wait()?;
 
         let got: Vec<f32> = y_buf.read_vec(0, t_out_len * c_out)?;
-        let mut max_err = 0.0_f64;
-        for out_i in 0..t_out_len {
-            let t_raw = left_skip + out_i;
-            for co in 0..c_out {
-                let mut acc = if with_bias { f64::from(bias[co]) } else { 0.0 };
-                let mut ki = t_raw % stride;
-                while ki < k {
-                    if t_raw >= ki {
-                        let ti = (t_raw - ki) / stride;
-                        if ti < t_in {
-                            for ci in 0..c_in {
-                                acc += f64::from(x[ti * c_in + ci])
-                                    * f64::from(w[(co * k + ki) * c_in + ci]);
-                            }
-                        }
-                    }
-                    ki += stride;
-                }
-                max_err = max_err.max((f64::from(got[out_i * c_out + co]) - acc).abs());
-            }
-        }
-        assert!(
-            max_err < 1e-4,
-            "conv_transpose1d ({t_in},{c_in}->{c_out},k={k},s={stride},skip={left_skip}): \
-             max_err={max_err}"
+        let exp = cpu_conv_transpose1d_f64(
+            &x,
+            &w,
+            with_bias.then_some(&bias),
+            t_in,
+            t_out_len,
+            left_skip,
+            c_in,
+            c_out,
+            k,
+            stride,
+        );
+        assert_f32_close(
+            &got,
+            &exp,
+            1e-4,
+            &format!("conv_transpose1d ({t_in},{c_in}->{c_out},k={k},s={stride},skip={left_skip})"),
         );
     }
     Ok(())
@@ -2064,8 +1822,7 @@ fn e2e_vae_conv_transpose1d_general_and_tiled_with_left_skip() -> TestResult {
 
 #[test]
 fn e2e_vae_snake1d_add_tanh_and_noise_block_f32() -> TestResult {
-    let ctx = Arc::new(MetalContext::new()?);
-    let vae = AudioVaeOps::new(Arc::clone(&ctx))?;
+    let (ctx, vae) = (&harness().ctx, &harness().vae);
 
     let t_len = 17usize;
     let ch = 37usize;
@@ -2142,8 +1899,7 @@ fn e2e_vae_snake1d_add_tanh_and_noise_block_f32() -> TestResult {
 
 #[test]
 fn e2e_vae_sr_cond_scale_bias_add_and_concat_f32() -> TestResult {
-    let ctx = Arc::new(MetalContext::new()?);
-    let vae = AudioVaeOps::new(Arc::clone(&ctx))?;
+    let (ctx, vae) = (&harness().ctx, &harness().vae);
 
     let t_len = 13usize;
     let c_in = 23usize;
@@ -2227,235 +1983,41 @@ fn e2e_vae_sr_cond_scale_bias_add_and_concat_f32() -> TestResult {
 
 #[test]
 fn e2e_bounds_alignment_and_param_error_rejection() -> TestResult {
-    let ctx = Arc::new(MetalContext::new()?);
-    let ops = MetalOps::new(Arc::clone(&ctx))?;
-    let vae = AudioVaeOps::new(Arc::clone(&ctx))?;
+    let h = harness();
+    let (ctx, ops, vae) = (&h.ctx, &h.ops, &h.vae);
 
     let tiny = ctx.alloc_buffer(16)?;
     let big = ctx.alloc_buffer(4096)?;
+    let (ts, bs) = (tiny.as_slice(), big.as_slice());
     let batch = ctx.begin_batch()?;
 
     // MetalOps rejections
-    assert!(matches!(
-        ops.fsq_tanh_round_bf16(&batch, tiny.as_slice(), big.as_slice(), 9.0, 100),
-        Err(MetalError::Shape(_))
-    ));
-    assert!(matches!(
-        ops.gather_seq_pos_bf16(&batch, big.as_slice(), big.as_slice(), 1, 4, 8, 4),
-        Err(MetalError::Shape(_))
-    ));
-    assert!(matches!(
-        ops.slice_seq_tail_bf16(&batch, big.as_slice(), big.as_slice(), 1, 8, 5, 4, 8),
-        Err(MetalError::Shape(_))
-    ));
-    assert!(matches!(
-        ops.apply_rope_bf16(&batch, big.as_slice(), &big, &big, 1, 2, 2, 15, 0),
-        Err(MetalError::Shape(_))
-    ));
-    assert!(matches!(
-        ops.apply_rope_bf16(&batch, big.as_slice(), &tiny, &big, 1, 2, 2, 16, 0),
-        Err(MetalError::Shape(_))
-    ));
-    assert!(matches!(
-        ops.split_qkv_rope_bf16(
-            &batch,
-            big.as_slice(),
-            big.as_slice(),
-            big.as_slice(),
-            big.as_slice(),
-            None,
-            1,
-            2,
-            2,
-            2,
-            0,
-            0
-        ),
-        Err(MetalError::Shape(_))
-    ));
-    assert!(matches!(
-        ops.kv_cache_write_bf16(
-            &batch,
-            big.as_slice(),
-            big.as_slice(),
-            &tiny,
-            &big,
-            4,
-            16,
-            0
-        ),
-        Err(MetalError::Shape(_))
-    ));
-    assert!(matches!(
-        ops.sdpa_causal_gqa_bf16(
-            &batch,
-            big.as_slice(),
-            &big,
-            &big,
-            big.as_slice(),
-            2,
-            2,
-            0,
-            5,
-            2,
-            16,
-            0.25
-        ),
-        Err(MetalError::Shape(_))
-    ));
-    assert!(matches!(
-        ops.sdpa_causal_gqa_bf16(
-            &batch,
-            big.as_slice(),
-            &big,
-            &big,
-            big.as_slice(),
-            2,
-            2,
-            0,
-            4,
-            2,
-            260,
-            0.25
-        ),
-        Err(MetalError::Shape(_))
-    ));
-    assert!(matches!(
-        ops.sdpa_full_bf16(
-            &batch,
-            big.as_slice(),
-            big.as_slice(),
-            big.as_slice(),
-            big.as_slice(),
-            1,
-            2,
-            4,
-            0,
-            16,
-            0.25
-        ),
-        Err(MetalError::Shape(_))
-    ));
+    assert_shape_err(ops.fsq_tanh_round_bf16(&batch, ts, bs, 9.0, 100));
+    assert_shape_err(ops.gather_seq_pos_bf16(&batch, bs, bs, 1, 4, 8, 4));
+    assert_shape_err(ops.slice_seq_tail_bf16(&batch, bs, bs, 1, 8, 5, 4, 8));
+    assert_shape_err(ops.apply_rope_bf16(&batch, bs, &big, &big, 1, 2, 2, 15, 0));
+    assert_shape_err(ops.apply_rope_bf16(&batch, bs, &tiny, &big, 1, 2, 2, 16, 0));
+    assert_shape_err(ops.split_qkv_rope_bf16(&batch, bs, bs, bs, bs, None, 1, 2, 2, 2, 0, 0));
+    assert_shape_err(ops.kv_cache_write_bf16(&batch, bs, bs, &tiny, &big, 4, 16, 0));
+    assert_shape_err(ops.sdpa_causal_gqa_bf16(&batch, bs, &big, &big, bs, 2, 2, 0, 5, 2, 16, 0.25));
+    assert_shape_err(
+        ops.sdpa_causal_gqa_bf16(&batch, bs, &big, &big, bs, 2, 2, 0, 4, 2, 260, 0.25),
+    );
+    assert_shape_err(ops.sdpa_full_bf16(&batch, bs, bs, bs, bs, 1, 2, 4, 0, 16, 0.25));
 
     // AudioVaeOps rejections
-    assert!(matches!(
-        vae.conv1d_f32(
-            &batch,
-            big.as_slice(),
-            &big,
-            None,
-            big.as_slice(),
-            10,
-            4,
-            4,
-            0,
-            1,
-            1,
-            1
-        ),
-        Err(MetalError::Shape(_))
-    ));
-    assert!(matches!(
-        vae.conv1d_f32(
-            &batch,
-            big.as_slice(),
-            &big,
-            None,
-            big.as_slice(),
-            10,
-            5,
-            4,
-            3,
-            1,
-            1,
-            2
-        ),
-        Err(MetalError::Shape(_))
-    ));
-    assert!(matches!(
-        vae.conv1d_f32(
-            &batch,
-            big.as_slice(),
-            &big,
-            None,
-            big.as_slice(),
-            2,
-            4,
-            4,
-            5,
-            1,
-            1,
-            1
-        ),
-        Err(MetalError::Shape(_))
-    ));
-    assert!(matches!(
-        vae.conv1d_f32(
-            &batch,
-            big.as_slice(),
-            &tiny,
-            None,
-            big.as_slice(),
-            10,
-            8,
-            8,
-            3,
-            1,
-            1,
-            1
-        ),
-        Err(MetalError::Shape(_))
-    ));
-    assert!(matches!(
-        vae.conv_transpose1d_f32(
-            &batch,
-            big.as_slice(),
-            &big,
-            None,
-            big.as_slice(),
-            2,
-            100,
-            0,
-            4,
-            4,
-            4,
-            2
-        ),
-        Err(MetalError::Shape(_))
-    ));
-    assert!(matches!(
-        vae.sr_cond_scale_bias_f32(
-            &batch,
-            big.as_slice(),
-            &tiny,
-            &big,
-            big.as_slice(),
-            2,
-            16,
-            1
-        ),
-        Err(MetalError::Shape(_))
-    ));
-    assert!(matches!(
-        vae.sr_cond_add_f32(&batch, big.as_slice(), &tiny, big.as_slice(), 2, 16, 1),
-        Err(MetalError::Shape(_))
-    ));
-    assert!(matches!(
-        vae.sr_cond_concat_f32(&batch, big.as_slice(), &tiny, big.as_slice(), 2, 8, 16, 1),
-        Err(MetalError::Shape(_))
-    ));
+    assert_shape_err(vae.conv1d_f32(&batch, bs, &big, None, bs, 10, 4, 4, 0, 1, 1, 1));
+    assert_shape_err(vae.conv1d_f32(&batch, bs, &big, None, bs, 10, 5, 4, 3, 1, 1, 2));
+    assert_shape_err(vae.conv1d_f32(&batch, bs, &big, None, bs, 2, 4, 4, 5, 1, 1, 1));
+    assert_shape_err(vae.conv1d_f32(&batch, bs, &tiny, None, bs, 10, 8, 8, 3, 1, 1, 1));
+    assert_shape_err(vae.conv_transpose1d_f32(&batch, bs, &big, None, bs, 2, 100, 0, 4, 4, 4, 2));
+    assert_shape_err(vae.sr_cond_scale_bias_f32(&batch, bs, &tiny, &big, bs, 2, 16, 1));
+    assert_shape_err(vae.sr_cond_add_f32(&batch, bs, &tiny, bs, 2, 16, 1));
+    assert_shape_err(vae.sr_cond_concat_f32(&batch, bs, &tiny, bs, 2, 8, 16, 1));
 
     // Unaligned slice offset rejected.
-    let unaligned_bf16 = big.subslice(1, 32)?;
-    assert!(matches!(
-        ops.fsq_tanh_round_bf16(&batch, unaligned_bf16, big.as_slice(), 4.0, 4),
-        Err(MetalError::Shape(_))
-    ));
-    let unaligned_f32 = big.subslice(2, 32)?;
-    assert!(matches!(
-        vae.add_f32(&batch, unaligned_f32, big.as_slice(), big.as_slice(), 4),
-        Err(MetalError::Shape(_))
-    ));
+    assert_shape_err(ops.fsq_tanh_round_bf16(&batch, big.subslice(1, 32)?, bs, 4.0, 4));
+    assert_shape_err(vae.add_f32(&batch, big.subslice(2, 32)?, bs, bs, 4));
 
     batch.commit_and_wait()?;
     Ok(())
@@ -2463,8 +2025,7 @@ fn e2e_bounds_alignment_and_param_error_rejection() -> TestResult {
 
 #[test]
 fn e2e_devpos_devlen_sdpa_and_copy_bf16_16step_parity() -> TestResult {
-    let ctx = Arc::new(MetalContext::new()?);
-    let ops = MetalOps::new(Arc::clone(&ctx))?;
+    let (ctx, ops) = (&harness().ctx, &harness().ops);
 
     let (num_heads, num_kv_heads, head_dim) = (4usize, 2usize, 64usize);
     let q_dim = num_heads * head_dim;

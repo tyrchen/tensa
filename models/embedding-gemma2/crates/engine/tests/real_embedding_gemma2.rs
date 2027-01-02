@@ -5,13 +5,17 @@
 #![forbid(unsafe_code)]
 
 #[cfg(all(target_os = "macos", not(feature = "cuda")))]
+mod common;
+
+#[cfg(all(target_os = "macos", not(feature = "cuda")))]
 mod metal_real_tests {
-    use std::{path::PathBuf, sync::Arc};
+    use std::path::PathBuf;
 
     use tensa_embedding_gemma2::{
-        EmbedInput, EmbedLoadOptions, EmbedOptions, EmbeddingGemma2Model, cosine_similarity,
+        EmbedLoadOptions, EmbedOptions, EmbeddingGemma2Model, cosine_similarity,
     };
-    use tensa_metal::MetalContext;
+
+    use super::common::{assert_unit_norm, metal::shared_metal, txt};
 
     #[allow(clippy::disallowed_methods)]
     fn find_cached_embedding_gemma2() -> Option<PathBuf> {
@@ -38,18 +42,18 @@ mod metal_real_tests {
         let Some(model_dir) = find_cached_embedding_gemma2() else {
             return;
         };
-        let dev = Arc::new(MetalContext::new().expect("metal context"));
-        let model = EmbeddingGemma2Model::load(dev, &model_dir, EmbedLoadOptions::default())
-            .expect("load embeddinggemma-2");
+        let model =
+            EmbeddingGemma2Model::load(shared_metal(), &model_dir, EmbedLoadOptions::default())
+                .expect("load embeddinggemma-2");
         assert_eq!(model.embedding_dim(), 768);
         assert!(model.has_vision());
 
         let batch = model
             .embed_batch(
                 &[
-                    EmbedInput::Text("Costco grocery receipt for milk and apples".to_owned()),
-                    EmbedInput::Text("超市购买牛奶和苹果的消费小票".to_owned()),
-                    EmbedInput::Text("blood pressure measurement 120/80 mmHg".to_owned()),
+                    txt("Costco grocery receipt for milk and apples"),
+                    txt("超市购买牛奶和苹果的消费小票"),
+                    txt("blood pressure measurement 120/80 mmHg"),
                 ],
                 &EmbedOptions::default(),
             )
@@ -57,8 +61,7 @@ mod metal_real_tests {
         assert_eq!(batch.embeddings.len(), 3);
         assert_eq!(batch.dimensions, 768);
         for v in &batch.embeddings {
-            let norm: f32 = v.iter().map(|x| x * x).sum::<f32>().sqrt();
-            assert!((norm - 1.0).abs() < 1e-4, "norm={norm}");
+            assert_unit_norm(v, 1e-4);
         }
         let sim_pos = cosine_similarity(&batch.embeddings[0], &batch.embeddings[1]);
         let sim_neg = cosine_similarity(&batch.embeddings[0], &batch.embeddings[2]);
@@ -70,7 +73,7 @@ mod metal_real_tests {
         // Verify MRL truncation to 256-d preserves unit norm
         let mrl = model
             .embed_batch(
-                &[EmbedInput::Text("Costco receipt".to_owned())],
+                &[txt("Costco receipt")],
                 &EmbedOptions {
                     dimensions: Some(256),
                     normalize: true,
@@ -81,7 +84,6 @@ mod metal_real_tests {
             .expect("embed 256-d");
         assert_eq!(mrl.dimensions, 256);
         assert_eq!(mrl.embeddings[0].len(), 256);
-        let norm256: f32 = mrl.embeddings[0].iter().map(|x| x * x).sum::<f32>().sqrt();
-        assert!((norm256 - 1.0).abs() < 1e-4, "norm256={norm256}");
+        assert_unit_norm(&mrl.embeddings[0], 1e-4);
     }
 }

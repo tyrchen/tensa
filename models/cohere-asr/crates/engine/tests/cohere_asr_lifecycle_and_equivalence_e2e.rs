@@ -20,8 +20,11 @@
 #![forbid(unsafe_code)]
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
+mod common;
+
 use std::path::Path;
 
+use common::{TestResult, build_minimal_word_tokenizer_json, minimal_valid_config_json};
 use tempfile::tempdir;
 use tensa_cohere_asr::engine::{
     AlignResult, AsrLoraConfig, AsrLoraTrainer, AsrTrainingSample, CoreError, DiffKind,
@@ -30,68 +33,6 @@ use tensa_cohere_asr::engine::{
     TranscribeOptions, TranscribeResult, TranscriptMode, WordTimestamp, format_srt, format_vtt,
     hub, load_asr_lora_adapter,
 };
-
-type TestResult = Result<(), Box<dyn std::error::Error>>;
-
-fn minimal_valid_config_json() -> String {
-    serde_json::json!({
-        "encoder_config": {
-            "hidden_size": 128,
-            "num_hidden_layers": 1,
-            "num_attention_heads": 2,
-            "intermediate_size": 256
-        },
-        "decoder_config": {
-            "vocab_size": 64,
-            "hidden_size": 128,
-            "num_hidden_layers": 1,
-            "num_attention_heads": 2,
-            "intermediate_size": 256
-        },
-        "alignment_head_config": {}
-    })
-    .to_string()
-}
-
-fn minimal_word_tokenizer_json(vocab: &[(&str, u32)], specials: &[(&str, u32)]) -> String {
-    let mut map = serde_json::Map::new();
-    for &(tok, id) in vocab {
-        map.insert(tok.to_owned(), serde_json::Value::from(id));
-    }
-    for &(tok, id) in specials {
-        map.insert(tok.to_owned(), serde_json::Value::from(id));
-    }
-    let added: Vec<serde_json::Value> = specials
-        .iter()
-        .map(|&(tok, id)| {
-            serde_json::json!({
-                "id": id,
-                "content": tok,
-                "single_word": false,
-                "lstrip": false,
-                "rstrip": false,
-                "normalized": false,
-                "special": true
-            })
-        })
-        .collect();
-    serde_json::json!({
-        "version": "1.0",
-        "truncation": null,
-        "padding": null,
-        "added_tokens": added,
-        "normalizer": null,
-        "pre_tokenizer": { "type": "WhitespaceSplit" },
-        "post_processor": null,
-        "decoder": null,
-        "model": {
-            "type": "WordLevel",
-            "vocab": map,
-            "unk_token": "<unk>"
-        }
-    })
-    .to_string()
-}
 
 // ===========================================================================
 // A. Cross-Platform CPU Lifecycle, Config Security & Contract Tests (1-15)
@@ -179,7 +120,7 @@ fn e2e_model_config_malformed_field_types_and_missing_sections_rejected() -> Tes
 #[test]
 fn e2e_model_config_corrupt_processor_config_falls_back_to_defaults() -> TestResult {
     let dir = tempdir()?;
-    std::fs::write(dir.path().join("config.json"), minimal_valid_config_json())?;
+    std::fs::write(dir.path().join("config.json"), minimal_valid_config_json(1))?;
     let cfg = ModelConfig::load_from_dir(dir.path())?;
 
     // Corrupt processor_config.json -> safe fallback to model defaults (never panics).
@@ -268,10 +209,10 @@ fn e2e_from_local_rejects_malformed_alignment_tokenizer_and_directory_as_file() 
     std::fs::remove_dir(dir.path().join("config.json"))?;
 
     // 2. Valid config.json + valid tokenizer.json + corrupt alignment_tokenizer/tokenizer.json.
-    std::fs::write(dir.path().join("config.json"), minimal_valid_config_json())?;
+    std::fs::write(dir.path().join("config.json"), minimal_valid_config_json(1))?;
     std::fs::write(
         dir.path().join("tokenizer.json"),
-        minimal_word_tokenizer_json(&[("hi", 1)], &[("<unk>", 0)]),
+        build_minimal_word_tokenizer_json(&[("hi", 1)], &[("<unk>", 0)]),
     )?;
     std::fs::create_dir_all(dir.path().join("alignment_tokenizer"))?;
     std::fs::write(
@@ -682,16 +623,11 @@ fn e2e_engine_error_display_and_from_conversions() {
 #[cfg(all(target_os = "macos", not(feature = "cuda")))]
 mod metal_e2e {
     use std::{
-        collections::BTreeMap,
         f64::consts::PI,
-        io::Cursor,
         path::Path,
         sync::{Arc, OnceLock},
     };
 
-    use half::bf16;
-    use hound::{SampleFormat, WavSpec, WavWriter};
-    use safetensors::{Dtype, tensor::TensorView};
     use tempfile::{TempDir, tempdir};
     use tensa_cohere_asr::{
         core::MelSpectrogram,
@@ -699,772 +635,22 @@ mod metal_e2e {
             EngineConfig, EngineError, Language, ModelConfig, Precision, SAMPLE_RATE,
             TranscribeEngine, TranscribeOptions, TranscriptMode, model::CohereAsrModel,
         },
-        metal_runtime::{DeviceContext, MetalError},
+        metal_runtime::MetalError,
     };
 
-    use super::{TestResult, minimal_word_tokenizer_json};
-
-    const D_ENC: usize = 128;
-    const ENC_LAYERS: usize = 2;
-    const ENC_HEADS: usize = 2;
-    const ENC_INTER: usize = 256;
-    const C_SUB: usize = 16;
-    const NUM_MELS: usize = 128;
-    const CONV_K: usize = 9;
-
-    const D_DEC: usize = 128;
-    const DEC_LAYERS: usize = 2;
-    const DEC_Q_HEADS: usize = 2;
-    const DEC_KV_HEADS: usize = 1;
-    const DEC_HEAD_DIM: usize = 64;
-    const DEC_INTER: usize = 256;
-    const VOCAB_SIZE: usize = 64;
-    const CTC_VOCAB: usize = 32;
-    const C_ALIGN: usize = 32;
-    const SUB_FACTOR: usize = 8;
-
-    fn sine_wave(freq_hz: f64, sr: u32, duration_s: f64, amp: f32) -> Vec<f32> {
-        let n = (duration_s * f64::from(sr)).round() as usize;
-        (0..n)
-            .map(|i| {
-                let t = (i as f64) / f64::from(sr);
-                ((2.0 * PI * freq_hz * t).sin() as f32) * amp
-            })
-            .collect()
-    }
-
-    fn encode_wav_pcm16(samples: &[f32], sr: u32) -> Vec<u8> {
-        let mut cursor = Cursor::new(Vec::new());
-        let spec = WavSpec {
-            channels: 1,
-            sample_rate: sr,
-            bits_per_sample: 16,
-            sample_format: SampleFormat::Int,
-        };
-        {
-            let mut w =
-                WavWriter::new(&mut cursor, spec).unwrap_or_else(|e| panic!("WavWriter: {e}"));
-            for &s in samples {
-                let q = (s.clamp(-1.0, 1.0) * 32_767.0).round() as i16;
-                w.write_sample(q)
-                    .unwrap_or_else(|e| panic!("write_sample: {e}"));
-            }
-            w.finalize().unwrap_or_else(|e| panic!("finalize: {e}"));
-        }
-        cursor.into_inner()
-    }
-
-    fn bf16_bytes_sin(count: usize, seed: f32, scale: f32) -> Vec<u8> {
-        let mut out = Vec::with_capacity(count * 2);
-        for i in 0..count {
-            let v = (((i as f32) * 0.037 + seed).sin()) * scale;
-            out.extend_from_slice(&bf16::from_f32(v).to_le_bytes());
-        }
-        out
-    }
-
-    fn bf16_bytes_const(count: usize, val: f32) -> Vec<u8> {
-        let bits = bf16::from_f32(val).to_le_bytes();
-        let mut out = Vec::with_capacity(count * 2);
-        for _ in 0..count {
-            out.extend_from_slice(&bits);
-        }
-        out
-    }
-
-    fn build_synthetic_checkpoint(max_audio_clip_s: f64, overlap_s: f64) -> TempDir {
-        let dir = tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
-        std::fs::create_dir_all(dir.path().join("alignment_tokenizer"))
-            .unwrap_or_else(|e| panic!("mkdir: {e}"));
-
-        let config_json = serde_json::json!({
-            "encoder_config": {
-                "hidden_size": D_ENC,
-                "num_hidden_layers": ENC_LAYERS,
-                "num_attention_heads": ENC_HEADS,
-                "intermediate_size": ENC_INTER,
-                "rms_norm_eps": 1e-6,
-                "rope_parameters": { "rope_theta": 10000.0 },
-                "conv_kernel_size": CONV_K,
-                "subsampling_factor": SUB_FACTOR,
-                "subsampling_conv_channels": C_SUB,
-                "num_mel_bins": NUM_MELS,
-                "feed_forward_residual_scale": 0.5
-            },
-            "decoder_config": {
-                "vocab_size": VOCAB_SIZE,
-                "hidden_size": D_DEC,
-                "num_hidden_layers": DEC_LAYERS,
-                "num_attention_heads": DEC_Q_HEADS,
-                "num_key_value_heads": DEC_KV_HEADS,
-                "head_dim": DEC_HEAD_DIM,
-                "intermediate_size": DEC_INTER,
-                "rms_norm_eps": 1e-6,
-                "rope_parameters": { "rope_theta": 10000.0 },
-                "max_position_embeddings": 1024
-            },
-            "alignment_head_config": {
-                "word_timestamp_layer": 0,
-                "vocab_size": CTC_VOCAB,
-                "word_boundary_layer": 1,
-                "hidden_size": C_ALIGN,
-                "kernel_size": 5,
-                "word_boundary_dilations": [1, 2]
-            },
-            "vocab_size": VOCAB_SIZE,
-            "decoder_start_token_id": 4,
-            "eos_token_id": 3,
-            "pad_token_id": 2
-        });
-        std::fs::write(dir.path().join("config.json"), config_json.to_string())
-            .unwrap_or_else(|e| panic!("write config.json: {e}"));
-
-        let proc_json = serde_json::json!({
-            "subsampling_factor": SUB_FACTOR,
-            "word_boundary_window_frames": 48,
-            "word_boundary_penalty": 0.05,
-            "word_boundary_min_duration_frames": 6,
-            "feature_extractor": {
-                "feature_size": NUM_MELS,
-                "sampling_rate": SAMPLE_RATE,
-                "n_fft": 512,
-                "win_length": 400,
-                "hop_length": 160,
-                "preemphasis": 0.97,
-                "max_audio_clip_s": max_audio_clip_s,
-                "overlap_chunk_second": overlap_s
-            }
-        });
-        std::fs::write(
-            dir.path().join("processor_config.json"),
-            proc_json.to_string(),
-        )
-        .unwrap_or_else(|e| panic!("write processor_config.json: {e}"));
-
-        let specials = [
-            ("<unk>", 0_u32),
-            ("<|pad|>", 2),
-            ("<|endoftext|>", 3),
-            ("▁", 4),
-            ("<|startofcontext|>", 5),
-            ("<|startoftranscript|>", 6),
-            ("<|pnc|>", 7),
-            ("<|verbatim|>", 8),
-            ("<|clean|>", 9),
-            ("<|unklang|>", 10),
-            ("<|en|>", 11),
-            ("<|zh|>", 12),
-            ("<|ja|>", 13),
-            ("<|de|>", 14),
-            ("<|fr|>", 15),
-            ("<|es|>", 16),
-            ("<|ar|>", 17),
-            ("<|el|>", 18),
-            ("<|it|>", 19),
-            ("<|ko|>", 20),
-            ("<|nl|>", 21),
-            ("<|pl|>", 22),
-            ("<|pt|>", 23),
-            ("<|vi|>", 24),
-        ];
-        let mut words: Vec<(String, u32)> = vec![
-            ("hello".into(), 1),
-            ("world".into(), 25),
-            ("audio".into(), 26),
-            ("speech".into(), 27),
-            ("test".into(), 28),
-            ("你好".into(), 29),
-            ("世界".into(), 30),
-            ("tensa".into(), 31),
-        ];
-        for id in 32..VOCAB_SIZE as u32 {
-            words.push((format!("tok{id}"), id));
-        }
-        let word_refs: Vec<(&str, u32)> = words.iter().map(|(s, id)| (s.as_str(), *id)).collect();
-        std::fs::write(
-            dir.path().join("tokenizer.json"),
-            minimal_word_tokenizer_json(&word_refs, &specials),
-        )
-        .unwrap_or_else(|e| panic!("write tokenizer.json: {e}"));
-
-        let mut align_words: Vec<(String, u32)> = vec![
-            ("hello".into(), 2),
-            ("world".into(), 3),
-            ("audio".into(), 4),
-            ("speech".into(), 5),
-            ("test".into(), 6),
-            ("你好".into(), 7),
-            ("世界".into(), 8),
-            ("tensa".into(), 9),
-        ];
-        for id in 10..CTC_VOCAB as u32 {
-            align_words.push((format!("a{id}"), id));
-        }
-        let align_refs: Vec<(&str, u32)> = align_words
-            .iter()
-            .map(|(s, id)| (s.as_str(), *id))
-            .collect();
-        std::fs::write(
-            dir.path().join("alignment_tokenizer/tokenizer.json"),
-            minimal_word_tokenizer_json(&align_refs, &[("▁", 0), ("<unk>", 1)]),
-        )
-        .unwrap_or_else(|e| panic!("write align tokenizer: {e}"));
-
-        let mut tensors: BTreeMap<String, (Vec<usize>, Vec<u8>)> = BTreeMap::new();
-        let add = |t: &mut BTreeMap<String, (Vec<usize>, Vec<u8>)>,
-                   name: &str,
-                   shape: Vec<usize>,
-                   seed: f32| {
-            let elems: usize = shape.iter().product();
-            t.insert(name.to_owned(), (shape, bf16_bytes_sin(elems, seed, 0.03)));
-        };
-        let add_const = |t: &mut BTreeMap<String, (Vec<usize>, Vec<u8>)>,
-                         name: &str,
-                         shape: Vec<usize>,
-                         val: f32| {
-            let elems: usize = shape.iter().product();
-            t.insert(name.to_owned(), (shape, bf16_bytes_const(elems, val)));
-        };
-
-        // Subsampler
-        add(
-            &mut tensors,
-            "encoder.pre_encode.conv.0.weight",
-            vec![C_SUB, 1, 3, 3],
-            0.1,
-        );
-        add(
-            &mut tensors,
-            "encoder.pre_encode.conv.0.bias",
-            vec![C_SUB],
-            0.2,
-        );
-        add(
-            &mut tensors,
-            "encoder.pre_encode.conv.2.weight",
-            vec![C_SUB, 1, 3, 3],
-            0.3,
-        );
-        add(
-            &mut tensors,
-            "encoder.pre_encode.conv.2.bias",
-            vec![C_SUB],
-            0.4,
-        );
-        add(
-            &mut tensors,
-            "encoder.pre_encode.conv.3.weight",
-            vec![C_SUB, C_SUB, 1, 1],
-            0.5,
-        );
-        add(
-            &mut tensors,
-            "encoder.pre_encode.conv.3.bias",
-            vec![C_SUB],
-            0.6,
-        );
-        add(
-            &mut tensors,
-            "encoder.pre_encode.conv.5.weight",
-            vec![C_SUB, 1, 3, 3],
-            0.7,
-        );
-        add(
-            &mut tensors,
-            "encoder.pre_encode.conv.5.bias",
-            vec![C_SUB],
-            0.8,
-        );
-        add(
-            &mut tensors,
-            "encoder.pre_encode.conv.6.weight",
-            vec![C_SUB, C_SUB, 1, 1],
-            0.9,
-        );
-        add(
-            &mut tensors,
-            "encoder.pre_encode.conv.6.bias",
-            vec![C_SUB],
-            1.0,
-        );
-        add(
-            &mut tensors,
-            "encoder.pre_encode.out.weight",
-            vec![D_ENC, C_SUB * 16],
-            1.1,
-        );
-        add(
-            &mut tensors,
-            "encoder.pre_encode.out.bias",
-            vec![D_ENC],
-            1.2,
-        );
-
-        for i in 0..ENC_LAYERS {
-            let p = format!("encoder.layers.{i}");
-            let s = 2.0 + (i as f32) * 3.0;
-            add_const(
-                &mut tensors,
-                &format!("{p}.norm_feed_forward1.weight"),
-                vec![D_ENC],
-                1.0,
-            );
-            add(
-                &mut tensors,
-                &format!("{p}.feed_forward1.gate_proj.weight"),
-                vec![ENC_INTER, D_ENC],
-                s + 0.1,
-            );
-            add(
-                &mut tensors,
-                &format!("{p}.feed_forward1.gate_proj.bias"),
-                vec![ENC_INTER],
-                s + 0.2,
-            );
-            add(
-                &mut tensors,
-                &format!("{p}.feed_forward1.up_proj.weight"),
-                vec![ENC_INTER, D_ENC],
-                s + 0.3,
-            );
-            add(
-                &mut tensors,
-                &format!("{p}.feed_forward1.up_proj.bias"),
-                vec![ENC_INTER],
-                s + 0.4,
-            );
-            add(
-                &mut tensors,
-                &format!("{p}.feed_forward1.down_proj.weight"),
-                vec![D_ENC, ENC_INTER],
-                s + 0.5,
-            );
-            add(
-                &mut tensors,
-                &format!("{p}.feed_forward1.down_proj.bias"),
-                vec![D_ENC],
-                s + 0.6,
-            );
-            add_const(
-                &mut tensors,
-                &format!("{p}.norm_self_att.weight"),
-                vec![D_ENC],
-                1.0,
-            );
-            add(
-                &mut tensors,
-                &format!("{p}.self_attn.linear_q.weight"),
-                vec![D_ENC, D_ENC],
-                s + 0.7,
-            );
-            add(
-                &mut tensors,
-                &format!("{p}.self_attn.linear_k.weight"),
-                vec![D_ENC, D_ENC],
-                s + 0.8,
-            );
-            add(
-                &mut tensors,
-                &format!("{p}.self_attn.linear_v.weight"),
-                vec![D_ENC, D_ENC],
-                s + 0.9,
-            );
-            add_const(
-                &mut tensors,
-                &format!("{p}.self_attn.q_norm.weight"),
-                vec![D_ENC / ENC_HEADS],
-                1.0,
-            );
-            add_const(
-                &mut tensors,
-                &format!("{p}.self_attn.k_norm.weight"),
-                vec![D_ENC / ENC_HEADS],
-                1.0,
-            );
-            add(
-                &mut tensors,
-                &format!("{p}.self_attn.linear_out.weight"),
-                vec![D_ENC, D_ENC],
-                s + 1.0,
-            );
-            add(
-                &mut tensors,
-                &format!("{p}.self_attn.linear_out.bias"),
-                vec![D_ENC],
-                s + 1.1,
-            );
-            add_const(
-                &mut tensors,
-                &format!("{p}.norm_conv.weight"),
-                vec![D_ENC],
-                1.0,
-            );
-            add(
-                &mut tensors,
-                &format!("{p}.conv.pointwise_conv1.weight"),
-                vec![2 * D_ENC, D_ENC, 1],
-                s + 1.2,
-            );
-            add(
-                &mut tensors,
-                &format!("{p}.conv.pointwise_conv1.bias"),
-                vec![2 * D_ENC],
-                s + 1.3,
-            );
-            add(
-                &mut tensors,
-                &format!("{p}.conv.depthwise_conv.weight"),
-                vec![D_ENC, 1, CONV_K],
-                s + 1.4,
-            );
-            add(
-                &mut tensors,
-                &format!("{p}.conv.depthwise_conv.bias"),
-                vec![D_ENC],
-                s + 1.5,
-            );
-            add_const(
-                &mut tensors,
-                &format!("{p}.conv.batch_norm.weight"),
-                vec![D_ENC],
-                1.0,
-            );
-            add_const(
-                &mut tensors,
-                &format!("{p}.conv.batch_norm.bias"),
-                vec![D_ENC],
-                0.0,
-            );
-            add_const(
-                &mut tensors,
-                &format!("{p}.conv.batch_norm.running_mean"),
-                vec![D_ENC],
-                0.0,
-            );
-            add_const(
-                &mut tensors,
-                &format!("{p}.conv.batch_norm.running_var"),
-                vec![D_ENC],
-                1.0,
-            );
-            add(
-                &mut tensors,
-                &format!("{p}.conv.pointwise_conv2.weight"),
-                vec![D_ENC, D_ENC, 1],
-                s + 1.6,
-            );
-            add(
-                &mut tensors,
-                &format!("{p}.conv.pointwise_conv2.bias"),
-                vec![D_ENC],
-                s + 1.7,
-            );
-            add_const(
-                &mut tensors,
-                &format!("{p}.norm_feed_forward2.weight"),
-                vec![D_ENC],
-                1.0,
-            );
-            add(
-                &mut tensors,
-                &format!("{p}.feed_forward2.gate_proj.weight"),
-                vec![ENC_INTER, D_ENC],
-                s + 1.8,
-            );
-            add(
-                &mut tensors,
-                &format!("{p}.feed_forward2.gate_proj.bias"),
-                vec![ENC_INTER],
-                s + 1.9,
-            );
-            add(
-                &mut tensors,
-                &format!("{p}.feed_forward2.up_proj.weight"),
-                vec![ENC_INTER, D_ENC],
-                s + 2.0,
-            );
-            add(
-                &mut tensors,
-                &format!("{p}.feed_forward2.up_proj.bias"),
-                vec![ENC_INTER],
-                s + 2.1,
-            );
-            add(
-                &mut tensors,
-                &format!("{p}.feed_forward2.down_proj.weight"),
-                vec![D_ENC, ENC_INTER],
-                s + 2.2,
-            );
-            add(
-                &mut tensors,
-                &format!("{p}.feed_forward2.down_proj.bias"),
-                vec![D_ENC],
-                s + 2.3,
-            );
-        }
-
-        add_const(&mut tensors, "encoder.final_norm.weight", vec![D_ENC], 1.0);
-        add(
-            &mut tensors,
-            "transf_decoder._decoder.encoder_bridge.weight",
-            vec![D_DEC, D_ENC],
-            9.0,
-        );
-
-        // Give tied token_embedding / lm_head a well-conditioned dominant direction on token 1
-        // ("hello") and prompt tokens so BF16, Q8, and Q4 greedy argmax have a huge margin and
-        // achieve exact greedy parity!
-        let mut emb_bytes = bf16_bytes_sin(VOCAB_SIZE * D_DEC, 9.5, 0.02);
-        for tok in [
-            1_usize, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
-        ] {
-            let val = if tok == 1 { 0.75_f32 } else { 0.35_f32 };
-            let bits = bf16::from_f32(val).to_le_bytes();
-            for c in 0..D_DEC {
-                let off = (tok * D_DEC + c) * 2;
-                emb_bytes[off..off + 2].copy_from_slice(&bits);
-            }
-        }
-        tensors.insert(
-            "transf_decoder._decoder.embedding.token_embedding.weight".to_owned(),
-            (vec![VOCAB_SIZE, D_DEC], emb_bytes),
-        );
-
-        let kv_dim = DEC_KV_HEADS * DEC_HEAD_DIM;
-        for i in 0..DEC_LAYERS {
-            let p = format!("transf_decoder._decoder.layers.{i}");
-            let s = 11.0 + (i as f32) * 3.0;
-            add_const(
-                &mut tensors,
-                &format!("{p}.self_norm.weight"),
-                vec![D_DEC],
-                1.0,
-            );
-            add(
-                &mut tensors,
-                &format!("{p}.self_attention.q_proj.weight"),
-                vec![D_DEC, D_DEC],
-                s + 0.1,
-            );
-            add(
-                &mut tensors,
-                &format!("{p}.self_attention.k_proj.weight"),
-                vec![kv_dim, D_DEC],
-                s + 0.2,
-            );
-            add(
-                &mut tensors,
-                &format!("{p}.self_attention.v_proj.weight"),
-                vec![kv_dim, D_DEC],
-                s + 0.3,
-            );
-            add(
-                &mut tensors,
-                &format!("{p}.self_attention.o_proj.weight"),
-                vec![D_DEC, D_DEC],
-                s + 0.4,
-            );
-            add_const(
-                &mut tensors,
-                &format!("{p}.self_attention.q_norm.weight"),
-                vec![DEC_HEAD_DIM],
-                1.0,
-            );
-            add_const(
-                &mut tensors,
-                &format!("{p}.self_attention.k_norm.weight"),
-                vec![DEC_HEAD_DIM],
-                1.0,
-            );
-            add_const(
-                &mut tensors,
-                &format!("{p}.cross_norm.weight"),
-                vec![D_DEC],
-                1.0,
-            );
-            add(
-                &mut tensors,
-                &format!("{p}.cross_attention.q_proj.weight"),
-                vec![D_DEC, D_DEC],
-                s + 0.5,
-            );
-            add(
-                &mut tensors,
-                &format!("{p}.cross_attention.k_proj.weight"),
-                vec![D_DEC, D_DEC],
-                s + 0.6,
-            );
-            add(
-                &mut tensors,
-                &format!("{p}.cross_attention.v_proj.weight"),
-                vec![D_DEC, D_DEC],
-                s + 0.7,
-            );
-            add(
-                &mut tensors,
-                &format!("{p}.cross_attention.o_proj.weight"),
-                vec![D_DEC, D_DEC],
-                s + 0.8,
-            );
-            add_const(
-                &mut tensors,
-                &format!("{p}.cross_attention.q_norm.weight"),
-                vec![DEC_HEAD_DIM],
-                1.0,
-            );
-            add_const(
-                &mut tensors,
-                &format!("{p}.cross_attention.k_norm.weight"),
-                vec![DEC_HEAD_DIM],
-                1.0,
-            );
-            add_const(
-                &mut tensors,
-                &format!("{p}.ffn_norm.weight"),
-                vec![D_DEC],
-                1.0,
-            );
-            add(
-                &mut tensors,
-                &format!("{p}.ffn.gate_proj.weight"),
-                vec![DEC_INTER, D_DEC],
-                s + 0.9,
-            );
-            add(
-                &mut tensors,
-                &format!("{p}.ffn.up_proj.weight"),
-                vec![DEC_INTER, D_DEC],
-                s + 1.0,
-            );
-            add(
-                &mut tensors,
-                &format!("{p}.ffn.down_proj.weight"),
-                vec![D_DEC, DEC_INTER],
-                s + 1.1,
-            );
-        }
-        add_const(
-            &mut tensors,
-            "transf_decoder._decoder.final_norm.weight",
-            vec![D_DEC],
-            1.0,
-        );
-
-        // Alignment heads
-        add(
-            &mut tensors,
-            "aux_ctc.heads.0.net.1.weight",
-            vec![CTC_VOCAB, D_ENC],
-            18.0,
-        );
-        add(
-            &mut tensors,
-            "aux_ctc.heads.0.net.1.bias",
-            vec![CTC_VOCAB],
-            18.1,
-        );
-        add(
-            &mut tensors,
-            "aux_ctc.boundary_head.enc_proj.weight",
-            vec![C_ALIGN, D_ENC],
-            18.2,
-        );
-        add(
-            &mut tensors,
-            "aux_ctc.boundary_head.enc_proj.bias",
-            vec![C_ALIGN],
-            18.3,
-        );
-        add(
-            &mut tensors,
-            "aux_ctc.boundary_head.sub",
-            vec![SUB_FACTOR, C_ALIGN],
-            18.4,
-        );
-        add(
-            &mut tensors,
-            "aux_ctc.boundary_head.mel_proj.weight",
-            vec![C_ALIGN, NUM_MELS, 5],
-            18.5,
-        );
-        add(
-            &mut tensors,
-            "aux_ctc.boundary_head.mel_proj.bias",
-            vec![C_ALIGN],
-            18.6,
-        );
-        for idx in 0..2 {
-            let bp = format!("aux_ctc.boundary_head.blocks.{idx}");
-            let s = 19.0 + (idx as f32);
-            add_const(
-                &mut tensors,
-                &format!("{bp}.norm.weight"),
-                vec![C_ALIGN],
-                1.0,
-            );
-            add_const(&mut tensors, &format!("{bp}.norm.bias"), vec![C_ALIGN], 0.0);
-            add(
-                &mut tensors,
-                &format!("{bp}.conv.weight"),
-                vec![C_ALIGN, C_ALIGN, 5],
-                s + 0.1,
-            );
-            add(
-                &mut tensors,
-                &format!("{bp}.conv.bias"),
-                vec![C_ALIGN],
-                s + 0.2,
-            );
-            add(
-                &mut tensors,
-                &format!("{bp}.pw.weight"),
-                vec![C_ALIGN, C_ALIGN],
-                s + 0.3,
-            );
-            add(
-                &mut tensors,
-                &format!("{bp}.pw.bias"),
-                vec![C_ALIGN],
-                s + 0.4,
-            );
-        }
-        add(
-            &mut tensors,
-            "aux_ctc.boundary_head.out.weight",
-            vec![2, C_ALIGN],
-            21.0,
-        );
-        add(
-            &mut tensors,
-            "aux_ctc.boundary_head.out.bias",
-            vec![2],
-            21.1,
-        );
-
-        let views: BTreeMap<String, TensorView<'_>> = tensors
-            .iter()
-            .map(|(k, (shape, bytes))| {
-                let tv = TensorView::new(Dtype::BF16, shape.clone(), bytes)
-                    .unwrap_or_else(|e| panic!("TensorView {k}: {e}"));
-                (k.clone(), tv)
-            })
-            .collect();
-        safetensors::serialize_to_file(&views, None, &dir.path().join("model.safetensors"))
-            .unwrap_or_else(|e| panic!("serialize model.safetensors: {e}"));
-
-        dir
-    }
-
-    fn shared_device_ctx() -> Arc<DeviceContext> {
-        static CTX: OnceLock<Arc<DeviceContext>> = OnceLock::new();
-        Arc::clone(CTX.get_or_init(|| {
-            Arc::new(DeviceContext::new().unwrap_or_else(|e| panic!("DeviceContext::new: {e}")))
-        }))
-    }
+    use super::{
+        TestResult,
+        common::{
+            ckpt::{NUM_MELS, SyntheticCkptSpec, build_synthetic_asr_checkpoint},
+            encode_wav_pcm16,
+            metal::shared_device_ctx,
+            sine_wave,
+        },
+    };
 
     fn shared_checkpoint_dir() -> &'static Path {
         static DIR: OnceLock<TempDir> = OnceLock::new();
-        DIR.get_or_init(|| build_synthetic_checkpoint(35.0, 5.0))
+        DIR.get_or_init(|| build_synthetic_asr_checkpoint(SyntheticCkptSpec::lifecycle(35.0, 5.0)))
             .path()
     }
 
@@ -1472,7 +658,7 @@ mod metal_e2e {
         static DIR: OnceLock<TempDir> = OnceLock::new();
         // Compact 2.0s clip / 0.5s overlap lets a 5.5s audio exercise full multi-chunk GPU paths in
         // ms!
-        DIR.get_or_init(|| build_synthetic_checkpoint(2.0, 0.5))
+        DIR.get_or_init(|| build_synthetic_asr_checkpoint(SyntheticCkptSpec::lifecycle(2.0, 0.5)))
             .path()
     }
 
@@ -1776,7 +962,7 @@ mod metal_e2e {
     fn e2e_metal_align_bytes_and_align_samples_parity_and_empty_text() -> TestResult {
         let mut engine = load_engine(shared_checkpoint_dir(), Precision::Bf16);
         let wav = sine_wave(440.0, SAMPLE_RATE, 0.7, 0.35);
-        let wav_bytes = encode_wav_pcm16(&wav, SAMPLE_RATE);
+        let wav_bytes = encode_wav_pcm16(&wav, 1, SAMPLE_RATE);
 
         let a_bytes = engine.align_bytes(&wav_bytes, Some("wav"), "hello world", Language::En)?;
         let a_samples = engine.align_samples_16k(&wav, "hello world", Language::En)?;
@@ -1885,7 +1071,7 @@ mod metal_e2e {
         let corrupt_path = dir.path().join("bad.wav");
         std::fs::write(
             &valid_path,
-            encode_wav_pcm16(&sine_wave(440.0, SAMPLE_RATE, 0.4, 0.3), SAMPLE_RATE),
+            encode_wav_pcm16(&sine_wave(440.0, SAMPLE_RATE, 0.4, 0.3), 1, SAMPLE_RATE),
         )?;
         std::fs::write(&corrupt_path, b"not_a_wav")?;
 

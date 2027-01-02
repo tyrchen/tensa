@@ -6,8 +6,11 @@
 #![forbid(unsafe_code)]
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
+mod common;
+
 use std::sync::Arc;
 
+use common::max_abs_diff_f32;
 use tensa_unlimited_svg::{
     engine::llm::{BOS_TOKEN_ID, DecodeScratch, DeepseekDecoder, KvCache, make_rng},
     metal_runtime::MetalContext,
@@ -38,11 +41,8 @@ fn unlimited_svg_cuda_graph_async_decode_parity_and_kv_id_invalidation() {
     let mut kv_graphed = KvCache::alloc(&ctx, 64).expect("kv_graphed");
     let mut scratch_graphed = DecodeScratch::alloc(&ctx).expect("scratch_graphed");
 
-    let mut rng_e = make_rng(Some(42));
-    let mut rng_g = make_rng(Some(42));
-
-    let mut tok_e = BOS_TOKEN_ID;
-    let mut tok_g = BOS_TOKEN_ID;
+    let (mut rng_e, mut rng_g) = (make_rng(Some(42)), make_rng(Some(42)));
+    let (mut tok_e, mut tok_g) = (BOS_TOKEN_ID, BOS_TOKEN_ID);
     for step in 0..8usize {
         let pe = llm
             .submit_decode_step_async(
@@ -86,11 +86,7 @@ fn unlimited_svg_cuda_graph_async_decode_parity_and_kv_id_invalidation() {
     let logits_g = llm
         .read_last_logits_f32(&ctx, &scratch_graphed)
         .expect("logits graphed");
-    let max_diff = logits_e
-        .iter()
-        .zip(logits_g.iter())
-        .map(|(a, b)| (a - b).abs())
-        .fold(0.0f32, f32::max);
+    let max_diff = max_abs_diff_f32(&logits_e, &logits_g);
     assert!(
         max_diff <= 1e-2,
         "final step graphed vs eager logit drift {max_diff}"
@@ -108,8 +104,7 @@ fn unlimited_svg_cuda_graph_async_decode_parity_and_kv_id_invalidation() {
     // addresses, and match eager exactly with zero ghost state.
     let mut kv_eager_2 = KvCache::alloc(&ctx, 64).expect("kv_eager_2");
     let mut kv_graphed_2 = KvCache::alloc(&ctx, 64).expect("kv_graphed_2");
-    let mut tok_e2 = 7u32;
-    let mut tok_g2 = 7u32;
+    let (mut tok_e2, mut tok_g2) = (7u32, 7u32);
     for step in 0..6usize {
         tok_e2 = llm
             .decode_step(

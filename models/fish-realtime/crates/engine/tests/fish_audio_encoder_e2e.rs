@@ -12,8 +12,12 @@
 #![warn(rust_2024_compatibility, missing_docs, missing_debug_implementations)]
 #![allow(clippy::disallowed_methods)]
 
-use std::f32::consts::PI;
+mod common;
 
+use common::{
+    TestResult,
+    audio::{assert_mel_window_close, sine_wave, tri_tone_16k},
+};
 use tensa_fish_realtime::audio_encoder::{
     AudioRopeParams, AudioSdpaParams, CHUNK_FRAMES, CHUNK_OVERHANG_SAMPLES, CHUNK_SAMPLES,
     Conv2dParams, ConvPackParams, DEFAULT_LOG10_FLOOR, ElemParams, F_MAX, F_MIN,
@@ -23,23 +27,8 @@ use tensa_fish_realtime::audio_encoder::{
     frames_available, samples_needed,
 };
 
-type TestResult = Result<(), Box<dyn std::error::Error>>;
-
 fn synthetic_waveform(n_samples: usize) -> Vec<f32> {
-    (0..n_samples)
-        .map(|i| {
-            let t = (i as f32) / (SAMPLE_RATE as f32);
-            0.35 * (2.0 * PI * 261.63 * t).sin()
-                + 0.25 * (2.0 * PI * 880.0 * t).cos()
-                + 0.15 * (2.0 * PI * 3100.0 * t).sin()
-        })
-        .collect()
-}
-
-fn sine_wave(hz: f32, amp: f32, n_samples: usize) -> Vec<f32> {
-    (0..n_samples)
-        .map(|i| amp * (2.0 * PI * hz * (i as f32) / (SAMPLE_RATE as f32)).sin())
-        .collect()
+    tri_tone_16k(n_samples, 261.63, 880.0, 3_100.0)
 }
 
 // ============================================================================
@@ -70,23 +59,17 @@ fn e2e_streaming_mel_exact_parity_across_fixed_chunk_sizes() -> TestResult {
             .ok_or("expected finalized chunk")?;
         let valid = (last_chunk + 1) * CHUNK_FRAMES;
         let pad_left = 300 - valid;
-        for m in 0..N_MELS {
-            for t in 0..pad_left {
-                assert_eq!(
-                    win[m * 300 + t],
-                    0.0,
-                    "chunk_size={chunk_size} left pad non-zero"
-                );
-            }
-            for t in 0..valid {
-                let sv = win[m * 300 + pad_left + t];
-                let ov = off_mel[m * off_frames + t];
-                assert!(
-                    (sv - ov).abs() < 1e-6,
-                    "chunk_size={chunk_size} mel={m} t={t}: {sv} vs {ov}"
-                );
-            }
-        }
+        assert_mel_window_close(
+            &win,
+            300,
+            pad_left,
+            valid,
+            &off_mel,
+            off_frames,
+            0,
+            1e-6,
+            &format!("chunk_size={chunk_size}"),
+        );
     }
     Ok(())
 }
@@ -247,11 +230,7 @@ fn e2e_streaming_mel_long_stream_with_rolling_trim_matches_offline_tail() -> Tes
     let win = stream
         .history_window(last_chunk, 300, lo)?
         .ok_or("expected final chunk window")?;
-    for m in 0..N_MELS {
-        for dt in 0..300 {
-            assert!((win[m * 300 + dt] - off_mel[m * off_frames + lo + dt]).abs() < 1e-6);
-        }
-    }
+    assert_mel_window_close(&win, 300, 0, 300, &off_mel, off_frames, lo, 1e-6, "rolling");
     Ok(())
 }
 
@@ -660,142 +639,26 @@ fn e2e_encoder_params_repr_c_layout_and_error_display() {
 
 #[cfg(all(target_os = "macos", not(feature = "cuda")))]
 mod metal_e2e {
-    use std::collections::BTreeMap;
-
     use half::bf16;
-    use safetensors::{Dtype, tensor::TensorView};
-    use tempfile::TempDir;
     use tensa_core::{Backend, CommandList, DeviceBuffer, Placement, SafetensorsRepo};
     use tensa_fish_realtime::audio_encoder::{
-        FishAudioEncoder, FishAudioEncoderConfig, FishAudioError, FishAudioKernels,
-        LogMelSpectrogram, MelCalibration, N_MELS, feat_extract_output_len,
+        FishAudioEncoder, FishAudioError, FishAudioKernels, LogMelSpectrogram, MelCalibration,
+        N_MELS, feat_extract_output_len,
     };
     use tensa_metal::MetalContext;
     use tensa_qwen4_backend::Qwen4Kernels;
 
-    type TestResult = Result<(), Box<dyn std::error::Error>>;
+    use super::common::{
+        TestResult,
+        ckpt::{build_synthetic_encoder_repo, compact_audio_encoder_config},
+        metal::read_bf16_buf,
+    };
 
-    fn bf16_bytes(count: usize, seed: f32) -> Vec<u8> {
-        let mut out = Vec::with_capacity(count * 2);
-        for i in 0..count {
-            let v = (((i as f32) * 0.023 + seed).sin()) * 0.03;
-            out.extend_from_slice(&bf16::from_f32(v).to_le_bytes());
-        }
-        out
-    }
-
-    fn read_bf16_buf(
-        dev: &MetalContext,
-        buf: &tensa_metal::MetalBuffer,
-        elems: usize,
-    ) -> Result<Vec<f32>, Box<dyn std::error::Error>> {
-        let mut bytes = vec![0_u8; elems * 2];
-        dev.read_device_bytes_at(buf, 0, &mut bytes)?;
-        Ok(bytes
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|&b| bf16::from_le_bytes(b).to_f32())
-            .collect())
-    }
-
-    fn build_synthetic_encoder_repo(
-        cfg: &FishAudioEncoderConfig,
-        drop_key: Option<&str>,
-    ) -> Result<TempDir, Box<dyn std::error::Error>> {
-        let dir = tempfile::tempdir()?;
-        let ds = cfg.downsample_hidden_size;
-        let d = cfg.d_model;
-        let ffn = cfg.encoder_ffn_dim;
-        let proj_h = cfg.proj_hidden();
-        let out_d = cfg.output_dim;
-        let conv_in = cfg.conv_out_in_dim();
-
-        let mut storage: BTreeMap<String, (Vec<usize>, Vec<u8>)> = BTreeMap::new();
-        let mut add = |name: String, shape: Vec<usize>, seed: f32| {
-            if drop_key == Some(name.as_str()) {
-                return;
-            }
-            let elems: usize = shape.iter().product();
-            storage.insert(name, (shape, bf16_bytes(elems, seed)));
-        };
-
-        let p = "audio_encoder";
-        add(format!("{p}.conv2d1.weight"), vec![ds, 1, 3, 3], 0.1);
-        add(format!("{p}.conv2d1.bias"), vec![ds], 0.2);
-        add(format!("{p}.conv2d2.weight"), vec![ds, ds, 3, 3], 0.3);
-        add(format!("{p}.conv2d2.bias"), vec![ds], 0.4);
-        add(format!("{p}.conv2d3.weight"), vec![ds, ds, 3, 3], 0.5);
-        add(format!("{p}.conv2d3.bias"), vec![ds], 0.6);
-        add(format!("{p}.conv_out.weight"), vec![d, conv_in], 0.7);
-        for l in 0..cfg.encoder_layers {
-            let lp = format!("{p}.layers.{l}");
-            let s = (l + 1) as f32;
-            add(
-                format!("{lp}.self_attn_layer_norm.weight"),
-                vec![d],
-                s + 0.1,
-            );
-            add(format!("{lp}.self_attn_layer_norm.bias"), vec![d], s + 0.2);
-            add(format!("{lp}.self_attn.q_proj.weight"), vec![d, d], s + 0.3);
-            add(format!("{lp}.self_attn.q_proj.bias"), vec![d], s + 0.4);
-            add(format!("{lp}.self_attn.k_proj.weight"), vec![d, d], s + 0.5);
-            add(format!("{lp}.self_attn.k_proj.bias"), vec![d], s + 0.6);
-            add(format!("{lp}.self_attn.v_proj.weight"), vec![d, d], s + 0.7);
-            add(format!("{lp}.self_attn.v_proj.bias"), vec![d], s + 0.8);
-            add(
-                format!("{lp}.self_attn.out_proj.weight"),
-                vec![d, d],
-                s + 0.9,
-            );
-            add(format!("{lp}.self_attn.out_proj.bias"), vec![d], s + 1.0);
-            add(format!("{lp}.final_layer_norm.weight"), vec![d], s + 1.1);
-            add(format!("{lp}.final_layer_norm.bias"), vec![d], s + 1.2);
-            add(format!("{lp}.fc1.weight"), vec![ffn, d], s + 1.3);
-            add(format!("{lp}.fc1.bias"), vec![ffn], s + 1.4);
-            add(format!("{lp}.fc2.weight"), vec![d, ffn], s + 1.5);
-            add(format!("{lp}.fc2.bias"), vec![d], s + 1.6);
-        }
-        add(format!("{p}.ln_post.weight"), vec![d], 5.1);
-        add(format!("{p}.ln_post.bias"), vec![d], 5.2);
-        add(format!("{p}.proj1.weight"), vec![proj_h, d], 5.3);
-        add(format!("{p}.proj1.bias"), vec![proj_h], 5.4);
-        add(format!("{p}.proj2.weight"), vec![out_d, proj_h], 5.5);
-        add(format!("{p}.proj2.bias"), vec![out_d], 5.6);
-
-        let views: BTreeMap<String, TensorView<'_>> = storage
-            .iter()
-            .map(|(k, (shape, bytes))| {
-                let tv = TensorView::new(Dtype::BF16, shape.clone(), bytes)
-                    .unwrap_or_else(|e| panic!("view {k}: {e}"));
-                (k.clone(), tv)
-            })
-            .collect();
-        safetensors::serialize_to_file(&views, None, &dir.path().join("model.safetensors"))?;
-        Ok(dir)
-    }
-
-    fn compact_encoder_cfg(segment_mode: &str, ds: usize) -> FishAudioEncoderConfig {
-        FishAudioEncoderConfig {
-            num_mel_bins: N_MELS,
-            d_model: 128,
-            encoder_layers: 2,
-            encoder_attention_heads: 2,
-            encoder_ffn_dim: 256,
-            downsample_hidden_size: ds,
-            output_dim: 192,
-            proj_hidden_dim: Some(128),
-            n_window: 50,
-            n_window_infer: 800,
-            max_source_positions: 4096,
-            pe_mode: "rope".to_owned(),
-            rope_base: 10_000,
-            attention_segment_mode: segment_mode.to_owned(),
-            attention_window_size: Some([255, 0]),
-            first_layer_attention_window_size: None,
-            conv_block_limit: 500,
-            scale_embedding: false,
-        }
+    fn compact_encoder_cfg(
+        segment_mode: &str,
+        ds: usize,
+    ) -> tensa_fish_realtime::audio_encoder::FishAudioEncoderConfig {
+        compact_audio_encoder_config(192, 2, ds, segment_mode)
     }
 
     #[test]

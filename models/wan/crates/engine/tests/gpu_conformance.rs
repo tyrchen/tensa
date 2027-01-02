@@ -14,540 +14,232 @@
 #![forbid(unsafe_code)]
 #![allow(clippy::disallowed_methods, clippy::expect_used, clippy::unwrap_used)]
 
-use std::{collections::BTreeMap, sync::Arc};
+mod common;
 
-use half::bf16;
-use safetensors::{Dtype, tensor::TensorView};
+use std::collections::BTreeMap;
+
+use common::{
+    ckpt::{
+        add_fp8_linear, bf16_t, cosine_sim, det_ones, det_vec, f32_t, rel_l2, write_lora_file,
+        write_st_map,
+    },
+    cpu_ref::{
+        cpu_adaln, cpu_gelu_tanh, cpu_layernorm, cpu_linear, cpu_rmsnorm, cpu_rope_3d, cpu_sdpa,
+        cpu_silu,
+    },
+    dit_umt5::{tiny_dit_cfg, tiny_umt5_cfg, write_wordlevel_tokenizer},
+    gpu::{assert_vram_reclaimed, open_gpu, run_causal_im2col_conv3d_bf16},
+};
 use tensa_core::{Backend, dequantize_f8e4m3_to_f32, quantize_f32_to_f8e4m3_per_tensor};
 use tensa_wan::{
     core::{
-        ActiveBackend, WanDitConfig, WanGpu, WanIm2Col3dParams, WanLoraSet, WanUmt5Config,
-        WanVariant, build_wan_rope_3d_tables, sinusoidal_timestep_embedding,
+        WanDitConfig, WanLoraSet, WanVariant, build_wan_rope_3d_tables,
+        sinusoidal_timestep_embedding,
     },
     dit::WanDitModel,
     umt5::WanUmt5Encoder,
 };
 
-fn det_vec(seed: u64, len: usize, scale: f32) -> Vec<f32> {
-    let mut s = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
-    (0..len)
-        .map(|_| {
-            s = s.wrapping_add(0x9E37_79B9_7F4A_7C15);
-            let mut z = s;
-            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-            z ^= z >> 31;
-            let u = ((z >> 11) as f64) / ((1u64 << 53) as f64);
-            ((u * 2.0 - 1.0) as f32) * scale
-        })
-        .collect()
-}
-
-fn cosine_sim(a: &[f32], b: &[f32]) -> f64 {
-    assert_eq!(a.len(), b.len());
-    let mut dot = 0.0_f64;
-    let mut na = 0.0_f64;
-    let mut nb = 0.0_f64;
-    for (&x, &y) in a.iter().zip(b) {
-        let xd = f64::from(x);
-        let yd = f64::from(y);
-        dot += xd * yd;
-        na += xd * xd;
-        nb += yd * yd;
-    }
-    dot / (na.sqrt() * nb.sqrt() + 1e-12)
-}
-
-fn rel_l2(a: &[f32], b: &[f32]) -> f64 {
-    let mut diff = 0.0_f64;
-    let mut norm = 0.0_f64;
-    for (&x, &y) in a.iter().zip(b) {
-        let d = f64::from(x) - f64::from(y);
-        diff += d * d;
-        norm += f64::from(y) * f64::from(y);
-    }
-    diff.sqrt() / (norm.sqrt() + 1e-12)
-}
-
-struct OwnedTensor {
-    dtype: Dtype,
-    shape: Vec<usize>,
-    bytes: Vec<u8>,
-}
-
-fn f32_tensor(shape: Vec<usize>, vals: &[f32]) -> OwnedTensor {
-    let mut bytes = Vec::with_capacity(vals.len() * 4);
-    for &v in vals {
-        bytes.extend_from_slice(&v.to_le_bytes());
-    }
-    OwnedTensor {
-        dtype: Dtype::F32,
-        shape,
-        bytes,
-    }
-}
-
-fn bf16_tensor(shape: Vec<usize>, vals: &[f32]) -> OwnedTensor {
-    let mut bytes = Vec::with_capacity(vals.len() * 2);
-    for &v in vals {
-        bytes.extend_from_slice(&bf16::from_f32(v).to_bits().to_le_bytes());
-    }
-    OwnedTensor {
-        dtype: Dtype::BF16,
-        shape,
-        bytes,
-    }
-}
-
-fn add_fp8_linear(
-    map: &mut BTreeMap<String, OwnedTensor>,
-    prefix: &str,
-    out_f: usize,
-    in_f: usize,
-    w_f32: &[f32],
-    b_f32: Option<&[f32]>,
-) -> Vec<f32> {
-    let (q, scale) = quantize_f32_to_f8e4m3_per_tensor(w_f32);
-    let deq = dequantize_f8e4m3_to_f32(&q, scale);
-    map.insert(
-        format!("{prefix}.weight"),
-        OwnedTensor {
-            dtype: Dtype::F8_E4M3,
-            shape: vec![out_f, in_f],
-            bytes: q,
-        },
-    );
-    map.insert(
-        format!("{prefix}.scale_weight"),
-        f32_tensor(vec![], &[scale]),
-    );
-    if let Some(b) = b_f32 {
-        map.insert(format!("{prefix}.bias"), bf16_tensor(vec![out_f], b));
-    }
-    deq
-}
-
-fn write_safetensors(path: &std::path::Path, tensors: &BTreeMap<String, OwnedTensor>) {
-    let views: Vec<(&str, TensorView<'_>)> = tensors
-        .iter()
-        .map(|(k, t)| {
-            (
-                k.as_str(),
-                TensorView::new(t.dtype, t.shape.clone(), &t.bytes).expect("tensor view"),
-            )
-        })
-        .collect();
-    safetensors::serialize_to_file(views, None, path).expect("serialize safetensors");
-}
-
-// ---------------------------------------------------------------------------
-// Pure-FP32 CPU reference ops
-// ---------------------------------------------------------------------------
-
-fn cpu_linear(
-    x: &[f32],
-    w: &[f32],
-    bias: Option<&[f32]>,
-    m: usize,
-    k: usize,
-    n: usize,
-) -> Vec<f32> {
-    let mut out = vec![0.0_f32; m * n];
-    for i in 0..m {
-        for j in 0..n {
-            let mut acc = bias.map_or(0.0, |b| b[j]);
-            for p in 0..k {
-                acc += x[i * k + p] * w[j * k + p];
-            }
-            out[i * n + j] = acc;
-        }
-    }
-    out
-}
-
-fn cpu_rmsnorm(x: &[f32], w: &[f32], rows: usize, d: usize, eps: f32) -> Vec<f32> {
-    let mut out = vec![0.0_f32; rows * d];
-    for r in 0..rows {
-        let row = &x[r * d..(r + 1) * d];
-        let ms: f32 = row.iter().map(|&v| v * v).sum::<f32>() / (d as f32);
-        let inv = (ms + eps).sqrt().recip();
-        for i in 0..d {
-            out[r * d + i] = row[i] * inv * w[i];
-        }
-    }
-    out
-}
-
-fn cpu_layernorm(
-    x: &[f32],
-    w: Option<&[f32]>,
-    b: Option<&[f32]>,
-    rows: usize,
-    d: usize,
-    eps: f32,
-) -> Vec<f32> {
-    let mut out = vec![0.0_f32; rows * d];
-    for r in 0..rows {
-        let row = &x[r * d..(r + 1) * d];
-        let mean: f32 = row.iter().sum::<f32>() / (d as f32);
-        let var: f32 = row.iter().map(|&v| (v - mean) * (v - mean)).sum::<f32>() / (d as f32);
-        let inv = (var + eps).sqrt().recip();
-        for i in 0..d {
-            let mut v = (row[i] - mean) * inv;
-            if let Some(wt) = w {
-                v *= wt[i];
-            }
-            if let Some(bi) = b {
-                v += bi[i];
-            }
-            out[r * d + i] = v;
-        }
-    }
-    out
-}
-
-fn cpu_adaln(x: &[f32], shift: &[f32], scale: &[f32], rows: usize, d: usize, eps: f32) -> Vec<f32> {
-    let mut out = cpu_layernorm(x, None, None, rows, d, eps);
-    for r in 0..rows {
-        for i in 0..d {
-            out[r * d + i] = out[r * d + i] * (1.0 + scale[i]) + shift[i];
-        }
-    }
-    out
-}
-
-fn cpu_silu(x: &[f32]) -> Vec<f32> {
-    x.iter().map(|&v| v / (1.0 + (-v).exp())).collect()
-}
-
-fn cpu_gelu_tanh(x: &[f32]) -> Vec<f32> {
-    let k = (2.0_f32 / std::f32::consts::PI).sqrt();
-    x.iter()
-        .map(|&v| 0.5 * v * (1.0 + (k * (v + 0.044_715 * v * v * v)).tanh()))
-        .collect()
-}
-
-fn cpu_rope_3d(
-    x: &mut [f32],
-    cos_tbl: &[f32],
-    sin_tbl: &[f32],
-    seq_len: usize,
-    nh: usize,
-    hd: usize,
-) {
-    let half = hd / 2;
-    for t in 0..seq_len {
-        for h in 0..nh {
-            for p in 0..half {
-                let idx = (t * nh + h) * hd + 2 * p;
-                let a = x[idx];
-                let b = x[idx + 1];
-                let c = cos_tbl[t * half + p];
-                let s = sin_tbl[t * half + p];
-                x[idx] = a * c - b * s;
-                x[idx + 1] = a * s + b * c;
-            }
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn cpu_sdpa(
-    q: &[f32],
-    k: &[f32],
-    v: &[f32],
-    rel_bias: Option<&[f32]>,
-    lq: usize,
-    lk: usize,
-    nh: usize,
-    hd: usize,
-    scale: f32,
-) -> Vec<f32> {
-    let mut out = vec![0.0_f32; lq * nh * hd];
-    for qi in 0..lq {
-        for h in 0..nh {
-            let mut scores = vec![0.0_f32; lk];
-            let mut max_s = f32::NEG_INFINITY;
-            for ki in 0..lk {
-                let mut dot = 0.0_f32;
-                for d in 0..hd {
-                    dot += q[(qi * nh + h) * hd + d] * k[(ki * nh + h) * hd + d];
-                }
-                let mut s = dot * scale;
-                if let Some(rb) = rel_bias {
-                    s += rb[(h * lq + qi) * lk + ki];
-                }
-                scores[ki] = s;
-                max_s = max_s.max(s);
-            }
-            let mut denom = 0.0_f32;
-            for s in &mut scores {
-                *s = (*s - max_s).exp();
-                denom += *s;
-            }
-            for ki in 0..lk {
-                let w = scores[ki] / denom;
-                for d in 0..hd {
-                    out[(qi * nh + h) * hd + d] += w * v[(ki * nh + h) * hd + d];
-                }
-            }
-        }
-    }
-    out
-}
-
 #[test]
 fn test_should_match_cpu_fp32_reference_for_wan_dit_block_fp8_on_gpu() {
-    let backend = Arc::new(ActiveBackend::open().expect("open GPU backend"));
-    let gpu = WanGpu::from_shared(Arc::clone(&backend)).expect("WanGpu::from_shared");
+    let (backend, gpu) = open_gpu().expect("open GPU backend");
 
     let cfg = WanDitConfig {
-        variant: WanVariant::I2vA14b,
-        dim: 256,
-        ffn_dim: 512,
-        num_heads: 2,
-        head_dim: 128,
-        num_layers: 1,
-        in_dim: 36,
-        out_dim: 16,
         freq_dim: 64,
-        text_dim: 128,
-        text_len: 16,
-        patch_size: [1, 2, 2],
-        eps: 1e-6,
-        rope_theta: 10_000.0,
-        boundary_ratio: Some(0.9),
+        ..tiny_dit_cfg(WanVariant::I2vA14b, 256, 1, 36, 16, 16)
     };
-
-    let d = cfg.dim;
-    let ffn_d = cfg.ffn_dim;
-    let patch_in = cfg.in_dim * 4;
-    let patch_out = cfg.out_dim * 4;
+    let (d, ffn_d, patch_in, patch_out) = (cfg.dim, cfg.ffn_dim, cfg.in_dim * 4, cfg.out_dim * 4);
 
     let mut tensors = BTreeMap::new();
     let patch_w = det_vec(1, d * patch_in, 0.08);
     let patch_b = det_vec(2, d, 0.02);
     tensors.insert(
         "patch_embedding.weight".to_owned(),
-        bf16_tensor(vec![d, cfg.in_dim, 1, 2, 2], &patch_w),
+        bf16_t(vec![d, cfg.in_dim, 1, 2, 2], &patch_w),
     );
-    tensors.insert(
-        "patch_embedding.bias".to_owned(),
-        bf16_tensor(vec![d], &patch_b),
-    );
+    tensors.insert("patch_embedding.bias".to_owned(), bf16_t(vec![d], &patch_b));
 
-    let te0_w = add_fp8_linear(
+    let add_lin = |t: &mut BTreeMap<String, common::ckpt::OwnedTensor>,
+                   name: &str,
+                   out_f: usize,
+                   in_f: usize,
+                   sw: u64,
+                   wsc: f32,
+                   sb: u64,
+                   bsc: f32| {
+        let b = det_vec(sb, out_f, bsc);
+        let w = add_fp8_linear(
+            t,
+            name,
+            out_f,
+            in_f,
+            &det_vec(sw, out_f * in_f, wsc),
+            Some(&b),
+        );
+        (w, b)
+    };
+
+    let (te0_w, te0_b) = add_lin(
         &mut tensors,
         "time_embedding.0",
         d,
         cfg.freq_dim,
-        &det_vec(3, d * cfg.freq_dim, 0.1),
-        Some(&det_vec(4, d, 0.02)),
+        3,
+        0.1,
+        4,
+        0.02,
     );
-    let te0_b = det_vec(4, d, 0.02);
-    let te2_w = add_fp8_linear(
-        &mut tensors,
-        "time_embedding.2",
-        d,
-        d,
-        &det_vec(5, d * d, 0.08),
-        Some(&det_vec(6, d, 0.02)),
-    );
-    let te2_b = det_vec(6, d, 0.02);
-    let tp_w = add_fp8_linear(
+    let (te2_w, te2_b) = add_lin(&mut tensors, "time_embedding.2", d, d, 5, 0.08, 6, 0.02);
+    let (tp_w, tp_b) = add_lin(
         &mut tensors,
         "time_projection.1",
         6 * d,
         d,
-        &det_vec(7, 6 * d * d, 0.05),
-        Some(&det_vec(8, 6 * d, 0.01)),
+        7,
+        0.05,
+        8,
+        0.01,
     );
-    let tp_b = det_vec(8, 6 * d, 0.01);
-
-    let txt0_w = add_fp8_linear(
+    let (txt0_w, txt0_b) = add_lin(
         &mut tensors,
         "text_embedding.0",
         d,
         cfg.text_dim,
-        &det_vec(9, d * cfg.text_dim, 0.08),
-        Some(&det_vec(10, d, 0.01)),
+        9,
+        0.08,
+        10,
+        0.01,
     );
-    let txt0_b = det_vec(10, d, 0.01);
-    let txt2_w = add_fp8_linear(
-        &mut tensors,
-        "text_embedding.2",
-        d,
-        d,
-        &det_vec(11, d * d, 0.08),
-        Some(&det_vec(12, d, 0.01)),
-    );
-    let txt2_b = det_vec(12, d, 0.01);
+    let (txt2_w, txt2_b) = add_lin(&mut tensors, "text_embedding.2", d, d, 11, 0.08, 12, 0.01);
 
     let b_mod = det_vec(13, 6 * d, 0.05);
     tensors.insert(
         "blocks.0.modulation".to_owned(),
-        f32_tensor(vec![1, 6, d], &b_mod),
+        f32_t(vec![1, 6, d], &b_mod),
     );
-    let sq_b = det_vec(15, d, 0.02);
-    let sq_w = add_fp8_linear(
+    let (sq_w, sq_b) = add_lin(
         &mut tensors,
         "blocks.0.self_attn.q",
         d,
         d,
-        &det_vec(14, d * d, 0.08),
-        Some(&sq_b),
+        14,
+        0.08,
+        15,
+        0.02,
     );
-    let sk_b = det_vec(17, d, 0.02);
-    let sk_w = add_fp8_linear(
+    let (sk_w, sk_b) = add_lin(
         &mut tensors,
         "blocks.0.self_attn.k",
         d,
         d,
-        &det_vec(16, d * d, 0.08),
-        Some(&sk_b),
+        16,
+        0.08,
+        17,
+        0.02,
     );
-    let sv_b = det_vec(19, d, 0.02);
-    let sv_w = add_fp8_linear(
+    let (sv_w, sv_b) = add_lin(
         &mut tensors,
         "blocks.0.self_attn.v",
         d,
         d,
-        &det_vec(18, d * d, 0.08),
-        Some(&sv_b),
+        18,
+        0.08,
+        19,
+        0.02,
     );
-    let so_b = det_vec(21, d, 0.02);
-    let so_w = add_fp8_linear(
+    let (so_w, so_b) = add_lin(
         &mut tensors,
         "blocks.0.self_attn.o",
         d,
         d,
-        &det_vec(20, d * d, 0.08),
-        Some(&so_b),
+        20,
+        0.08,
+        21,
+        0.02,
     );
-    let snq = det_vec(22, d, 0.2)
-        .into_iter()
-        .map(|v| v + 1.0)
-        .collect::<Vec<_>>();
-    let snk = det_vec(23, d, 0.2)
-        .into_iter()
-        .map(|v| v + 1.0)
-        .collect::<Vec<_>>();
+    let (snq, snk) = (det_ones(22, d, 0.2), det_ones(23, d, 0.2));
     tensors.insert(
         "blocks.0.self_attn.norm_q.weight".to_owned(),
-        bf16_tensor(vec![d], &snq),
+        bf16_t(vec![d], &snq),
     );
     tensors.insert(
         "blocks.0.self_attn.norm_k.weight".to_owned(),
-        bf16_tensor(vec![d], &snk),
+        bf16_t(vec![d], &snk),
     );
 
-    let n3w = det_vec(24, d, 0.2)
-        .into_iter()
-        .map(|v| v + 1.0)
-        .collect::<Vec<_>>();
-    let n3b = det_vec(25, d, 0.02);
-    tensors.insert(
-        "blocks.0.norm3.weight".to_owned(),
-        bf16_tensor(vec![d], &n3w),
-    );
-    tensors.insert("blocks.0.norm3.bias".to_owned(), bf16_tensor(vec![d], &n3b));
+    let (n3w, n3b) = (det_ones(24, d, 0.2), det_vec(25, d, 0.02));
+    tensors.insert("blocks.0.norm3.weight".to_owned(), bf16_t(vec![d], &n3w));
+    tensors.insert("blocks.0.norm3.bias".to_owned(), bf16_t(vec![d], &n3b));
 
-    let cq_b = det_vec(27, d, 0.02);
-    let cq_w = add_fp8_linear(
+    let (cq_w, cq_b) = add_lin(
         &mut tensors,
         "blocks.0.cross_attn.q",
         d,
         d,
-        &det_vec(26, d * d, 0.08),
-        Some(&cq_b),
+        26,
+        0.08,
+        27,
+        0.02,
     );
-    let ck_b = det_vec(29, d, 0.02);
-    let ck_w = add_fp8_linear(
+    let (ck_w, ck_b) = add_lin(
         &mut tensors,
         "blocks.0.cross_attn.k",
         d,
         d,
-        &det_vec(28, d * d, 0.08),
-        Some(&ck_b),
+        28,
+        0.08,
+        29,
+        0.02,
     );
-    let cv_b = det_vec(31, d, 0.02);
-    let cv_w = add_fp8_linear(
+    let (cv_w, cv_b) = add_lin(
         &mut tensors,
         "blocks.0.cross_attn.v",
         d,
         d,
-        &det_vec(30, d * d, 0.08),
-        Some(&cv_b),
+        30,
+        0.08,
+        31,
+        0.02,
     );
-    let co_b = det_vec(33, d, 0.02);
-    let co_w = add_fp8_linear(
+    let (co_w, co_b) = add_lin(
         &mut tensors,
         "blocks.0.cross_attn.o",
         d,
         d,
-        &det_vec(32, d * d, 0.08),
-        Some(&co_b),
+        32,
+        0.08,
+        33,
+        0.02,
     );
-    let cnq = det_vec(34, d, 0.2)
-        .into_iter()
-        .map(|v| v + 1.0)
-        .collect::<Vec<_>>();
-    let cnk = det_vec(35, d, 0.2)
-        .into_iter()
-        .map(|v| v + 1.0)
-        .collect::<Vec<_>>();
+    let (cnq, cnk) = (det_ones(34, d, 0.2), det_ones(35, d, 0.2));
     tensors.insert(
         "blocks.0.cross_attn.norm_q.weight".to_owned(),
-        bf16_tensor(vec![d], &cnq),
+        bf16_t(vec![d], &cnq),
     );
     tensors.insert(
         "blocks.0.cross_attn.norm_k.weight".to_owned(),
-        bf16_tensor(vec![d], &cnk),
+        bf16_t(vec![d], &cnk),
     );
 
-    let f0_b = det_vec(37, ffn_d, 0.02);
-    let f0_w = add_fp8_linear(
-        &mut tensors,
-        "blocks.0.ffn.0",
-        ffn_d,
-        d,
-        &det_vec(36, ffn_d * d, 0.08),
-        Some(&f0_b),
-    );
-    let f2_b = det_vec(39, d, 0.02);
-    let f2_w = add_fp8_linear(
-        &mut tensors,
-        "blocks.0.ffn.2",
-        d,
-        ffn_d,
-        &det_vec(38, d * ffn_d, 0.08),
-        Some(&f2_b),
-    );
+    let (f0_w, f0_b) = add_lin(&mut tensors, "blocks.0.ffn.0", ffn_d, d, 36, 0.08, 37, 0.02);
+    let (f2_w, f2_b) = add_lin(&mut tensors, "blocks.0.ffn.2", d, ffn_d, 38, 0.08, 39, 0.02);
 
     let head_mod = det_vec(40, 2 * d, 0.05);
     tensors.insert(
         "head.modulation".to_owned(),
-        f32_tensor(vec![1, 2, d], &head_mod),
+        f32_t(vec![1, 2, d], &head_mod),
     );
-    let hp_b = det_vec(42, patch_out, 0.02);
-    let hp_w = add_fp8_linear(
-        &mut tensors,
-        "head.head",
-        patch_out,
-        d,
-        &det_vec(41, patch_out * d, 0.08),
-        Some(&hp_b),
-    );
+    let (hp_w, hp_b) = add_lin(&mut tensors, "head.head", patch_out, d, 41, 0.08, 42, 0.02);
 
     let dir = tempfile::tempdir().expect("tempdir");
     let ckpt = dir.path().join("wan_mini_fp8.safetensors");
-    write_safetensors(&ckpt, &tensors);
+    write_st_map(&ckpt, &tensors).expect("write safetensors");
 
-    // Run GPU DiT forward pass on `(t_lat=4, h_lat=8, w_lat=8)` -> `seq_len = 4 * 4 * 4 = 64`
+    // Run GPU DiT forward pass on `(t_lat=4, h_lat=8, w_lat=8)` -> `seq_len = 64`
     // to exercise both SM89 cuBLASLt FP8 (`m >= 16`) and SM80 dequant+cuBLASLt BF16 (`m >= 64`)!
     let (t_lat, h_lat, w_lat) = (4, 8, 8);
     let (gt, gh, gw) = (4, 4, 4);
-    let seq_len = gt * gh * gw; // 64 (>= 64 -> exercises SM80+ cuBLASLt fast path!)
+    let seq_len = gt * gh * gw;
     let text_len = 16;
     let latent_in = det_vec(100, cfg.in_dim * t_lat * h_lat * w_lat, 0.7);
     let text_in = det_vec(101, text_len * cfg.text_dim, 0.5);
@@ -565,12 +257,7 @@ fn test_should_match_cpu_fp32_reference_for_wan_dit_block_fp8_on_gpu() {
             )
             .expect("GPU DiT forward")
     };
-    // Verify GPU memory reclamation after dropping model.
-    let alloc_after = backend.current_allocated_bytes();
-    assert!(
-        alloc_after <= alloc_before + 1024 * 1024,
-        "GPU memory leaked after DiT drop: before={alloc_before}, after={alloc_after}"
-    );
+    assert_vram_reclaimed(&backend, alloc_before, 1024 * 1024, "DiT");
 
     // Independent pure-FP32 CPU reference
     let mut patches = vec![0.0_f32; seq_len * patch_in];
@@ -658,6 +345,7 @@ fn test_should_match_cpu_fp32_reference_for_wan_dit_block_fp8_on_gpu() {
         &k,
         &v,
         None,
+        None,
         seq_len,
         seq_len,
         cfg.num_heads,
@@ -691,6 +379,7 @@ fn test_should_match_cpu_fp32_reference_for_wan_dit_block_fp8_on_gpu() {
         &cq,
         &ck,
         &cv,
+        None,
         None,
         seq_len,
         text_len,
@@ -744,21 +433,17 @@ fn test_should_match_cpu_fp32_reference_for_wan_dit_block_fp8_on_gpu() {
     );
 
     // Also verify load-time LoRA merge changes DiT output cleanly without NaN/Inf.
-    let mut lora_tensors = BTreeMap::new();
-    lora_tensors.insert(
-        "diffusion_model.blocks.0.self_attn.q.lora_down.weight".to_owned(),
-        f32_tensor(vec![8, d], &det_vec(201, 8 * d, 0.2)),
-    );
-    lora_tensors.insert(
-        "diffusion_model.blocks.0.self_attn.q.lora_up.weight".to_owned(),
-        f32_tensor(vec![d, 8], &det_vec(202, d * 8, 0.2)),
-    );
-    lora_tensors.insert(
-        "diffusion_model.blocks.0.self_attn.q.alpha".to_owned(),
-        f32_tensor(vec![], &[8.0]),
-    );
     let lora_path = dir.path().join("lightx2v_mini.safetensors");
-    write_safetensors(&lora_path, &lora_tensors);
+    write_lora_file(
+        &lora_path,
+        "diffusion_model.blocks.0.self_attn.q",
+        8,
+        d,
+        201,
+        0.2,
+        8.0,
+    )
+    .expect("write LoRA");
     let lora_set = WanLoraSet::load(&lora_path, 1.0).expect("load LoRA");
     let model_lora = WanDitModel::load(&gpu, cfg, std::slice::from_ref(&ckpt), Some(&lora_set))
         .expect("load with LoRA");
@@ -776,71 +461,32 @@ fn test_should_match_cpu_fp32_reference_for_wan_dit_block_fp8_on_gpu() {
 
 #[test]
 fn test_should_match_cpu_fp32_reference_for_wan_vae_gpu_kernels() {
-    let backend = Arc::new(ActiveBackend::open().expect("open GPU backend"));
-    let gpu = WanGpu::from_shared(backend).expect("WanGpu::from_shared");
+    let (_, gpu) = open_gpu().expect("open GPU backend");
 
     // 1. Causal 3D im2col + BF16 GEMM with temporal prefix cache (`cache_t = 1`, `pad_t_left = 2`).
-    let (c_in, c_out, t_in, h, w) = (16, 24, 2, 6, 8);
-    let cache_t = 1usize;
-    let x_f32 = det_vec(301, t_in * h * w * c_in, 0.6);
+    let (c_in, c_out, t_in, h, w, cache_t) = (16, 24, 2, 6, 8, 1usize);
+    let (k_total, strip_rows) = (27 * c_in, t_in * h * w);
+    let x_f32 = det_vec(301, strip_rows * c_in, 0.6);
     let cache_f32 = det_vec(302, cache_t * h * w * c_in, 0.6);
-    let k_total = 27 * c_in;
     let w_f32 = det_vec(303, c_out * k_total, 0.08);
     let b_f32 = det_vec(304, c_out, 0.05);
 
-    let x_buf = gpu.buffer_from_f32_as_bf16(&x_f32).unwrap();
-    let cache_buf = gpu.buffer_from_f32_as_bf16(&cache_f32).unwrap();
     let w_buf = gpu.buffer_from_f32_as_bf16(&w_f32).unwrap();
     let b_buf = gpu.buffer_from_f32_as_bf16(&b_f32).unwrap();
-    let strip_rows = t_in * h * w;
-    let cols_buf = gpu.alloc_buffer(strip_rows * k_total * 2).unwrap();
-    let out_buf = gpu.alloc_buffer(strip_rows * c_out * 2).unwrap();
-
-    let params = WanIm2Col3dParams {
-        c_in: c_in as u32,
-        t_in: t_in as u32,
-        h_in: h as u32,
-        w_in: w as u32,
-        h_out: h as u32,
-        w_out: w as u32,
-        t_out_start: 0,
-        h_out_start: 0,
-        strip_rows: strip_rows as u32,
-        kt: 3,
-        kh: 3,
-        kw: 3,
-        st: 1,
-        sh: 1,
-        sw: 1,
-        pad_t_left: 2,
-        pad_h_top: 1,
-        pad_w_left: 1,
-        cache_t: cache_t as u32,
-    };
-    let batch = gpu.begin_batch().unwrap();
-    gpu.im2col_3d_bf16(
-        &batch,
-        x_buf.as_slice(),
-        Some(&cache_buf),
-        cols_buf.as_slice(),
-        params,
+    let gpu_conv = run_causal_im2col_conv3d_bf16(
+        &gpu,
+        &x_f32,
+        Some((&cache_f32, cache_t)),
+        &w_buf,
+        &b_buf,
+        c_in,
+        c_out,
+        t_in,
+        h,
+        w,
+        true,
     )
     .unwrap();
-    gpu.ops()
-        .linear_bf16(
-            &batch,
-            cols_buf.as_slice(),
-            &w_buf,
-            Some(&b_buf),
-            out_buf.as_slice(),
-            strip_rows,
-            k_total,
-            c_out,
-            true,
-        )
-        .unwrap();
-    batch.commit_and_wait().unwrap();
-    let gpu_conv = gpu.read_bf16_as_f32(&out_buf, strip_rows * c_out).unwrap();
 
     // Pure-FP32 CPU reference causal 3D conv
     let mut cpu_conv = vec![0.0_f32; strip_rows * c_out];
@@ -904,9 +550,11 @@ fn test_should_match_cpu_fp32_reference_for_wan_vae_gpu_kernels() {
         batch.commit_and_wait().unwrap();
         let gpu_attn = gpu.read_bf16_as_f32(&attn_buf, hw * c_dim).unwrap();
 
-        let mut q = Vec::with_capacity(hw * c_dim);
-        let mut k = Vec::with_capacity(hw * c_dim);
-        let mut v = Vec::with_capacity(hw * c_dim);
+        let (mut q, mut k, mut v) = (
+            Vec::with_capacity(hw * c_dim),
+            Vec::with_capacity(hw * c_dim),
+            Vec::with_capacity(hw * c_dim),
+        );
         for i in 0..hw {
             let base = i * 3 * c_dim;
             q.extend_from_slice(&qkv_f32[base..base + c_dim]);
@@ -917,6 +565,7 @@ fn test_should_match_cpu_fp32_reference_for_wan_vae_gpu_kernels() {
             &q,
             &k,
             &v,
+            None,
             None,
             hw,
             hw,
@@ -931,145 +580,109 @@ fn test_should_match_cpu_fp32_reference_for_wan_vae_gpu_kernels() {
 
 #[test]
 fn test_should_match_cpu_fp32_reference_for_umt5_encoder_fp8_on_gpu() {
-    let backend = Arc::new(ActiveBackend::open().expect("open GPU backend"));
-    let gpu = WanGpu::from_shared(backend).expect("WanGpu::from_shared");
+    let (_, gpu) = open_gpu().expect("open GPU backend");
+    let cfg = tiny_umt5_cfg(32, 128, 1, 16);
+    let (d, dff) = (cfg.d_model, cfg.d_ff);
 
-    let cfg = WanUmt5Config {
-        vocab_size: 32,
-        d_model: 128,
-        d_ff: 256,
-        num_heads: 2,
-        d_kv: 64,
-        num_layers: 1,
-        relative_attention_num_buckets: 32,
-        relative_attention_max_distance: 128,
-        layer_norm_epsilon: 1e-6,
-        max_seq_len: 16,
-        eos_token_id: 1,
-        pad_token_id: 0,
-    };
-
-    let d = cfg.d_model;
-    let dff = cfg.d_ff;
     let mut tensors = BTreeMap::new();
     let emb = det_vec(501, cfg.vocab_size * d, 0.5);
     tensors.insert(
         "shared.weight".to_owned(),
-        bf16_tensor(vec![cfg.vocab_size, d], &emb),
+        bf16_t(vec![cfg.vocab_size, d], &emb),
     );
 
     let p = "encoder.block.0";
-    let ln0 = det_vec(502, d, 0.1)
-        .into_iter()
-        .map(|v| v + 1.0)
-        .collect::<Vec<_>>();
+    let (ln0, ln1, fln) = (
+        det_ones(502, d, 0.1),
+        det_ones(508, d, 0.1),
+        det_ones(512, d, 0.1),
+    );
     tensors.insert(
         format!("{p}.layer.0.layer_norm.weight"),
-        bf16_tensor(vec![d], &ln0),
+        bf16_t(vec![d], &ln0),
     );
-    let qw = add_fp8_linear(
+    let fp8_no_bias = |t: &mut BTreeMap<String, common::ckpt::OwnedTensor>,
+                       name: String,
+                       out_f: usize,
+                       in_f: usize,
+                       seed: u64| {
+        add_fp8_linear(
+            t,
+            &name,
+            out_f,
+            in_f,
+            &det_vec(seed, out_f * in_f, 0.1),
+            None,
+        )
+    };
+    let qw = fp8_no_bias(
         &mut tensors,
-        &format!("{p}.layer.0.SelfAttention.q"),
+        format!("{p}.layer.0.SelfAttention.q"),
         d,
         d,
-        &det_vec(503, d * d, 0.1),
-        None,
+        503,
     );
-    let kw = add_fp8_linear(
+    let kw = fp8_no_bias(
         &mut tensors,
-        &format!("{p}.layer.0.SelfAttention.k"),
+        format!("{p}.layer.0.SelfAttention.k"),
         d,
         d,
-        &det_vec(504, d * d, 0.1),
-        None,
+        504,
     );
-    let vw = add_fp8_linear(
+    let vw = fp8_no_bias(
         &mut tensors,
-        &format!("{p}.layer.0.SelfAttention.v"),
+        format!("{p}.layer.0.SelfAttention.v"),
         d,
         d,
-        &det_vec(505, d * d, 0.1),
-        None,
+        505,
     );
-    let ow = add_fp8_linear(
+    let ow = fp8_no_bias(
         &mut tensors,
-        &format!("{p}.layer.0.SelfAttention.o"),
+        format!("{p}.layer.0.SelfAttention.o"),
         d,
         d,
-        &det_vec(506, d * d, 0.1),
-        None,
+        506,
     );
     let rb = det_vec(507, 32 * cfg.num_heads, 0.2);
     tensors.insert(
         format!("{p}.layer.0.SelfAttention.relative_attention_bias.weight"),
-        bf16_tensor(vec![32, cfg.num_heads], &rb),
+        bf16_t(vec![32, cfg.num_heads], &rb),
     );
-    let ln1 = det_vec(508, d, 0.1)
-        .into_iter()
-        .map(|v| v + 1.0)
-        .collect::<Vec<_>>();
     tensors.insert(
         format!("{p}.layer.1.layer_norm.weight"),
-        bf16_tensor(vec![d], &ln1),
+        bf16_t(vec![d], &ln1),
     );
-    let wi0 = add_fp8_linear(
+    let wi0 = fp8_no_bias(
         &mut tensors,
-        &format!("{p}.layer.1.DenseReluDense.wi_0"),
+        format!("{p}.layer.1.DenseReluDense.wi_0"),
         dff,
         d,
-        &det_vec(509, dff * d, 0.1),
-        None,
+        509,
     );
-    let wi1 = add_fp8_linear(
+    let wi1 = fp8_no_bias(
         &mut tensors,
-        &format!("{p}.layer.1.DenseReluDense.wi_1"),
+        format!("{p}.layer.1.DenseReluDense.wi_1"),
         dff,
         d,
-        &det_vec(510, dff * d, 0.1),
-        None,
+        510,
     );
-    let wo = add_fp8_linear(
+    let wo = fp8_no_bias(
         &mut tensors,
-        &format!("{p}.layer.1.DenseReluDense.wo"),
+        format!("{p}.layer.1.DenseReluDense.wo"),
         d,
         dff,
-        &det_vec(511, d * dff, 0.1),
-        None,
+        511,
     );
-    let fln = det_vec(512, d, 0.1)
-        .into_iter()
-        .map(|v| v + 1.0)
-        .collect::<Vec<_>>();
     tensors.insert(
         "encoder.final_layer_norm.weight".to_owned(),
-        bf16_tensor(vec![d], &fln),
+        bf16_t(vec![d], &fln),
     );
 
     let dir = tempfile::tempdir().expect("tempdir");
     let ckpt = dir.path().join("umt5_mini.safetensors");
-    write_safetensors(&ckpt, &tensors);
-
-    // Minimal HF WordLevel tokenizer.json mapping "hello"->2, "wan"->3, "video"->4, "<eos>"->1
-    let tok_json = r#"{
-      "version": "1.0",
-      "truncation": null,
-      "padding": null,
-      "added_tokens": [
-        {"id": 0, "content": "<pad>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
-        {"id": 1, "content": "</s>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}
-      ],
-      "normalizer": null,
-      "pre_tokenizer": {"type": "Whitespace"},
-      "post_processor": null,
-      "decoder": null,
-      "model": {
-        "type": "WordLevel",
-        "vocab": {"<pad>": 0, "</s>": 1, "hello": 2, "wan": 3, "video": 4},
-        "unk_token": "<pad>"
-      }
-    }"#;
+    write_st_map(&ckpt, &tensors).expect("write umt5");
     let tok_path = dir.path().join("tokenizer.json");
-    std::fs::write(&tok_path, tok_json).unwrap();
+    write_wordlevel_tokenizer(&tok_path, &["hello", "wan", "video"]).expect("write tok");
 
     let enc = WanUmt5Encoder::load(&gpu, cfg.clone(), &[ckpt], &tok_path).expect("load mini UMT5");
     let out_buf = enc.encode(&gpu, "hello wan video").expect("encode");
@@ -1094,27 +707,24 @@ fn test_should_match_cpu_fp32_reference_for_umt5_encoder_fp8_on_gpu() {
         x.extend_from_slice(&emb[id * d..(id + 1) * d]);
     }
     let xn0 = cpu_rmsnorm(&x, &ln0, l, d, cfg.layer_norm_epsilon);
-    let q = cpu_linear(&xn0, &qw, None, l, d, d);
-    let k = cpu_linear(&xn0, &kw, None, l, d, d);
-    let v = cpu_linear(&xn0, &vw, None, l, d, d);
-    let mut rb_mat = vec![0.0_f32; cfg.num_heads * l * l];
-    for qi in 0..l {
-        for ki in 0..l {
-            let bucket = tensa_wan::umt5::umt5_relative_position_bucket(
-                (ki as i32) - (qi as i32),
-                cfg.relative_attention_num_buckets,
-                cfg.relative_attention_max_distance,
-            );
-            for h in 0..cfg.num_heads {
-                rb_mat[(h * l + qi) * l + ki] = rb[bucket * cfg.num_heads + h];
-            }
-        }
-    }
+    let (q, k, v) = (
+        cpu_linear(&xn0, &qw, None, l, d, d),
+        cpu_linear(&xn0, &kw, None, l, d, d),
+        cpu_linear(&xn0, &vw, None, l, d, d),
+    );
+    let rb_mat = tensa_wan::umt5::build_umt5_rel_pos_bias(
+        &rb,
+        l,
+        cfg.num_heads,
+        cfg.relative_attention_num_buckets,
+        cfg.relative_attention_max_distance,
+    );
     // UMT5 uses unscaled attention (`scale = 1.0`).
     let sa = cpu_sdpa(
         &q,
         &k,
         &v,
+        None,
         Some(&rb_mat),
         l,
         l,
@@ -1145,15 +755,15 @@ fn test_should_match_cpu_fp32_reference_for_umt5_encoder_fp8_on_gpu() {
 
 #[test]
 fn test_should_match_cpu_fp32_reference_for_large_tile_fa2_and_fp8_nax_on_gpu() {
-    let backend = Arc::new(ActiveBackend::open().expect("open GPU backend"));
-    let gpu = WanGpu::from_shared(backend).expect("WanGpu::from_shared");
+    let (_, gpu) = open_gpu().expect("open GPU backend");
 
-    // 1. Exercise `wan_sdpa_fa2_bf16` with non-multiple-of-64/32 tail rows & keys (`l_q=97, l_k=83,
-    //    heads=4, head_dim=128`) and verify cosine similarity > 0.9995 against FP32 CPU SDPA.
+    // 1. Exercise `wan_sdpa_fa2_bf16` with non-multiple-of-64/32 tail rows & keys.
     let (l_q, l_k, heads, hd) = (97usize, 83usize, 4usize, 128usize);
-    let q_f32 = det_vec(901, l_q * heads * hd, 0.35);
-    let k_f32 = det_vec(902, l_k * heads * hd, 0.35);
-    let v_f32 = det_vec(903, l_k * heads * hd, 0.35);
+    let (q_f32, k_f32, v_f32) = (
+        det_vec(901, l_q * heads * hd, 0.35),
+        det_vec(902, l_k * heads * hd, 0.35),
+        det_vec(903, l_k * heads * hd, 0.35),
+    );
     let scale = (hd as f32).sqrt().recip();
 
     let q_buf = gpu.buffer_from_f32_as_bf16(&q_f32).unwrap();
@@ -1180,20 +790,25 @@ fn test_should_match_cpu_fp32_reference_for_large_tile_fa2_and_fp8_nax_on_gpu() 
     batch.commit_and_wait().unwrap();
 
     let gpu_sdpa = gpu.read_bf16_as_f32(&out_buf, l_q * heads * hd).unwrap();
-    let cpu_sdpa_ref = cpu_sdpa(&q_f32, &k_f32, &v_f32, None, l_q, l_k, heads, hd, scale);
-    let cos_sdpa = cosine_sim(&gpu_sdpa, &cpu_sdpa_ref);
-    let l2_sdpa = rel_l2(&gpu_sdpa, &cpu_sdpa_ref);
+    let cpu_sdpa_ref = cpu_sdpa(
+        &q_f32, &k_f32, &v_f32, None, None, l_q, l_k, heads, hd, scale,
+    );
+    let (cos_sdpa, l2_sdpa) = (
+        cosine_sim(&gpu_sdpa, &cpu_sdpa_ref),
+        rel_l2(&gpu_sdpa, &cpu_sdpa_ref),
+    );
     assert!(
         cos_sdpa > 0.9995 && l2_sdpa < 0.03,
         "Large-tile FA2 SDPA mismatch: cos={cos_sdpa:.6}, rel_l2={l2_sdpa:.6}"
     );
 
-    // 2. Exercise `fp8_gemm_nax_bf16` (M=160, N=192, K=128 -> exercises 128x128 full tiles + tail
-    //    tiles, both per-tensor and per-channel FP8 scales + bias).
+    // 2. Exercise `fp8_gemm_nax_bf16` (M=160, N=192, K=128).
     let (m, n, k) = (160usize, 192usize, 128usize);
-    let x_f32 = det_vec(904, m * k, 0.4);
-    let w_f32 = det_vec(905, n * k, 0.25);
-    let b_f32 = det_vec(906, n, 0.1);
+    let (x_f32, w_f32, b_f32) = (
+        det_vec(904, m * k, 0.4),
+        det_vec(905, n * k, 0.25),
+        det_vec(906, n, 0.1),
+    );
     let (w_q, w_scale) = quantize_f32_to_f8e4m3_per_tensor(&w_f32);
     let w_deq = dequantize_f8e4m3_to_f32(&w_q, w_scale);
     let cpu_y = cpu_linear(&x_f32, &w_deq, Some(&b_f32), m, k, n);
@@ -1222,8 +837,7 @@ fn test_should_match_cpu_fp32_reference_for_large_tile_fa2_and_fp8_nax_on_gpu() 
     batch.commit_and_wait().unwrap();
 
     let gpu_y = gpu.read_bf16_as_f32(&y_buf, m * n).unwrap();
-    let cos_gemm = cosine_sim(&gpu_y, &cpu_y);
-    let l2_gemm = rel_l2(&gpu_y, &cpu_y);
+    let (cos_gemm, l2_gemm) = (cosine_sim(&gpu_y, &cpu_y), rel_l2(&gpu_y, &cpu_y));
     assert!(
         cos_gemm > 0.9995 && l2_gemm < 0.02,
         "Large-tile FP8 NAX GEMM mismatch: cos={cos_gemm:.6}, rel_l2={l2_gemm:.6}"
@@ -1237,7 +851,6 @@ fn test_should_match_cpu_fp32_reference_for_large_tile_fa2_and_fp8_nax_on_gpu() 
         let src_buf = gpu.buffer_from_slice(&src_vals).unwrap();
         let dst_buf = gpu.alloc_buffer(src_vals.len() * 2).unwrap();
         let batch = gpu.begin_batch().unwrap();
-        // Aligned full copy (offset 0, 4109 elements with non-8 tail)
         gpu.copy_u16(
             &batch,
             src_buf.as_slice(),
@@ -1246,13 +859,12 @@ fn test_should_match_cpu_fp32_reference_for_large_tile_fa2_and_fp8_nax_on_gpu() 
         )
         .unwrap();
         batch.commit_and_wait().unwrap();
-        let got_full = gpu.read_device_u16(&dst_buf, 0, src_vals.len()).unwrap();
         assert_eq!(
-            got_full, src_vals,
+            gpu.read_device_u16(&dst_buf, 0, src_vals.len()).unwrap(),
+            src_vals,
             "wan_copy_u16 aligned full copy mismatch"
         );
 
-        // Unaligned subslice copy (offset 6 bytes = 3 u16s, count 1027 u16s)
         let dst_unaligned = gpu.alloc_buffer(2048 * 2).unwrap();
         let batch = gpu.begin_batch().unwrap();
         gpu.copy_u16(
@@ -1263,16 +875,14 @@ fn test_should_match_cpu_fp32_reference_for_large_tile_fa2_and_fp8_nax_on_gpu() 
         )
         .unwrap();
         batch.commit_and_wait().unwrap();
-        let got_sub = gpu.read_device_u16(&dst_unaligned, 10, 1027).unwrap();
         assert_eq!(
-            got_sub,
+            gpu.read_device_u16(&dst_unaligned, 10, 1027).unwrap(),
             src_vals[3..3 + 1027],
             "wan_copy_u16 unaligned subslice copy mismatch"
         );
     }
 
-    // 3. On CUDA, also verify multi-block vectorized dynamic FP8 quantization (`count=16384`,
-    //    `scale_out=2048 B`) matches CPU per-tensor F8E4M3 quantization.
+    // 3. On CUDA, also verify multi-block vectorized dynamic FP8 quantization & SM80 cuBLASLt path.
     #[cfg(feature = "cuda")]
     {
         let count = 16_384usize;
@@ -1301,17 +911,14 @@ fn test_should_match_cpu_fp32_reference_for_large_tile_fa2_and_fp8_nax_on_gpu() 
             got_scale[0]
         );
 
-        // 4. Verify SM80 dequant + cublasLtMatmul BF16 FP8 path (with device-pointer alpha + bias).
         let y_fast = gpu.alloc_buffer(m * n * 2).unwrap();
         let ran = gpu
             .try_sm80_fp8_via_cublaslt_bf16(&x_buf, &w_buf, &s_buf, Some(&b_buf), &y_fast, m, n, k)
             .unwrap();
         if ran {
-            let sync_b = gpu.begin_batch().unwrap();
-            sync_b.commit_and_wait().unwrap();
+            gpu.begin_batch().unwrap().commit_and_wait().unwrap();
             let got_fast = gpu.read_bf16_as_f32(&y_fast, m * n).unwrap();
-            let cos_fast = cosine_sim(&got_fast, &cpu_y);
-            let l2_fast = rel_l2(&got_fast, &cpu_y);
+            let (cos_fast, l2_fast) = (cosine_sim(&got_fast, &cpu_y), rel_l2(&got_fast, &cpu_y));
             assert!(
                 cos_fast > 0.9995 && l2_fast < 0.02,
                 "SM80 FP8-via-cublasLt BF16 mismatch: cos={cos_fast:.6}, rel_l2={l2_fast:.6}, \
@@ -1320,8 +927,6 @@ fn test_should_match_cpu_fp32_reference_for_large_tile_fa2_and_fp8_nax_on_gpu() 
                 &cpu_y[..8]
             );
 
-            // 4b. Verify real A14B shapes (M=8064, K=5120, N=5120 / 13824, M=512) against
-            //     `linear_fp8_bf16` reference to catch any cublasLt split-K / scale / scratch bug!
             for &(bm, bk, bn) in &[
                 (512usize, 5120usize, 5120usize),
                 (8064, 5120, 5120),
@@ -1372,22 +977,20 @@ fn test_should_match_cpu_fp32_reference_for_large_tile_fa2_and_fp8_nax_on_gpu() 
                     ran2,
                     "expected try_sm80_fp8_via_cublaslt_bf16 for {bm}x{bk}->{bn}"
                 );
-                let b1 = gpu.begin_batch().unwrap();
-                b1.commit_and_wait().unwrap();
+                gpu.begin_batch().unwrap().commit_and_wait().unwrap();
 
                 let ref_vals = gpu.read_bf16_as_f32(&by_ref, bm * bn).unwrap();
                 let fast_vals = gpu.read_bf16_as_f32(&by_fast, bm * bn).unwrap();
-                let c = cosine_sim(
-                    &fast_vals[..65536.min(fast_vals.len())],
-                    &ref_vals[..65536.min(ref_vals.len())],
-                );
-                let l = rel_l2(
-                    &fast_vals[..65536.min(fast_vals.len())],
-                    &ref_vals[..65536.min(ref_vals.len())],
+                let head_n = 65536.min(fast_vals.len());
+                let (c, l) = (
+                    cosine_sim(&fast_vals[..head_n], &ref_vals[..head_n]),
+                    rel_l2(&fast_vals[..head_n], &ref_vals[..head_n]),
                 );
                 let tail_start = fast_vals.len().saturating_sub(65536);
-                let c_tail = cosine_sim(&fast_vals[tail_start..], &ref_vals[tail_start..]);
-                let l_tail = rel_l2(&fast_vals[tail_start..], &ref_vals[tail_start..]);
+                let (c_tail, l_tail) = (
+                    cosine_sim(&fast_vals[tail_start..], &ref_vals[tail_start..]),
+                    rel_l2(&fast_vals[tail_start..], &ref_vals[tail_start..]),
+                );
                 eprintln!(
                     "[A14B SHAPE {bm}x{bk}->{bn}] head(cos={c:.6}, l2={l:.6}) \
                      tail(cos={c_tail:.6}, l2={l_tail:.6}) fast={:?} ref={:?}",
@@ -1407,8 +1010,7 @@ fn test_should_match_cpu_fp32_reference_for_large_tile_fa2_and_fp8_nax_on_gpu() 
 #[ignore = "requires local cached wan2.2_vae.safetensors"]
 fn test_should_roundtrip_clean_image_through_real_wan22_vae() {
     let vae_path = std::env::var("WAN22_VAE_PATH").expect("set WAN22_VAE_PATH");
-    let backend = Arc::new(ActiveBackend::open().expect("open GPU backend"));
-    let gpu = WanGpu::from_shared(backend).expect("WanGpu::from_shared");
+    let (_, gpu) = open_gpu().expect("open GPU backend");
     let vae = tensa_wan::vae::WanVae::load(
         &gpu,
         tensa_wan::core::WanVaeConfig::wan22(),
@@ -1416,33 +1018,34 @@ fn test_should_roundtrip_clean_image_through_real_wan22_vae() {
     )
     .expect("load real wan2.2_vae");
 
-    // Clean 256x160 sunset + ocean gradient with crisp white sun circle.
     let (w, h) = (256usize, 160usize);
     let mut rgb = vec![0u8; w * h * 3];
     for y in 0..h {
         for x in 0..w {
             let idx = (y * w + x) * 3;
-            let dx = (x as f32) - 128.0;
-            let dy = (y as f32) - 52.0;
-            if dx * dx + dy * dy < 20.0 * 20.0 {
-                rgb[idx] = 255;
-                rgb[idx + 1] = 235;
-                rgb[idx + 2] = 180;
+            let (dx, dy) = ((x as f32) - 128.0, (y as f32) - 52.0);
+            let px = if dx * dx + dy * dy < 20.0 * 20.0 {
+                [255u8, 235, 180]
             } else if y < 80 {
                 let t = (y as f32) / 80.0;
-                rgb[idx] = (40.0 + 200.0 * t) as u8;
-                rgb[idx + 1] = (60.0 + 110.0 * t) as u8;
-                rgb[idx + 2] = (140.0 - 60.0 * t) as u8;
+                [
+                    (40.0 + 200.0 * t) as u8,
+                    (60.0 + 110.0 * t) as u8,
+                    (140.0 - 60.0 * t) as u8,
+                ]
             } else {
                 let t = ((y - 80) as f32) / 80.0;
-                rgb[idx] = (180.0 * (1.0 - t) + 15.0 * t) as u8;
-                rgb[idx + 1] = (110.0 * (1.0 - t) + 40.0 * t) as u8;
-                rgb[idx + 2] = (90.0 * (1.0 - t) + 110.0 * t) as u8;
-            }
+                [
+                    (180.0 * (1.0 - t) + 15.0 * t) as u8,
+                    (110.0 * (1.0 - t) + 40.0 * t) as u8,
+                    (90.0 * (1.0 - t) + 110.0 * t) as u8,
+                ]
+            };
+            rgb[idx..idx + 3].copy_from_slice(&px);
         }
     }
     let frame = tensa_wan::core::RgbFrame::new(w, h, rgb.clone()).expect("frame");
-    let clip = vec![frame.clone(); 5];
+    let clip = vec![frame; 5];
     let (lat, tl, hl, wl) = vae.encode_frames(&gpu, &clip).expect("encode 5f");
     assert_eq!(tl, 2);
     let decoded = vae
@@ -1450,12 +1053,12 @@ fn test_should_roundtrip_clean_image_through_real_wan22_vae() {
         .expect("decode 5f");
     assert_eq!(decoded.len(), 5);
     for (fi, dec_f) in decoded.iter().enumerate() {
-        let mut mse = 0.0_f64;
-        for (&a, &b) in rgb.iter().zip(&dec_f.rgb) {
-            let d = f64::from(a) - f64::from(b);
-            mse += d * d;
-        }
-        mse /= rgb.len() as f64;
+        let mse: f64 = rgb
+            .iter()
+            .zip(&dec_f.rgb)
+            .map(|(&a, &b)| (f64::from(a) - f64::from(b)).powi(2))
+            .sum::<f64>()
+            / (rgb.len() as f64);
         let psnr = 10.0 * (255.0_f64 * 255.0 / mse.max(1e-6)).log10();
         eprintln!(
             "Real Wan 2.2 VAE 5-frame roundtrip frame[{fi}] PSNR = {psnr:.2} dB (mse={mse:.2})"

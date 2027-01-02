@@ -10,8 +10,24 @@
 #![forbid(unsafe_code)]
 #![allow(clippy::disallowed_methods)]
 
-use std::{collections::BTreeMap, sync::Arc};
+mod common;
 
+use std::sync::Arc;
+
+use common::{
+    TestResult, assert_bf16_close, assert_close_f32, assert_f32_close, bits_to_f32, bits_to_f64,
+    cpu_ref::{
+        cpu_add_rmsnorm_f64, cpu_attn_head_f64, cpu_boundary_dilated_conv_gelu_f64,
+        cpu_boundary_projector_f64, cpu_boundary_pw_conv_f64, cpu_conformer_dw_conv1d_silu_f64,
+        cpu_conformer_glu_mask_f64, cpu_linear_bf16_f64, cpu_masked_groupnorm1_f64,
+        cpu_norm_rope_head_f64, cpu_rmsnorm_f64, cpu_subsampler_conv0_f64,
+        cpu_subsampler_dw_conv2d_f64, cpu_subsampler_flatten_u16,
+        cpu_subsampler_pw_conv2d_silu_f64, transpose_conv1d_bf16,
+    },
+    f32_to_bytes,
+    metal::{build_weight_matrix, make_ctx_ops},
+    pseudo_bf16_bits, pseudo_f32, silu_f64, u16_to_bytes, write_safetensors,
+};
 use half::{bf16, f16};
 use tempfile::tempdir;
 use tensa_cohere_asr::{
@@ -21,108 +37,6 @@ use tensa_cohere_asr::{
         WeightMatrix,
     },
 };
-
-type TestResult = Result<(), Box<dyn std::error::Error>>;
-
-// ---------------------------------------------------------------------------
-// Deterministic PRNG & BF16/FP64 CPU reference helpers
-// ---------------------------------------------------------------------------
-
-fn pseudo_f32(len: usize, seed: u64, scale: f32) -> Vec<f32> {
-    let mut x = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
-    (0..len)
-        .map(|_| {
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            let u = ((x >> 40) as f32) / ((1_u32 << 24) as f32);
-            (u * 2.0 - 1.0) * scale
-        })
-        .collect()
-}
-
-fn pseudo_bf16_bits(len: usize, seed: u64, scale: f32) -> Vec<u16> {
-    pseudo_f32(len, seed, scale)
-        .into_iter()
-        .map(|v| bf16::from_f32(v).to_bits())
-        .collect()
-}
-
-fn bits_to_f32(bits: &[u16]) -> Vec<f32> {
-    bits.iter().map(|&b| bf16::from_bits(b).to_f32()).collect()
-}
-
-fn silu_f64(x: f64) -> f64 {
-    x / (1.0 + (-x).exp())
-}
-
-fn exact_gelu_f64(x: f64) -> f64 {
-    // Abramowitz & Stegun 7.1.26 erf matching shader `exact_gelu`.
-    let z = x * std::f64::consts::FRAC_1_SQRT_2;
-    let sign = if z < 0.0 { -1.0 } else { 1.0 };
-    let a = z.abs();
-    let t = 1.0 / (1.0 + 0.327_591_1 * a);
-    let poly = t
-        * (0.254_829_592
-            + t * (-0.284_496_736
-                + t * (1.421_413_741 + t * (-1.453_152_027 + t * 1.061_405_429))));
-    let erf_v = sign * (1.0 - poly * (-a * a).exp());
-    0.5 * x * (1.0 + erf_v)
-}
-
-fn assert_close_f32(got: &[f32], want: &[f32], tol: f32, label: &str) {
-    assert_eq!(got.len(), want.len(), "{label}: length mismatch");
-    let mut max_diff = 0.0_f32;
-    let mut worst_i = 0_usize;
-    for (i, (&g, &w)) in got.iter().zip(want.iter()).enumerate() {
-        assert!(g.is_finite(), "{label}: non-finite GPU output at {i}: {g}");
-        let d = (g - w).abs();
-        if d > max_diff {
-            max_diff = d;
-            worst_i = i;
-        }
-    }
-    assert!(
-        max_diff <= tol,
-        "{label}: max_diff={max_diff} > tol={tol} at idx={worst_i} (got={} want={})",
-        got[worst_i],
-        want[worst_i]
-    );
-}
-
-fn write_safetensors(
-    path: &std::path::Path,
-    tensors: &[(&str, &str, &[usize], &[u8])],
-) -> Result<(), Box<dyn std::error::Error>> {
-    let mut header = BTreeMap::new();
-    let mut payload = Vec::new();
-    for &(name, dtype, shape, bytes) in tensors {
-        let start = payload.len();
-        payload.extend_from_slice(bytes);
-        let end = payload.len();
-        header.insert(
-            name,
-            serde_json::json!({
-                "dtype": dtype,
-                "shape": shape,
-                "data_offsets": [start, end],
-            }),
-        );
-    }
-    let header_bytes = serde_json::to_vec(&header)?;
-    let mut file_bytes = Vec::with_capacity(8 + header_bytes.len() + payload.len());
-    file_bytes.extend_from_slice(&(header_bytes.len() as u64).to_le_bytes());
-    file_bytes.extend_from_slice(&header_bytes);
-    file_bytes.extend_from_slice(&payload);
-    std::fs::write(path, file_bytes)?;
-    Ok(())
-}
-
-fn make_ctx_ops() -> Result<(Arc<MetalContext>, MetalOps), MetalError> {
-    let ctx = Arc::new(MetalContext::new()?);
-    let ops = MetalOps::new(ctx.clone())?;
-    Ok((ctx, ops))
-}
 
 // ===========================================================================
 // 1. Context, Residency, Arena & Dense / Quantized Ops (Tests 1-5)
@@ -136,9 +50,8 @@ fn test_metal_context_shared_residency_and_scratch_arena_lifecycle() -> TestResu
     assert!(Arc::ptr_eq(ops.ctx(), &ctx));
 
     // Missing kernel maps to typed MetalError::MissingKernel.
-    let err = ctx.pipeline("nonexistent_cohere_kernel_xyz");
     assert!(
-        err.is_err(),
+        ctx.pipeline("nonexistent_cohere_kernel_xyz").is_err(),
         "expected error looking up nonexistent Metal kernel"
     );
 
@@ -166,8 +79,7 @@ fn test_metal_context_shared_residency_and_scratch_arena_lifecycle() -> TestResu
 #[test]
 fn test_metal_add_bias_rows_prime_dims_parity() -> TestResult {
     let (ctx, ops) = make_ctx_ops()?;
-    let (m, n) = (17_usize, 37_usize);
-    let pad_rows = 2_usize;
+    let (m, n, pad_rows) = (17_usize, 37_usize, 2_usize);
     let y_init = pseudo_bf16_bits((m + pad_rows) * n, 10, 0.8);
     let bias = pseudo_bf16_bits(n, 20, 0.5);
 
@@ -180,86 +92,37 @@ fn test_metal_add_bias_rows_prime_dims_parity() -> TestResult {
     batch.commit_and_wait()?;
 
     let got_all: Vec<u16> = y_buf.read_vec(0, (m + pad_rows) * n)?;
-    // Leading pad rows must remain bitwise untouched.
     assert_eq!(&got_all[..pad_rows * n], &y_init[..pad_rows * n]);
 
-    let y_f = bits_to_f32(&y_init);
-    let b_f = bits_to_f32(&bias);
+    let (y_f, b_f) = (bits_to_f64(&y_init), bits_to_f64(&bias));
     let mut want = Vec::with_capacity(m * n);
     for r in 0..m {
         for c in 0..n {
             want.push(y_f[(pad_rows + r) * n + c] + b_f[c]);
         }
     }
-    assert_close_f32(
-        &bits_to_f32(&got_all[pad_rows * n..]),
-        &want,
-        2e-2,
-        "add_bias_rows",
-    );
+    assert_bf16_close(&got_all[pad_rows * n..], &want, 2e-2, "add_bias_rows");
     Ok(())
 }
 
 #[test]
 fn test_metal_requantize_q8_and_q4_and_linear_quantized_parity() -> TestResult {
     let (ctx, ops) = make_ctx_ops()?;
-    let (n, k) = (37_usize, 128_usize); // k multiple of 64 for Q8/Q4 group_size=64
+    let (n, k) = (37_usize, 128_usize);
     let w_bits = pseudo_bf16_bits(n * k, 101, 0.4);
     let bias_bits = pseudo_bf16_bits(n, 102, 0.25);
-
-    let w_bf16_buf = ctx.buffer_from_slice(&w_bits)?;
     let b_buf = ctx.buffer_from_slice(&bias_bits)?;
-    let num_groups = k.div_ceil(64);
 
-    // Build Q8 and Q4 WeightMatrix via shared `tensa_core::quantize_bf16_mlx_affine`.
-    let w_bytes: Vec<u8> = w_bits.iter().flat_map(|b| b.to_le_bytes()).collect();
-    let (q8_packed, q8_scales_bf, q8_zeros_bf) =
-        tensa_core::quantize_bf16_mlx_affine(&w_bytes, n, k, 8, 64)?;
-    let (q4_packed, q4_scales_bf, q4_zeros_bf) =
-        tensa_core::quantize_bf16_mlx_affine(&w_bytes, n, k, 4, 64)?;
-    let q8_s_u16: Vec<u16> = q8_scales_bf.into_iter().map(bf16::to_bits).collect();
-    let q8_z_u16: Vec<u16> = q8_zeros_bf.into_iter().map(bf16::to_bits).collect();
-    let q4_s_u16: Vec<u16> = q4_scales_bf.into_iter().map(bf16::to_bits).collect();
-    let q4_z_u16: Vec<u16> = q4_zeros_bf.into_iter().map(bf16::to_bits).collect();
-
-    let q8_w = ctx.buffer_from_bytes(&q8_packed)?;
-    let q8_s = ctx.buffer_from_slice(&q8_s_u16)?;
-    let q8_z = ctx.buffer_from_slice(&q8_z_u16)?;
-    let q4_w = ctx.buffer_from_bytes(&q4_packed)?;
-    let q4_s = ctx.buffer_from_slice(&q4_s_u16)?;
-    let q4_z = ctx.buffer_from_slice(&q4_z_u16)?;
-    let _ = num_groups;
-
-    let wm_bf16 = WeightMatrix::Bf16 {
-        weights: w_bf16_buf,
-        out_dim: n,
-        in_dim: k,
-    };
-    let wm_q8 = WeightMatrix::Q8 {
-        weights: q8_w,
-        scales: q8_s,
-        zeros: q8_z,
-        out_dim: n,
-        in_dim: k,
-    };
-    let wm_q4 = WeightMatrix::Q4 {
-        weights: q4_w,
-        scales: q4_s,
-        zeros: q4_z,
-        out_dim: n,
-        in_dim: k,
-    };
-    assert_eq!((wm_bf16.out_dim(), wm_bf16.in_dim()), (n, k));
-    assert_eq!((wm_q8.out_dim(), wm_q8.in_dim()), (n, k));
-    assert_eq!((wm_q4.out_dim(), wm_q4.in_dim()), (n, k));
-
-    let w_f = bits_to_f32(&w_bits);
-    let b_f = bits_to_f32(&bias_bits);
+    let wm_bf16 = build_weight_matrix(&ctx, &w_bits, n, k, Precision::Bf16)?;
+    let wm_q8 = build_weight_matrix(&ctx, &w_bits, n, k, Precision::Q8)?;
+    let wm_q4 = build_weight_matrix(&ctx, &w_bits, n, k, Precision::Q4)?;
+    for wm in [&wm_bf16, &wm_q8, &wm_q4] {
+        assert_eq!((wm.out_dim(), wm.in_dim()), (n, k));
+    }
 
     // Exercise GEMV (M=1), small-M (M=3), and GEMM/QMM (M=19) with & without bias.
     for &(m, use_bias) in &[(1_usize, true), (3, false), (19, true)] {
         let x_bits = pseudo_bf16_bits(m * k, 200 + m as u64, 0.4);
-        let x_f = bits_to_f32(&x_bits);
         let x_buf = ctx.buffer_from_slice(&x_bits)?;
         let y_bf16 = ctx.alloc_buffer(m * n * 2)?;
         let y_q8 = ctx.alloc_buffer(m * n * 2)?;
@@ -272,24 +135,32 @@ fn test_metal_requantize_q8_and_q4_and_linear_quantized_parity() -> TestResult {
         ops.linear(&batch, &x_buf, 0, &wm_q4, bias_opt, &y_q4, 0, m)?;
         batch.commit_and_wait()?;
 
-        let mut want = vec![0.0_f32; m * n];
-        for r in 0..m {
-            for c in 0..n {
-                let mut acc = if use_bias { f64::from(b_f[c]) } else { 0.0 };
-                for kk in 0..k {
-                    acc += f64::from(x_f[r * k + kk]) * f64::from(w_f[c * k + kk]);
-                }
-                want[r * n + c] = acc as f32;
-            }
-        }
-
-        let got_bf16 = bits_to_f32(&y_bf16.read_vec::<u16>(0, m * n)?);
-        let got_q8 = bits_to_f32(&y_q8.read_vec::<u16>(0, m * n)?);
-        let got_q4 = bits_to_f32(&y_q4.read_vec::<u16>(0, m * n)?);
-
-        assert_close_f32(&got_bf16, &want, 4e-2, &format!("linear_bf16 M={m}"));
-        assert_close_f32(&got_q8, &want, 8e-2, &format!("linear_q8 M={m}"));
-        assert_close_f32(&got_q4, &want, 0.35, &format!("linear_q4 M={m}"));
+        let want = cpu_linear_bf16_f64(
+            &x_bits,
+            &w_bits,
+            use_bias.then_some(bias_bits.as_slice()),
+            m,
+            n,
+            k,
+        );
+        assert_bf16_close(
+            &y_bf16.read_vec::<u16>(0, m * n)?,
+            &want,
+            4e-2,
+            &format!("linear_bf16 M={m}"),
+        );
+        assert_bf16_close(
+            &y_q8.read_vec::<u16>(0, m * n)?,
+            &want,
+            8e-2,
+            &format!("linear_q8 M={m}"),
+        );
+        assert_bf16_close(
+            &y_q4.read_vec::<u16>(0, m * n)?,
+            &want,
+            0.35,
+            &format!("linear_q4 M={m}"),
+        );
     }
     Ok(())
 }
@@ -297,9 +168,7 @@ fn test_metal_requantize_q8_and_q4_and_linear_quantized_parity() -> TestResult {
 #[test]
 fn test_metal_rmsnorm_and_fused_add_rmsnorm_prime_dims_parity() -> TestResult {
     let (ctx, ops) = make_ctx_ops()?;
-    let (rows, d) = (13_usize, 192_usize);
-    let eps = 1e-5_f32;
-    let scale = 0.5_f32; // Conformer Macaron half-step residual
+    let (rows, d, eps, scale) = (13_usize, 192_usize, 1e-5_f32, 0.5_f32);
 
     let a_bits = pseudo_bf16_bits(rows * d, 301, 0.7);
     let b_bits = pseudo_bf16_bits(rows * d, 302, 0.5);
@@ -319,46 +188,22 @@ fn test_metal_rmsnorm_and_fused_add_rmsnorm_prime_dims_parity() -> TestResult {
     )?;
     batch.commit_and_wait()?;
 
-    let a_f = bits_to_f32(&a_bits);
-    let b_f = bits_to_f32(&b_bits);
-    let w_f = bits_to_f32(&w_bits);
-
-    let mut want_rms = vec![0.0_f32; rows * d];
-    let mut want_res = vec![0.0_f32; rows * d];
-    let mut want_norm = vec![0.0_f32; rows * d];
-    for r in 0..rows {
-        let mut sq1 = 0.0_f64;
-        let mut sq2 = 0.0_f64;
-        for c in 0..d {
-            let av = f64::from(a_f[r * d + c]);
-            let rv = av + f64::from(scale) * f64::from(b_f[r * d + c]);
-            want_res[r * d + c] = rv as f32;
-            sq1 += av * av;
-            sq2 += rv * rv;
-        }
-        let inv1 = (sq1 / d as f64 + f64::from(eps)).powf(-0.5);
-        let inv2 = (sq2 / d as f64 + f64::from(eps)).powf(-0.5);
-        for c in 0..d {
-            want_rms[r * d + c] = (f64::from(a_f[r * d + c]) * inv1 * f64::from(w_f[c])) as f32;
-            want_norm[r * d + c] =
-                (f64::from(want_res[r * d + c]) * inv2 * f64::from(w_f[c])) as f32;
-        }
-    }
-
-    assert_close_f32(
-        &bits_to_f32(&y_rms.read_vec::<u16>(0, rows * d)?),
+    let want_rms = cpu_rmsnorm_f64(&a_bits, &w_bits, rows, d, eps);
+    let (want_res, want_norm) = cpu_add_rmsnorm_f64(&a_bits, &b_bits, &w_bits, scale, rows, d, eps);
+    assert_bf16_close(
+        &y_rms.read_vec::<u16>(0, rows * d)?,
         &want_rms,
         3e-2,
         "rmsnorm",
     );
-    assert_close_f32(
-        &bits_to_f32(&res_out.read_vec::<u16>(0, rows * d)?),
+    assert_bf16_close(
+        &res_out.read_vec::<u16>(0, rows * d)?,
         &want_res,
         2e-2,
         "add_rmsnorm.res",
     );
-    assert_close_f32(
-        &bits_to_f32(&norm_out.read_vec::<u16>(0, rows * d)?),
+    assert_bf16_close(
+        &norm_out.read_vec::<u16>(0, rows * d)?,
         &want_norm,
         3e-2,
         "add_rmsnorm.norm",
@@ -397,38 +242,30 @@ fn test_metal_swiglu_swiglu_split_add_scaled_and_f32_to_bf16_parity() -> TestRes
     ops.f32_to_bf16(&batch, &f32_buf, &bf_out, 0, count)?;
     batch.commit_and_wait()?;
 
-    let g_f = bits_to_f32(&g_bits);
-    let u_f = bits_to_f32(&u_bits);
-    let want_sw: Vec<f32> = g_f
+    let (g_f, u_f) = (bits_to_f64(&g_bits), bits_to_f64(&u_bits));
+    let want_sw: Vec<f64> = g_f
         .iter()
         .zip(&u_f)
-        .map(|(&g, &u)| (silu_f64(f64::from(g)) * f64::from(u)) as f32)
+        .map(|(&g, &u)| silu_f64(g) * u)
         .collect();
-    let want_add: Vec<f32> = g_f.iter().zip(&u_f).map(|(&g, &u)| g - 0.35 * u).collect();
-    assert_close_f32(
-        &bits_to_f32(&sw_out.read_vec::<u16>(0, count)?),
-        &want_sw,
-        3e-2,
-        "swiglu",
-    );
-    assert_close_f32(
-        &bits_to_f32(&add_out.read_vec::<u16>(0, count)?),
+    let want_add: Vec<f64> = g_f.iter().zip(&u_f).map(|(&g, &u)| g - 0.35 * u).collect();
+    assert_bf16_close(&sw_out.read_vec::<u16>(0, count)?, &want_sw, 3e-2, "swiglu");
+    assert_bf16_close(
+        &add_out.read_vec::<u16>(0, count)?,
         &want_add,
         3e-2,
         "add_scaled",
     );
 
-    let gu_f = bits_to_f32(&gu_bits);
+    let gu_f = bits_to_f64(&gu_bits);
     let mut want_sws = Vec::with_capacity(rows * inter);
     for r in 0..rows {
         for c in 0..inter {
-            let g = f64::from(gu_f[r * 2 * inter + c]);
-            let u = f64::from(gu_f[r * 2 * inter + inter + c]);
-            want_sws.push((silu_f64(g) * u) as f32);
+            want_sws.push(silu_f64(gu_f[r * 2 * inter + c]) * gu_f[r * 2 * inter + inter + c]);
         }
     }
-    assert_close_f32(
-        &bits_to_f32(&sws_out.read_vec::<u16>(0, rows * inter)?),
+    assert_bf16_close(
+        &sws_out.read_vec::<u16>(0, rows * inter)?,
         &want_sws,
         3e-2,
         "swiglu_split",
@@ -480,43 +317,15 @@ fn test_metal_subsampler_conv0_prime_dims_and_valid_mask_parity() -> TestResult 
     )?;
     batch.commit_and_wait()?;
 
-    let x_f = bits_to_f32(&x_bits);
-    let w_f = bits_to_f32(&w_bits);
-    let b_f = bits_to_f32(&b_bits);
-    let mut want = vec![0.0_f32; c_out * t_out * f_out];
-    for co in 0..c_out {
-        for to in 0..t_out {
-            for fo in 0..f_out {
-                let idx = (co * t_out + to) * f_out + fo;
-                if to >= valid_t_out {
-                    want[idx] = 0.0;
-                    continue;
-                }
-                let mut acc = f64::from(b_f[co]);
-                let ti0 = (to as isize) * 2 - 1;
-                let fi0 = (fo as isize) * 2 - 1;
-                for kt in 0..3_isize {
-                    let ti = ti0 + kt;
-                    if ti < 0 || ti >= t_in as isize {
-                        continue;
-                    }
-                    for kf in 0..3_isize {
-                        let fi = fi0 + kf;
-                        if fi < 0 || fi >= f_in as isize {
-                            continue;
-                        }
-                        acc += f64::from(x_f[ti as usize * f_in + fi as usize])
-                            * f64::from(w_f[co * 9 + kt as usize * 3 + kf as usize]);
-                    }
-                }
-                want[idx] = silu_f64(acc) as f32;
-            }
-        }
-    }
-
-    let got = bits_to_f32(&out_buf.read_vec::<u16>(0, want.len())?);
-    assert_close_f32(&got, &want, 2e-2, "subsampler_conv0");
-    // Masked rows must be strictly 0.0.
+    let want = cpu_subsampler_conv0_f64(
+        &x_bits,
+        &w_bits,
+        &b_bits,
+        (t_in, f_in, c_out, t_out, f_out, valid_t_out),
+    );
+    let got_bits: Vec<u16> = out_buf.read_vec(0, want.len())?;
+    assert_bf16_close(&got_bits, &want, 2e-2, "subsampler_conv0");
+    let got = bits_to_f32(&got_bits);
     for co in 0..c_out {
         for to in valid_t_out..t_out {
             for fo in 0..f_out {
@@ -556,63 +365,24 @@ fn test_metal_subsampler_dw_conv2d_and_pw_conv2d_silu_parity() -> TestResult {
     )?;
     batch.commit_and_wait()?;
 
-    // CPU reference for dw_conv2d
-    let x_f = bits_to_f32(&x_bits);
-    let dw_wf = bits_to_f32(&dw_w);
-    let dw_bf = bits_to_f32(&dw_b);
-    let mut want_mid = vec![0.0_f32; c * t_out * f_out];
-    for ch in 0..c {
-        for to in 0..t_out {
-            for fo in 0..f_out {
-                let idx = (ch * t_out + to) * f_out + fo;
-                if to >= valid_t {
-                    continue;
-                }
-                let mut acc = f64::from(dw_bf[ch]);
-                for kt in 0..3_isize {
-                    let ti = (to as isize) * 2 - 1 + kt;
-                    if ti < 0 || ti >= t_in as isize {
-                        continue;
-                    }
-                    for kf in 0..3_isize {
-                        let fi = (fo as isize) * 2 - 1 + kf;
-                        if fi < 0 || fi >= f_in as isize {
-                            continue;
-                        }
-                        acc += f64::from(x_f[(ch * t_in + ti as usize) * f_in + fi as usize])
-                            * f64::from(dw_wf[ch * 9 + kt as usize * 3 + kf as usize]);
-                    }
-                }
-                want_mid[idx] = acc as f32;
-            }
-        }
-    }
-    let got_mid = bits_to_f32(&mid_buf.read_vec::<u16>(0, want_mid.len())?);
-    assert_close_f32(&got_mid, &want_mid, 2e-2, "subsampler_dw_conv2d");
+    let want_mid = cpu_subsampler_dw_conv2d_f64(
+        &x_bits,
+        &dw_w,
+        &dw_b,
+        (c, t_in, f_in, t_out, f_out, valid_t),
+    );
+    let got_mid_bits: Vec<u16> = mid_buf.read_vec(0, want_mid.len())?;
+    assert_bf16_close(&got_mid_bits, &want_mid, 2e-2, "subsampler_dw_conv2d");
 
-    // CPU reference for pw_conv2d_silu (using GPU mid_buf values to isolate PW kernel accuracy)
-    let pw_wf = bits_to_f32(&pw_w);
-    let pw_bf = bits_to_f32(&pw_b);
-    let spatial = t_out * f_out;
-    let mut want_out = vec![0.0_f32; c * spatial];
-    for co in 0..c {
-        for t in 0..t_out {
-            for f in 0..f_out {
-                let tf = t * f_out + f;
-                let idx = co * spatial + tf;
-                if t >= valid_t {
-                    continue;
-                }
-                let mut acc = f64::from(pw_bf[co]);
-                for ci in 0..c {
-                    acc += f64::from(got_mid[ci * spatial + tf]) * f64::from(pw_wf[co * c + ci]);
-                }
-                want_out[idx] = silu_f64(acc) as f32;
-            }
-        }
-    }
-    let got_out = bits_to_f32(&out_buf.read_vec::<u16>(0, want_out.len())?);
-    assert_close_f32(&got_out, &want_out, 2e-2, "subsampler_pw_conv2d_silu");
+    let got_mid = bits_to_f32(&got_mid_bits);
+    let want_out =
+        cpu_subsampler_pw_conv2d_silu_f64(&got_mid, &pw_w, &pw_b, (c, t_out, f_out, valid_t));
+    assert_bf16_close(
+        &out_buf.read_vec::<u16>(0, want_out.len())?,
+        &want_out,
+        2e-2,
+        "subsampler_pw_conv2d_silu",
+    );
     Ok(())
 }
 
@@ -630,16 +400,11 @@ fn test_metal_subsampler_flatten_transpose_prime_dims_parity() -> TestResult {
     ops.subsampler_flatten(&batch, &src_buf, 0, &dst_buf, 0, c, t, f)?;
     batch.commit_and_wait()?;
 
-    let got: Vec<u16> = dst_buf.read_vec(0, c * t * f)?;
-    let mut want = vec![0_u16; c * t * f];
-    for ch in 0..c {
-        for ti in 0..t {
-            for fi in 0..f {
-                want[(ti * c + ch) * f + fi] = src_bits[(ch * t + ti) * f + fi];
-            }
-        }
-    }
-    assert_eq!(got, want, "subsampler_flatten must be bit-exact transpose");
+    assert_eq!(
+        dst_buf.read_vec::<u16>(0, c * t * f)?,
+        cpu_subsampler_flatten_u16(&src_bits, c, t, f),
+        "subsampler_flatten must be bit-exact transpose"
+    );
     Ok(())
 }
 
@@ -655,21 +420,18 @@ fn test_metal_conformer_glu_mask_prime_dims_parity() -> TestResult {
     ops.conformer_glu_mask(&batch, &x_buf, 0, &out_buf, 0, t, c, valid_t)?;
     batch.commit_and_wait()?;
 
-    let x_f = bits_to_f32(&x_bits);
-    let mut want = vec![0.0_f32; t * c];
-    for ti in 0..t {
-        if ti >= valid_t {
-            continue;
-        }
-        for ci in 0..c {
-            let a = f64::from(x_f[ti * 2 * c + ci]);
-            let b = f64::from(x_f[ti * 2 * c + c + ci]);
-            want[ti * c + ci] = (a / (1.0 + (-b).exp())) as f32;
-        }
-    }
-    let got = bits_to_f32(&out_buf.read_vec::<u16>(0, t * c)?);
-    assert_close_f32(&got, &want, 2e-2, "conformer_glu_mask");
-    assert!(got[valid_t * c..].iter().all(|&v| v == 0.0));
+    let got_bits: Vec<u16> = out_buf.read_vec(0, t * c)?;
+    assert_bf16_close(
+        &got_bits,
+        &cpu_conformer_glu_mask_f64(&x_bits, t, c, valid_t),
+        2e-2,
+        "conformer_glu_mask",
+    );
+    assert!(
+        bits_to_f32(&got_bits)[valid_t * c..]
+            .iter()
+            .all(|&v| v == 0.0)
+    );
     Ok(())
 }
 
@@ -692,26 +454,12 @@ fn test_metal_conformer_dw_conv1d_silu_prime_dims_and_kernels_parity() -> TestRe
         ops.conformer_dw_conv1d_silu(&batch, &x_buf, 0, &w_buf, &b_buf, &out_buf, 0, t, c, k_size)?;
         batch.commit_and_wait()?;
 
-        let x_f = bits_to_f32(&x_bits);
-        let w_f = bits_to_f32(&w_bits);
-        let b_f = bits_to_f32(&b_bits);
-        let pad = (k_size / 2) as isize;
-        let mut want = vec![0.0_f32; t * c];
-        for ti in 0..t {
-            for ci in 0..c {
-                let mut acc = f64::from(b_f[ci]);
-                for k in 0..k_size {
-                    let src_t = (ti as isize) + (k as isize) - pad;
-                    if src_t >= 0 && src_t < t as isize {
-                        acc += f64::from(x_f[src_t as usize * c + ci])
-                            * f64::from(w_f[ci * k_size + k]);
-                    }
-                }
-                want[ti * c + ci] = silu_f64(acc) as f32;
-            }
-        }
-        let got = bits_to_f32(&out_buf.read_vec::<u16>(0, t * c)?);
-        assert_close_f32(&got, &want, 3e-2, &format!("dw_conv1d_silu K={k_size}"));
+        assert_bf16_close(
+            &out_buf.read_vec::<u16>(0, t * c)?,
+            &cpu_conformer_dw_conv1d_silu_f64(&x_bits, &w_bits, &b_bits, t, c, k_size),
+            3e-2,
+            &format!("dw_conv1d_silu K={k_size}"),
+        );
     }
     Ok(())
 }
@@ -719,12 +467,10 @@ fn test_metal_conformer_dw_conv1d_silu_prime_dims_and_kernels_parity() -> TestRe
 #[test]
 fn test_metal_qk_norm_rope_and_qk_norm_only_parity() -> TestResult {
     let (ctx, ops) = make_ctx_ops()?;
-    let (t, h, d) = (11_usize, 5_usize, 64_usize);
-    let eps = 1e-6_f32;
+    let (t, h, d, eps) = (11_usize, 5_usize, 64_usize, 1e-6_f32);
 
     let x_bits = pseudo_bf16_bits(t * h * d, 701, 0.8);
     let w_bits = pseudo_bf16_bits(d, 702, 1.1);
-
     let norm_buf = ctx.buffer_from_slice(&x_bits)?;
     let w_buf = ctx.buffer_from_slice(&w_bits)?;
 
@@ -732,37 +478,19 @@ fn test_metal_qk_norm_rope_and_qk_norm_only_parity() -> TestResult {
     ops.qk_norm_only(&batch, &norm_buf, 0, &w_buf, t, h, d, eps)?;
     batch.commit_and_wait()?;
 
-    let x_f = bits_to_f32(&x_bits);
-    let w_f = bits_to_f32(&w_bits);
-    let mut want_norm = vec![0.0_f32; t * h * d];
-    for ti in 0..t {
-        for hi in 0..h {
-            let base = (ti * h + hi) * d;
-            let sq: f64 = (0..d)
-                .map(|i| {
-                    let v = f64::from(x_f[base + i]);
-                    v * v
-                })
-                .sum();
-            let inv_rms = (sq / d as f64 + f64::from(eps)).powf(-0.5);
-            for i in 0..d {
-                want_norm[base + i] =
-                    (f64::from(x_f[base + i]) * inv_rms * f64::from(w_f[i])) as f32;
-            }
-        }
-    }
-
-    let got_norm = bits_to_f32(&norm_buf.read_vec::<u16>(0, t * h * d)?);
-    assert_close_f32(&got_norm, &want_norm, 2e-2, "qk_norm_only");
+    assert_bf16_close(
+        &norm_buf.read_vec::<u16>(0, t * h * d)?,
+        &cpu_rmsnorm_f64(&x_bits, &w_bits, t * h, d, eps),
+        2e-2,
+        "qk_norm_only",
+    );
     Ok(())
 }
 
 #[test]
 fn test_metal_enc_qkv_split_norm_rope_fused_parity() -> TestResult {
     let (ctx, ops) = make_ctx_ops()?;
-    let (t, h, d) = (13_usize, 7_usize, 64_usize);
-    let theta = 10_000.0_f32;
-    let eps = 1e-6_f32;
+    let (t, h, d, theta, eps) = (13_usize, 7_usize, 64_usize, 10_000.0_f32, 1e-6_f32);
     let d_total = h * d;
 
     let qkv_bits = pseudo_bf16_bits(t * 3 * d_total, 721, 0.7);
@@ -782,52 +510,49 @@ fn test_metal_enc_qkv_split_norm_rope_fused_parity() -> TestResult {
     )?;
     batch.commit_and_wait()?;
 
-    let qkv_f = bits_to_f32(&qkv_bits);
-    let qn_f = bits_to_f32(&qn_bits);
-    let kn_f = bits_to_f32(&kn_bits);
-    let half = d / 2;
-    let mut want_q = vec![0.0_f32; t * d_total];
-    let mut want_k = vec![0.0_f32; t * d_total];
+    let (qkv_f, qn_f, kn_f) = (
+        bits_to_f64(&qkv_bits),
+        bits_to_f64(&qn_bits),
+        bits_to_f64(&kn_bits),
+    );
+    let mut want_q = vec![0.0_f64; t * d_total];
+    let mut want_k = vec![0.0_f64; t * d_total];
     let mut want_v = vec![0_u16; t * d_total];
     for ti in 0..t {
         let row = ti * 3 * d_total;
         for hi in 0..h {
             let dst = (ti * h + hi) * d;
-            // V is bit-exact copy.
             want_v[dst..dst + d].copy_from_slice(
                 &qkv_bits[row + 2 * d_total + hi * d..row + 2 * d_total + (hi + 1) * d],
             );
-            for (is_q, norm_w, out_arr) in [(true, &qn_f, &mut want_q), (false, &kn_f, &mut want_k)]
-            {
-                let src = row + (if is_q { 0 } else { d_total }) + hi * d;
-                let sq: f64 = (0..d)
-                    .map(|i| {
-                        let v = f64::from(qkv_f[src + i]);
-                        v * v
-                    })
-                    .sum();
-                let inv_rms = (sq / d as f64 + f64::from(eps)).powf(-0.5);
-                for i in 0..half {
-                    let x1 = f64::from(qkv_f[src + i]) * inv_rms * f64::from(norm_w[i]);
-                    let x2 =
-                        f64::from(qkv_f[src + half + i]) * inv_rms * f64::from(norm_w[half + i]);
-                    let ang = (ti as f64) * f64::from(theta).powf(-(2.0 * i as f64) / (d as f64));
-                    out_arr[dst + i] = (x1 * ang.cos() - x2 * ang.sin()) as f32;
-                    out_arr[dst + half + i] = (x2 * ang.cos() + x1 * ang.sin()) as f32;
-                }
-            }
+            let q_src = row + hi * d;
+            let k_src = row + d_total + hi * d;
+            want_q[dst..dst + d].copy_from_slice(&cpu_norm_rope_head_f64(
+                &qkv_f[q_src..q_src + d],
+                &qn_f,
+                ti as f64,
+                theta,
+                eps,
+            ));
+            want_k[dst..dst + d].copy_from_slice(&cpu_norm_rope_head_f64(
+                &qkv_f[k_src..k_src + d],
+                &kn_f,
+                ti as f64,
+                theta,
+                eps,
+            ));
         }
     }
 
     assert_eq!(v_out.read_vec::<u16>(0, t * d_total)?, want_v);
-    assert_close_f32(
-        &bits_to_f32(&q_out.read_vec::<u16>(0, t * d_total)?),
+    assert_bf16_close(
+        &q_out.read_vec::<u16>(0, t * d_total)?,
         &want_q,
         2e-2,
         "enc_qkv.q",
     );
-    assert_close_f32(
-        &bits_to_f32(&k_out.read_vec::<u16>(0, t * d_total)?),
+    assert_bf16_close(
+        &k_out.read_vec::<u16>(0, t * d_total)?,
         &want_k,
         2e-2,
         "enc_qkv.k",
@@ -838,9 +563,6 @@ fn test_metal_enc_qkv_split_norm_rope_fused_parity() -> TestResult {
 #[test]
 fn test_metal_encoder_flash_attn_scalar_and_nax_paths_with_mask_parity() -> TestResult {
     let (ctx, ops) = make_ctx_ops()?;
-    // Test 1: T=19 < 32 (scalar warp path), D=48 (non-power-of-2), valid_t=13
-    // Test 2: T=37 >= 32 (NAX path on M5+ / portable on M1-M4), D=64, valid_t=29
-    // Test 3: T=35 >= 32, D=128, valid_t=31
     for &(t, valid_t, h, d) in &[
         (19_usize, 13_usize, 5_usize, 48_usize),
         (37, 29, 3, 64),
@@ -850,13 +572,8 @@ fn test_metal_encoder_flash_attn_scalar_and_nax_paths_with_mask_parity() -> Test
         let q_bits = pseudo_bf16_bits(total, 800 + d as u64, 0.35);
         let mut k_bits = pseudo_bf16_bits(total, 810 + d as u64, 0.35);
         let mut v_bits = pseudo_bf16_bits(total, 820 + d as u64, 0.5);
-        // Poison masked key/value positions >= valid_t with large values to prove mask isolation!
-        for tk in valid_t..t {
-            for idx in tk * h * d..(tk + 1) * h * d {
-                k_bits[idx] = bf16::from_f32(50.0).to_bits();
-                v_bits[idx] = bf16::from_f32(-99.0).to_bits();
-            }
-        }
+        k_bits[valid_t * h * d..].fill(bf16::from_f32(50.0).to_bits());
+        v_bits[valid_t * h * d..].fill(bf16::from_f32(-99.0).to_bits());
 
         let q_buf = ctx.buffer_from_slice(&q_bits)?;
         let k_buf = ctx.buffer_from_slice(&k_bits)?;
@@ -869,44 +586,27 @@ fn test_metal_encoder_flash_attn_scalar_and_nax_paths_with_mask_parity() -> Test
         )?;
         batch.commit_and_wait()?;
 
-        let q_f = bits_to_f32(&q_bits);
-        let k_f = bits_to_f32(&k_bits);
-        let v_f = bits_to_f32(&v_bits);
-        let scale = (d as f64).powf(-0.5);
-        let mut want = vec![0.0_f32; total];
+        let (q_f, k_f, v_f) = (
+            bits_to_f64(&q_bits),
+            bits_to_f64(&k_bits),
+            bits_to_f64(&v_bits),
+        );
+        let mut want = vec![0.0_f64; total];
         for tq in 0..t {
             for hi in 0..h {
-                let q_off = (tq * h + hi) * d;
-                let mut scores = Vec::with_capacity(valid_t);
-                let mut mx = f64::NEG_INFINITY;
-                for tk in 0..valid_t {
-                    let k_off = (tk * h + hi) * d;
-                    let mut dot = 0.0_f64;
-                    for i in 0..d {
-                        dot += f64::from(q_f[q_off + i]) * f64::from(k_f[k_off + i]);
-                    }
-                    let s = dot * scale;
-                    mx = mx.max(s);
-                    scores.push(s);
-                }
-                let mut denom = 0.0_f64;
-                let mut acc = vec![0.0_f64; d];
-                for (tk, s) in scores.into_iter().enumerate() {
-                    let w = (s - mx).exp();
-                    denom += w;
-                    let v_off = (tk * h + hi) * d;
-                    for i in 0..d {
-                        acc[i] += w * f64::from(v_f[v_off + i]);
-                    }
-                }
-                for i in 0..d {
-                    want[q_off + i] = (acc[i] / denom) as f32;
-                }
+                let off = (tq * h + hi) * d;
+                want[off..off + d].copy_from_slice(&cpu_attn_head_f64(
+                    &q_f[off..],
+                    &k_f[hi * d..],
+                    &v_f[hi * d..],
+                    h * d,
+                    valid_t,
+                    d,
+                ));
             }
         }
-        let got = bits_to_f32(&o_buf.read_vec::<u16>(0, total)?);
-        assert_close_f32(
-            &got,
+        assert_bf16_close(
+            &o_buf.read_vec::<u16>(0, total)?,
             &want,
             3e-2,
             &format!("encoder_flash_attn T={t} D={d}"),
@@ -922,16 +622,14 @@ fn test_metal_encoder_flash_attn_scalar_and_nax_paths_with_mask_parity() -> Test
 #[test]
 fn test_metal_embed_lookup_and_gather_last_rows_parity() -> TestResult {
     let (ctx, ops) = make_ctx_ops()?;
-    let (vocab, seq_len, hidden) = (67_usize, 11_usize, 53_usize);
+    let (vocab, seq_len, hidden, batch_sz) = (67_usize, 11_usize, 53_usize, 5_usize);
     let table_bits = pseudo_bf16_bits(vocab * hidden, 901, 1.0);
     let ids: Vec<u32> = vec![66, 0, 17, 42, 3, 65, 1, 29, 50, 7, 13];
+    let src_rows = pseudo_bf16_bits(batch_sz * seq_len * hidden, 902, 1.0);
 
     let id_buf = ctx.buffer_from_slice(&ids)?;
     let tbl_buf = ctx.buffer_from_slice(&table_bits)?;
     let emb_out = ctx.alloc_buffer(seq_len * hidden * 2)?;
-
-    let batch_sz = 5_usize;
-    let src_rows = pseudo_bf16_bits(batch_sz * seq_len * hidden, 902, 1.0);
     let src_buf = ctx.buffer_from_slice(&src_rows)?;
     let last_out = ctx.alloc_buffer(batch_sz * hidden * 2)?;
 
@@ -942,15 +640,18 @@ fn test_metal_embed_lookup_and_gather_last_rows_parity() -> TestResult {
 
     let got_emb: Vec<u16> = emb_out.read_vec(0, seq_len * hidden)?;
     for (t, &id) in ids.iter().enumerate() {
-        let want_row = &table_bits[id as usize * hidden..(id as usize + 1) * hidden];
-        assert_eq!(&got_emb[t * hidden..(t + 1) * hidden], want_row);
+        assert_eq!(
+            &got_emb[t * hidden..(t + 1) * hidden],
+            &table_bits[id as usize * hidden..(id as usize + 1) * hidden]
+        );
     }
-
     let got_last: Vec<u16> = last_out.read_vec(0, batch_sz * hidden)?;
     for b in 0..batch_sz {
-        let last_row_idx = b * seq_len + (seq_len - 1);
-        let want_row = &src_rows[last_row_idx * hidden..(last_row_idx + 1) * hidden];
-        assert_eq!(&got_last[b * hidden..(b + 1) * hidden], want_row);
+        let last_row = b * seq_len + (seq_len - 1);
+        assert_eq!(
+            &got_last[b * hidden..(b + 1) * hidden],
+            &src_rows[last_row * hidden..(last_row + 1) * hidden]
+        );
     }
     Ok(())
 }
@@ -973,18 +674,20 @@ fn test_metal_kv_cache_write_and_dec_qkv_split_norm_rope_kv_batched_parity() -> 
         &batch, &k_in_buf, 0, &v_in_buf, 0, &k_c, &v_c, seq, kv_dim, pos_off,
     )?;
     batch.commit_and_wait()?;
-
-    let got_kc: Vec<u16> = k_c.read_vec(pos_off * kv_dim * 2, seq * kv_dim)?;
-    let got_vc: Vec<u16> = v_c.read_vec(pos_off * kv_dim * 2, seq * kv_dim)?;
-    assert_eq!(got_kc, k_in);
-    assert_eq!(got_vc, v_in);
+    assert_eq!(
+        k_c.read_vec::<u16>(pos_off * kv_dim * 2, seq * kv_dim)?,
+        k_in
+    );
+    assert_eq!(
+        v_c.read_vec::<u16>(pos_off * kv_dim * 2, seq * kv_dim)?,
+        v_in
+    );
 
     // 2. Fused dec_qkv_split_norm_rope_kv with B=2, seq_len=3, batch_slot_offset=1, stride=16
     let (b_sz, seq_len, n_q, n_kv, d) = (2_usize, 3_usize, 6_usize, 2_usize, 64_usize);
-    let (pos_offset, stride, slot_off) = (5_usize, 16_usize, 1_usize);
-    let (theta, eps) = (10_000.0_f32, 1e-6_f32);
-    let q_dim = n_q * d;
-    let kv_d = n_kv * d;
+    let (pos_offset, stride, slot_off, theta, eps) =
+        (5_usize, 16_usize, 1_usize, 10_000.0_f32, 1e-6_f32);
+    let (q_dim, kv_d) = (n_q * d, n_kv * d);
     let qkv_dim = q_dim + 2 * kv_d;
 
     let qkv_bits = pseudo_bf16_bits(b_sz * seq_len * qkv_dim, 920, 0.6);
@@ -994,7 +697,6 @@ fn test_metal_kv_cache_write_and_dec_qkv_split_norm_rope_kv_batched_parity() -> 
     let qn_buf = ctx.buffer_from_slice(&qn_bits)?;
     let kn_buf = ctx.buffer_from_slice(&kn_bits)?;
     let q_out = ctx.alloc_buffer(b_sz * seq_len * q_dim * 2)?;
-    // Total batch slots = slot_off + b_sz = 3; initialize slot 0 with sentinel to check isolation.
     let sentinel = vec![bf16::from_f32(3.25).to_bits(); 3 * stride * kv_d];
     let kc_buf = ctx.buffer_from_slice(&sentinel)?;
     let vc_buf = ctx.buffer_from_slice(&sentinel)?;
@@ -1006,7 +708,6 @@ fn test_metal_kv_cache_write_and_dec_qkv_split_norm_rope_kv_batched_parity() -> 
     )?;
     batch.commit_and_wait()?;
 
-    // Slot 0 must be completely untouched.
     assert_eq!(
         kc_buf.read_vec::<u16>(0, stride * kv_d)?,
         &sentinel[..stride * kv_d]
@@ -1016,65 +717,36 @@ fn test_metal_kv_cache_write_and_dec_qkv_split_norm_rope_kv_batched_parity() -> 
         &sentinel[..stride * kv_d]
     );
 
-    // Check Q, K, V outputs against CPU reference.
-    let qkv_f = bits_to_f32(&qkv_bits);
-    let qn_f = bits_to_f32(&qn_bits);
-    let kn_f = bits_to_f32(&kn_bits);
-    let got_q = bits_to_f32(&q_out.read_vec::<u16>(0, b_sz * seq_len * q_dim)?);
-    let got_kc_all: Vec<u16> = kc_buf.read_vec(0, 3 * stride * kv_d)?;
-    let got_vc_all: Vec<u16> = vc_buf.read_vec(0, 3 * stride * kv_d)?;
-    let half = d / 2;
+    let (qkv_f, qn_f, kn_f) = (
+        bits_to_f64(&qkv_bits),
+        bits_to_f64(&qn_bits),
+        bits_to_f64(&kn_bits),
+    );
+    let got_q: Vec<u16> = q_out.read_vec(0, b_sz * seq_len * q_dim)?;
+    let got_kc: Vec<u16> = kc_buf.read_vec(0, 3 * stride * kv_d)?;
+    let got_vc: Vec<u16> = vc_buf.read_vec(0, 3 * stride * kv_d)?;
 
     for b in 0..b_sz {
         for t in 0..seq_len {
             let row = b * seq_len + t;
             let cache_pos = (b + slot_off) * stride + pos_offset + t;
             let pos = (pos_offset + t) as f64;
-            // Verify V written verbatim.
             let v_src = row * qkv_dim + q_dim + kv_d;
-            let v_dst = cache_pos * kv_d;
             assert_eq!(
-                &got_vc_all[v_dst..v_dst + kv_d],
+                &got_vc[cache_pos * kv_d..cache_pos * kv_d + kv_d],
                 &qkv_bits[v_src..v_src + kv_d]
             );
-
-            // Verify K normed + RoPE'd.
             for h in 0..n_kv {
                 let src = row * qkv_dim + q_dim + h * d;
-                let sq: f64 = (0..d).map(|i| f64::from(qkv_f[src + i]).powi(2)).sum();
-                let inv_rms = (sq / d as f64 + f64::from(eps)).powf(-0.5);
-                let mut want_k = vec![0.0_f32; d];
-                for i in 0..half {
-                    let x1 = f64::from(qkv_f[src + i]) * inv_rms * f64::from(kn_f[i]);
-                    let x2 = f64::from(qkv_f[src + half + i]) * inv_rms * f64::from(kn_f[half + i]);
-                    let ang = pos * f64::from(theta).powf(-(2.0 * i as f64) / (d as f64));
-                    want_k[i] = (x1 * ang.cos() - x2 * ang.sin()) as f32;
-                    want_k[half + i] = (x2 * ang.cos() + x1 * ang.sin()) as f32;
-                }
-                let k_dst = cache_pos * kv_d + h * d;
-                assert_close_f32(
-                    &bits_to_f32(&got_kc_all[k_dst..k_dst + d]),
-                    &want_k,
-                    2e-2,
-                    "dec_qkv.k",
-                );
+                let want_k = cpu_norm_rope_head_f64(&qkv_f[src..src + d], &kn_f, pos, theta, eps);
+                let dst = cache_pos * kv_d + h * d;
+                assert_bf16_close(&got_kc[dst..dst + d], &want_k, 2e-2, "dec_qkv.k");
             }
-
-            // Verify Q normed + RoPE'd.
             for h in 0..n_q {
                 let src = row * qkv_dim + h * d;
-                let sq: f64 = (0..d).map(|i| f64::from(qkv_f[src + i]).powi(2)).sum();
-                let inv_rms = (sq / d as f64 + f64::from(eps)).powf(-0.5);
-                let mut want_q = vec![0.0_f32; d];
-                for i in 0..half {
-                    let x1 = f64::from(qkv_f[src + i]) * inv_rms * f64::from(qn_f[i]);
-                    let x2 = f64::from(qkv_f[src + half + i]) * inv_rms * f64::from(qn_f[half + i]);
-                    let ang = pos * f64::from(theta).powf(-(2.0 * i as f64) / (d as f64));
-                    want_q[i] = (x1 * ang.cos() - x2 * ang.sin()) as f32;
-                    want_q[half + i] = (x2 * ang.cos() + x1 * ang.sin()) as f32;
-                }
-                let q_dst = row * q_dim + h * d;
-                assert_close_f32(&got_q[q_dst..q_dst + d], &want_q, 2e-2, "dec_qkv.q");
+                let want_q = cpu_norm_rope_head_f64(&qkv_f[src..src + d], &qn_f, pos, theta, eps);
+                let dst = row * q_dim + h * d;
+                assert_bf16_close(&got_q[dst..dst + d], &want_q, 2e-2, "dec_qkv.q");
             }
         }
     }
@@ -1090,15 +762,11 @@ fn test_metal_decoder_causal_gqa_single_and_batched_d64_d128_parity() -> TestRes
         let q_bits = pseudo_bf16_bits(b_sz * t_q * n_q * d, 950 + d as u64, 0.35);
         let mut kc_bits = pseudo_bf16_bits(b_sz * stride * n_kv * d, 960 + d as u64, 0.35);
         let mut vc_bits = pseudo_bf16_bits(b_sz * stride * n_kv * d, 970 + d as u64, 0.45);
-        // Poison strictly future KV positions >= pos_off + t_q to verify strict causal masking!
         for b in 0..b_sz {
-            for tk in (pos_off + t_q)..stride {
-                let base = (b * stride + tk) * n_kv * d;
-                for i in 0..n_kv * d {
-                    kc_bits[base + i] = bf16::from_f32(80.0).to_bits();
-                    vc_bits[base + i] = bf16::from_f32(-77.0).to_bits();
-                }
-            }
+            let start = (b * stride + pos_off + t_q) * n_kv * d;
+            let end = (b + 1) * stride * n_kv * d;
+            kc_bits[start..end].fill(bf16::from_f32(80.0).to_bits());
+            vc_bits[start..end].fill(bf16::from_f32(-77.0).to_bits());
         }
 
         let q_buf = ctx.buffer_from_slice(&q_bits)?;
@@ -1141,54 +809,39 @@ fn test_metal_decoder_causal_gqa_single_and_batched_d64_d128_parity() -> TestRes
         )?;
         batch.commit_and_wait()?;
 
-        // Pure FP64 CPU reference
-        let q_f = bits_to_f32(&q_bits);
-        let k_f = bits_to_f32(&kc_bits);
-        let v_f = bits_to_f32(&vc_bits);
-        let scale = (d as f64).powf(-0.5);
+        let (q_f, k_f, v_f) = (
+            bits_to_f64(&q_bits),
+            bits_to_f64(&kc_bits),
+            bits_to_f64(&vc_bits),
+        );
         let gqa = n_q / n_kv;
-        let mut want = vec![0.0_f32; b_sz * t_q * n_q * d];
+        let mut want = vec![0.0_f64; b_sz * t_q * n_q * d];
         for b in 0..b_sz {
             for tq in 0..t_q {
-                let kv_len = pos_off + tq + 1;
                 let row = b * t_q + tq;
                 for hq in 0..n_q {
                     let hkv = hq / gqa;
                     let q_off = (row * n_q + hq) * d;
-                    let mut scores = Vec::with_capacity(kv_len);
-                    let mut mx = f64::NEG_INFINITY;
-                    for tk in 0..kv_len {
-                        let k_off = ((b * stride + tk) * n_kv + hkv) * d;
-                        let mut dot = 0.0_f64;
-                        for i in 0..d {
-                            dot += f64::from(q_f[q_off + i]) * f64::from(k_f[k_off + i]);
-                        }
-                        let s = dot * scale;
-                        mx = mx.max(s);
-                        scores.push(s);
-                    }
-                    let mut denom = 0.0_f64;
-                    let mut acc = vec![0.0_f64; d];
-                    for (tk, s) in scores.into_iter().enumerate() {
-                        let w = (s - mx).exp();
-                        denom += w;
-                        let v_off = ((b * stride + tk) * n_kv + hkv) * d;
-                        for i in 0..d {
-                            acc[i] += w * f64::from(v_f[v_off + i]);
-                        }
-                    }
-                    for i in 0..d {
-                        want[q_off + i] = (acc[i] / denom) as f32;
-                    }
+                    let kv_base = (b * stride * n_kv + hkv) * d;
+                    want[q_off..q_off + d].copy_from_slice(&cpu_attn_head_f64(
+                        &q_f[q_off..],
+                        &k_f[kv_base..],
+                        &v_f[kv_base..],
+                        n_kv * d,
+                        pos_off + tq + 1,
+                        d,
+                    ));
                 }
             }
         }
-
-        let got_b = bits_to_f32(&out_batched.read_vec::<u16>(0, want.len())?);
-        let got_s = bits_to_f32(&out_single.read_vec::<u16>(0, t_q * n_q * d)?);
-        assert_close_f32(&got_b, &want, 2e-2, &format!("causal_gqa_batched D={d}"));
-        assert_close_f32(
-            &got_s,
+        assert_bf16_close(
+            &out_batched.read_vec::<u16>(0, want.len())?,
+            &want,
+            2e-2,
+            &format!("causal_gqa_batched D={d}"),
+        );
+        assert_bf16_close(
+            &out_single.read_vec::<u16>(0, t_q * n_q * d)?,
             &want[..t_q * n_q * d],
             2e-2,
             &format!("causal_gqa_single D={d}"),
@@ -1200,8 +853,6 @@ fn test_metal_decoder_causal_gqa_single_and_batched_d64_d128_parity() -> TestRes
 #[test]
 fn test_metal_decoder_cross_attn_small_and_fast_paths_parity() -> TestResult {
     let (ctx, ops) = make_ctx_ops()?;
-    // Cover scalar path (valid_enc=5 < 8) AND fast 4-warp path (valid_enc=29 >= 8, both D=64 &
-    // D=128).
     for &(t_q, t_enc, valid_enc, h, d) in &[
         (3_usize, 7_usize, 5_usize, 5_usize, 64_usize),
         (4, 33, 29, 3, 64),
@@ -1210,12 +861,9 @@ fn test_metal_decoder_cross_attn_small_and_fast_paths_parity() -> TestResult {
         let q_bits = pseudo_bf16_bits(t_q * h * d, 1001 + d as u64, 0.35);
         let mut ke_bits = pseudo_bf16_bits(t_enc * h * d, 1011 + d as u64, 0.35);
         let mut ve_bits = pseudo_bf16_bits(t_enc * h * d, 1021 + d as u64, 0.45);
-        for tk in valid_enc..t_enc {
-            for i in 0..h * d {
-                ke_bits[tk * h * d + i] = bf16::from_f32(75.0).to_bits();
-                ve_bits[tk * h * d + i] = bf16::from_f32(-66.0).to_bits();
-            }
-        }
+        ke_bits[valid_enc * h * d..].fill(bf16::from_f32(75.0).to_bits());
+        ve_bits[valid_enc * h * d..].fill(bf16::from_f32(-66.0).to_bits());
+
         let q_buf = ctx.buffer_from_slice(&q_bits)?;
         let ke_buf = ctx.buffer_from_slice(&ke_bits)?;
         let ve_buf = ctx.buffer_from_slice(&ve_bits)?;
@@ -1227,44 +875,27 @@ fn test_metal_decoder_cross_attn_small_and_fast_paths_parity() -> TestResult {
         )?;
         batch.commit_and_wait()?;
 
-        let q_f = bits_to_f32(&q_bits);
-        let k_f = bits_to_f32(&ke_bits);
-        let v_f = bits_to_f32(&ve_bits);
-        let scale = (d as f64).powf(-0.5);
-        let mut want = vec![0.0_f32; t_q * h * d];
+        let (q_f, k_f, v_f) = (
+            bits_to_f64(&q_bits),
+            bits_to_f64(&ke_bits),
+            bits_to_f64(&ve_bits),
+        );
+        let mut want = vec![0.0_f64; t_q * h * d];
         for tq in 0..t_q {
             for hi in 0..h {
-                let q_off = (tq * h + hi) * d;
-                let mut scores = Vec::with_capacity(valid_enc);
-                let mut mx = f64::NEG_INFINITY;
-                for tk in 0..valid_enc {
-                    let k_off = (tk * h + hi) * d;
-                    let mut dot = 0.0_f64;
-                    for i in 0..d {
-                        dot += f64::from(q_f[q_off + i]) * f64::from(k_f[k_off + i]);
-                    }
-                    let s = dot * scale;
-                    mx = mx.max(s);
-                    scores.push(s);
-                }
-                let mut denom = 0.0_f64;
-                let mut acc = vec![0.0_f64; d];
-                for (tk, s) in scores.into_iter().enumerate() {
-                    let w = (s - mx).exp();
-                    denom += w;
-                    let v_off = (tk * h + hi) * d;
-                    for i in 0..d {
-                        acc[i] += w * f64::from(v_f[v_off + i]);
-                    }
-                }
-                for i in 0..d {
-                    want[q_off + i] = (acc[i] / denom) as f32;
-                }
+                let off = (tq * h + hi) * d;
+                want[off..off + d].copy_from_slice(&cpu_attn_head_f64(
+                    &q_f[off..],
+                    &k_f[hi * d..],
+                    &v_f[hi * d..],
+                    h * d,
+                    valid_enc,
+                    d,
+                ));
             }
         }
-        let got = bits_to_f32(&out_buf.read_vec::<u16>(0, want.len())?);
-        assert_close_f32(
-            &got,
+        assert_bf16_close(
+            &out_buf.read_vec::<u16>(0, want.len())?,
             &want,
             2e-2,
             &format!("cross_attn valid_enc={valid_enc} D={d}"),
@@ -1277,8 +908,7 @@ fn test_metal_decoder_cross_attn_small_and_fast_paths_parity() -> TestResult {
 fn test_metal_argmax_bf16_single_batched_and_logits_bf16_to_f32_parity() -> TestResult {
     let (ctx, ops) = make_ctx_ops()?;
 
-    // 1. Single argmax across prime vocab=1031 testing index 0, middle, and last index V-1,
-    // including all-negative logits!
+    // 1. Single argmax across prime vocab=1031 testing index 0, middle, and last index V-1.
     let v_single = 1031_usize;
     let bvals = ctx.alloc_buffer(64 * 4)?;
     let bidxs = ctx.alloc_buffer(64 * 4)?;
@@ -1326,9 +956,11 @@ fn test_metal_argmax_bf16_single_batched_and_logits_bf16_to_f32_parity() -> Test
             "batched argmax mismatch at b={b}"
         );
     }
-    let got_f32: Vec<f32> = f32_out.read_vec(0, v_batch)?;
-    let want_f32 = bits_to_f32(&b_logits[..v_batch]);
-    assert_eq!(got_f32, want_f32, "logits_bf16_to_f32 must be exact");
+    assert_eq!(
+        f32_out.read_vec::<f32>(0, v_batch)?,
+        bits_to_f32(&b_logits[..v_batch]),
+        "logits_bf16_to_f32 must be exact"
+    );
     Ok(())
 }
 
@@ -1339,7 +971,6 @@ fn test_metal_argmax_bf16_single_batched_and_logits_bf16_to_f32_parity() -> Test
 #[test]
 fn test_metal_ctc_head_scalar_tiled_and_nax_prime_dims_parity() -> TestResult {
     let (ctx, ops) = make_ctx_ops()?;
-    // Cover t_enc=3 < 4 (scalar path) AND t_enc=37 >= 4 (tiled/NAX path) on prime dims!
     for &(t_enc, d_enc, vocab) in &[(3_usize, 67_usize, 109_usize), (37, 67, 109)] {
         let h_bits = pseudo_bf16_bits(t_enc * d_enc, 1101 + t_enc as u64, 0.35);
         let w_bits = pseudo_bf16_bits(vocab * d_enc, 1102 + t_enc as u64, 0.35);
@@ -1356,21 +987,13 @@ fn test_metal_ctc_head_scalar_tiled_and_nax_prime_dims_parity() -> TestResult {
         )?;
         batch.commit_and_wait()?;
 
-        let h_f = bits_to_f32(&h_bits);
-        let w_f = bits_to_f32(&w_bits);
-        let b_f = bits_to_f32(&b_bits);
-        let mut want = vec![0.0_f32; t_enc * vocab];
-        for t in 0..t_enc {
-            for v in 0..vocab {
-                let mut acc = f64::from(b_f[v]);
-                for d in 0..d_enc {
-                    acc += f64::from(h_f[t * d_enc + d]) * f64::from(w_f[v * d_enc + d]);
-                }
-                want[t * vocab + v] = acc as f32;
-            }
-        }
-        let got: Vec<f32> = out_f32.read_vec(0, t_enc * vocab)?;
-        assert_close_f32(&got, &want, 2e-2, &format!("ctc_head T={t_enc}"));
+        let want = cpu_linear_bf16_f64(&h_bits, &w_bits, Some(&b_bits), t_enc, vocab, d_enc);
+        assert_f32_close(
+            &out_f32.read_vec::<f32>(0, t_enc * vocab)?,
+            &want,
+            2e-2,
+            &format!("ctc_head T={t_enc}"),
+        );
     }
     Ok(())
 }
@@ -1378,11 +1001,8 @@ fn test_metal_ctc_head_scalar_tiled_and_nax_prime_dims_parity() -> TestResult {
 #[test]
 fn test_metal_boundary_projector_legacy_vs_preproj_and_cpu_parity() -> TestResult {
     let (ctx, ops) = make_ctx_ops()?;
-    let (t_enc, sub_factor, d_enc, num_mel, c_align) =
-        (3_usize, 8_usize, 28_usize, 16_usize, 12_usize);
-    // t_mel = 27 > t_enc * sub_factor (= 24) so frames 24..27 exercise the `te >= t_enc` zero
-    // guard!
-    let t_mel = 27_usize;
+    let (t_enc, sub_factor, d_enc, num_mel, c_align, t_mel) =
+        (3_usize, 8_usize, 28_usize, 16_usize, 12_usize, 27_usize);
 
     let h18_bits = pseudo_bf16_bits(t_enc * d_enc, 1201, 0.4);
     let enc_w_bits = pseudo_bf16_bits(c_align * d_enc, 1202, 0.3);
@@ -1391,16 +1011,7 @@ fn test_metal_boundary_projector_legacy_vs_preproj_and_cpu_parity() -> TestResul
     let mel_f32 = pseudo_f32(t_mel * num_mel, 1205, 0.5);
     let mel_w_bits = pseudo_bf16_bits(c_align * num_mel * 5, 1206, 0.25);
     let mel_b_bits = pseudo_bf16_bits(c_align, 1207, 0.15);
-
-    // Transpose mel_w [c_align, num_mel, 5] -> mel_w_t [c_align, 5, num_mel]
-    let mut mel_w_t_bits = vec![0_u16; c_align * 5 * num_mel];
-    for c in 0..c_align {
-        for m in 0..num_mel {
-            for k in 0..5 {
-                mel_w_t_bits[(c * 5 + k) * num_mel + m] = mel_w_bits[(c * num_mel + m) * 5 + k];
-            }
-        }
-    }
+    let mel_w_t_bits = transpose_conv1d_bf16(&mel_w_bits, c_align, num_mel, 5);
 
     let h18_buf = ctx.buffer_from_slice(&h18_bits)?;
     let enc_w_buf = ctx.buffer_from_slice(&enc_w_bits)?;
@@ -1409,7 +1020,6 @@ fn test_metal_boundary_projector_legacy_vs_preproj_and_cpu_parity() -> TestResul
     let mel_buf = ctx.buffer_from_slice(&mel_f32)?;
     let mel_wt_buf = ctx.buffer_from_slice(&mel_w_t_bits)?;
     let mel_b_buf = ctx.buffer_from_slice(&mel_b_bits)?;
-
     let enc_proj_buf = ctx.alloc_buffer(t_enc * c_align * 4)?;
     let out_preproj = ctx.alloc_buffer(t_mel * c_align * 4)?;
 
@@ -1444,42 +1054,22 @@ fn test_metal_boundary_projector_legacy_vs_preproj_and_cpu_parity() -> TestResul
     )?;
     batch.commit_and_wait()?;
 
-    let h18_f = bits_to_f32(&h18_bits);
-    let enc_wf = bits_to_f32(&enc_w_bits);
-    let enc_bf = bits_to_f32(&enc_b_bits);
-    let sub_f = bits_to_f32(&sub_bits);
-    let mel_wf = bits_to_f32(&mel_w_bits);
-    let mel_bf = bits_to_f32(&mel_b_bits);
-
-    let mut want = vec![0.0_f32; t_mel * c_align];
-    for tm in 0..t_mel {
-        let te = tm / sub_factor;
-        let sf = tm % sub_factor;
-        for c in 0..c_align {
-            let mut enc_val = 0.0_f64;
-            if te < t_enc {
-                enc_val = f64::from(enc_bf[c]) + f64::from(sub_f[sf * c_align + c]);
-                for d in 0..d_enc {
-                    enc_val += f64::from(h18_f[te * d_enc + d]) * f64::from(enc_wf[c * d_enc + d]);
-                }
-            }
-            let mut mel_val = f64::from(mel_bf[c]);
-            for k in 0..5_isize {
-                let ti = tm as isize + k - 2;
-                if ti < 0 || ti >= t_mel as isize {
-                    continue;
-                }
-                for m in 0..num_mel {
-                    mel_val += f64::from(mel_f32[ti as usize * num_mel + m])
-                        * f64::from(mel_wf[(c * num_mel + m) * 5 + k as usize]);
-                }
-            }
-            want[tm * c_align + c] = (enc_val + mel_val) as f32;
-        }
-    }
-
-    let got_pre: Vec<f32> = out_preproj.read_vec(0, want.len())?;
-    assert_close_f32(&got_pre, &want, 1e-4, "boundary_projector preproj");
+    let want = cpu_boundary_projector_f64(
+        &h18_bits,
+        &enc_w_bits,
+        &enc_b_bits,
+        &sub_bits,
+        &mel_f32,
+        &mel_w_bits,
+        &mel_b_bits,
+        (t_mel, t_enc, d_enc, num_mel, c_align, sub_factor),
+    );
+    assert_f32_close(
+        &out_preproj.read_vec::<f32>(0, want.len())?,
+        &want,
+        1e-4,
+        "boundary_projector preproj",
+    );
     Ok(())
 }
 
@@ -1490,13 +1080,8 @@ fn test_metal_masked_groupnorm1_f32_prime_dims_and_mask_parity() -> TestResult {
 
     let mut x1 = pseudo_f32(t_mel * c_dim, 1301, 2.0);
     let mut x2 = x1.clone();
-    // Poison masked tail frames differently to prove they neither leak into stats nor output!
-    for v in &mut x1[valid_t * c_dim..] {
-        *v = 0.0;
-    }
-    for v in &mut x2[valid_t * c_dim..] {
-        *v = 1e5;
-    }
+    x1[valid_t * c_dim..].fill(0.0);
+    x2[valid_t * c_dim..].fill(1e5);
     let w_bits = pseudo_bf16_bits(c_dim, 1302, 1.2);
     let b_bits = pseudo_bf16_bits(c_dim, 1303, 0.5);
 
@@ -1520,27 +1105,12 @@ fn test_metal_masked_groupnorm1_f32_prime_dims_and_mask_parity() -> TestResult {
     let got2: Vec<f32> = o2_buf.read_vec(0, t_mel * c_dim)?;
     assert_eq!(got1, got2, "masked frames leaked into GroupNorm stats");
     assert!(got1[valid_t * c_dim..].iter().all(|&v| v == 0.0));
-
-    // FP64 CPU reference
-    let total_valid = valid_t * c_dim;
-    let mean = x1[..total_valid].iter().map(|&v| f64::from(v)).sum::<f64>() / total_valid as f64;
-    let var = x1[..total_valid]
-        .iter()
-        .map(|&v| (f64::from(v) - mean).powi(2))
-        .sum::<f64>()
-        / total_valid as f64;
-    let inv_std = (var + 1e-5).powf(-0.5);
-    let w_f = bits_to_f32(&w_bits);
-    let b_f = bits_to_f32(&b_bits);
-    let mut want = vec![0.0_f32; t_mel * c_dim];
-    for t in 0..valid_t {
-        for c in 0..c_dim {
-            let idx = t * c_dim + c;
-            want[idx] = ((f64::from(x1[idx]) - mean) * inv_std * f64::from(w_f[c])
-                + f64::from(b_f[c])) as f32;
-        }
-    }
-    assert_close_f32(&got1, &want, 1e-4, "masked_groupnorm1");
+    assert_f32_close(
+        &got1,
+        &cpu_masked_groupnorm1_f64(&x1, &w_bits, &b_bits, t_mel, valid_t, c_dim),
+        1e-4,
+        "masked_groupnorm1",
+    );
     Ok(())
 }
 
@@ -1551,24 +1121,12 @@ fn test_metal_boundary_dilated_conv_gelu_legacy_and_v4_dilations_parity() -> Tes
     let x = pseudo_f32(t_mel * c_dim, 1401, 0.5);
     let w_bits = pseudo_bf16_bits(c_dim * c_dim * 5, 1402, 0.25);
     let b_bits = pseudo_bf16_bits(c_dim, 1403, 0.2);
-
-    // Transpose [C_out, C_in, 5] -> [C_out, 5, C_in] for v4 kernel.
-    let mut wt_bits = vec![0_u16; c_dim * 5 * c_dim];
-    for co in 0..c_dim {
-        for ci in 0..c_dim {
-            for k in 0..5 {
-                wt_bits[(co * 5 + k) * c_dim + ci] = w_bits[(co * c_dim + ci) * 5 + k];
-            }
-        }
-    }
+    let wt_bits = transpose_conv1d_bf16(&w_bits, c_dim, c_dim, 5);
 
     let x_buf = ctx.buffer_from_slice(&x)?;
     let wt_buf = ctx.buffer_from_slice(&wt_bits)?;
     let b_buf = ctx.buffer_from_slice(&b_bits)?;
     let out_v4 = ctx.alloc_buffer(t_mel * c_dim * 4)?;
-
-    let w_f = bits_to_f32(&w_bits);
-    let b_f = bits_to_f32(&b_bits);
 
     for &dilation in &[1_usize, 2, 4] {
         let batch = ctx.begin_batch()?;
@@ -1576,30 +1134,9 @@ fn test_metal_boundary_dilated_conv_gelu_legacy_and_v4_dilations_parity() -> Tes
             &batch, &x_buf, 0, &wt_buf, &b_buf, &out_v4, 0, t_mel, c_dim, dilation,
         )?;
         batch.commit_and_wait()?;
-
-        let pad = (2 * dilation) as isize;
-        let mut want = vec![0.0_f32; t_mel * c_dim];
-        for tm in 0..t_mel {
-            for co in 0..c_dim {
-                let mut acc = f64::from(b_f[co]);
-                for k in 0..5_isize {
-                    let ti = tm as isize + k * (dilation as isize) - pad;
-                    if ti < 0 || ti >= t_mel as isize {
-                        continue;
-                    }
-                    for ci in 0..c_dim {
-                        acc += f64::from(x[ti as usize * c_dim + ci])
-                            * f64::from(w_f[(co * c_dim + ci) * 5 + k as usize]);
-                    }
-                }
-                want[tm * c_dim + co] = exact_gelu_f64(acc) as f32;
-            }
-        }
-
-        let got_v4: Vec<f32> = out_v4.read_vec(0, want.len())?;
-        assert_close_f32(
-            &got_v4,
-            &want,
+        assert_f32_close(
+            &out_v4.read_vec::<f32>(0, t_mel * c_dim)?,
+            &cpu_boundary_dilated_conv_gelu_f64(&x, &w_bits, &b_bits, t_mel, c_dim, dilation),
             1e-4,
             &format!("dilated_conv v4 d={dilation}"),
         );
@@ -1612,8 +1149,6 @@ fn test_metal_boundary_pw_conv_all_flag_combinations_and_c_in_paths_parity() -> 
     let (ctx, ops) = make_ctx_ops()?;
     let (t_mel, valid_t) = (19_usize, 13_usize);
 
-    // Test c_in=3 (<4 scalar path), prime c_in=13 (>=4 v4 path with remainder), and c_in=16,
-    // across all 4 (add_residual, apply_mask) combinations.
     for &(c_in, c_out) in &[(3_usize, 3_usize), (13, 13), (16, 2)] {
         let x = pseudo_f32(t_mel * c_in, 1501 + c_in as u64, 0.6);
         let w_bits = pseudo_bf16_bits(c_out * c_in, 1502 + c_out as u64, 0.35);
@@ -1626,9 +1161,6 @@ fn test_metal_boundary_pw_conv_all_flag_combinations_and_c_in_paths_parity() -> 
         let r_buf = ctx.buffer_from_slice(&res)?;
         let out_buf = ctx.alloc_buffer(t_mel * c_out * 4)?;
 
-        let w_f = bits_to_f32(&w_bits);
-        let b_f = bits_to_f32(&b_bits);
-
         for add_res in [false, true] {
             for apply_mask in [false, true] {
                 let batch = ctx.begin_batch()?;
@@ -1637,29 +1169,17 @@ fn test_metal_boundary_pw_conv_all_flag_combinations_and_c_in_paths_parity() -> 
                     c_in, c_out, add_res, apply_mask,
                 )?;
                 batch.commit_and_wait()?;
-
-                let mut want = vec![0.0_f32; t_mel * c_out];
-                for tm in 0..t_mel {
-                    for co in 0..c_out {
-                        let idx = tm * c_out + co;
-                        if apply_mask && tm >= valid_t {
-                            want[idx] = 0.0;
-                            continue;
-                        }
-                        let mut acc = f64::from(b_f[co]);
-                        for ci in 0..c_in {
-                            acc += f64::from(x[tm * c_in + ci]) * f64::from(w_f[co * c_in + ci]);
-                        }
-                        if add_res {
-                            acc += f64::from(res[idx]);
-                        }
-                        want[idx] = acc as f32;
-                    }
-                }
-                let got: Vec<f32> = out_buf.read_vec(0, want.len())?;
-                assert_close_f32(
-                    &got,
-                    &want,
+                assert_f32_close(
+                    &out_buf.read_vec::<f32>(0, t_mel * c_out)?,
+                    &cpu_boundary_pw_conv_f64(
+                        &x,
+                        &w_bits,
+                        &b_bits,
+                        &res,
+                        (t_mel, valid_t, c_in, c_out),
+                        add_res,
+                        apply_mask,
+                    ),
                     1e-4,
                     &format!("pw_conv {c_in}->{c_out} res={add_res} mask={apply_mask}"),
                 );
@@ -1670,7 +1190,7 @@ fn test_metal_boundary_pw_conv_all_flag_combinations_and_c_in_paths_parity() -> 
 }
 
 // ===========================================================================
-// 5. SafetensorsReader & Error/Bounds Rejection (Tests 24-25)
+// 5. SafetensorsReader & Error/Bounds Rejection (Tests 24-26)
 // ===========================================================================
 
 #[test]
@@ -1680,8 +1200,6 @@ fn test_metal_safetensors_loader_bf16_f16_f32_q8_q4_stacked_folded_bn_and_transp
     let mut res = ctx.new_residency_set(16)?;
     let dir = tempdir()?;
 
-    // Prepare tensors: BF16, F16, F32, 2D matrices (in_dim=64 and non-64=24),
-    // Conformer DW Conv1d + BatchNorm1d, and 3D Conv1d for transpose.
     let bf16_vals = [1.5_f32, -0.25, 0.0, 3.0];
     let bf16_bytes: Vec<u8> = bf16_vals
         .iter()
@@ -1691,18 +1209,10 @@ fn test_metal_safetensors_loader_bf16_f16_f32_q8_q4_stacked_folded_bn_and_transp
         .iter()
         .flat_map(|&v| f16::from_f32(v).to_le_bytes())
         .collect();
-    let f32_bytes: Vec<u8> = bf16_vals.iter().flat_map(|&v| v.to_le_bytes()).collect();
+    let f32_bytes = f32_to_bytes(&bf16_vals);
+    let mat64_bytes = u16_to_bytes(&pseudo_bf16_bits(8 * 64, 1601, 0.5));
+    let mat24_bytes = f32_to_bytes(&pseudo_f32(6 * 24, 1602, 0.5));
 
-    let mat64_bytes: Vec<u8> = pseudo_bf16_bits(8 * 64, 1601, 0.5)
-        .iter()
-        .flat_map(|&b| b.to_le_bytes())
-        .collect();
-    let mat24_bytes: Vec<u8> = pseudo_f32(6 * 24, 1602, 0.5)
-        .iter()
-        .flat_map(|&v| v.to_le_bytes())
-        .collect();
-
-    // Depthwise conv [C=4, 1, K=3] + BatchNorm1d folding
     let dw_w = [
         0.5_f32, -0.25, 1.0, 0.2, 0.4, -0.6, 1.2, 0.0, -0.5, 0.3, 0.7, 0.9,
     ];
@@ -1711,9 +1221,6 @@ fn test_metal_safetensors_loader_bf16_f16_f32_q8_q4_stacked_folded_bn_and_transp
     let bn_b = [-0.1_f32, 0.25, 0.0, 0.4];
     let bn_mean = [0.05_f32, -0.1, 0.2, 0.3];
     let bn_var = [0.25_f32, 1.0, 4.0, 0.09];
-    let to_f32_bytes = |s: &[f32]| -> Vec<u8> { s.iter().flat_map(|v| v.to_le_bytes()).collect() };
-
-    // 3D conv [C_out=2, C_in=3, K=4]
     let conv3d: Vec<f32> = (0..24).map(|i| i as f32 * 0.25 - 2.0).collect();
 
     write_safetensors(
@@ -1725,13 +1232,13 @@ fn test_metal_safetensors_loader_bf16_f16_f32_q8_q4_stacked_folded_bn_and_transp
             ("m.a", "BF16", &[8, 64], &mat64_bytes),
             ("m.b", "BF16", &[8, 64, 1], &mat64_bytes),
             ("m.non64", "F32", &[6, 24], &mat24_bytes),
-            ("dw.weight", "F32", &[4, 1, 3], &to_f32_bytes(&dw_w)),
-            ("dw.bias", "F32", &[4], &to_f32_bytes(&dw_b)),
-            ("bn.weight", "F32", &[4], &to_f32_bytes(&bn_w)),
-            ("bn.bias", "F32", &[4], &to_f32_bytes(&bn_b)),
-            ("bn.running_mean", "F32", &[4], &to_f32_bytes(&bn_mean)),
-            ("bn.running_var", "F32", &[4], &to_f32_bytes(&bn_var)),
-            ("c3d", "F32", &[2, 3, 4], &to_f32_bytes(&conv3d)),
+            ("dw.weight", "F32", &[4, 1, 3], &f32_to_bytes(&dw_w)),
+            ("dw.bias", "F32", &[4], &f32_to_bytes(&dw_b)),
+            ("bn.weight", "F32", &[4], &f32_to_bytes(&bn_w)),
+            ("bn.bias", "F32", &[4], &f32_to_bytes(&bn_b)),
+            ("bn.running_mean", "F32", &[4], &f32_to_bytes(&bn_mean)),
+            ("bn.running_var", "F32", &[4], &f32_to_bytes(&bn_var)),
+            ("c3d", "F32", &[2, 3, 4], &f32_to_bytes(&conv3d)),
         ],
     )?;
 
@@ -1740,14 +1247,12 @@ fn test_metal_safetensors_loader_bf16_f16_f32_q8_q4_stacked_folded_bn_and_transp
     assert!(!reader.contains("t.missing"));
     assert_eq!(reader.shape("m.a")?, &[8, 64]);
 
-    // read_f32 supports BF16, F16, F32 identically.
     for name in ["t.bf16", "t.f16", "t.f32"] {
         let (vals, shape) = reader.read_f32(name)?;
         assert_eq!(shape, vec![4]);
         assert_close_f32(&vals, &bf16_vals, 1e-2, name);
     }
 
-    // load_bf16 + load_stacked_bf16
     let (b_buf, shape) = reader.load_bf16(&ctx, &mut res, "t.f32")?;
     assert_eq!(shape, vec![4]);
     assert_close_f32(
@@ -1759,7 +1264,6 @@ fn test_metal_safetensors_loader_bf16_f16_f32_q8_q4_stacked_folded_bn_and_transp
     let stacked = reader.load_stacked_bf16(&ctx, &mut res, &["t.bf16", "t.f32"])?;
     assert_eq!(stacked.read_vec::<u16>(0, 8)?.len(), 8);
 
-    // load_weight_matrix: BF16, Q8, Q4, [O,I,1] support, and non-64 automatic BF16 fallback!
     assert!(matches!(
         reader.load_weight_matrix(&ctx, &ops, &mut res, "m.a", Precision::Bf16)?,
         WeightMatrix::Bf16 {
@@ -1792,8 +1296,6 @@ fn test_metal_safetensors_loader_bf16_f16_f32_q8_q4_stacked_folded_bn_and_transp
             ..
         }
     ));
-
-    // load_stacked_weight_matrix fuses [8, 64] + [8, 64, 1] -> [16, 64] in Q8 and Q4.
     assert!(matches!(
         reader.load_stacked_weight_matrix(&ctx, &ops, &mut res, &["m.a", "m.b"], Precision::Q8)?,
         WeightMatrix::Q8 {
@@ -1811,21 +1313,17 @@ fn test_metal_safetensors_loader_bf16_f16_f32_q8_q4_stacked_folded_bn_and_transp
         }
     ));
 
-    // load_folded_dw_conv1d exact FP32 BatchNorm folding check.
     let (fw_buf, fb_buf) = reader.load_folded_dw_conv1d(&ctx, &mut res, "dw", "bn")?;
     let got_fw = bits_to_f32(&fw_buf.read_vec::<u16>(0, 12)?);
     let got_fb = bits_to_f32(&fb_buf.read_vec::<u16>(0, 4)?);
     for c in 0..4 {
         let scale = bn_w[c] / (bn_var[c] + 1e-5_f32).sqrt();
         for k in 0..3 {
-            let want_w = dw_w[c * 3 + k] * scale;
-            assert!((got_fw[c * 3 + k] - want_w).abs() < 2e-2);
+            assert!((got_fw[c * 3 + k] - dw_w[c * 3 + k] * scale).abs() < 2e-2);
         }
-        let want_b = (dw_b[c] - bn_mean[c]) * scale + bn_b[c];
-        assert!((got_fb[c] - want_b).abs() < 2e-2);
+        assert!((got_fb[c] - ((dw_b[c] - bn_mean[c]) * scale + bn_b[c])).abs() < 2e-2);
     }
 
-    // load_conv1d_transposed_bf16 transposes [2, 3, 4] -> [2, 4, 3] exactly.
     let ct_buf = reader.load_conv1d_transposed_bf16(&ctx, &mut res, "c3d")?;
     let got_ct = bits_to_f32(&ct_buf.read_vec::<u16>(0, 24)?);
     for co in 0..2 {
@@ -1844,7 +1342,6 @@ fn test_metal_loader_and_ops_error_and_bounds_rejection() -> TestResult {
     let (ctx, ops) = make_ctx_ops()?;
     let mut res = ctx.new_residency_set(4)?;
 
-    // 1. Empty directory and corrupt safetensors rejected cleanly.
     let empty_dir = tempdir()?;
     assert!(matches!(
         SafetensorsReader::open_dir(empty_dir.path()),
@@ -1860,14 +1357,13 @@ fn test_metal_loader_and_ops_error_and_bounds_rejection() -> TestResult {
         Err(MetalError::Safetensors(_))
     ));
 
-    // 2. Typed dtype / shape / mismatch rejections in SafetensorsReader.
     let dir = tempdir()?;
     let i32_bytes: Vec<u8> = [1_i32, 2, 3, 4]
         .iter()
         .flat_map(|v| v.to_le_bytes())
         .collect();
-    let f32_8: Vec<u8> = [0.0_f32; 8].iter().flat_map(|v| v.to_le_bytes()).collect();
-    let f32_16: Vec<u8> = [0.0_f32; 16].iter().flat_map(|v| v.to_le_bytes()).collect();
+    let f32_8 = f32_to_bytes(&[0.0_f32; 8]);
+    let f32_16 = f32_to_bytes(&[0.0_f32; 16]);
     write_safetensors(
         &dir.path().join("model.safetensors"),
         &[
@@ -1919,11 +1415,9 @@ fn test_metal_loader_and_ops_error_and_bounds_rejection() -> TestResult {
         Err(MetalError::Shape(_))
     ));
 
-    // 3. Out-of-bounds buffer offsets rejected cleanly by MetalOps (never panics).
     let small = ctx.alloc_buffer(64)?;
-    let w_buf = ctx.alloc_buffer(64 * 64 * 2)?;
     let wm = WeightMatrix::Bf16 {
-        weights: w_buf,
+        weights: ctx.alloc_buffer(64 * 64 * 2)?,
         out_dim: 64,
         in_dim: 64,
     };
@@ -1946,13 +1440,9 @@ fn test_metal_loader_and_ops_error_and_bounds_rejection() -> TestResult {
 #[test]
 fn test_metal_decoder_devpos_16step_b1_and_b2_parity() -> TestResult {
     let (ctx, ops) = make_ctx_ops()?;
-    let (num_q_heads, num_kv_heads, head_dim) = (4usize, 2usize, 64usize);
-    let q_dim = num_q_heads * head_dim;
-    let kv_dim = num_kv_heads * head_dim;
-    let qkv_dim = q_dim + 2 * kv_dim;
-    let kv_stride = 32usize;
-    let rope_theta = 10_000.0_f32;
-    let eps = 1e-6_f32;
+    let (num_q_heads, num_kv_heads, head_dim, kv_stride) = (4usize, 2usize, 64usize, 32usize);
+    let (q_dim, kv_dim) = (num_q_heads * head_dim, num_kv_heads * head_dim);
+    let (qkv_dim, rope_theta, eps) = (q_dim + 2 * kv_dim, 10_000.0_f32, 1e-6_f32);
 
     let qn_buf = ctx.buffer_from_slice(&pseudo_bf16_bits(head_dim, 9101, 1.0))?;
     let kn_buf = ctx.buffer_from_slice(&pseudo_bf16_bits(head_dim, 9102, 1.0))?;
@@ -2057,11 +1547,9 @@ fn test_metal_decoder_devpos_16step_b1_and_b2_parity() -> TestResult {
             )?;
             batch.commit_and_wait()?;
 
-            let got_ref = bits_to_f32(&out_ref.read_vec::<u16>(0, batch_size * q_dim)?);
-            let got_dev = bits_to_f32(&out_dev.read_vec::<u16>(0, batch_size * q_dim)?);
             assert_close_f32(
-                &got_dev,
-                &got_ref,
+                &bits_to_f32(&out_dev.read_vec::<u16>(0, batch_size * q_dim)?),
+                &bits_to_f32(&out_ref.read_vec::<u16>(0, batch_size * q_dim)?),
                 1e-3,
                 &format!("decoder_devpos B={batch_size} step={step}"),
             );

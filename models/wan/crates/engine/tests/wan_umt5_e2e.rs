@@ -9,6 +9,8 @@
 
 #![forbid(unsafe_code)]
 
+mod common;
+
 use tensa_wan::umt5::{build_umt5_rel_pos_bias, umt5_relative_position_bucket};
 
 // ============================================================================
@@ -140,228 +142,49 @@ fn e2e_umt5_rel_pos_bias_empty_seq_len_zero() {
 
 #[cfg(all(target_os = "macos", not(feature = "cuda")))]
 mod metal_e2e {
-    use std::{
-        collections::BTreeMap,
-        path::Path,
-        sync::{Arc, RwLock},
-    };
+    use std::sync::RwLock;
 
-    use half::bf16;
-    use safetensors::{Dtype, tensor::TensorView};
-    use tempfile::tempdir;
-    use tensa_core::{Backend, quantize_f32_to_f8e4m3_per_tensor};
+    use tempfile::{TempDir, tempdir};
+    use tensa_core::Backend;
     use tensa_wan::{
-        core::{ActiveBackend, WanError, WanGpu, WanUmt5Config},
+        core::{WanError, WanGpu, WanUmt5Config},
         umt5::WanUmt5Encoder,
     };
 
-    type TestResult = std::result::Result<(), Box<dyn std::error::Error>>;
+    use super::common::{
+        TestResult,
+        ckpt::{split_into_two_shards, write_st_map},
+        dit_umt5::{build_umt5_tensors, tiny_umt5_cfg, write_wordlevel_tokenizer},
+        gpu::{assert_vram_reclaimed, open_gpu},
+    };
 
-    struct OwnedTensor {
-        dtype: Dtype,
-        shape: Vec<usize>,
-        bytes: Vec<u8>,
-    }
-
-    fn det_vec(seed: u64, len: usize, scale: f32) -> Vec<f32> {
-        let mut s = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        (0..len)
-            .map(|_| {
-                s = s.wrapping_add(0x9E37_79B9_7F4A_7C15);
-                let mut z = s;
-                z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-                z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-                z ^= z >> 31;
-                let u = ((z >> 11) as f64) / ((1u64 << 53) as f64);
-                ((u * 2.0 - 1.0) as f32) * scale
-            })
-            .collect()
-    }
-
-    fn f32_t(shape: Vec<usize>, vals: &[f32]) -> OwnedTensor {
-        OwnedTensor {
-            dtype: Dtype::F32,
-            shape,
-            bytes: vals.iter().flat_map(|v| v.to_le_bytes()).collect(),
-        }
-    }
-
-    fn bf16_t(shape: Vec<usize>, vals: &[f32]) -> OwnedTensor {
-        OwnedTensor {
-            dtype: Dtype::BF16,
-            shape,
-            bytes: vals
-                .iter()
-                .flat_map(|&v| bf16::from_f32(v).to_le_bytes())
-                .collect(),
-        }
-    }
-
-    fn add_linear(
-        map: &mut BTreeMap<String, OwnedTensor>,
-        prefix: &str,
-        out_f: usize,
-        in_f: usize,
-        w_f32: &[f32],
-        use_fp8: bool,
-    ) {
-        if use_fp8 {
-            let (q, scale) = quantize_f32_to_f8e4m3_per_tensor(w_f32);
-            map.insert(
-                format!("{prefix}.weight"),
-                OwnedTensor {
-                    dtype: Dtype::F8_E4M3,
-                    shape: vec![out_f, in_f],
-                    bytes: q,
-                },
-            );
-            map.insert(format!("{prefix}.scale_weight"), f32_t(vec![], &[scale]));
-        } else {
-            map.insert(format!("{prefix}.weight"), bf16_t(vec![out_f, in_f], w_f32));
-        }
-    }
-
-    fn build_umt5_tensors(
-        cfg: &WanUmt5Config,
-        embed_key: &str,
-        embed_f32: bool,
-        use_fp8: bool,
-    ) -> BTreeMap<String, OwnedTensor> {
-        let (d, dff) = (cfg.d_model, cfg.d_ff);
-        let mut t = BTreeMap::new();
-        let emb_vals = det_vec(100, cfg.vocab_size * d, 0.5);
-        t.insert(
-            embed_key.to_owned(),
-            if embed_f32 {
-                f32_t(vec![cfg.vocab_size, d], &emb_vals)
-            } else {
-                bf16_t(vec![cfg.vocab_size, d], &emb_vals)
-            },
-        );
-        let ones = vec![1.0_f32; d];
-        for layer in 0..cfg.num_layers {
-            let ls = (layer as u64) * 50;
-            let p = format!("encoder.block.{layer}");
-            t.insert(
-                format!("{p}.layer.0.layer_norm.weight"),
-                bf16_t(vec![d], &ones),
-            );
-            for (idx, sub) in ["q", "k", "v", "o"].iter().enumerate() {
-                add_linear(
-                    &mut t,
-                    &format!("{p}.layer.0.SelfAttention.{sub}"),
-                    d,
-                    d,
-                    &det_vec(200 + ls + idx as u64, d * d, 0.08),
-                    use_fp8,
-                );
-            }
-            t.insert(
-                format!("{p}.layer.0.SelfAttention.relative_attention_bias.weight"),
-                bf16_t(
-                    vec![cfg.relative_attention_num_buckets, cfg.num_heads],
-                    &det_vec(
-                        210 + ls,
-                        cfg.relative_attention_num_buckets * cfg.num_heads,
-                        0.15,
-                    ),
-                ),
-            );
-            t.insert(
-                format!("{p}.layer.1.layer_norm.weight"),
-                bf16_t(vec![d], &ones),
-            );
-            add_linear(
-                &mut t,
-                &format!("{p}.layer.1.DenseReluDense.wi_0"),
-                dff,
-                d,
-                &det_vec(220 + ls, dff * d, 0.08),
-                use_fp8,
-            );
-            add_linear(
-                &mut t,
-                &format!("{p}.layer.1.DenseReluDense.wi_1"),
-                dff,
-                d,
-                &det_vec(221 + ls, dff * d, 0.08),
-                use_fp8,
-            );
-            add_linear(
-                &mut t,
-                &format!("{p}.layer.1.DenseReluDense.wo"),
-                d,
-                dff,
-                &det_vec(222 + ls, d * dff, 0.08),
-                use_fp8,
-            );
-        }
-        t.insert(
-            "encoder.final_layer_norm.weight".to_owned(),
-            bf16_t(vec![d], &ones),
-        );
-        t
-    }
-
-    fn write_st(path: &Path, tensors: &BTreeMap<String, OwnedTensor>) -> TestResult {
-        let mut views = Vec::with_capacity(tensors.len());
-        for (k, v) in tensors {
-            views.push((
-                k.as_str(),
-                TensorView::new(v.dtype, v.shape.clone(), &v.bytes)?,
-            ));
-        }
-        safetensors::serialize_to_file(views, None, path)?;
-        Ok(())
-    }
-
-    #[allow(clippy::disallowed_methods)]
-    fn write_tokenizer(path: &Path) -> TestResult {
-        let tok_json = r#"{
-          "version": "1.0", "truncation": null, "padding": null,
-          "added_tokens": [
-            {"id": 0, "content": "<pad>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
-            {"id": 1, "content": "</s>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}
-          ],
-          "normalizer": null,
-          "pre_tokenizer": {"type": "Whitespace"},
-          "post_processor": null, "decoder": null,
-          "model": {
-            "type": "WordLevel",
-            "vocab": {
-              "<pad>": 0, "</s>": 1, "ocean": 2, "waves": 3, "forest": 4,
-              "golden": 5, "sunset": 6, "mountain": 7, "river": 8, "wind": 9
-            },
-            "unk_token": "<pad>"
-          }
-        }"#;
-        std::fs::write(path, tok_json)?;
-        Ok(())
-    }
-
-    fn tiny_cfg(num_layers: usize, max_seq_len: usize) -> WanUmt5Config {
-        WanUmt5Config {
-            vocab_size: 16,
-            d_model: 32,
-            d_ff: 64,
-            num_heads: 2,
-            d_kv: 16,
-            num_layers,
-            relative_attention_num_buckets: 32,
-            relative_attention_max_distance: 128,
-            layer_norm_epsilon: 1e-6,
-            max_seq_len,
-            eos_token_id: 1,
-            pad_token_id: 0,
-        }
-    }
+    const VOCAB: &[&str] = &[
+        "ocean", "waves", "forest", "golden", "sunset", "mountain", "river", "wind",
+    ];
 
     static VRAM_GATE: RwLock<()> = RwLock::new(());
 
-    fn open_gpu() -> Result<(Arc<ActiveBackend>, WanGpu), Box<dyn std::error::Error>> {
-        let backend = Arc::new(ActiveBackend::open()?);
-        let gpu = WanGpu::from_shared(Arc::clone(&backend))?;
-        Ok((backend, gpu))
+    fn tiny_cfg(num_layers: usize, max_seq_len: usize) -> WanUmt5Config {
+        tiny_umt5_cfg(16, 32, num_layers, max_seq_len)
+    }
+
+    fn load_tiny_encoder(
+        num_layers: usize,
+        max_seq_len: usize,
+        use_fp8: bool,
+    ) -> Result<(WanGpu, TempDir, WanUmt5Config, WanUmt5Encoder), Box<dyn std::error::Error>> {
+        let (_, gpu) = open_gpu()?;
+        let cfg = tiny_cfg(num_layers, max_seq_len);
+        let dir = tempdir()?;
+        let tok = dir.path().join("tok.json");
+        write_wordlevel_tokenizer(&tok, VOCAB)?;
+        let ckpt = dir.path().join("umt5.safetensors");
+        write_st_map(
+            &ckpt,
+            &build_umt5_tensors(&cfg, "shared.weight", false, use_fp8, 100),
+        )?;
+        let enc = WanUmt5Encoder::load(&gpu, cfg.clone(), &[ckpt], &tok)?;
+        Ok((gpu, dir, cfg, enc))
     }
 
     #[test]
@@ -372,37 +195,42 @@ mod metal_e2e {
         let dir = tempdir()?;
 
         let ckpt = dir.path().join("umt5.safetensors");
-        write_st(
+        write_st_map(
             &ckpt,
-            &build_umt5_tensors(&cfg, "shared.weight", false, true),
+            &build_umt5_tensors(&cfg, "shared.weight", false, true, 100),
         )?;
 
         // Missing tokenizer path -> WanError::Tokenizer
-        let res_no_tok = WanUmt5Encoder::load(
-            &gpu,
-            cfg.clone(),
-            std::slice::from_ref(&ckpt),
-            &dir.path().join("missing_tok.json"),
-        );
-        assert!(matches!(res_no_tok, Err(WanError::Tokenizer(_))));
+        assert!(matches!(
+            WanUmt5Encoder::load(
+                &gpu,
+                cfg.clone(),
+                std::slice::from_ref(&ckpt),
+                &dir.path().join("missing_tok.json"),
+            ),
+            Err(WanError::Tokenizer(_))
+        ));
 
         // Corrupt tokenizer JSON -> WanError::Tokenizer
         let bad_tok = dir.path().join("bad_tok.json");
         #[allow(clippy::disallowed_methods)]
         std::fs::write(&bad_tok, "{not valid json")?;
-        let res_bad_tok =
-            WanUmt5Encoder::load(&gpu, cfg.clone(), std::slice::from_ref(&ckpt), &bad_tok);
-        assert!(matches!(res_bad_tok, Err(WanError::Tokenizer(_))));
+        assert!(matches!(
+            WanUmt5Encoder::load(&gpu, cfg.clone(), std::slice::from_ref(&ckpt), &bad_tok),
+            Err(WanError::Tokenizer(_))
+        ));
 
         // Missing embedding key -> WanError::Weight
         let good_tok = dir.path().join("tok.json");
-        write_tokenizer(&good_tok)?;
-        let mut no_embed = build_umt5_tensors(&cfg, "shared.weight", false, true);
+        write_wordlevel_tokenizer(&good_tok, VOCAB)?;
+        let mut no_embed = build_umt5_tensors(&cfg, "shared.weight", false, true, 100);
         no_embed.remove("shared.weight");
         let no_embed_path = dir.path().join("no_embed.safetensors");
-        write_st(&no_embed_path, &no_embed)?;
-        let res_no_embed = WanUmt5Encoder::load(&gpu, cfg, &[no_embed_path], &good_tok);
-        assert!(matches!(res_no_embed, Err(WanError::Weight(_))));
+        write_st_map(&no_embed_path, &no_embed)?;
+        assert!(matches!(
+            WanUmt5Encoder::load(&gpu, cfg, &[no_embed_path], &good_tok),
+            Err(WanError::Weight(_))
+        ));
         Ok(())
     }
 
@@ -413,26 +241,30 @@ mod metal_e2e {
         let cfg = tiny_cfg(1, 8);
         let dir = tempdir()?;
         let tok = dir.path().join("tok.json");
-        write_tokenizer(&tok)?;
+        write_wordlevel_tokenizer(&tok, VOCAB)?;
 
         let p_shared = dir.path().join("shared_bf16.safetensors");
         let p_alias = dir.path().join("alias_f32.safetensors");
-        write_st(
+        write_st_map(
             &p_shared,
-            &build_umt5_tensors(&cfg, "shared.weight", false, true),
+            &build_umt5_tensors(&cfg, "shared.weight", false, true, 100),
         )?;
-        write_st(
+        write_st_map(
             &p_alias,
-            &build_umt5_tensors(&cfg, "encoder.embed_tokens.weight", true, true),
+            &build_umt5_tensors(&cfg, "encoder.embed_tokens.weight", true, true, 100),
         )?;
 
         let enc_a = WanUmt5Encoder::load(&gpu, cfg.clone(), &[p_shared], &tok)?;
         let enc_b = WanUmt5Encoder::load(&gpu, cfg.clone(), &[p_alias], &tok)?;
 
-        let buf_a = enc_a.encode(&gpu, "golden sunset")?;
-        let buf_b = enc_b.encode(&gpu, "golden sunset")?;
-        let out_a = gpu.read_bf16_as_f32(&buf_a, cfg.max_seq_len * cfg.d_model)?;
-        let out_b = gpu.read_bf16_as_f32(&buf_b, cfg.max_seq_len * cfg.d_model)?;
+        let out_a = gpu.read_bf16_as_f32(
+            &enc_a.encode(&gpu, "golden sunset")?,
+            cfg.max_seq_len * cfg.d_model,
+        )?;
+        let out_b = gpu.read_bf16_as_f32(
+            &enc_b.encode(&gpu, "golden sunset")?,
+            cfg.max_seq_len * cfg.d_model,
+        )?;
         assert_eq!(out_a, out_b);
         Ok(())
     }
@@ -440,17 +272,7 @@ mod metal_e2e {
     #[test]
     fn e2e_metal_umt5_tokenize_whitespace_normalization_and_eos_dedup() -> TestResult {
         let _guard = VRAM_GATE.read().map_err(|e| e.to_string())?;
-        let (_, gpu) = open_gpu()?;
-        let cfg = tiny_cfg(1, 10);
-        let dir = tempdir()?;
-        let tok = dir.path().join("tok.json");
-        write_tokenizer(&tok)?;
-        let ckpt = dir.path().join("umt5.safetensors");
-        write_st(
-            &ckpt,
-            &build_umt5_tensors(&cfg, "shared.weight", false, true),
-        )?;
-        let enc = WanUmt5Encoder::load(&gpu, cfg, &[ckpt], &tok)?;
+        let (_gpu, _dir, _cfg, enc) = load_tiny_encoder(1, 10, true)?;
 
         let clean = enc.tokenize("ocean waves")?;
         let messy = enc.tokenize("   ocean\t\n   waves   ")?;
@@ -458,25 +280,14 @@ mod metal_e2e {
         assert_eq!(clean, vec![2, 3, 1]);
 
         // Already ending with </s> must NOT double-append EOS!
-        let with_eos = enc.tokenize("ocean waves </s>")?;
-        assert_eq!(with_eos, vec![2, 3, 1]);
+        assert_eq!(enc.tokenize("ocean waves </s>")?, vec![2, 3, 1]);
         Ok(())
     }
 
     #[test]
     fn e2e_metal_umt5_tokenize_truncation_at_max_seq_len_preserves_eos() -> TestResult {
         let _guard = VRAM_GATE.read().map_err(|e| e.to_string())?;
-        let (_, gpu) = open_gpu()?;
-        let cfg = tiny_cfg(1, 4);
-        let dir = tempdir()?;
-        let tok = dir.path().join("tok.json");
-        write_tokenizer(&tok)?;
-        let ckpt = dir.path().join("umt5.safetensors");
-        write_st(
-            &ckpt,
-            &build_umt5_tensors(&cfg, "shared.weight", false, true),
-        )?;
-        let enc = WanUmt5Encoder::load(&gpu, cfg.clone(), &[ckpt], &tok)?;
+        let (gpu, _dir, cfg, enc) = load_tiny_encoder(1, 4, true)?;
 
         // Exactly max_seq_len words (4) without EOS -> last token replaced with EOS.
         let exact = enc.tokenize("ocean waves forest golden")?;
@@ -499,17 +310,7 @@ mod metal_e2e {
     #[test]
     fn e2e_metal_umt5_tokenize_and_encode_empty_and_whitespace_prompt() -> TestResult {
         let _guard = VRAM_GATE.read().map_err(|e| e.to_string())?;
-        let (_, gpu) = open_gpu()?;
-        let cfg = tiny_cfg(1, 6);
-        let dir = tempdir()?;
-        let tok = dir.path().join("tok.json");
-        write_tokenizer(&tok)?;
-        let ckpt = dir.path().join("umt5.safetensors");
-        write_st(
-            &ckpt,
-            &build_umt5_tensors(&cfg, "shared.weight", false, true),
-        )?;
-        let enc = WanUmt5Encoder::load(&gpu, cfg.clone(), &[ckpt], &tok)?;
+        let (gpu, _dir, cfg, enc) = load_tiny_encoder(1, 6, true)?;
 
         assert_eq!(enc.tokenize("")?, vec![1]);
         assert_eq!(enc.tokenize("   \t\n  ")?, vec![1]);
@@ -528,27 +329,14 @@ mod metal_e2e {
         let _guard = VRAM_GATE.read().map_err(|e| e.to_string())?;
         let (_, gpu) = open_gpu()?;
         let cfg = tiny_cfg(2, 8);
-        let all = build_umt5_tensors(&cfg, "shared.weight", false, false);
+        let all = build_umt5_tensors(&cfg, "shared.weight", false, false, 100);
         let dir = tempdir()?;
         let tok = dir.path().join("tok.json");
-        write_tokenizer(&tok)?;
+        write_wordlevel_tokenizer(&tok, VOCAB)?;
 
         let single = dir.path().join("single.safetensors");
-        write_st(&single, &all)?;
-
-        let mut s0 = BTreeMap::new();
-        let mut s1 = BTreeMap::new();
-        for (idx, (k, v)) in all.into_iter().enumerate() {
-            if idx % 2 == 0 {
-                s0.insert(k, v);
-            } else {
-                s1.insert(k, v);
-            }
-        }
-        let p0 = dir.path().join("s0.safetensors");
-        let p1 = dir.path().join("s1.safetensors");
-        write_st(&p0, &s0)?;
-        write_st(&p1, &s1)?;
+        write_st_map(&single, &all)?;
+        let (p0, p1) = split_into_two_shards(all, dir.path(), "umt5")?;
 
         let enc_single = WanUmt5Encoder::load(&gpu, cfg.clone(), &[single], &tok)?;
         let enc_sharded = WanUmt5Encoder::load(&gpu, cfg.clone(), &[p0, p1], &tok)?;
@@ -574,27 +362,17 @@ mod metal_e2e {
     #[test]
     fn e2e_metal_umt5_encode_determinism_and_padding_boundary_across_lengths() -> TestResult {
         let _guard = VRAM_GATE.read().map_err(|e| e.to_string())?;
-        let (_, gpu) = open_gpu()?;
-        let cfg = tiny_cfg(1, 8);
-        let dir = tempdir()?;
-        let tok = dir.path().join("tok.json");
-        write_tokenizer(&tok)?;
-        let ckpt = dir.path().join("umt5.safetensors");
-        write_st(
-            &ckpt,
-            &build_umt5_tensors(&cfg, "shared.weight", false, true),
-        )?;
-        let enc = WanUmt5Encoder::load(&gpu, cfg.clone(), &[ckpt], &tok)?;
+        let (gpu, _dir, cfg, enc) = load_tiny_encoder(1, 8, true)?;
 
         for (prompt, active_tokens) in [
             ("wind", 2usize),
             ("ocean waves sunset", 4usize),
             ("ocean waves forest golden sunset mountain river", 8usize),
         ] {
-            let b1 = enc.encode(&gpu, prompt)?;
-            let b2 = enc.encode(&gpu, prompt)?;
-            let v1 = gpu.read_bf16_as_f32(&b1, cfg.max_seq_len * cfg.d_model)?;
-            let v2 = gpu.read_bf16_as_f32(&b2, cfg.max_seq_len * cfg.d_model)?;
+            let v1 =
+                gpu.read_bf16_as_f32(&enc.encode(&gpu, prompt)?, cfg.max_seq_len * cfg.d_model)?;
+            let v2 =
+                gpu.read_bf16_as_f32(&enc.encode(&gpu, prompt)?, cfg.max_seq_len * cfg.d_model)?;
             assert_eq!(v1, v2);
             assert!(v1[..active_tokens * cfg.d_model].iter().any(|&v| v != 0.0));
             assert!(v1[active_tokens * cfg.d_model..].iter().all(|&v| v == 0.0));
@@ -609,11 +387,11 @@ mod metal_e2e {
         let cfg = tiny_cfg(2, 8);
         let dir = tempdir()?;
         let tok = dir.path().join("tok.json");
-        write_tokenizer(&tok)?;
+        write_wordlevel_tokenizer(&tok, VOCAB)?;
         let ckpt = dir.path().join("umt5.safetensors");
-        write_st(
+        write_st_map(
             &ckpt,
-            &build_umt5_tensors(&cfg, "shared.weight", false, false),
+            &build_umt5_tensors(&cfg, "shared.weight", false, false, 100),
         )?;
 
         let before = backend.current_allocated_bytes();
@@ -624,11 +402,7 @@ mod metal_e2e {
             let vals = gpu.read_bf16_as_f32(&out, cfg.max_seq_len * cfg.d_model)?;
             assert!(vals.iter().all(|v| v.is_finite()));
         }
-        let after = backend.current_allocated_bytes();
-        assert!(
-            after <= before + 2 * 1024 * 1024,
-            "WanUmt5Encoder GPU memory leaked: before={before}, after={after}"
-        );
+        assert_vram_reclaimed(&backend, before, 2 * 1024 * 1024, "WanUmt5Encoder");
         Ok(())
     }
 }

@@ -11,68 +11,28 @@
 #![cfg(any(target_os = "macos", feature = "cuda"))]
 #![allow(clippy::disallowed_methods, clippy::unwrap_used, clippy::expect_used)]
 
-use std::{
-    path::{Path, PathBuf},
-    sync::{Arc, atomic::AtomicBool},
-    time::Instant,
-};
+mod common;
 
+use std::{sync::atomic::AtomicBool, time::Instant};
+
+use common::{
+    audio::load_wav_16k_mono,
+    gpu::{init_active_backend, resolve_hf_model_dir},
+};
 use serde_json::json;
-#[cfg(all(feature = "cuda", not(target_os = "macos")))]
-use tensa_cuda::CudaContext as ActiveBackend;
 use tensa_fish_realtime::thinker::{
     FishThinkerModel, GenerateOptions, ThinkerMessage, ThinkerStreamEvent, render_thinker_prompt,
 };
-#[cfg(target_os = "macos")]
-use tensa_metal::MetalContext as ActiveBackend;
-
-fn find_hf_snapshot(repo_slug: &str) -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let snaps = Path::new(&home)
-        .join(".cache/huggingface/hub")
-        .join(format!("models--{repo_slug}"))
-        .join("snapshots");
-    let entries = std::fs::read_dir(&snaps).ok()?;
-    let mut dirs: Vec<PathBuf> = entries
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.is_dir())
-        .collect();
-    dirs.sort();
-    dirs.pop()
-}
-
-fn load_wav_16k_mono(path: &Path) -> Vec<f32> {
-    let mut reader = hound::WavReader::open(path).expect("open wav");
-    let spec = reader.spec();
-    assert_eq!(spec.sample_rate, 16_000, "expected 16 kHz WAV");
-    assert_eq!(spec.channels, 1, "expected mono WAV");
-    match spec.sample_format {
-        hound::SampleFormat::Int => reader
-            .samples::<i16>()
-            .map(|s| f32::from(s.expect("i16 sample")) / 32_768.0)
-            .collect(),
-        hound::SampleFormat::Float => reader.samples::<f32>().map(|s| s.expect("f32")).collect(),
-    }
-}
 
 #[test]
 #[ignore = "loads real 20 GB Fish Thinker 4-bit checkpoint on Metal/CUDA; run with --ignored \
             --test-threads=1"]
 fn test_should_verify_real_thinker_4bit_speech_in_on_gpu() {
-    let thinker_dir = std::env::var("FISH_THINKER_DIR")
-        .map(PathBuf::from)
-        .ok()
-        .or_else(|| find_hf_snapshot("pratikgx--realtime1-mini-thinker-mlx-4bit"))
-        .expect("realtime1-mini-thinker-mlx-4bit not found in HF cache");
-
-    let atd_dir = std::env::var("FISH_ATD_DIR")
-        .map(PathBuf::from)
-        .ok()
-        .or_else(|| find_hf_snapshot("fishaudio--realtime1-mini-atd"))
-        .expect(
-            "fishaudio/realtime1-mini-atd not found in HF cache (needed for sample_speech.wav)",
-        );
+    let thinker_dir = resolve_hf_model_dir(
+        "FISH_THINKER_DIR",
+        "pratikgx--realtime1-mini-thinker-mlx-4bit",
+    );
+    let atd_dir = resolve_hf_model_dir("FISH_ATD_DIR", "fishaudio--realtime1-mini-atd");
     let wav_path = atd_dir.join("examples/sample_speech.wav");
     assert!(
         wav_path.is_file(),
@@ -82,10 +42,7 @@ fn test_should_verify_real_thinker_4bit_speech_in_on_gpu() {
     let pcm_16k = load_wav_16k_mono(&wav_path);
     let audio_secs = pcm_16k.len() as f64 / 16_000.0;
 
-    #[cfg(target_os = "macos")]
-    let dev = Arc::new(ActiveBackend::new().expect("MetalContext"));
-    #[cfg(all(feature = "cuda", not(target_os = "macos")))]
-    let dev = Arc::new(ActiveBackend::with_ordinal(0).expect("CudaContext"));
+    let dev = init_active_backend();
 
     let t_load = Instant::now();
     let model = FishThinkerModel::load(dev.clone(), &thinker_dir).expect("load FishThinkerModel");

@@ -10,10 +10,16 @@
 
 #![forbid(unsafe_code)]
 
-use std::{collections::HashSet, path::Path};
+mod common;
 
+use std::collections::HashSet;
+
+use common::{
+    TestResult,
+    ckpt::{RawTensorEntry, bf16_bytes, f32_bytes, write_st_entries},
+};
 use half::bf16;
-use safetensors::{Dtype, tensor::TensorView};
+use safetensors::Dtype;
 use tempfile::tempdir;
 use tensa_core::{BackendError, SafetensorsRepo, f8e4m3_to_f32, quantize_f32_to_f8e4m3_per_tensor};
 use tensa_wan::core::{
@@ -23,44 +29,21 @@ use tensa_wan::core::{
     select_moe_expert, sinusoidal_timestep_embedding, wan_rope_axis_dims,
 };
 
-type TestResult = std::result::Result<(), Box<dyn std::error::Error>>;
-
-fn f32_le_bytes(vals: &[f32]) -> Vec<u8> {
-    vals.iter().flat_map(|v| v.to_le_bytes()).collect()
-}
-
-fn bf16_le_bytes(vals: &[f32]) -> Vec<u8> {
-    vals.iter()
-        .flat_map(|&v| bf16::from_f32(v).to_le_bytes())
-        .collect()
-}
-
-fn write_safetensors(path: &Path, entries: &[(&str, Dtype, Vec<usize>, Vec<u8>)]) -> TestResult {
-    let mut views = Vec::with_capacity(entries.len());
-    for (name, dtype, shape, bytes) in entries {
-        views.push((*name, TensorView::new(*dtype, shape.clone(), bytes)?));
-    }
-    safetensors::serialize_to_file(views, None, path)?;
-    Ok(())
-}
-
 // ============================================================================
 // 1. Config Serde, Defaults, Error Conversions & Geometry (7 tests)
 // ============================================================================
 
 #[test]
 fn e2e_wan_variant_serde_kebab_case_and_default_flow_shift() -> TestResult {
-    let cases = [
+    let mut set = HashSet::new();
+    for (variant, expected_json) in [
         (WanVariant::I2vA14b, "\"i2v-a14b\""),
         (WanVariant::T2vA14b, "\"t2v-a14b\""),
         (WanVariant::Ti2v5b, "\"ti2v5b\""),
-    ];
-    let mut set = HashSet::new();
-    for (variant, expected_json) in cases {
+    ] {
         let json = serde_json::to_string(&variant)?;
         assert_eq!(json, expected_json);
-        let parsed: WanVariant = serde_json::from_str(&json)?;
-        assert_eq!(parsed, variant);
+        assert_eq!(serde_json::from_str::<WanVariant>(&json)?, variant);
         assert!((variant.default_flow_shift() - 5.0).abs() < 1e-6);
         assert!(set.insert(variant));
     }
@@ -76,62 +59,51 @@ fn e2e_wan_dit_config_serde_roundtrip_and_zero_dimension_rejections() -> TestRes
         WanDitConfig::t2v_a14b(),
         WanDitConfig::ti2v_5b(),
     ] {
-        let json = serde_json::to_string(&preset)?;
-        let decoded: WanDitConfig = serde_json::from_str(&json)?;
+        let decoded: WanDitConfig = serde_json::from_str(&serde_json::to_string(&preset)?)?;
         assert_eq!(decoded, preset);
         decoded.validate()?;
     }
 
-    let mut zero_dim = WanDitConfig::t2v_a14b();
-    zero_dim.dim = 0;
-    assert!(matches!(
-        zero_dim.validate(),
-        Err(WanError::InvalidConfig(_))
-    ));
-
-    let mut zero_head_dim = WanDitConfig::t2v_a14b();
-    zero_head_dim.head_dim = 0;
-    assert!(matches!(
-        zero_head_dim.validate(),
-        Err(WanError::InvalidConfig(_))
-    ));
-
-    let mut zero_pt = WanDitConfig::ti2v_5b();
-    zero_pt.patch_size = [0, 2, 2];
-    assert!(matches!(
-        zero_pt.validate(),
-        Err(WanError::InvalidConfig(_))
-    ));
-
-    let mut zero_pw = WanDitConfig::ti2v_5b();
-    zero_pw.patch_size = [1, 2, 0];
-    assert!(matches!(
-        zero_pw.validate(),
-        Err(WanError::InvalidConfig(_))
-    ));
+    for mut bad in [
+        WanDitConfig {
+            dim: 0,
+            ..WanDitConfig::t2v_a14b()
+        },
+        WanDitConfig {
+            head_dim: 0,
+            ..WanDitConfig::t2v_a14b()
+        },
+        WanDitConfig {
+            patch_size: [0, 2, 2],
+            ..WanDitConfig::ti2v_5b()
+        },
+        WanDitConfig {
+            patch_size: [1, 2, 0],
+            ..WanDitConfig::ti2v_5b()
+        },
+    ] {
+        let _ = &mut bad;
+        assert!(matches!(bad.validate(), Err(WanError::InvalidConfig(_))));
+    }
     Ok(())
 }
 
 #[test]
 fn e2e_wan_vae_config_serde_roundtrip_and_decoder_base_dim_asymmetry() -> TestResult {
-    let v21 = WanVaeConfig::wan21();
-    let v22 = WanVaeConfig::wan22();
-
-    assert_eq!(v21.version, WanVaeVersion::Wan21);
-    assert_eq!(v21.base_dim, 96);
-    assert_eq!(v21.decoder_base_dim, 96);
-    assert_eq!(v21.dim_mult, [1, 2, 4, 4]);
-    assert_eq!(v21.num_res_blocks, 2);
-
-    assert_eq!(v22.version, WanVaeVersion::Wan22);
-    assert_eq!(v22.base_dim, 160);
-    assert_eq!(v22.decoder_base_dim, 256);
-    assert_eq!(v22.dim_mult, [1, 2, 4, 4]);
-    assert_eq!(v22.num_res_blocks, 2);
+    let (v21, v22) = (WanVaeConfig::wan21(), WanVaeConfig::wan22());
+    assert_eq!(
+        (v21.version, v21.base_dim, v21.decoder_base_dim),
+        (WanVaeVersion::Wan21, 96, 96)
+    );
+    assert_eq!(
+        (v22.version, v22.base_dim, v22.decoder_base_dim),
+        (WanVaeVersion::Wan22, 160, 256)
+    );
 
     for cfg in [v21, v22] {
-        let json = serde_json::to_string(&cfg)?;
-        let decoded: WanVaeConfig = serde_json::from_str(&json)?;
+        assert_eq!(cfg.dim_mult, [1, 2, 4, 4]);
+        assert_eq!(cfg.num_res_blocks, 2);
+        let decoded: WanVaeConfig = serde_json::from_str(&serde_json::to_string(&cfg)?)?;
         assert_eq!(decoded, cfg);
     }
     Ok(())
@@ -140,8 +112,7 @@ fn e2e_wan_vae_config_serde_roundtrip_and_decoder_base_dim_asymmetry() -> TestRe
 #[test]
 fn e2e_wan_umt5_config_serde_roundtrip_and_custom_override() -> TestResult {
     let def = WanUmt5Config::default();
-    let json = serde_json::to_string(&def)?;
-    let parsed: WanUmt5Config = serde_json::from_str(&json)?;
+    let parsed: WanUmt5Config = serde_json::from_str(&serde_json::to_string(&def)?)?;
     assert_eq!(parsed, def);
     assert_eq!(parsed.vocab_size, 256_384);
     assert_eq!(parsed.d_ff, 10_240);
@@ -149,11 +120,13 @@ fn e2e_wan_umt5_config_serde_roundtrip_and_custom_override() -> TestResult {
     assert_eq!(parsed.relative_attention_max_distance, 128);
     assert!((parsed.layer_norm_epsilon - 1e-6).abs() < 1e-12);
 
-    let mut custom = def;
-    custom.vocab_size = 512;
-    custom.d_model = 128;
-    custom.num_heads = 4;
-    custom.d_kv = 32;
+    let custom = WanUmt5Config {
+        vocab_size: 512,
+        d_model: 128,
+        num_heads: 4,
+        d_kv: 32,
+        ..def
+    };
     let custom_rt: WanUmt5Config = serde_json::from_str(&serde_json::to_string(&custom)?)?;
     assert_eq!(custom_rt, custom);
     Ok(())
@@ -161,16 +134,13 @@ fn e2e_wan_umt5_config_serde_roundtrip_and_custom_override() -> TestResult {
 
 #[test]
 fn e2e_rgb_frame_overflow_and_exact_capacity_boundaries() -> TestResult {
-    // Dimension multiplication overflow must return InvalidInput without panic.
-    let ovf = RgbFrame::new(usize::MAX, 2, Vec::new());
-    assert!(matches!(ovf, Err(WanError::InvalidInput(_))));
-
-    // Minimal valid 1x1 frame.
+    assert!(matches!(
+        RgbFrame::new(usize::MAX, 2, Vec::new()),
+        Err(WanError::InvalidInput(_))
+    ));
     let one = RgbFrame::new(1, 1, vec![10, 20, 30])?;
     assert_eq!((one.width, one.height), (1, 1));
     assert_eq!(one.rgb, vec![10, 20, 30]);
-
-    // Over-sized (+1) and under-sized (-1) buffers must fail.
     assert!(matches!(
         RgbFrame::new(2, 2, vec![0; 13]),
         Err(WanError::InvalidInput(_))
@@ -184,9 +154,7 @@ fn e2e_rgb_frame_overflow_and_exact_capacity_boundaries() -> TestResult {
 
 #[test]
 fn e2e_wan_generation_request_default_values_and_extreme_bounds() -> TestResult {
-    let dit = WanDitConfig::i2v_a14b();
-    let vae = WanVaeConfig::wan21();
-
+    let (dit, vae) = (WanDitConfig::i2v_a14b(), WanVaeConfig::wan21());
     let def = WanGenerationRequest::default();
     assert_eq!((def.width, def.height, def.num_frames), (768, 512, 65));
     assert_eq!(def.steps, 8);
@@ -198,18 +166,16 @@ fn e2e_wan_generation_request_default_values_and_extreme_bounds() -> TestResult 
     assert!((def.lora_strength - 1.0).abs() < 1e-6);
     assert!(!def.negative_prompt.is_empty());
 
-    // Exact boundary acceptance: steps=1 and steps=100.
     for steps in [1usize, 100usize] {
-        let req = WanGenerationRequest {
+        WanGenerationRequest {
             prompt: "sunset timelapse".to_owned(),
             steps,
             ..WanGenerationRequest::default()
-        };
-        req.validate(&dit, &vae)?;
+        }
+        .validate(&dit, &vae)?;
     }
 
-    // Reject zero width/height and non-finite or negative frame_rate.
-    let bad_cases = [
+    for bad in [
         WanGenerationRequest {
             prompt: "ok".to_owned(),
             width: 0,
@@ -235,8 +201,7 @@ fn e2e_wan_generation_request_default_values_and_extreme_bounds() -> TestResult 
             frame_rate: f32::NEG_INFINITY,
             ..WanGenerationRequest::default()
         },
-    ];
-    for bad in bad_cases {
+    ] {
         assert!(matches!(
             bad.validate(&dit, &vae),
             Err(WanError::InvalidInput(_))
@@ -253,19 +218,16 @@ fn e2e_wan_error_display_formatting_and_from_conversions() {
     let backend_err: WanError = BackendError::NoDevice.into();
     assert!(backend_err.to_string().contains("wan gpu backend error"));
 
-    let all = [
+    for err in [
         WanError::InvalidConfig("bad dim".to_owned()),
         WanError::InvalidInput("bad shape".to_owned()),
         WanError::Weight("missing tensor".to_owned()),
         WanError::Tokenizer("bad vocab".to_owned()),
         WanError::Cancelled,
         WanError::Muxer("bad mp4".to_owned()),
-    ];
-    for err in &all {
-        let msg = err.to_string();
-        let dbg = format!("{err:?}");
-        assert!(!msg.is_empty());
-        assert!(!dbg.is_empty());
+    ] {
+        assert!(!err.to_string().is_empty());
+        assert!(!format!("{err:?}").is_empty());
     }
 }
 
@@ -290,16 +252,13 @@ fn e2e_wan_rope_3d_w_axis_isolation_and_theta_frequency_scaling() -> TestResult 
     let (gt, gh, gw, hd) = (2usize, 2usize, 3usize, 64usize);
     let half_d = hd / 2;
     let (t_dim, h_dim, _) = wan_rope_axis_dims(hd);
-    let t_half = t_dim / 2;
-    let h_half = h_dim / 2;
+    let (t_half, h_half) = (t_dim / 2, h_dim / 2);
 
     let (cos_lo, sin_lo) = build_wan_rope_3d_tables(gt, gh, gw, hd, 100.0)?;
     let (cos_hi, sin_hi) = build_wan_rope_3d_tables(gt, gh, gw, hd, 100_000.0)?;
 
     let idx = |t: usize, h: usize, w: usize| ((t * gh + h) * gw + w) * half_d;
-    let r000 = idx(0, 0, 0);
-    let r002 = idx(0, 0, 2);
-    // Changing ONLY w preserves t and h segments bit-identically and changes w segment.
+    let (r000, r002) = (idx(0, 0, 0), idx(0, 0, 2));
     assert_eq!(
         &cos_lo[r000..r000 + t_half + h_half],
         &cos_lo[r002..r002 + t_half + h_half]
@@ -313,7 +272,6 @@ fn e2e_wan_rope_3d_w_axis_isolation_and_theta_frequency_scaling() -> TestResult 
         &cos_lo[r002 + t_half + h_half..r002 + half_d]
     );
 
-    // At (1, 1, 1), higher theta produces smaller positive frequency on non-zero frequency pairs.
     let r111 = idx(1, 1, 1);
     let ang_lo = sin_lo[r111 + 1].atan2(cos_lo[r111 + 1]);
     let ang_hi = sin_hi[r111 + 1].atan2(cos_hi[r111 + 1]);
@@ -326,28 +284,20 @@ fn e2e_wan_rope_3d_w_axis_isolation_and_theta_frequency_scaling() -> TestResult 
 
 #[test]
 fn e2e_wan_rope_3d_complex_rotation_additivity_relative_position_property() -> TestResult {
-    // R(p1) * R(p2) == R(p1 + p2) for 3D positions (t, h, w).
     let (gt, gh, gw, hd) = (4usize, 4usize, 4usize, 48usize);
     let half_d = hd / 2;
     let (cos, sin) = build_wan_rope_3d_tables(gt, gh, gw, hd, 10_000.0)?;
     let row = |t: usize, h: usize, w: usize| ((t * gh + h) * gw + w) * half_d;
 
-    let a = row(1, 2, 1);
-    let b = row(2, 1, 2);
-    let ab = row(3, 3, 3);
+    let (a, b, ab) = (row(1, 2, 1), row(2, 1, 2), row(3, 3, 3));
     for k in 0..half_d {
-        let ca = cos[a + k];
-        let sa = sin[a + k];
-        let cb = cos[b + k];
-        let sb = sin[b + k];
-        let c_prod = ca * cb - sa * sb;
-        let s_prod = sa * cb + ca * sb;
+        let (ca, sa, cb, sb) = (cos[a + k], sin[a + k], cos[b + k], sin[b + k]);
         assert!(
-            (c_prod - cos[ab + k]).abs() < 1e-5,
+            ((ca * cb - sa * sb) - cos[ab + k]).abs() < 1e-5,
             "cos additivity failed at k={k}"
         );
         assert!(
-            (s_prod - sin[ab + k]).abs() < 1e-5,
+            ((sa * cb + ca * sb) - sin[ab + k]).abs() < 1e-5,
             "sin additivity failed at k={k}"
         );
     }
@@ -358,7 +308,6 @@ fn e2e_wan_rope_3d_complex_rotation_additivity_relative_position_property() -> T
 fn e2e_sinusoidal_timestep_embedding_odd_dim_and_parity_symmetry() {
     assert!(sinusoidal_timestep_embedding(123.0, 0).is_empty());
 
-    // Odd dimension leaves last element 0.0; first pair uses freq=1.0 (cos(t), sin(t)).
     let t = 1.25_f32;
     let odd = sinusoidal_timestep_embedding(t, 7);
     assert_eq!(odd.len(), 7);
@@ -366,7 +315,6 @@ fn e2e_sinusoidal_timestep_embedding_odd_dim_and_parity_symmetry() {
     assert!((odd[0] - t.cos()).abs() < 1e-6);
     assert!((odd[3] - t.sin()).abs() < 1e-6);
 
-    // Even/odd parity under sign flip: cos(-t) == cos(t), sin(-t) == -sin(t).
     let pos = sinusoidal_timestep_embedding(42.5, 64);
     let neg = sinusoidal_timestep_embedding(-42.5, 64);
     for i in 0..32 {
@@ -384,7 +332,6 @@ fn e2e_flow_sigmas_single_step_sub_unity_shift_and_inf_rejection() -> TestResult
     assert!(build_flow_sigmas(4, f32::INFINITY).is_err());
     assert!(build_flow_sigmas(4, f32::NEG_INFINITY).is_err());
 
-    // Single-step schedule is always [1.0, 0.0] regardless of shift.
     for shift in [0.25_f32, 1.0, 5.0, 12.0] {
         let s = build_flow_sigmas(1, shift)?;
         assert_eq!(s.len(), 2);
@@ -392,12 +339,10 @@ fn e2e_flow_sigmas_single_step_sub_unity_shift_and_inf_rejection() -> TestResult
         assert_eq!(s[1], 0.0);
     }
 
-    // shift = 1.0 is exact linear descending; shift < 1.0 biases interior sigmas strictly below.
     let s_lin = build_flow_sigmas(8, 1.0)?;
     let s_low = build_flow_sigmas(8, 0.25)?;
     for k in 1..8 {
-        let exact_lin = 1.0 - (k as f32) / 8.0;
-        assert!((s_lin[k] - exact_lin).abs() < 1e-6);
+        assert!((s_lin[k] - (1.0 - (k as f32) / 8.0)).abs() < 1e-6);
         assert!(
             s_low[k] < s_lin[k],
             "sub-unity shift must bias interior sigma[{k}] downward"
@@ -412,10 +357,11 @@ fn e2e_flow_match_scheduler_single_step_euler_and_unipc_equivalence() -> TestRes
     let eps = [-0.5_f32, 2.0, -1.25, 1.0];
     let v: Vec<f32> = eps.iter().zip(&x0).map(|(e, z)| e - z).collect();
 
-    let mut s_euler = FlowMatchScheduler::new(1, 5.0, false)?;
-    let mut s_unipc = FlowMatchScheduler::new(1, 5.0, true)?;
-    let mut out_e = eps.to_vec();
-    let mut out_u = eps.to_vec();
+    let (mut s_euler, mut s_unipc) = (
+        FlowMatchScheduler::new(1, 5.0, false)?,
+        FlowMatchScheduler::new(1, 5.0, true)?,
+    );
+    let (mut out_e, mut out_u) = (eps.to_vec(), eps.to_vec());
     s_euler.step(0, &v, &mut out_e)?;
     s_unipc.step(0, &v, &mut out_u)?;
 
@@ -433,7 +379,6 @@ fn e2e_flow_match_scheduler_unipc_mid_schedule_clone_and_oob_timestep() -> TestR
     assert_eq!(sched.timestep(999), 0.0);
     assert!((sched.timestep(0) - 1000.0).abs() < 1e-3);
 
-    // Advance 3 steps, then clone mid-schedule and verify both copies stay bit-identical.
     let x0 = [1.0_f32, -2.0, 0.5, 1.5];
     let d = [-1.5_f32, 2.5, -1.0, -0.5];
     let mut sample_a: Vec<f32> = x0.iter().zip(&d).map(|(z, dd)| z + dd).collect();
@@ -459,28 +404,16 @@ fn e2e_flow_match_scheduler_unipc_mid_schedule_clone_and_oob_timestep() -> TestR
 
 #[test]
 fn e2e_select_moe_expert_t2v_boundary_and_extreme_timesteps() {
-    // T2V-A14B boundary = 0.875 -> t_switch = 875.0
-    assert_eq!(
-        select_moe_expert(875.0, WanVariant::T2vA14b.default_boundary_ratio()),
-        WanExpertSlot::HighNoise
-    );
-    assert_eq!(
-        select_moe_expert(874.99, WanVariant::T2vA14b.default_boundary_ratio()),
-        WanExpertSlot::LowNoise
-    );
-
-    // Boundary 0.0 -> non-negative timesteps always stay HighNoise.
+    let t2v_b = WanVariant::T2vA14b.default_boundary_ratio();
+    assert_eq!(select_moe_expert(875.0, t2v_b), WanExpertSlot::HighNoise);
+    assert_eq!(select_moe_expert(874.99, t2v_b), WanExpertSlot::LowNoise);
     assert_eq!(select_moe_expert(0.0, Some(0.0)), WanExpertSlot::HighNoise);
     assert_eq!(select_moe_expert(-0.1, Some(0.0)), WanExpertSlot::LowNoise);
-
-    // Boundary 1.0 -> 1000.0 is HighNoise, 999.9 is LowNoise.
     assert_eq!(
         select_moe_expert(1000.0, Some(1.0)),
         WanExpertSlot::HighNoise
     );
     assert_eq!(select_moe_expert(999.9, Some(1.0)), WanExpertSlot::LowNoise);
-
-    // NaN comparison `NaN < threshold` is false -> safely falls back to HighNoise.
     assert_eq!(
         select_moe_expert(f32::NAN, Some(0.9)),
         WanExpertSlot::HighNoise
@@ -495,20 +428,20 @@ fn e2e_select_moe_expert_t2v_boundary_and_extreme_timesteps() {
 fn e2e_wan_lora_model_diffusion_prefix_i32_alpha_and_non_2d_skip() -> TestResult {
     let dir = tempdir()?;
     let path = dir.path().join("lora_i32.safetensors");
-    write_safetensors(
+    write_st_entries(
         &path,
         &[
             (
                 "model.diffusion_model.blocks.2.self_attn.v.lora_down.weight",
                 Dtype::F32,
                 vec![2, 4],
-                f32_le_bytes(&[1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0]),
+                f32_bytes(&[1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0]),
             ),
             (
                 "model.diffusion_model.blocks.2.self_attn.v.lora_up.weight",
                 Dtype::F32,
                 vec![3, 2],
-                f32_le_bytes(&[1.0, 0.0, 0.0, 1.0, 0.5, 0.5]),
+                f32_bytes(&[1.0, 0.0, 0.0, 1.0, 0.5, 0.5]),
             ),
             (
                 "model.diffusion_model.blocks.2.self_attn.v.alpha",
@@ -516,18 +449,17 @@ fn e2e_wan_lora_model_diffusion_prefix_i32_alpha_and_non_2d_skip() -> TestResult
                 vec![],
                 6i32.to_le_bytes().to_vec(),
             ),
-            // Non-2D LoRA tensors (e.g. 4D conv adapter) must be skipped cleanly.
             (
                 "model.diffusion_model.patch_embedding.lora_down.weight",
                 Dtype::F32,
                 vec![2, 2, 1, 1],
-                f32_le_bytes(&[1.0; 4]),
+                f32_bytes(&[1.0; 4]),
             ),
             (
                 "model.diffusion_model.patch_embedding.lora_up.weight",
                 Dtype::F32,
                 vec![2, 2, 1, 1],
-                f32_le_bytes(&[1.0; 4]),
+                f32_bytes(&[1.0; 4]),
             ),
         ],
     )?;
@@ -541,7 +473,6 @@ fn e2e_wan_lora_model_diffusion_prefix_i32_alpha_and_non_2d_skip() -> TestResult
         (delta.out_features, delta.in_features, delta.rank),
         (3, 4, 2)
     );
-    // alpha=6, rank=2 => scale=3.0
     assert!((delta.scale - 3.0).abs() < 1e-6);
     assert!(set.get("patch_embedding").is_none());
     Ok(())
@@ -550,87 +481,69 @@ fn e2e_wan_lora_model_diffusion_prefix_i32_alpha_and_non_2d_skip() -> TestResult
 #[test]
 fn e2e_wan_lora_error_paths_missing_up_zero_rank_and_bad_alpha_dtype() -> TestResult {
     let dir = tempdir()?;
-
-    // Missing lora_up.weight
-    let p_missing_up = dir.path().join("missing_up.safetensors");
-    write_safetensors(
-        &p_missing_up,
-        &[(
-            "blocks.0.self_attn.q.lora_down.weight",
-            Dtype::F32,
-            vec![2, 4],
-            f32_le_bytes(&[0.0; 8]),
-        )],
-    )?;
-    assert!(matches!(
-        WanLoraSet::load(&p_missing_up, 1.0),
-        Err(WanError::Weight(_))
-    ));
-
-    // Missing lora_B.weight
-    let p_missing_b = dir.path().join("missing_b.safetensors");
-    write_safetensors(
-        &p_missing_b,
-        &[(
-            "transformer.blocks.0.self_attn.q.lora_A.weight",
-            Dtype::F32,
-            vec![2, 4],
-            f32_le_bytes(&[0.0; 8]),
-        )],
-    )?;
-    assert!(matches!(
-        WanLoraSet::load(&p_missing_b, 1.0),
-        Err(WanError::Weight(_))
-    ));
-
-    // Zero rank
-    let p_zero_rank = dir.path().join("zero_rank.safetensors");
-    write_safetensors(
-        &p_zero_rank,
-        &[
-            (
-                "blocks.0.self_attn.q.lora_down.weight",
-                Dtype::F32,
-                vec![0, 4],
-                Vec::new(),
-            ),
-            (
-                "blocks.0.self_attn.q.lora_up.weight",
-                Dtype::F32,
-                vec![4, 0],
-                Vec::new(),
-            ),
-        ],
-    )?;
-    assert!(matches!(
-        WanLoraSet::load(&p_zero_rank, 1.0),
-        Err(WanError::Weight(_))
-    ));
-
-    // Unsupported alpha dtype (U8)
-    let p_bad_alpha = dir.path().join("bad_alpha.safetensors");
-    write_safetensors(
-        &p_bad_alpha,
-        &[
-            (
+    let cases: [(&str, Vec<RawTensorEntry<'_>>); 4] = [
+        (
+            "missing_up.safetensors",
+            vec![(
                 "blocks.0.self_attn.q.lora_down.weight",
                 Dtype::F32,
                 vec![2, 4],
-                f32_le_bytes(&[0.0; 8]),
-            ),
-            (
-                "blocks.0.self_attn.q.lora_up.weight",
+                f32_bytes(&[0.0; 8]),
+            )],
+        ),
+        (
+            "missing_b.safetensors",
+            vec![(
+                "transformer.blocks.0.self_attn.q.lora_A.weight",
                 Dtype::F32,
-                vec![4, 2],
-                f32_le_bytes(&[0.0; 8]),
-            ),
-            ("blocks.0.self_attn.q.alpha", Dtype::U8, vec![], vec![4u8]),
-        ],
-    )?;
-    assert!(matches!(
-        WanLoraSet::load(&p_bad_alpha, 1.0),
-        Err(WanError::Weight(_))
-    ));
+                vec![2, 4],
+                f32_bytes(&[0.0; 8]),
+            )],
+        ),
+        (
+            "zero_rank.safetensors",
+            vec![
+                (
+                    "blocks.0.self_attn.q.lora_down.weight",
+                    Dtype::F32,
+                    vec![0, 4],
+                    Vec::new(),
+                ),
+                (
+                    "blocks.0.self_attn.q.lora_up.weight",
+                    Dtype::F32,
+                    vec![4, 0],
+                    Vec::new(),
+                ),
+            ],
+        ),
+        (
+            "bad_alpha.safetensors",
+            vec![
+                (
+                    "blocks.0.self_attn.q.lora_down.weight",
+                    Dtype::F32,
+                    vec![2, 4],
+                    f32_bytes(&[0.0; 8]),
+                ),
+                (
+                    "blocks.0.self_attn.q.lora_up.weight",
+                    Dtype::F32,
+                    vec![4, 2],
+                    f32_bytes(&[0.0; 8]),
+                ),
+                ("blocks.0.self_attn.q.alpha", Dtype::U8, vec![], vec![4u8]),
+            ],
+        ),
+    ];
+    for (name, entries) in cases {
+        let p = dir.path().join(name);
+        write_st_entries(&p, &entries)?;
+        assert!(matches!(
+            WanLoraSet::load(&p, 1.0),
+            Err(WanError::Weight(_))
+        ));
+    }
     Ok(())
 }
 
@@ -643,20 +556,20 @@ fn e2e_wan_lora_negative_strength_and_bf16_mismatch_noop() -> TestResult {
 
     let dir = tempdir()?;
     let path = dir.path().join("neg_lora.safetensors");
-    write_safetensors(
+    write_st_entries(
         &path,
         &[
             (
                 "blocks.0.ffn.0.lora_down.weight",
                 Dtype::F32,
                 vec![1, 4],
-                f32_le_bytes(&[1.0, 2.0, 0.0, 0.0]),
+                f32_bytes(&[1.0, 2.0, 0.0, 0.0]),
             ),
             (
                 "blocks.0.ffn.0.lora_up.weight",
                 Dtype::F32,
                 vec![2, 1],
-                f32_le_bytes(&[0.5, -1.0]),
+                f32_bytes(&[0.5, -1.0]),
             ),
         ],
     )?;
@@ -667,11 +580,8 @@ fn e2e_wan_lora_negative_strength_and_bf16_mismatch_noop() -> TestResult {
     let mut w: Vec<u16> = vec![bf16::from_f32(2.0).to_bits(); 8];
     neg_set.merge_into_bf16("blocks.0.ffn.0", &mut w, 2, 4);
     let got: Vec<f32> = w.iter().map(|&b| bf16::from_bits(b).to_f32()).collect();
-    // Row 0: 2.0 - [0.5, 1.0, 0, 0] = [1.5, 1.0, 2.0, 2.0]
-    // Row 1: 2.0 - [-1.0, -2.0, 0, 0] = [3.0, 4.0, 2.0, 2.0]
     assert_eq!(got, vec![1.5, 1.0, 2.0, 2.0, 3.0, 4.0, 2.0, 2.0]);
 
-    // Mismatched shape or slice length leaves weights bit-identical.
     let before = w.clone();
     neg_set.merge_into_bf16("blocks.0.ffn.0", &mut w, 4, 2);
     assert_eq!(w, before);
@@ -684,22 +594,21 @@ fn e2e_wan_lora_negative_strength_and_bf16_mismatch_noop() -> TestResult {
 fn e2e_wan_lora_fp8_zero_cancellation_scale_fallback_and_parallel_large_matrix() -> TestResult {
     let dir = tempdir()?;
 
-    // Case 1: LoRA cancels base weight to exact zero -> new_scale must safely be 1.0 (not 0/NaN).
     let cancel_path = dir.path().join("cancel.safetensors");
-    write_safetensors(
+    write_st_entries(
         &cancel_path,
         &[
             (
                 "blocks.0.self_attn.o.lora_down.weight",
                 Dtype::F32,
                 vec![1, 4],
-                f32_le_bytes(&[1.0, 1.0, 1.0, 1.0]),
+                f32_bytes(&[1.0; 4]),
             ),
             (
                 "blocks.0.self_attn.o.lora_up.weight",
                 Dtype::F32,
                 vec![4, 1],
-                f32_le_bytes(&[-1.0, -1.0, -1.0, -1.0]),
+                f32_bytes(&[-1.0; 4]),
             ),
         ],
     )?;
@@ -714,7 +623,6 @@ fn e2e_wan_lora_fp8_zero_cancellation_scale_fallback_and_parallel_large_matrix()
     );
     assert!(merged_q.iter().all(|&b| f8e4m3_to_f32(b) == 0.0));
 
-    // Case 2: Multi-threaded large matrix (128x64, rank=4) matches exact FP32 reference.
     let (out_d, in_d, rank) = (128usize, 64usize, 4usize);
     let down: Vec<f32> = (0..(rank * in_d))
         .map(|i| ((i as f32) * 0.07).sin() * 0.25)
@@ -723,20 +631,20 @@ fn e2e_wan_lora_fp8_zero_cancellation_scale_fallback_and_parallel_large_matrix()
         .map(|i| ((i as f32) * 0.11).cos() * 0.25)
         .collect();
     let large_path = dir.path().join("large.safetensors");
-    write_safetensors(
+    write_st_entries(
         &large_path,
         &[
             (
                 "blocks.1.ffn.0.lora_down.weight",
                 Dtype::F32,
                 vec![rank, in_d],
-                f32_le_bytes(&down),
+                f32_bytes(&down),
             ),
             (
                 "blocks.1.ffn.0.lora_up.weight",
                 Dtype::F32,
                 vec![out_d, rank],
-                f32_le_bytes(&up),
+                f32_bytes(&up),
             ),
         ],
     )?;
@@ -757,8 +665,7 @@ fn e2e_wan_lora_fp8_zero_cancellation_scale_fallback_and_parallel_large_matrix()
             for r in 0..rank {
                 ref_v += 0.75 * up[o * rank + r] * down[r * in_d + i];
             }
-            let got_v = f8e4m3_to_f32(mq[o * in_d + i]) * ms;
-            max_err = max_err.max((got_v - ref_v).abs());
+            max_err = max_err.max((f8e4m3_to_f32(mq[o * in_d + i]) * ms - ref_v).abs());
         }
     }
     assert!(max_err < 0.06, "large parallel FP8 merge max_err={max_err}");
@@ -769,29 +676,29 @@ fn e2e_wan_lora_fp8_zero_cancellation_scale_fallback_and_parallel_large_matrix()
 fn e2e_preloaded_linear_read_bf16_f32_and_fp8_per_channel_from_safetensors() -> TestResult {
     let dir = tempdir()?;
     let ckpt = dir.path().join("linears.safetensors");
-    let (fp8_q, _fp8_s) = quantize_f32_to_f8e4m3_per_tensor(&[0.5; 12]);
+    let (fp8_q, _) = quantize_f32_to_f8e4m3_per_tensor(&[0.5; 12]);
     let per_ch_scales = [0.25_f32, 0.5, 1.0];
 
-    write_safetensors(
+    write_st_entries(
         &ckpt,
         &[
             (
                 "lin_bf16.weight",
                 Dtype::BF16,
                 vec![2, 4],
-                bf16_le_bytes(&[1.0; 8]),
+                bf16_bytes(&[1.0; 8]),
             ),
             (
                 "lin_bf16.bias",
                 Dtype::F32,
                 vec![2],
-                f32_le_bytes(&[0.25, -0.5]),
+                f32_bytes(&[0.25, -0.5]),
             ),
             (
                 "lin_f32.weight",
                 Dtype::F32,
                 vec![2, 3],
-                f32_le_bytes(&[0.5, 1.0, 1.5, -0.5, -1.0, -1.5]),
+                f32_bytes(&[0.5, 1.0, 1.5, -0.5, -1.0, -1.5]),
             ),
             (
                 "lin_fp8_pc.weight",
@@ -803,15 +710,13 @@ fn e2e_preloaded_linear_read_bf16_f32_and_fp8_per_channel_from_safetensors() -> 
                 "lin_fp8_pc.weight_scale",
                 Dtype::F32,
                 vec![3],
-                f32_le_bytes(&per_ch_scales),
+                f32_bytes(&per_ch_scales),
             ),
             ("lin_fp8_noscale.weight", Dtype::F8_E4M3, vec![3, 4], fp8_q),
         ],
     )?;
 
     let repo = SafetensorsRepo::open_file(&ckpt)?;
-
-    // 1. BF16 + bias
     match PreloadedLinear::read_from_repo(&repo, "lin_bf16", None)? {
         PreloadedLinear::Bf16 {
             weight_bf16,
@@ -825,8 +730,6 @@ fn e2e_preloaded_linear_read_bf16_f32_and_fp8_per_channel_from_safetensors() -> 
         }
         other => return Err(format!("expected Bf16, got {other:?}").into()),
     }
-
-    // 2. F32 -> BF16 conversion without bias
     match PreloadedLinear::read_from_repo(&repo, "lin_f32", None)? {
         PreloadedLinear::Bf16 {
             weight_bf16,
@@ -840,8 +743,6 @@ fn e2e_preloaded_linear_read_bf16_f32_and_fp8_per_channel_from_safetensors() -> 
         }
         other => return Err(format!("expected Bf16 from F32, got {other:?}").into()),
     }
-
-    // 3. Per-channel FP8 via `weight_scale` alias
     match PreloadedLinear::read_from_repo(&repo, "lin_fp8_pc", None)? {
         PreloadedLinear::Fp8 {
             raw_fp8,
@@ -858,8 +759,6 @@ fn e2e_preloaded_linear_read_bf16_f32_and_fp8_per_channel_from_safetensors() -> 
         }
         other => return Err(format!("expected Fp8 per-channel, got {other:?}").into()),
     }
-
-    // 4. FP8 without scale tensor defaults to [1.0] per-tensor
     match PreloadedLinear::read_from_repo(&repo, "lin_fp8_noscale", None)? {
         PreloadedLinear::Fp8 {
             scale_vals,
@@ -878,31 +777,25 @@ fn e2e_preloaded_linear_read_bf16_f32_and_fp8_per_channel_from_safetensors() -> 
 fn e2e_preloaded_linear_rejects_missing_weight_and_non_2d_shape() -> TestResult {
     let dir = tempdir()?;
     let ckpt = dir.path().join("bad_lin.safetensors");
-    write_safetensors(
+    write_st_entries(
         &ckpt,
         &[
-            ("w1d.weight", Dtype::F32, vec![4], f32_le_bytes(&[1.0; 4])),
+            ("w1d.weight", Dtype::F32, vec![4], f32_bytes(&[1.0; 4])),
             (
                 "w3d.weight",
                 Dtype::F32,
                 vec![2, 2, 2],
-                f32_le_bytes(&[1.0; 8]),
+                f32_bytes(&[1.0; 8]),
             ),
         ],
     )?;
     let repo = SafetensorsRepo::open_file(&ckpt)?;
-    assert!(matches!(
-        PreloadedLinear::read_from_repo(&repo, "absent", None),
-        Err(WanError::Weight(_))
-    ));
-    assert!(matches!(
-        PreloadedLinear::read_from_repo(&repo, "w1d", None),
-        Err(WanError::Weight(_))
-    ));
-    assert!(matches!(
-        PreloadedLinear::read_from_repo(&repo, "w3d", None),
-        Err(WanError::Weight(_))
-    ));
+    for prefix in ["absent", "w1d", "w3d"] {
+        assert!(matches!(
+            PreloadedLinear::read_from_repo(&repo, prefix, None),
+            Err(WanError::Weight(_))
+        ));
+    }
     Ok(())
 }
 
@@ -970,50 +863,45 @@ fn e2e_wan_conv3d_and_im2col3d_params_abi_layout_and_copy_semantics() {
 
 #[cfg(all(target_os = "macos", not(feature = "cuda")))]
 mod metal_e2e {
-    use std::sync::Arc;
-
     use half::bf16;
     use safetensors::Dtype;
     use tempfile::tempdir;
-    use tensa_core::{Backend, SafetensorsRepo, f8e4m3_to_f32, quantize_f32_to_f8e4m3_per_tensor};
-    use tensa_wan::core::{ActiveBackend, WanConv3dParams, WanError, WanGpu, WanLinear};
+    use tensa_core::{SafetensorsRepo, f8e4m3_to_f32, quantize_f32_to_f8e4m3_per_tensor};
+    use tensa_wan::core::{WanConv3dParams, WanError, WanLinear};
 
-    use super::{TestResult, f32_le_bytes, write_safetensors};
+    use super::{
+        TestResult,
+        common::{
+            ckpt::{f32_bytes, write_st_entries},
+            cpu_ref::{cpu_gelu_tanh, cpu_layernorm, cpu_sdpa},
+            gpu::open_gpu,
+        },
+    };
 
-    fn open_gpu() -> Result<WanGpu, Box<dyn std::error::Error>> {
-        let backend = Arc::new(ActiveBackend::open()?);
-        Ok(WanGpu::from_shared(backend)?)
+    fn round_bf16(vals: &[f32]) -> Vec<f32> {
+        vals.iter().map(|&v| bf16::from_f32(v).to_f32()).collect()
     }
 
     #[test]
     fn e2e_metal_wan_gpu_buffer_dma_offsets_and_zeroed_allocation() -> TestResult {
-        let gpu = open_gpu()?;
+        let (_, gpu) = open_gpu()?;
         assert!(!gpu.device_name().is_empty());
         assert!(!gpu.has_native_fp8_tensor_cores());
         assert!(!format!("{gpu:?}").is_empty());
 
-        // Zeroed buffer reads all zeros.
         let zbuf = gpu.alloc_zeroed_buffer(64)?;
         assert!(gpu.read_device_u8(&zbuf, 0, 64)?.iter().all(|&b| b == 0));
 
-        // Empty slice allocation never panics.
         let _empty = gpu.buffer_from_slice::<f32>(&[])?;
 
-        // Write and read back at non-zero byte offsets for u8, u16, f32.
-        // Note: use a host-backed buffer from `buffer_from_slice` here because Metal's
-        // `write_device_slice` currently delegates to `as_mut_bytes()` (requiring Placement::Host)
-        // rather than `write_device_bytes_at` on `Placement::Device` buffers.
         let mut buf = gpu.buffer_from_slice(&[0.0_f32; 16])?;
         let payload = [1.25_f32, -2.5, 3.75, 4.0, -0.5, 8.0];
         gpu.write_device_slice(&mut buf, &payload)?;
         gpu.sync()?;
-        let sub_f32 = gpu.read_device_f32(&buf, 8, 3)?;
-        assert_eq!(sub_f32, vec![3.75, 4.0, -0.5]);
+        assert_eq!(gpu.read_device_f32(&buf, 8, 3)?, vec![3.75, 4.0, -0.5]);
 
-        let u16_data = [0x1234u16, 0x5678, 0x9ABC, 0xDEF0];
-        let u16_buf = gpu.buffer_from_slice(&u16_data)?;
-        let sub_u16 = gpu.read_device_u16(&u16_buf, 2, 2)?;
-        assert_eq!(sub_u16, vec![0x5678, 0x9ABC]);
+        let u16_buf = gpu.buffer_from_slice(&[0x1234u16, 0x5678, 0x9ABC, 0xDEF0])?;
+        assert_eq!(gpu.read_device_u16(&u16_buf, 2, 2)?, vec![0x5678, 0x9ABC]);
 
         gpu.clear_scratch();
         Ok(())
@@ -1021,7 +909,7 @@ mod metal_e2e {
 
     #[test]
     fn e2e_metal_wan_gpu_layernorm_affine_vs_non_affine_and_zero_rows() -> TestResult {
-        let gpu = open_gpu()?;
+        let (_, gpu) = open_gpu()?;
         let (rows, d, eps) = (3usize, 16usize, 1e-6_f32);
         let x: Vec<f32> = (0..(rows * d))
             .map(|i| ((i as f32) * 0.23).sin() * 2.0 + 0.5)
@@ -1036,7 +924,6 @@ mod metal_e2e {
         let out_affine = gpu.alloc_buffer(rows * d * 2)?;
 
         let batch = gpu.begin_batch()?;
-        // Zero-row call must be a clean no-op.
         gpu.layernorm_bf16(
             &batch,
             x_buf.as_slice(),
@@ -1071,37 +958,30 @@ mod metal_e2e {
 
         let got_plain = gpu.read_bf16_as_f32(&out_plain, rows * d)?;
         let got_affine = gpu.read_bf16_as_f32(&out_affine, rows * d)?;
-        for r in 0..rows {
-            let row: Vec<f32> = x[r * d..(r + 1) * d]
-                .iter()
-                .map(|&v| bf16::from_f32(v).to_f32())
-                .collect();
-            let mean: f32 = row.iter().sum::<f32>() / (d as f32);
-            let var: f32 = row.iter().map(|&v| (v - mean).powi(2)).sum::<f32>() / (d as f32);
-            let inv = (var + eps).sqrt().recip();
-            for i in 0..d {
-                let norm = (row[i] - mean) * inv;
-                let aff = norm * w[i] + b[i];
-                assert!((got_plain[r * d + i] - norm).abs() < 3e-2);
-                assert!((got_affine[r * d + i] - aff).abs() < 3e-2);
-            }
+        let x_r = round_bf16(&x);
+        let ref_plain = cpu_layernorm(&x_r, None, None, rows, d, eps);
+        let ref_affine = cpu_layernorm(&x_r, Some(&w), Some(&b), rows, d, eps);
+        for i in 0..(rows * d) {
+            assert!((got_plain[i] - ref_plain[i]).abs() < 3e-2);
+            assert!((got_affine[i] - ref_affine[i]).abs() < 3e-2);
         }
         Ok(())
     }
 
     #[test]
     fn e2e_metal_wan_gpu_gelu_tanh_gated_gelu_and_add_bf16_odd_count() -> TestResult {
-        let gpu = open_gpu()?;
-        // Odd count (37) exercises tail handling past 4-element vector chunks.
+        let (_, gpu) = open_gpu()?;
         let n = 37usize;
         let a: Vec<f32> = (0..n).map(|i| (i as f32 - 18.0) * 0.15).collect();
         let b: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.21).cos()).collect();
 
         let a_buf = gpu.buffer_from_f32_as_bf16(&a)?;
         let b_buf = gpu.buffer_from_f32_as_bf16(&b)?;
-        let gelu_out = gpu.alloc_buffer(n * 2)?;
-        let gated_out = gpu.alloc_buffer(n * 2)?;
-        let add_out = gpu.alloc_buffer(n * 2)?;
+        let (gelu_out, gated_out, add_out) = (
+            gpu.alloc_buffer(n * 2)?,
+            gpu.alloc_buffer(n * 2)?,
+            gpu.alloc_buffer(n * 2)?,
+        );
 
         let batch = gpu.begin_batch()?;
         gpu.gelu_tanh_bf16(&batch, a_buf.as_slice(), gelu_out.as_slice(), n)?;
@@ -1121,25 +1001,24 @@ mod metal_e2e {
         )?;
         batch.commit_and_wait()?;
 
-        let got_g = gpu.read_bf16_as_f32(&gelu_out, n)?;
-        let got_gg = gpu.read_bf16_as_f32(&gated_out, n)?;
-        let got_a = gpu.read_bf16_as_f32(&add_out, n)?;
-
-        let k = (2.0_f32 / std::f32::consts::PI).sqrt();
+        let (got_g, got_gg, got_a) = (
+            gpu.read_bf16_as_f32(&gelu_out, n)?,
+            gpu.read_bf16_as_f32(&gated_out, n)?,
+            gpu.read_bf16_as_f32(&add_out, n)?,
+        );
+        let (ar, br) = (round_bf16(&a), round_bf16(&b));
+        let ref_g = cpu_gelu_tanh(&ar);
         for i in 0..n {
-            let av = bf16::from_f32(a[i]).to_f32();
-            let bv = bf16::from_f32(b[i]).to_f32();
-            let g = 0.5 * av * (1.0 + (k * (av + 0.044_715 * av * av * av)).tanh());
-            assert!((got_g[i] - g).abs() < 3e-2);
-            assert!((got_gg[i] - g * bv).abs() < 3e-2);
-            assert!((got_a[i] - (av + bv)).abs() < 3e-2);
+            assert!((got_g[i] - ref_g[i]).abs() < 3e-2);
+            assert!((got_gg[i] - ref_g[i] * br[i]).abs() < 3e-2);
+            assert!((got_a[i] - (ar[i] + br[i])).abs() < 3e-2);
         }
         Ok(())
     }
 
     #[test]
     fn e2e_metal_wan_gpu_sdpa_masked_rel_bias_and_head_dim_guard() -> TestResult {
-        let gpu = open_gpu()?;
+        let (_, gpu) = open_gpu()?;
         let (lq, lk, nh, hd) = (4usize, 6usize, 2usize, 16usize);
         let scale = (hd as f32).sqrt().recip();
 
@@ -1152,7 +1031,6 @@ mod metal_e2e {
         let v: Vec<f32> = (0..(lk * nh * hd))
             .map(|i| ((i as f32) * 0.09).sin() * 0.8)
             .collect();
-        // Mask out keys 4 and 5 (<= 0.0 = masked, > 0.0 = active; kernel expects f32 mask).
         let key_mask = [1.0_f32, 1.0, 1.0, 1.0, 0.0, 0.0];
         let rel_bias: Vec<f32> = (0..(nh * lq * lk))
             .map(|i| ((i as f32) * 0.05).cos() * 0.3)
@@ -1166,23 +1044,23 @@ mod metal_e2e {
         let out_buf = gpu.alloc_buffer(lq * nh * hd * 2)?;
 
         let batch = gpu.begin_batch()?;
-        // Reject head_dim > 128.
-        let bad = gpu.sdpa_bf16(
-            &batch,
-            q_buf.as_slice(),
-            k_buf.as_slice(),
-            v_buf.as_slice(),
-            None,
-            None,
-            out_buf.as_slice(),
-            lq,
-            lk,
-            nh,
-            144,
-            scale,
-        );
-        assert!(matches!(bad, Err(WanError::InvalidInput(_))));
-
+        assert!(matches!(
+            gpu.sdpa_bf16(
+                &batch,
+                q_buf.as_slice(),
+                k_buf.as_slice(),
+                v_buf.as_slice(),
+                None,
+                None,
+                out_buf.as_slice(),
+                lq,
+                lk,
+                nh,
+                144,
+                scale,
+            ),
+            Err(WanError::InvalidInput(_))
+        ));
         gpu.sdpa_bf16(
             &batch,
             q_buf.as_slice(),
@@ -1200,54 +1078,32 @@ mod metal_e2e {
         batch.commit_and_wait()?;
 
         let got = gpu.read_bf16_as_f32(&out_buf, lq * nh * hd)?;
-        // Verify against CPU masked + rel_bias SDPA reference.
-        for qi in 0..lq {
-            for h in 0..nh {
-                let mut scores = vec![f32::NEG_INFINITY; lk];
-                let mut mx = f32::NEG_INFINITY;
-                for ki in 0..lk {
-                    if key_mask[ki] <= 0.0 {
-                        continue;
-                    }
-                    let mut dot = 0.0_f32;
-                    for d in 0..hd {
-                        dot += bf16::from_f32(q[(qi * nh + h) * hd + d]).to_f32()
-                            * bf16::from_f32(k[(ki * nh + h) * hd + d]).to_f32();
-                    }
-                    let s = dot * scale + rel_bias[(h * lq + qi) * lk + ki];
-                    scores[ki] = s;
-                    mx = mx.max(s);
-                }
-                let mut denom = 0.0_f32;
-                let mut probs = vec![0.0_f32; lk];
-                for ki in 0..lk {
-                    if key_mask[ki] > 0.0 {
-                        probs[ki] = (scores[ki] - mx).exp();
-                        denom += probs[ki];
-                    }
-                }
-                for d in 0..hd {
-                    let mut acc = 0.0_f32;
-                    for ki in 0..lk {
-                        acc += (probs[ki] / denom)
-                            * bf16::from_f32(v[(ki * nh + h) * hd + d]).to_f32();
-                    }
-                    assert!(
-                        (got[(qi * nh + h) * hd + d] - acc).abs() < 3e-2,
-                        "masked SDPA mismatch at q={qi}, h={h}, d={d}"
-                    );
-                }
-            }
+        let want = cpu_sdpa(
+            &round_bf16(&q),
+            &round_bf16(&k),
+            &round_bf16(&v),
+            Some(&key_mask),
+            Some(&rel_bias),
+            lq,
+            lk,
+            nh,
+            hd,
+            scale,
+        );
+        for (idx, (&g, &w)) in got.iter().zip(&want).enumerate() {
+            assert!(
+                (g - w).abs() < 3e-2,
+                "masked SDPA mismatch at idx={idx}: got={g}, want={w}"
+            );
         }
         Ok(())
     }
 
     #[test]
     fn e2e_metal_wan_gpu_vae_f32_kernels_rmsnorm_silu_add_upsample2d() -> TestResult {
-        let gpu = open_gpu()?;
+        let (_, gpu) = open_gpu()?;
         let (c, t, h, w) = (4usize, 2usize, 3usize, 3usize);
-        let spatial = t * h * w;
-        let total = c * spatial;
+        let (spatial, total) = (t * h * w, c * t * h * w);
 
         let x: Vec<f32> = (0..total)
             .map(|i| ((i as f32) * 0.19).sin() * 1.5)
@@ -1255,13 +1111,17 @@ mod metal_e2e {
         let gamma: Vec<f32> = (0..c).map(|ci| 0.7 + (ci as f32) * 0.2).collect();
         let y: Vec<f32> = (0..total).map(|i| ((i as f32) * 0.11).cos()).collect();
 
-        let x_buf = gpu.buffer_from_slice(&x)?;
-        let g_buf = gpu.buffer_from_slice(&gamma)?;
-        let y_buf = gpu.buffer_from_slice(&y)?;
-        let rms_out = gpu.alloc_buffer(total * 4)?;
-        let silu_out = gpu.alloc_buffer(total * 4)?;
-        let add_out = gpu.alloc_buffer(total * 4)?;
-        let up_out = gpu.alloc_buffer(c * t * (2 * h) * (2 * w) * 4)?;
+        let (x_buf, g_buf, y_buf) = (
+            gpu.buffer_from_slice(&x)?,
+            gpu.buffer_from_slice(&gamma)?,
+            gpu.buffer_from_slice(&y)?,
+        );
+        let (rms_out, silu_out, add_out, up_out) = (
+            gpu.alloc_buffer(total * 4)?,
+            gpu.alloc_buffer(total * 4)?,
+            gpu.alloc_buffer(total * 4)?,
+            gpu.alloc_buffer(c * t * (2 * h) * (2 * w) * 4)?,
+        );
 
         let batch = gpu.begin_batch()?;
         gpu.vae_rmsnorm_f32(
@@ -1289,34 +1149,26 @@ mod metal_e2e {
         let got_add = gpu.read_device_f32(&add_out, 0, total)?;
         let got_up = gpu.read_device_f32(&up_out, 0, c * t * 2 * h * 2 * w)?;
 
-        // Check channel-first RMSNorm, SiLU, Add, and 2x nearest upsample.
         for s in 0..spatial {
-            let ms: f32 = (0..c)
-                .map(|ci| {
-                    let v = x[ci * spatial + s];
-                    v * v
-                })
-                .sum::<f32>()
-                / (c as f32);
+            let ms: f32 = (0..c).map(|ci| x[ci * spatial + s].powi(2)).sum::<f32>() / (c as f32);
             let inv = (ms + 1e-6).sqrt().recip();
             for (ci, &g) in gamma.iter().enumerate() {
                 let idx = ci * spatial + s;
-                let want = x[idx] * inv * g;
-                assert!((got_rms[idx] - want).abs() < 1e-4);
+                assert!((got_rms[idx] - x[idx] * inv * g).abs() < 1e-4);
             }
         }
         for i in 0..total {
-            let want_silu = x[i] / (1.0 + (-x[i]).exp());
-            assert!((got_silu[i] - want_silu).abs() < 1e-4);
+            assert!((got_silu[i] - x[i] / (1.0 + (-x[i]).exp())).abs() < 1e-4);
             assert!((got_add[i] - (x[i] + y[i])).abs() < 1e-5);
         }
         for ci in 0..c {
             for ti in 0..t {
                 for yi in 0..(2 * h) {
                     for xi in 0..(2 * w) {
-                        let dst = ((ci * t + ti) * (2 * h) + yi) * (2 * w) + xi;
-                        let src = ((ci * t + ti) * h + (yi / 2)) * w + (xi / 2);
-                        assert_eq!(got_up[dst], x[src]);
+                        assert_eq!(
+                            got_up[((ci * t + ti) * (2 * h) + yi) * (2 * w) + xi],
+                            x[((ci * t + ti) * h + (yi / 2)) * w + (xi / 2)]
+                        );
                     }
                 }
             }
@@ -1326,9 +1178,8 @@ mod metal_e2e {
 
     #[test]
     fn e2e_metal_wan_gpu_vae_conv3d_causal_f32_with_cache_and_bias_toggle() -> TestResult {
-        let gpu = open_gpu()?;
-        let (c_in, c_out, t_in, h, w) = (2usize, 3usize, 2usize, 3usize, 3usize);
-        let cache_t = 1usize;
+        let (_, gpu) = open_gpu()?;
+        let (c_in, c_out, t_in, h, w, cache_t) = (2usize, 3usize, 2usize, 3usize, 3usize, 1usize);
 
         let x: Vec<f32> = (0..(c_in * t_in * h * w))
             .map(|i| ((i as f32) * 0.25).sin())
@@ -1341,10 +1192,12 @@ mod metal_e2e {
             .collect();
         let bias = [0.25_f32, -0.5, 0.75];
 
-        let x_buf = gpu.buffer_from_slice(&x)?;
-        let c_buf = gpu.buffer_from_slice(&cache)?;
-        let w_buf = gpu.buffer_from_slice(&weight)?;
-        let b_buf = gpu.buffer_from_slice(&bias)?;
+        let (x_buf, c_buf, w_buf, b_buf) = (
+            gpu.buffer_from_slice(&x)?,
+            gpu.buffer_from_slice(&cache)?,
+            gpu.buffer_from_slice(&weight)?,
+            gpu.buffer_from_slice(&bias)?,
+        );
         let out_with_bias = gpu.alloc_buffer(c_out * t_in * h * w * 4)?;
         let out_no_bias = gpu.alloc_buffer(c_out * t_in * h * w * 4)?;
 
@@ -1369,7 +1222,6 @@ mod metal_e2e {
             cache_t: cache_t as u32,
             has_bias: 1,
         };
-
         let batch = gpu.begin_batch()?;
         gpu.vae_conv3d_causal_f32(
             &batch,
@@ -1394,7 +1246,6 @@ mod metal_e2e {
 
         let got_wb = gpu.read_device_f32(&out_with_bias, 0, c_out * t_in * h * w)?;
         let got_nb = gpu.read_device_f32(&out_no_bias, 0, c_out * t_in * h * w)?;
-        // Difference between has_bias=1 and has_bias=0 must equal exact channel bias!
         for (oc, &b_val) in bias.iter().enumerate() {
             for s in 0..(t_in * h * w) {
                 let idx = oc * t_in * h * w + s;
@@ -1409,7 +1260,7 @@ mod metal_e2e {
 
     #[test]
     fn e2e_metal_wan_gpu_copy_u16_tail_lengths_and_vae_attn_guard() -> TestResult {
-        let gpu = open_gpu()?;
+        let (_, gpu) = open_gpu()?;
         for count in [0usize, 1, 7, 19, 128] {
             let src_data: Vec<u16> = (0..count)
                 .map(|i| (i as u16).wrapping_mul(37) ^ 0xA55A)
@@ -1420,26 +1271,25 @@ mod metal_e2e {
             gpu.copy_u16(&batch, src.as_slice(), dst.as_slice(), count)?;
             batch.commit_and_wait()?;
             if count > 0 {
-                let got = gpu.read_device_u16(&dst, 0, count)?;
-                assert_eq!(got, src_data);
+                assert_eq!(gpu.read_device_u16(&dst, 0, count)?, src_data);
             }
         }
 
-        // vae_attn_bf16 rejects c_dim > 1024 and treats hw == 0 as no-op.
         let dummy = gpu.alloc_buffer(64)?;
         let batch = gpu.begin_batch()?;
         gpu.vae_attn_bf16(&batch, dummy.as_slice(), dummy.as_slice(), 0, 64)?;
-        let err = gpu.vae_attn_bf16(&batch, dummy.as_slice(), dummy.as_slice(), 4, 1025);
-        assert!(matches!(err, Err(WanError::InvalidInput(_))));
+        assert!(matches!(
+            gpu.vae_attn_bf16(&batch, dummy.as_slice(), dummy.as_slice(), 4, 1025),
+            Err(WanError::InvalidInput(_))
+        ));
         batch.commit_and_wait()?;
         Ok(())
     }
 
     #[test]
     fn e2e_metal_wan_linear_bf16_fp8_per_channel_load_and_shape_guards() -> TestResult {
-        let gpu = open_gpu()?;
+        let (_, gpu) = open_gpu()?;
 
-        // Shape mismatch errors on synthetic constructors.
         assert!(matches!(
             WanLinear::from_f32_as_fp8(&gpu, &[0.0; 5], None, 2, 4),
             Err(WanError::InvalidInput(_))
@@ -1455,7 +1305,6 @@ mod metal_e2e {
         assert_eq!((fp8_lin.out_features(), fp8_lin.in_features()), (4, 8));
         assert!(bf16_lin.memory_bytes() > 0 && fp8_lin.memory_bytes() > 0);
 
-        // Load a per-channel FP8 linear from safetensors and verify GPU output matches CPU!
         let (out_f, in_f, m) = (8usize, 16usize, 2usize);
         let base_w: Vec<f32> = (0..(out_f * in_f))
             .map(|i| ((i as f32) * 0.17).sin() * 0.4)
@@ -1465,7 +1314,7 @@ mod metal_e2e {
 
         let dir = tempdir()?;
         let ckpt = dir.path().join("pc_fp8.safetensors");
-        write_safetensors(
+        write_st_entries(
             &ckpt,
             &[
                 (
@@ -1478,7 +1327,7 @@ mod metal_e2e {
                     "proj.weight_scale",
                     Dtype::F32,
                     vec![out_f],
-                    f32_le_bytes(&ch_scales),
+                    f32_bytes(&ch_scales),
                 ),
             ],
         )?;
@@ -1502,7 +1351,6 @@ mod metal_e2e {
                     acc += bf16::from_f32(x[r * in_f + k]).to_f32()
                         * (f8e4m3_to_f32(q_bytes[o * in_f + k]) * ch_scales[o]);
                 }
-                // BF16 has 7 mantissa bits (~0.8% relative precision, ULP=0.125 around 27.0).
                 let tol = acc.abs() * 1e-2 + 4e-2;
                 assert!(
                     (got[r * out_f + o] - acc).abs() <= tol,

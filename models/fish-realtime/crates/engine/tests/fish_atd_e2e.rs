@@ -10,97 +10,17 @@
 #![warn(rust_2024_compatibility, missing_docs, missing_debug_implementations)]
 #![allow(clippy::disallowed_methods)]
 
+mod common;
+
 use std::collections::HashSet;
 
-use tensa_fish_realtime::{
-    atd::{
-        ALL_TURN_TOKENS, AggregatorParams, AtdRopeParams, AtdSessionOptions, CHUNK_TOKENS,
-        ChunkResult, DecodeDefaults, EVENT_TOKENS, FishAtdConfig, FishAtdError, FishAtdTextConfig,
-        HARD_RESET_CHUNKS, RESET_QUIET_CHUNKS, SOFT_RESET_CHUNKS, SessionReset, SessionResetPolicy,
-        StateTokenIds, TurnDetectionConfig, TurnStateMachine, TurnToken, TwoChunkAggregator,
-    },
-    audio_encoder::{FishAudioEncoderConfig, MelCalibration},
+use common::{TestResult, ckpt::compact_atd_config, probs_with};
+use tensa_fish_realtime::atd::{
+    ALL_TURN_TOKENS, AggregatorParams, AtdSessionOptions, CHUNK_TOKENS, ChunkResult,
+    DecodeDefaults, EVENT_TOKENS, FishAtdConfig, FishAtdError, HARD_RESET_CHUNKS,
+    RESET_QUIET_CHUNKS, SOFT_RESET_CHUNKS, SessionReset, SessionResetPolicy, TurnStateMachine,
+    TurnToken, TwoChunkAggregator,
 };
-
-type TestResult = Result<(), Box<dyn std::error::Error>>;
-
-fn probs_with(entries: &[(TurnToken, f32)]) -> [f32; 8] {
-    let mut p = [0.0_f32; 8];
-    for &(tok, val) in entries {
-        p[tok.index()] = val;
-    }
-    p
-}
-
-fn valid_compact_atd_config() -> FishAtdConfig {
-    FishAtdConfig {
-        audio_encoder_config: FishAudioEncoderConfig {
-            num_mel_bins: 128,
-            d_model: 128,
-            encoder_layers: 1,
-            encoder_attention_heads: 2,
-            encoder_ffn_dim: 256,
-            downsample_hidden_size: 8,
-            output_dim: 256,
-            proj_hidden_dim: Some(128),
-            n_window: 50,
-            n_window_infer: 800,
-            max_source_positions: 4096,
-            pe_mode: "rope".to_owned(),
-            rope_base: 10_000,
-            attention_segment_mode: "sample".to_owned(),
-            attention_window_size: Some([255, 0]),
-            first_layer_attention_window_size: None,
-            conv_block_limit: 500,
-            scale_embedding: false,
-        },
-        text_config: FishAtdTextConfig {
-            hidden_size: 256,
-            intermediate_size: 512,
-            num_hidden_layers: 2,
-            num_attention_heads: 4,
-            num_key_value_heads: 2,
-            head_dim: 256,
-            vocab_size: 32,
-            layer_types: vec!["linear_attention".to_owned(), "full_attention".to_owned()],
-            linear_num_key_heads: 2,
-            linear_num_value_heads: 4,
-            linear_key_head_dim: 128,
-            linear_value_head_dim: 128,
-            linear_conv_kernel_dim: 4,
-            attn_output_gate: true,
-            layernorm_zero_centered_gamma: true,
-            use_qk_norm: true,
-            rms_norm_eps: 1e-6,
-            rope_parameters: AtdRopeParams::default(),
-            tie_word_embeddings: true,
-        },
-        turn_detection: TurnDetectionConfig {
-            chunk_duration_sec: 0.32,
-            tokens_per_chunk: 8,
-            audio_slots_per_chunk: 4,
-            chunk_frames: 300,
-            chunk_encoder_frames: [35, 39],
-            preroll_chunks: 4,
-            max_chunks: 64,
-            turn_token_ids: (0..8).collect(),
-            state_token_ids: StateTokenIds {
-                playing: 10,
-                idle: 11,
-            },
-            turn_slot_token_id: 12,
-            audio_start_token_id: 13,
-            audio_end_token_id: 14,
-            audio_pad_token_id: 15,
-            mel_calibration: MelCalibration::default(),
-            decode_defaults: DecodeDefaults {
-                soft_reset_chunks: 20,
-                hard_reset_chunks: 64,
-                ..DecodeDefaults::default()
-            },
-        },
-    }
-}
 
 // ============================================================================
 // A. TurnToken Taxonomy & FishAtdConfig Validation (3)
@@ -179,7 +99,7 @@ fn e2e_atd_config_serde_defaults_and_exhaustive_validation() -> TestResult {
     std::fs::write(dir.path().join("config.json"), "{corrupt")?;
     assert!(FishAtdConfig::load_from_dir(dir.path()).is_err());
 
-    let base = valid_compact_atd_config();
+    let base = compact_atd_config();
     std::fs::write(
         dir.path().join("config.json"),
         serde_json::to_string_pretty(&base)?,
@@ -956,303 +876,20 @@ fn e2e_atd_session_options_and_chunk_result_serde_roundtrip() -> TestResult {
 
 #[cfg(all(target_os = "macos", not(feature = "cuda")))]
 mod metal_e2e {
-    use std::{collections::BTreeMap, sync::Arc};
+    use std::sync::Arc;
 
-    use half::bf16;
-    use safetensors::{Dtype, tensor::TensorView};
-    use tempfile::TempDir;
     use tensa_fish_realtime::{
-        atd::{AtdSessionOptions, AtdStreamingSession, FishAtdError, FishAtdModel, TurnToken},
+        atd::{AtdSessionOptions, AtdStreamingSession, FishAtdError, TurnToken},
         audio_encoder::{CHUNK_OVERHANG_SAMPLES, CHUNK_SAMPLES},
     };
-    use tensa_metal::MetalContext;
 
-    type TestResult = Result<(), Box<dyn std::error::Error>>;
-
-    fn bf16_bytes(count: usize, seed: f32) -> Vec<u8> {
-        let mut out = Vec::with_capacity(count * 2);
-        for i in 0..count {
-            let v = (((i as f32) * 0.017 + seed).sin()) * 0.025;
-            out.extend_from_slice(&bf16::from_f32(v).to_le_bytes());
-        }
-        out
-    }
-
-    fn f32_bytes(count: usize, val: f32) -> Vec<u8> {
-        let mut out = Vec::with_capacity(count * 4);
-        for _ in 0..count {
-            out.extend_from_slice(&val.to_le_bytes());
-        }
-        out
-    }
-
-    fn build_synthetic_atd_checkpoint() -> Result<TempDir, Box<dyn std::error::Error>> {
-        let dir = tempfile::tempdir()?;
-        let cfg = super::valid_compact_atd_config();
-        std::fs::write(
-            dir.path().join("config.json"),
-            serde_json::to_string_pretty(&cfg)?,
-        )?;
-
-        let d_model = cfg.audio_encoder_config.d_model;
-        let ds = cfg.audio_encoder_config.downsample_hidden_size;
-        let conv_out_in = cfg.audio_encoder_config.conv_out_in_dim();
-        let hidden_size = cfg.text_config.hidden_size;
-        let intermediate_size = cfg.text_config.intermediate_size;
-        let vocab_size = cfg.text_config.vocab_size;
-
-        let mut storage: BTreeMap<String, (Dtype, Vec<usize>, Vec<u8>)> = BTreeMap::new();
-        let mut add_bf16 = |name: &str, shape: Vec<usize>, seed: f32| {
-            let elems: usize = shape.iter().product();
-            storage.insert(
-                name.to_owned(),
-                (Dtype::BF16, shape, bf16_bytes(elems, seed)),
-            );
-        };
-
-        // Audio encoder weights.
-        add_bf16("audio_encoder.conv2d1.weight", vec![ds, 1, 3, 3], 0.1);
-        add_bf16("audio_encoder.conv2d1.bias", vec![ds], 0.2);
-        add_bf16("audio_encoder.conv2d2.weight", vec![ds, ds, 3, 3], 0.3);
-        add_bf16("audio_encoder.conv2d2.bias", vec![ds], 0.4);
-        add_bf16("audio_encoder.conv2d3.weight", vec![ds, ds, 3, 3], 0.5);
-        add_bf16("audio_encoder.conv2d3.bias", vec![ds], 0.6);
-        add_bf16(
-            "audio_encoder.conv_out.weight",
-            vec![d_model, conv_out_in],
-            0.7,
-        );
-        add_bf16(
-            "audio_encoder.layers.0.self_attn_layer_norm.weight",
-            vec![d_model],
-            0.8,
-        );
-        add_bf16(
-            "audio_encoder.layers.0.self_attn_layer_norm.bias",
-            vec![d_model],
-            0.9,
-        );
-        add_bf16(
-            "audio_encoder.layers.0.self_attn.q_proj.weight",
-            vec![d_model, d_model],
-            1.0,
-        );
-        add_bf16(
-            "audio_encoder.layers.0.self_attn.q_proj.bias",
-            vec![d_model],
-            1.1,
-        );
-        add_bf16(
-            "audio_encoder.layers.0.self_attn.k_proj.weight",
-            vec![d_model, d_model],
-            1.2,
-        );
-        add_bf16(
-            "audio_encoder.layers.0.self_attn.k_proj.bias",
-            vec![d_model],
-            1.3,
-        );
-        add_bf16(
-            "audio_encoder.layers.0.self_attn.v_proj.weight",
-            vec![d_model, d_model],
-            1.4,
-        );
-        add_bf16(
-            "audio_encoder.layers.0.self_attn.v_proj.bias",
-            vec![d_model],
-            1.5,
-        );
-        add_bf16(
-            "audio_encoder.layers.0.self_attn.out_proj.weight",
-            vec![d_model, d_model],
-            1.6,
-        );
-        add_bf16(
-            "audio_encoder.layers.0.self_attn.out_proj.bias",
-            vec![d_model],
-            1.7,
-        );
-        add_bf16(
-            "audio_encoder.layers.0.final_layer_norm.weight",
-            vec![d_model],
-            1.8,
-        );
-        add_bf16(
-            "audio_encoder.layers.0.final_layer_norm.bias",
-            vec![d_model],
-            1.9,
-        );
-        add_bf16("audio_encoder.layers.0.fc1.weight", vec![256, d_model], 2.0);
-        add_bf16("audio_encoder.layers.0.fc1.bias", vec![256], 2.1);
-        add_bf16("audio_encoder.layers.0.fc2.weight", vec![d_model, 256], 2.2);
-        add_bf16("audio_encoder.layers.0.fc2.bias", vec![d_model], 2.3);
-        add_bf16("audio_encoder.ln_post.weight", vec![d_model], 2.4);
-        add_bf16("audio_encoder.ln_post.bias", vec![d_model], 2.5);
-        add_bf16("audio_encoder.proj1.weight", vec![d_model, d_model], 2.6);
-        add_bf16("audio_encoder.proj1.bias", vec![d_model], 2.7);
-        add_bf16(
-            "audio_encoder.proj2.weight",
-            vec![hidden_size, d_model],
-            2.8,
-        );
-        add_bf16("audio_encoder.proj2.bias", vec![hidden_size], 2.9);
-
-        // Language model backbone weights.
-        add_bf16(
-            "model.language_model.embed_tokens.weight",
-            vec![vocab_size, hidden_size],
-            3.0,
-        );
-        add_bf16("model.language_model.norm.weight", vec![hidden_size], 3.1);
-
-        let qkv_dim = (2 * 2 + 4) * 128;
-        let z_dim = 4 * 128;
-        add_bf16(
-            "model.language_model.layers.0.input_layernorm.weight",
-            vec![hidden_size],
-            3.2,
-        );
-        add_bf16(
-            "model.language_model.layers.0.linear_attn.in_proj_qkv.weight",
-            vec![qkv_dim, hidden_size],
-            3.3,
-        );
-        add_bf16(
-            "model.language_model.layers.0.linear_attn.in_proj_z.weight",
-            vec![z_dim, hidden_size],
-            3.4,
-        );
-        add_bf16(
-            "model.language_model.layers.0.linear_attn.in_proj_b.weight",
-            vec![4, hidden_size],
-            3.5,
-        );
-        add_bf16(
-            "model.language_model.layers.0.linear_attn.in_proj_a.weight",
-            vec![4, hidden_size],
-            3.6,
-        );
-        add_bf16(
-            "model.language_model.layers.0.linear_attn.conv1d.weight",
-            vec![qkv_dim, 1, 4],
-            3.7,
-        );
-        add_bf16(
-            "model.language_model.layers.0.linear_attn.dt_bias",
-            vec![4],
-            3.8,
-        );
-        add_bf16(
-            "model.language_model.layers.0.linear_attn.norm.weight",
-            vec![128],
-            3.9,
-        );
-        add_bf16(
-            "model.language_model.layers.0.linear_attn.out_proj.weight",
-            vec![hidden_size, z_dim],
-            4.0,
-        );
-        add_bf16(
-            "model.language_model.layers.0.post_attention_layernorm.weight",
-            vec![hidden_size],
-            4.1,
-        );
-        add_bf16(
-            "model.language_model.layers.0.mlp.gate_proj.weight",
-            vec![intermediate_size, hidden_size],
-            4.2,
-        );
-        add_bf16(
-            "model.language_model.layers.0.mlp.up_proj.weight",
-            vec![intermediate_size, hidden_size],
-            4.3,
-        );
-        add_bf16(
-            "model.language_model.layers.0.mlp.down_proj.weight",
-            vec![hidden_size, intermediate_size],
-            4.4,
-        );
-
-        // Layer 1: GQA + Dense MLP.
-        add_bf16(
-            "model.language_model.layers.1.input_layernorm.weight",
-            vec![hidden_size],
-            4.5,
-        );
-        add_bf16(
-            "model.language_model.layers.1.self_attn.q_proj.weight",
-            vec![4 * 256 * 2, hidden_size],
-            4.6,
-        );
-        add_bf16(
-            "model.language_model.layers.1.self_attn.k_proj.weight",
-            vec![2 * 256, hidden_size],
-            4.7,
-        );
-        add_bf16(
-            "model.language_model.layers.1.self_attn.v_proj.weight",
-            vec![2 * 256, hidden_size],
-            4.8,
-        );
-        add_bf16(
-            "model.language_model.layers.1.self_attn.q_norm.weight",
-            vec![256],
-            4.9,
-        );
-        add_bf16(
-            "model.language_model.layers.1.self_attn.k_norm.weight",
-            vec![256],
-            5.0,
-        );
-        add_bf16(
-            "model.language_model.layers.1.self_attn.o_proj.weight",
-            vec![hidden_size, 4 * 256],
-            5.1,
-        );
-        add_bf16(
-            "model.language_model.layers.1.post_attention_layernorm.weight",
-            vec![hidden_size],
-            5.2,
-        );
-        add_bf16(
-            "model.language_model.layers.1.mlp.gate_proj.weight",
-            vec![intermediate_size, hidden_size],
-            5.3,
-        );
-        add_bf16(
-            "model.language_model.layers.1.mlp.up_proj.weight",
-            vec![intermediate_size, hidden_size],
-            5.4,
-        );
-        add_bf16(
-            "model.language_model.layers.1.mlp.down_proj.weight",
-            vec![hidden_size, intermediate_size],
-            5.5,
-        );
-        storage.insert(
-            "model.language_model.layers.0.linear_attn.A_log".to_owned(),
-            (Dtype::F32, vec![4], f32_bytes(4, 0.0)),
-        );
-
-        let views: BTreeMap<String, TensorView<'_>> = storage
-            .iter()
-            .map(|(k, (dt, shape, bytes))| {
-                let tv = TensorView::new(*dt, shape.clone(), bytes)
-                    .unwrap_or_else(|e| panic!("view {k}: {e}"));
-                (k.clone(), tv)
-            })
-            .collect();
-        safetensors::serialize_to_file(&views, None, &dir.path().join("model.safetensors"))?;
-        Ok(dir)
-    }
-
-    type LoadedAtdModel = (TempDir, Arc<FishAtdModel<MetalContext>>);
+    use super::common::{
+        TestResult,
+        metal::{LoadedAtdModel, load_synthetic_atd_model},
+    };
 
     fn load_model() -> Result<LoadedAtdModel, Box<dyn std::error::Error>> {
-        let dir = build_synthetic_atd_checkpoint()?;
-        let dev = Arc::new(MetalContext::new()?);
-        let model = Arc::new(FishAtdModel::load(dev, dir.path())?);
-        Ok((dir, model))
+        load_synthetic_atd_model(true)
     }
 
     #[test]

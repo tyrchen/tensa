@@ -19,6 +19,8 @@
 #![warn(rust_2024_compatibility, missing_docs, missing_debug_implementations)]
 #![allow(clippy::disallowed_methods)]
 
+mod common;
+
 use std::{
     collections::{BTreeMap, HashSet},
     io::Cursor,
@@ -28,6 +30,10 @@ use std::{
     thread,
 };
 
+use common::{
+    TestResult, estimate_dominant_hz as estimate_hz, make_sine_wav_bytes, rms, synth_sine,
+    voice_input,
+};
 use hound::{SampleFormat, WavSpec, WavWriter};
 use tensa_voxcpm::core::{
     BUILTIN_PRESETS, ClipId, ClipQuality, DEFAULT_MODEL_REPO, DEFAULT_TRAINING_PROMPTS,
@@ -46,42 +52,6 @@ use tensa_voxcpm::core::{
     text::{chunk_text, normalize_text},
     tokenizer::VoxCpmTokenizer,
 };
-
-type TestResult = Result<(), Box<dyn std::error::Error>>;
-
-fn synth_sine(sample_rate: u32, freq_hz: f32, secs: f32, amp: f32) -> Vec<f32> {
-    let n = (sample_rate as f32 * secs).round() as usize;
-    (0..n)
-        .map(|i| {
-            let t = (i as f32) / (sample_rate as f32);
-            (2.0 * std::f32::consts::PI * freq_hz * t).sin() * amp
-        })
-        .collect()
-}
-
-fn estimate_hz(samples: &[f32], sample_rate: u32) -> f32 {
-    if samples.len() < 8 {
-        return 0.0;
-    }
-    let start = samples.len() / 5;
-    let end = samples.len() * 4 / 5;
-    let slice = &samples[start..end];
-    let mut crossings = 0usize;
-    for pair in slice.windows(2) {
-        if pair[0] <= 0.0 && pair[1] > 0.0 {
-            crossings += 1;
-        }
-    }
-    (crossings as f32) * (sample_rate as f32) / (slice.len().max(1) as f32)
-}
-
-fn rms(samples: &[f32]) -> f32 {
-    if samples.is_empty() {
-        return 0.0;
-    }
-    let sum_sq: f64 = samples.iter().map(|&s| f64::from(s) * f64::from(s)).sum();
-    (sum_sq / (samples.len() as f64)).sqrt() as f32
-}
 
 // ============================================================================
 // 1. Deep Bilingual Text Normalization, Chunking & Tokenizer (7 tests)
@@ -705,13 +675,10 @@ fn deep_voice_store_concurrent_multithread_saves_reads_and_deletes() -> TestResu
         handles.push(thread::spawn(move || -> Result<(), VoxCpmError> {
             let vn = VoiceName::parse(&format!("voice_t{tid}"))?;
             let _ = s.save(SaveVoiceInput {
-                name: vn.clone(),
                 description: Some(format!("Thread {tid}")),
                 instruct: Some("clear studio voice".into()),
                 ref_wav_bytes: Some((*w).clone()),
-                prompt_wav_bytes: None,
-                prompt_text: None,
-                trim_silence_vad: true,
+                ..voice_input(vn.clone())
             })?;
             let (vp, inst) = s.load_for_synthesis(&vn)?;
             assert!(vp.is_some());
@@ -764,13 +731,8 @@ fn deep_voice_store_stereo_float_normalization_overwrite_cleanup_and_missing() -
 
     // Save as ref audio -> stored on disk normalized to 16-bit mono PCM.
     let saved = store.save(SaveVoiceInput {
-        name: name.clone(),
-        description: None,
-        instruct: None,
         ref_wav_bytes: Some(stereo_wav.clone()),
-        prompt_wav_bytes: None,
-        prompt_text: None,
-        trim_silence_vad: true,
+        ..voice_input(name.clone())
     })?;
     assert!(saved.has_ref_audio);
     assert!((saved.ref_duration_secs.ok_or("ref dur")? - 0.5).abs() < 0.01);
@@ -782,13 +744,10 @@ fn deep_voice_store_stereo_float_normalization_overwrite_cleanup_and_missing() -
 
     // Overwrite as prompt-only -> stale ref.wav must be removed!
     let updated = store.save(SaveVoiceInput {
-        name: name.clone(),
-        description: None,
-        instruct: None,
-        ref_wav_bytes: None,
         prompt_wav_bytes: Some(stereo_wav),
         prompt_text: Some("Continuation transcript.".into()),
         trim_silence_vad: false,
+        ..voice_input(name.clone())
     })?;
     assert!(!updated.has_ref_audio);
     assert!(updated.has_prompt_audio);
@@ -866,15 +825,11 @@ fn deep_synthesis_request_precedence_and_exact_boundary_acceptances() -> TestRes
     let dir = tempfile::tempdir()?;
     let store = VoiceStore::open(dir.path())?;
     let vn = VoiceName::parse("prec_voice")?;
-    let wav = encode_wav_pcm16_bytes(&synth_sine(16_000, 220.0, 0.3, 0.3), 16_000)?;
+    let wav = make_sine_wav_bytes(16_000, 220.0, 0.3, 0.3)?;
     store.save(SaveVoiceInput {
-        name: vn.clone(),
-        description: None,
         instruct: Some("saved voice instruct".into()),
         ref_wav_bytes: Some(wav),
-        prompt_wav_bytes: None,
-        prompt_text: None,
-        trim_silence_vad: true,
+        ..voice_input(vn.clone())
     })?;
 
     // Saved voice instruct fills when unset; subsequent with_preset must NOT overwrite it.
@@ -1279,14 +1234,13 @@ fn deep_hub_shorthand_whitespace_invalid_repo_corrupt_index_and_preset_serde() -
 
 #[cfg(all(target_os = "macos", not(feature = "cuda")))]
 mod metal_e2e {
-    use std::{collections::HashMap, path::Path, sync::Arc};
+    use std::{collections::HashMap, sync::Arc};
 
     use half::bf16;
     use tensa_voxcpm::{
         core::{
-            AudioChunk, InferenceEngine, ResolvedModelFiles, StreamEvent, SynthesisRequest,
-            VoxCpm2Model, VoxCpmConfig,
-            config::{AudioVaeConfig, CfmConfig, LmConfig},
+            AudioChunk, InferenceEngine, VoxCpm2Model,
+            config::CfmConfig,
             model::{
                 metal_layers::{
                     CfmSampleOptions, MetalEmbedding, MetalFsq, MetalLinear, MetalLocDiTV2,
@@ -1295,332 +1249,22 @@ mod metal_e2e {
                 metal_vae::MetalAudioVae,
             },
         },
-        metal_runtime::{
-            AudioVaeOps, LoraWeights, MetalContext, MetalOps, SafetensorsReader, ScratchArena,
-        },
+        metal_runtime::{AudioVaeOps, LoraWeights, MetalContext, SafetensorsReader, ScratchArena},
     };
 
-    use super::TestResult;
-
-    fn det_f32(len: usize, scale: f32, seed: u64) -> Vec<f32> {
-        let mut s = 0x9e37_79b9_7f4a_7c15_u64 ^ seed;
-        (0..len)
-            .map(|_| {
-                s = s
-                    .wrapping_mul(6_364_136_223_846_793_005)
-                    .wrapping_add(1_442_695_040_888_963_407);
-                let u = (((s >> 32) as u32) as f32) / (u32::MAX as f32) * 2.0 - 1.0;
-                u * scale
-            })
-            .collect()
-    }
-
-    fn to_bf16(vals: &[f32]) -> Vec<bf16> {
-        vals.iter().map(|&v| bf16::from_f32(v)).collect()
-    }
-
-    fn bf16_bytes(vals: &[bf16]) -> Vec<u8> {
-        let mut out = Vec::with_capacity(vals.len() * 2);
-        for &v in vals {
-            out.extend_from_slice(&v.to_le_bytes());
-        }
-        out
-    }
-
-    fn f32_bytes(vals: &[f32]) -> Vec<u8> {
-        let mut out = Vec::with_capacity(vals.len() * 4);
-        for &v in vals {
-            out.extend_from_slice(&v.to_le_bytes());
-        }
-        out
-    }
-
-    struct StBuilder {
-        tensors: Vec<(String, String, Vec<usize>, Vec<u8>)>,
-    }
-
-    impl StBuilder {
-        fn new() -> Self {
-            Self {
-                tensors: Vec::new(),
-            }
-        }
-
-        fn add_bf16(&mut self, name: impl Into<String>, shape: Vec<usize>, vals: &[bf16]) {
-            self.tensors
-                .push((name.into(), "BF16".into(), shape, bf16_bytes(vals)));
-        }
-
-        fn add_f32(&mut self, name: impl Into<String>, shape: Vec<usize>, vals: &[f32]) {
-            self.tensors
-                .push((name.into(), "F32".into(), shape, f32_bytes(vals)));
-        }
-
-        fn add_raw(
-            &mut self,
-            name: impl Into<String>,
-            dtype: &str,
-            shape: Vec<usize>,
-            raw: Vec<u8>,
-        ) {
-            self.tensors.push((name.into(), dtype.into(), shape, raw));
-        }
-
-        fn write(&self, path: &Path) -> Result<(), std::io::Error> {
-            let mut header = String::from("{");
-            let mut data = Vec::new();
-            for (idx, (name, dtype, shape, bytes)) in self.tensors.iter().enumerate() {
-                if idx > 0 {
-                    header.push(',');
-                }
-                let start = data.len();
-                data.extend_from_slice(bytes);
-                let end = data.len();
-                let shape_s = shape
-                    .iter()
-                    .map(usize::to_string)
-                    .collect::<Vec<_>>()
-                    .join(",");
-                header.push_str(&format!(
-                    "\"{name}\":{{\"dtype\":\"{dtype}\",\"shape\":[{shape_s}],\"data_offsets\":\
-                     [{start},{end}]}}"
-                ));
-            }
-            header.push('}');
-            let hb = header.as_bytes();
-            let mut out = Vec::with_capacity(8 + hb.len() + data.len());
-            out.extend_from_slice(&(hb.len() as u64).to_le_bytes());
-            out.extend_from_slice(hb);
-            out.extend_from_slice(&data);
-            std::fs::write(path, out)
-        }
-    }
-
-    fn add_linear_bf16(
-        st: &mut StBuilder,
-        prefix: &str,
-        out_f: usize,
-        in_f: usize,
-        bias: bool,
-        seed: u64,
-    ) {
-        let w = to_bf16(&det_f32(out_f * in_f, 0.15, seed));
-        st.add_bf16(format!("{prefix}.weight"), vec![out_f, in_f], &w);
-        if bias {
-            let b = to_bf16(&det_f32(out_f, 0.05, seed + 1));
-            st.add_bf16(format!("{prefix}.bias"), vec![out_f], &b);
-        }
-    }
-
-    fn add_minicpm_weights(st: &mut StBuilder, prefix: &str, cfg: &LmConfig, seed: u64) {
-        let h = cfg.hidden_size;
-        let hd = cfg.head_dim();
-        let q_out = cfg.num_attention_heads * hd;
-        let kv_out = cfg.num_key_value_heads * hd;
-        let inter = cfg.intermediate_size;
-        if cfg.vocab_size > 0 {
-            let emb = to_bf16(&det_f32(cfg.vocab_size * h, 0.2, seed));
-            st.add_bf16(
-                format!("{prefix}.embed_tokens.weight"),
-                vec![cfg.vocab_size, h],
-                &emb,
-            );
-        }
-        for i in 0..cfg.num_hidden_layers {
-            let lp = format!("{prefix}.layers.{i}");
-            let s = seed + (i as u64 + 1) * 31;
-            add_linear_bf16(st, &format!("{lp}.self_attn.q_proj"), q_out, h, false, s);
-            add_linear_bf16(
-                st,
-                &format!("{lp}.self_attn.k_proj"),
-                kv_out,
-                h,
-                false,
-                s + 2,
-            );
-            add_linear_bf16(
-                st,
-                &format!("{lp}.self_attn.v_proj"),
-                kv_out,
-                h,
-                false,
-                s + 4,
-            );
-            add_linear_bf16(
-                st,
-                &format!("{lp}.self_attn.o_proj"),
-                h,
-                q_out,
-                false,
-                s + 6,
-            );
-            add_linear_bf16(st, &format!("{lp}.mlp.gate_proj"), inter, h, false, s + 8);
-            add_linear_bf16(st, &format!("{lp}.mlp.up_proj"), inter, h, false, s + 10);
-            add_linear_bf16(st, &format!("{lp}.mlp.down_proj"), h, inter, false, s + 12);
-            let ones = vec![bf16::from_f32(1.0); h];
-            st.add_bf16(format!("{lp}.input_layernorm.weight"), vec![h], &ones);
-            st.add_bf16(
-                format!("{lp}.post_attention_layernorm.weight"),
-                vec![h],
-                &ones,
-            );
-        }
-        let ones = vec![bf16::from_f32(1.0); h];
-        st.add_bf16(format!("{prefix}.norm.weight"), vec![h], &ones);
-    }
-
-    fn add_res_unit_f32(st: &mut StBuilder, prefix: &str, ch: usize, seed: u64) {
-        let alpha = vec![1.0_f32; ch];
-        st.add_f32(format!("{prefix}.snake1.alpha"), vec![ch], &alpha);
-        st.add_f32(
-            format!("{prefix}.conv1.weight"),
-            vec![ch, 7, ch],
-            &det_f32(ch * 7 * ch, 0.08, seed),
-        );
-        st.add_f32(
-            format!("{prefix}.conv1.bias"),
-            vec![ch],
-            &det_f32(ch, 0.02, seed + 1),
-        );
-        st.add_f32(format!("{prefix}.snake2.alpha"), vec![ch], &alpha);
-        st.add_f32(
-            format!("{prefix}.conv2.weight"),
-            vec![ch, 1, ch],
-            &det_f32(ch * ch, 0.08, seed + 2),
-        );
-        st.add_f32(
-            format!("{prefix}.conv2.bias"),
-            vec![ch],
-            &det_f32(ch, 0.02, seed + 3),
-        );
-    }
-
-    fn tiny_vae_config() -> AudioVaeConfig {
-        AudioVaeConfig {
-            encoder_dim: 4,
-            encoder_rates: vec![2],
-            latent_dim: 8,
-            decoder_dim: 16,
-            decoder_rates: vec![2],
-            depthwise: false,
-            sample_rate: 16_000,
-            out_sample_rate: 48_000,
-            use_noise_block: false,
-            sr_bin_boundaries: Some(vec![20_000, 30_000, 40_000]),
-            cond_type: "scale_bias".into(),
-            cond_dim: 8,
-            cond_out_layer: false,
-        }
-    }
-
-    fn add_tiny_vae_weights(st: &mut StBuilder, prefix: &str, seed: u64) {
-        // Encoder: 1 -> 4 (k=7) -> block0 (stride=2, 4->8, k=4) -> fc_mu (8->8, k=3)
-        let enc = format!("{prefix}.encoder");
-        st.add_f32(
-            format!("{enc}.conv_in.weight"),
-            vec![4, 7, 1],
-            &det_f32(4 * 7, 0.1, seed),
-        );
-        st.add_f32(
-            format!("{enc}.conv_in.bias"),
-            vec![4],
-            &det_f32(4, 0.02, seed + 1),
-        );
-        let eb = format!("{enc}.blocks.layers.0");
-        add_res_unit_f32(st, &format!("{eb}.res1"), 4, seed + 10);
-        add_res_unit_f32(st, &format!("{eb}.res2"), 4, seed + 20);
-        add_res_unit_f32(st, &format!("{eb}.res3"), 4, seed + 30);
-        st.add_f32(format!("{eb}.snake.alpha"), vec![4], &[1.0; 4]);
-        st.add_f32(
-            format!("{eb}.conv.weight"),
-            vec![8, 4, 4],
-            &det_f32(8 * 4 * 4, 0.1, seed + 40),
-        );
-        st.add_f32(
-            format!("{eb}.conv.bias"),
-            vec![8],
-            &det_f32(8, 0.02, seed + 41),
-        );
-        st.add_f32(
-            format!("{enc}.fc_mu.weight"),
-            vec![8, 3, 8],
-            &det_f32(8 * 3 * 8, 0.1, seed + 50),
-        );
-        st.add_f32(
-            format!("{enc}.fc_mu.bias"),
-            vec![8],
-            &det_f32(8, 0.02, seed + 51),
-        );
-
-        // Decoder: 8 -> 16 (k=7) -> sr_cond0 (4x16) -> block0 (stride=2, 16->8, k=4) -> snake_out
-        // -> conv_out (8->1, k=7)
-        let dec = format!("{prefix}.decoder");
-        st.add_f32(
-            format!("{dec}.conv_in.weight"),
-            vec![16, 7, 8],
-            &det_f32(16 * 7 * 8, 0.08, seed + 60),
-        );
-        st.add_f32(
-            format!("{dec}.conv_in.bias"),
-            vec![16],
-            &det_f32(16, 0.02, seed + 61),
-        );
-        st.add_f32(
-            format!("{dec}.sr_cond_layers.0.scale_embed.weight"),
-            vec![4, 16],
-            &vec![1.0_f32; 4 * 16],
-        );
-        st.add_f32(
-            format!("{dec}.sr_cond_layers.0.bias_embed.weight"),
-            vec![4, 16],
-            &det_f32(4 * 16, 0.02, seed + 62),
-        );
-        let db = format!("{dec}.blocks.layers.0");
-        st.add_f32(format!("{db}.snake.alpha"), vec![16], &[1.0; 16]);
-        st.add_f32(
-            format!("{db}.conv_t.weight"),
-            vec![8, 4, 16],
-            &det_f32(8 * 4 * 16, 0.08, seed + 70),
-        );
-        st.add_f32(
-            format!("{db}.conv_t.bias"),
-            vec![8],
-            &det_f32(8, 0.02, seed + 71),
-        );
-        add_res_unit_f32(st, &format!("{db}.res1"), 8, seed + 80);
-        add_res_unit_f32(st, &format!("{db}.res2"), 8, seed + 90);
-        add_res_unit_f32(st, &format!("{db}.res3"), 8, seed + 100);
-        st.add_f32(format!("{dec}.snake_out.alpha"), vec![8], &[1.0; 8]);
-        st.add_f32(
-            format!("{dec}.conv_out.weight"),
-            vec![1, 7, 8],
-            &det_f32(7 * 8, 0.08, seed + 110),
-        );
-        st.add_f32(format!("{dec}.conv_out.bias"), vec![1], &[0.0_f32]);
-    }
-
-    fn tiny_lm_config(vocab_size: usize, num_layers: usize, no_rope: bool) -> LmConfig {
-        LmConfig {
-            hidden_size: 32,
-            num_hidden_layers: num_layers,
-            num_attention_heads: 4,
-            num_key_value_heads: 2,
-            intermediate_size: 64,
-            vocab_size,
-            rms_norm_eps: 1e-5,
-            rope_theta: 10000.0,
-            rope_scaling: None,
-            bos_token_id: 1,
-            eos_token_id: 2,
-            max_position_embeddings: 256,
-            kv_channels: Some(8),
-            use_mup: false,
-            scale_emb: 1.0,
-            dim_model_base: 32,
-            scale_depth: 1.0,
-            no_rope,
-        }
-    }
+    use super::{
+        TestResult,
+        common::{
+            ckpt::{
+                StBuilder, add_linear_bf16, add_minicpm_weights, add_tiny_vae_weights,
+                tiny_lm_config, tiny_synthesis_req, tiny_vae_config, write_lora_safetensors,
+                write_tiny_voxcpm2_checkpoint,
+            },
+            det_f32,
+            metal::{assert_streaming_vae_matches_batch, drain_stream_pcm, harness},
+            to_bf16,
+        },
+    };
 
     #[test]
     fn deep_metal_linear_lora_attach_parity_detach_and_shape_rejection() -> TestResult {
@@ -1634,13 +1278,12 @@ mod metal_e2e {
         add_linear_bf16(&mut st, "proj", out_f, in_f, true, 1);
         st.write(&st_path)?;
 
-        let ctx = Arc::new(MetalContext::new()?);
-        let ops = MetalOps::new(Arc::clone(&ctx))?;
-        let arena = ScratchArena::new(&ctx, 512 * 1024)?;
+        let (ctx, ops) = (&harness().ctx, &harness().ops);
+        let arena = ScratchArena::new(ctx, 512 * 1024)?;
         let reader = SafetensorsReader::open_file(&st_path)?;
 
         let mut layer =
-            MetalLinear::load(&reader, "proj", in_f, out_f, true, None, None, &ctx, None)?;
+            MetalLinear::load(&reader, "proj", in_f, out_f, true, None, None, ctx, None)?;
         let x_b = to_bf16(&det_f32(3 * in_f, 0.5, 2));
         let x_buf = ctx.buffer_from_slice(&x_b)?;
         let y_base_buf = ctx.alloc_buffer(3 * out_f * 2)?;
@@ -1649,7 +1292,7 @@ mod metal_e2e {
 
         let batch = ctx.begin_batch()?;
         layer.forward(
-            &ops,
+            ops,
             &batch,
             &arena,
             x_buf.as_slice(),
@@ -1684,7 +1327,7 @@ mod metal_e2e {
         layer.set_lora(Some(good_lora))?;
         let batch = ctx.begin_batch()?;
         layer.forward(
-            &ops,
+            ops,
             &batch,
             &arena,
             x_buf.as_slice(),
@@ -1698,7 +1341,7 @@ mod metal_e2e {
         layer.set_lora(None)?;
         let batch = ctx.begin_batch()?;
         layer.forward(
-            &ops,
+            ops,
             &batch,
             &arena,
             x_buf.as_slice(),
@@ -1730,12 +1373,10 @@ mod metal_e2e {
         st.add_bf16("qtok.biases", vec![vocab, 1], &biases);
         st.write(&st_path)?;
 
-        let ctx = Arc::new(MetalContext::new()?);
-        let ops = MetalOps::new(Arc::clone(&ctx))?;
+        let (ctx, ops) = (&harness().ctx, &harness().ops);
         let reader = SafetensorsReader::open_file(&st_path)?;
-        let emb = MetalEmbedding::load(&reader, "tok", vocab, dim, None, None, &ctx, None)?;
-        let qemb =
-            MetalEmbedding::load(&reader, "qtok", vocab, dim, Some(32), Some(4), &ctx, None)?;
+        let emb = MetalEmbedding::load(&reader, "tok", vocab, dim, None, None, ctx, None)?;
+        let qemb = MetalEmbedding::load(&reader, "qtok", vocab, dim, Some(32), Some(4), ctx, None)?;
 
         let ids = vec![0_i32, 5, 15, 3];
         let ids_buf = ctx.buffer_from_slice(&ids)?;
@@ -1743,8 +1384,8 @@ mod metal_e2e {
         let out_q = ctx.alloc_buffer(4 * dim * 2)?;
 
         let batch = ctx.begin_batch()?;
-        emb.forward(&ops, &batch, ids_buf.as_slice(), out_bf.as_slice(), 4, 2.0)?;
-        qemb.forward(&ops, &batch, ids_buf.as_slice(), out_q.as_slice(), 4, 1.0)?;
+        emb.forward(ops, &batch, ids_buf.as_slice(), out_bf.as_slice(), 4, 2.0)?;
+        qemb.forward(ops, &batch, ids_buf.as_slice(), out_q.as_slice(), 4, 1.0)?;
         batch.commit_and_wait()?;
 
         let g_bf: Vec<bf16> = out_bf.read_vec(0, 4 * dim)?;
@@ -1774,24 +1415,23 @@ mod metal_e2e {
         st.add_f32("rope_bad.inv_freq", vec![3], &[1.0, 0.5, 0.25]); // wrong half_dim != 4
         st.write(&st_path)?;
 
-        let ctx = Arc::new(MetalContext::new()?);
-        let ops = MetalOps::new(Arc::clone(&ctx))?;
+        let (ctx, ops) = (&harness().ctx, &harness().ops);
         let reader = SafetensorsReader::open_file(&st_path)?;
 
-        let norm = MetalRmsNorm::load(&reader, "n", 1e-5, &ctx, None)?;
+        let norm = MetalRmsNorm::load(&reader, "n", 1e-5, ctx, None)?;
         let x_b = to_bf16(&det_f32(3 * 16, 1.0, 22));
         let x_buf = ctx.buffer_from_slice(&x_b)?;
         let y_buf = ctx.alloc_buffer(3 * 16 * 2)?;
         let batch = ctx.begin_batch()?;
-        norm.forward(&ops, &batch, x_buf.as_slice(), y_buf.as_slice(), 3)?;
+        norm.forward(ops, &batch, x_buf.as_slice(), y_buf.as_slice(), 3)?;
         batch.commit_and_wait()?;
         let got: Vec<bf16> = y_buf.read_vec(0, 3 * 16)?;
         assert!(got.iter().all(|v| v.to_f32().is_finite()));
 
         let cfg = tiny_lm_config(0, 1, false); // head_dim = 8 -> half_dim = 4
-        assert!(MetalLongRoPe::load(&reader, "rope_ok", &cfg, &ctx, None).is_ok());
-        assert!(MetalLongRoPe::load(&reader, "rope_derived", &cfg, &ctx, None).is_ok());
-        assert!(MetalLongRoPe::load(&reader, "rope_bad", &cfg, &ctx, None).is_err());
+        assert!(MetalLongRoPe::load(&reader, "rope_ok", &cfg, ctx, None).is_ok());
+        assert!(MetalLongRoPe::load(&reader, "rope_derived", &cfg, ctx, None).is_ok());
+        assert!(MetalLongRoPe::load(&reader, "rope_bad", &cfg, ctx, None).is_err());
         Ok(())
     }
 
@@ -1815,11 +1455,10 @@ mod metal_e2e {
         st.add_bf16("fsq.out_proj.bias", vec![dim], &bo);
         st.write(&st_path)?;
 
-        let ctx = Arc::new(MetalContext::new()?);
-        let ops = MetalOps::new(Arc::clone(&ctx))?;
-        let arena = ScratchArena::new(&ctx, 512 * 1024)?;
+        let (ctx, ops) = (&harness().ctx, &harness().ops);
+        let arena = ScratchArena::new(ctx, 512 * 1024)?;
         let reader = SafetensorsReader::open_file(&st_path)?;
-        let fsq = MetalFsq::load(&reader, "fsq", dim, dim, lat, scale, &ctx, None)?;
+        let fsq = MetalFsq::load(&reader, "fsq", dim, dim, lat, scale, ctx, None)?;
 
         let rows = 5usize;
         let x_b = to_bf16(&det_f32(rows * dim, 0.8, 35));
@@ -1828,7 +1467,7 @@ mod metal_e2e {
 
         let batch = ctx.begin_batch()?;
         fsq.forward(
-            &ops,
+            ops,
             &batch,
             &arena,
             x_buf.as_slice(),
@@ -1874,11 +1513,10 @@ mod metal_e2e {
         add_minicpm_weights(&mut st, "lm", &cfg, 41);
         st.write(&st_path)?;
 
-        let ctx = Arc::new(MetalContext::new()?);
-        let ops = MetalOps::new(Arc::clone(&ctx))?;
-        let arena = ScratchArena::new(&ctx, 2 * 1024 * 1024)?;
+        let (ctx, ops) = (&harness().ctx, &harness().ops);
+        let arena = ScratchArena::new(ctx, 2 * 1024 * 1024)?;
         let reader = SafetensorsReader::open_file(&st_path)?;
-        let model = MetalMiniCpmModel::load(&reader, "lm", &cfg, None, &ctx, None)?;
+        let model = MetalMiniCpmModel::load(&reader, "lm", &cfg, None, ctx, None)?;
         assert_eq!(model.num_layers(), 2);
         assert_eq!(model.hidden_size(), h);
 
@@ -1887,14 +1525,14 @@ mod metal_e2e {
         let emb_buf = ctx.alloc_buffer(6 * h * 2)?;
 
         // Full single-shot causal forward on 6 tokens.
-        let mut cache_full = model.new_cache(&ctx, 4)?;
-        cache_full.ensure_capacity(&ctx, 6)?; // exercises dynamic KV cache growth!
+        let mut cache_full = model.new_cache(ctx, 4)?;
+        cache_full.ensure_capacity(ctx, 6)?; // exercises dynamic KV cache growth!
         let out_full = ctx.alloc_buffer(6 * h * 2)?;
         let mut keepalive = Vec::new();
         let batch = ctx.begin_batch()?;
-        model.embed_tokens(&ops, &batch, ids_buf.as_slice(), emb_buf.as_slice(), 6, 1.0)?;
+        model.embed_tokens(ops, &batch, ids_buf.as_slice(), emb_buf.as_slice(), 6, 1.0)?;
         model.forward_causal(
-            &ops,
+            ops,
             &batch,
             &arena,
             emb_buf.as_slice(),
@@ -1908,14 +1546,14 @@ mod metal_e2e {
         let got_full: Vec<bf16> = out_full.read_vec(0, 6 * h)?;
 
         // Incremental: prefill 4 tokens, then decode token 4 and token 5 one by one.
-        let mut cache_inc = model.new_cache(&ctx, 8)?;
+        let mut cache_inc = model.new_cache(ctx, 8)?;
         let out_pre = ctx.alloc_buffer(4 * h * 2)?;
         let out_s4 = ctx.alloc_buffer(h * 2)?;
         let out_s5 = ctx.alloc_buffer(h * 2)?;
         let mut ka2 = Vec::new();
         let batch = ctx.begin_batch()?;
         model.forward_causal(
-            &ops,
+            ops,
             &batch,
             &arena,
             emb_buf.subslice(0, 4 * h * 2)?,
@@ -1925,7 +1563,7 @@ mod metal_e2e {
             &mut ka2,
         )?;
         model.forward_causal(
-            &ops,
+            ops,
             &batch,
             &arena,
             emb_buf.subslice(4 * h * 2, h * 2)?,
@@ -1935,7 +1573,7 @@ mod metal_e2e {
             &mut ka2,
         )?;
         model.forward_causal(
-            &ops,
+            ops,
             &batch,
             &arena,
             emb_buf.subslice(5 * h * 2, h * 2)?,
@@ -1968,7 +1606,7 @@ mod metal_e2e {
         let mut ka3 = Vec::new();
         let batch = ctx.begin_batch()?;
         model.forward_causal(
-            &ops,
+            ops,
             &batch,
             &arena,
             emb_buf.as_slice(),
@@ -1994,11 +1632,10 @@ mod metal_e2e {
         add_minicpm_weights(&mut st, "enc", &cfg, 51);
         st.write(&st_path)?;
 
-        let ctx = Arc::new(MetalContext::new()?);
-        let ops = MetalOps::new(Arc::clone(&ctx))?;
-        let arena = ScratchArena::new(&ctx, 1024 * 1024)?;
+        let (ctx, ops) = (&harness().ctx, &harness().ops);
+        let arena = ScratchArena::new(ctx, 1024 * 1024)?;
         let reader = SafetensorsReader::open_file(&st_path)?;
-        let mut model = MetalMiniCpmModel::load(&reader, "enc", &cfg, None, &ctx, None)?;
+        let mut model = MetalMiniCpmModel::load(&reader, "enc", &cfg, None, ctx, None)?;
 
         let x_b = to_bf16(&det_f32(2 * 5 * h, 0.5, 52));
         let x_buf = ctx.buffer_from_slice(&x_b)?;
@@ -2009,7 +1646,7 @@ mod metal_e2e {
         let mut ka = Vec::new();
         let batch = ctx.begin_batch()?;
         model.forward_bidirectional(
-            &ops,
+            ops,
             &batch,
             &arena,
             x_buf.as_slice(),
@@ -2054,7 +1691,7 @@ mod metal_e2e {
 
         let batch = ctx.begin_batch()?;
         model.forward_bidirectional(
-            &ops,
+            ops,
             &batch,
             &arena,
             x_buf.as_slice(),
@@ -2070,7 +1707,7 @@ mod metal_e2e {
         model.clear_lora();
         let batch = ctx.begin_batch()?;
         model.forward_bidirectional(
-            &ops,
+            ops,
             &batch,
             &arena,
             x_buf.as_slice(),
@@ -2102,11 +1739,10 @@ mod metal_e2e {
         add_minicpm_weights(&mut st, "fe.encoder", &cfg, 63);
         st.write(&st_path)?;
 
-        let ctx = Arc::new(MetalContext::new()?);
-        let ops = MetalOps::new(Arc::clone(&ctx))?;
-        let arena = ScratchArena::new(&ctx, 1024 * 1024)?;
+        let (ctx, ops) = (&harness().ctx, &harness().ops);
+        let arena = ScratchArena::new(ctx, 1024 * 1024)?;
         let reader = SafetensorsReader::open_file(&st_path)?;
-        let enc = MetalLocEnc::load(&reader, "fe", &cfg, feat_dim, &ctx, None)?;
+        let enc = MetalLocEnc::load(&reader, "fe", &cfg, feat_dim, ctx, None)?;
 
         let num_patches = 3usize;
         let patch_size = 4usize;
@@ -2118,7 +1754,7 @@ mod metal_e2e {
         let mut ka = Vec::new();
         let batch = ctx.begin_batch()?;
         enc.forward(
-            &ops,
+            ops,
             &batch,
             &arena,
             x_buf.as_slice(),
@@ -2128,7 +1764,7 @@ mod metal_e2e {
             &mut ka,
         )?;
         enc.forward(
-            &ops,
+            ops,
             &batch,
             &arena,
             x_buf.as_slice(),
@@ -2167,9 +1803,8 @@ mod metal_e2e {
         add_minicpm_weights(&mut st, "est.decoder", &cfg, 78);
         st.write(&st_path)?;
 
-        let ctx = Arc::new(MetalContext::new()?);
-        let ops = MetalOps::new(Arc::clone(&ctx))?;
-        let arena = ScratchArena::new(&ctx, 2 * 1024 * 1024)?;
+        let (ctx, ops) = (&harness().ctx, &harness().ops);
+        let arena = ScratchArena::new(ctx, 2 * 1024 * 1024)?;
         let reader = SafetensorsReader::open_file(&st_path)?;
 
         let patch_size = 4usize;
@@ -2181,7 +1816,7 @@ mod metal_e2e {
         let cond_buf = ctx.buffer_from_slice(&cond)?;
 
         for mean_mode in [false, true] {
-            let est = MetalLocDiTV2::load(&reader, "est", &cfg, feat_dim, &ctx, None)?;
+            let est = MetalLocDiTV2::load(&reader, "est", &cfg, feat_dim, ctx, None)?;
             let cfm = MetalUnifiedCfm::new(feat_dim, CfmConfig::default(), est, mean_mode);
             assert!((cfm.default_cfg_rate() - 2.0).abs() < 1e-6);
 
@@ -2191,7 +1826,7 @@ mod metal_e2e {
             let batch = ctx.begin_batch()?;
             assert!(
                 cfm.solve_euler_in_batch(
-                    &ops,
+                    ops,
                     &batch,
                     &arena,
                     x_err.as_slice(),
@@ -2227,7 +1862,7 @@ mod metal_e2e {
                 };
                 let batch = ctx.begin_batch()?;
                 cfm.solve_euler_in_batch(
-                    &ops,
+                    ops,
                     &batch,
                     &arena,
                     x_a.as_slice(),
@@ -2238,7 +1873,7 @@ mod metal_e2e {
                     &mut ka_a,
                 )?;
                 cfm.solve_euler_in_batch(
-                    &ops,
+                    ops,
                     &batch,
                     &arena,
                     x_b.as_slice(),
@@ -2291,33 +1926,7 @@ mod metal_e2e {
         assert!(latents.iter().all(|v| v.is_finite()));
 
         // Batch decode vs stateful streaming decode across chunks [3, 2, 4, 1] must match closely!
-        let batch_audio = vae.decode(&latents, t_frames)?;
-        assert_eq!(batch_audio.len(), t_frames * vae.decode_chunk_size);
-        assert!(
-            batch_audio
-                .iter()
-                .all(|v| v.is_finite() && (-1.01..=1.01).contains(v))
-        );
-
-        let mut stream = vae.streaming_decoder();
-        let mut streamed_audio = Vec::new();
-        let mut off = 0usize;
-        for chunk_t in [3usize, 2, 4, 1] {
-            let slice = &latents[off * 8..(off + chunk_t) * 8];
-            streamed_audio.extend(stream.decode_chunk(slice, chunk_t)?);
-            off += chunk_t;
-        }
-        assert_eq!(streamed_audio.len(), batch_audio.len());
-
-        let max_err = batch_audio
-            .iter()
-            .zip(&streamed_audio)
-            .map(|(&a, &b)| (a - b).abs())
-            .fold(0.0_f32, f32::max);
-        assert!(
-            max_err < 1e-4,
-            "streaming AudioVAE diverged from batch decode: max_err={max_err}"
-        );
+        assert_streaming_vae_matches_batch(&vae, &latents, t_frames, &[3, 2, 4, 1])?;
         Ok(())
     }
 
@@ -2326,213 +1935,16 @@ mod metal_e2e {
     -> TestResult {
         let dir = tempfile::tempdir()?;
         let model_dir = dir.path().join("tiny_voxcpm2");
-        std::fs::create_dir_all(&model_dir)?;
-
-        // 1. Minimal config.json (vocab_size=128 covers special tokens 101, 103, 104).
-        let config_json = r#"{
-            "architecture": "voxcpm2",
-            "lm_config": {
-                "hidden_size": 32,
-                "num_hidden_layers": 1,
-                "num_attention_heads": 4,
-                "num_key_value_heads": 2,
-                "intermediate_size": 64,
-                "vocab_size": 128,
-                "kv_channels": 8,
-                "max_position_embeddings": 256
-            },
-            "patch_size": 2,
-            "feat_dim": 8,
-            "scalar_quantization_latent_dim": 16,
-            "scalar_quantization_scale": 4,
-            "residual_lm_num_layers": 1,
-            "residual_lm_no_rope": true,
-            "encoder_config": {
-                "hidden_dim": 16,
-                "ffn_dim": 32,
-                "num_heads": 2,
-                "num_layers": 1,
-                "kv_channels": 8
-            },
-            "dit_config": {
-                "hidden_dim": 16,
-                "ffn_dim": 32,
-                "num_heads": 2,
-                "num_layers": 1,
-                "kv_channels": 8
-            },
-            "audio_vae_config": {
-                "encoder_dim": 4,
-                "encoder_rates": [2],
-                "latent_dim": 8,
-                "decoder_dim": 16,
-                "decoder_rates": [2],
-                "depthwise": false,
-                "sample_rate": 16000,
-                "out_sample_rate": 48000,
-                "use_noise_block": false,
-                "sr_bin_boundaries": [20000, 30000, 40000],
-                "cond_type": "scale_bias",
-                "cond_out_layer": false
-            }
-        }"#;
-        let cfg_path = model_dir.join("config.json");
-        std::fs::write(&cfg_path, config_json)?;
-        let cfg = VoxCpmConfig::from_file(&cfg_path)?;
-
-        // 2. Minimal WordLevel tokenizer.json
-        let tok_path = model_dir.join("tokenizer.json");
-        std::fs::write(
-            &tok_path,
-            r#"{
-                "version": "1.0",
-                "truncation": null,
-                "padding": null,
-                "added_tokens": [],
-                "normalizer": null,
-                "pre_tokenizer": {"type": "WhitespaceSplit"},
-                "post_processor": null,
-                "decoder": null,
-                "model": {
-                    "type": "WordLevel",
-                    "vocab": { "<unk>": 0, "hello": 5, "world": 6 },
-                    "unk_token": "<unk>"
-                }
-            }"#,
-        )?;
-
-        // 3. Build complete synthetic model.safetensors for VoxCpm2Model.
-        let weights_path = model_dir.join("model.safetensors");
-        let mut st = StBuilder::new();
+        let (cfg, resolved) = write_tiny_voxcpm2_checkpoint(&model_dir)?;
         let lm_h = cfg.lm_config.hidden_size;
         let enc_h = cfg.encoder_config.hidden_dim;
-        let dit_h = cfg.dit_config.hidden_dim;
-        let feat_dim = cfg.feat_dim;
-
-        add_minicpm_weights(&mut st, "base_lm", &cfg.lm_config, 100);
-        add_minicpm_weights(&mut st, "residual_lm", &cfg.residual_lm_config(), 200);
-        st.add_bf16(
-            "feat_encoder.special_token",
-            vec![1, 1, enc_h],
-            &to_bf16(&det_f32(enc_h, 0.2, 300)),
-        );
-        add_linear_bf16(&mut st, "feat_encoder.in_proj", enc_h, feat_dim, true, 301);
-        add_minicpm_weights(
-            &mut st,
-            "feat_encoder.encoder",
-            &cfg.loc_enc_lm_config(),
-            310,
-        );
-
-        add_linear_bf16(
-            &mut st,
-            "feat_decoder.estimator.in_proj",
-            dit_h,
-            feat_dim,
-            true,
-            400,
-        );
-        add_linear_bf16(
-            &mut st,
-            "feat_decoder.estimator.cond_proj",
-            dit_h,
-            feat_dim,
-            true,
-            401,
-        );
-        add_linear_bf16(
-            &mut st,
-            "feat_decoder.estimator.out_proj",
-            feat_dim,
-            dit_h,
-            true,
-            402,
-        );
-        add_linear_bf16(
-            &mut st,
-            "feat_decoder.estimator.time_mlp.linear_1",
-            dit_h,
-            dit_h,
-            true,
-            403,
-        );
-        add_linear_bf16(
-            &mut st,
-            "feat_decoder.estimator.time_mlp.linear_2",
-            dit_h,
-            dit_h,
-            true,
-            404,
-        );
-        add_linear_bf16(
-            &mut st,
-            "feat_decoder.estimator.delta_time_mlp.linear_1",
-            dit_h,
-            dit_h,
-            true,
-            405,
-        );
-        add_linear_bf16(
-            &mut st,
-            "feat_decoder.estimator.delta_time_mlp.linear_2",
-            dit_h,
-            dit_h,
-            true,
-            406,
-        );
-        add_minicpm_weights(
-            &mut st,
-            "feat_decoder.estimator.decoder",
-            &cfg.loc_dit_lm_config(),
-            410,
-        );
-
-        add_linear_bf16(
-            &mut st,
-            "fsq_layer.in_proj",
-            cfg.scalar_quantization_latent_dim,
-            lm_h,
-            true,
-            500,
-        );
-        add_linear_bf16(
-            &mut st,
-            "fsq_layer.out_proj",
-            lm_h,
-            cfg.scalar_quantization_latent_dim,
-            true,
-            502,
-        );
-
-        add_linear_bf16(&mut st, "enc_to_lm_proj", lm_h, enc_h, true, 510);
-        add_linear_bf16(&mut st, "lm_to_dit_proj", dit_h, lm_h, true, 512);
-        add_linear_bf16(&mut st, "res_to_dit_proj", dit_h, lm_h, true, 514);
-        add_linear_bf16(&mut st, "fusion_concat_proj", lm_h, lm_h * 2, true, 516);
-        add_linear_bf16(&mut st, "stop_proj", lm_h, lm_h, true, 518);
-        add_linear_bf16(&mut st, "stop_head", 2, lm_h, false, 520);
-        add_tiny_vae_weights(&mut st, "audio_vae", 600);
-        st.write(&weights_path)?;
 
         // 4. Load VoxCpm2Model and verify deterministic synthesis + streaming cancellation + LoRA.
-        let resolved = ResolvedModelFiles {
-            model_dir: model_dir.clone(),
-            config_path: cfg_path,
-            tokenizer_path: tok_path,
-            weight_files: vec![weights_path],
-        };
         let mut model = VoxCpm2Model::from_resolved_files(&resolved)?;
         assert_eq!(model.sample_rate(), 48_000);
         assert!(model.residency_bytes() > 0);
 
-        let req = SynthesisRequest::builder()
-            .text("hello world")
-            .inference_timesteps(2)
-            .min_tokens(2)
-            .max_tokens(4)
-            .stream_chunk_patches(1)
-            .retry_badcase(false)
-            .seed(42)
-            .build();
+        let req = tiny_synthesis_req(42, 2, 4);
 
         let (pcm_a, stats_a) = model.synthesize(&req)?;
         let (pcm_b, _) = model.synthesize(&req)?;
@@ -2550,18 +1962,7 @@ mod metal_e2e {
 
         // Build synthetic LoRA safetensors targeting enc_to_lm_proj -> load_lora & unload_lora.
         let lora_path = dir.path().join("adapter.safetensors");
-        let mut lora_st = StBuilder::new();
-        lora_st.add_bf16(
-            "enc_to_lm_proj.lora_A.weight",
-            vec![2, enc_h],
-            &to_bf16(&det_f32(2 * enc_h, 0.3, 700)),
-        );
-        lora_st.add_bf16(
-            "enc_to_lm_proj.lora_B.weight",
-            vec![lm_h, 2],
-            &to_bf16(&det_f32(lm_h * 2, 0.3, 701)),
-        );
-        lora_st.write(&lora_path)?;
+        write_lora_safetensors(&lora_path, &[("enc_to_lm_proj", 2, enc_h, lm_h, 0.3, 700)])?;
         assert_eq!(model.load_lora(&lora_path)?, 1);
         model.unload_lora();
         drop(model);
@@ -2588,14 +1989,7 @@ mod metal_e2e {
 
             // Next streaming call transparently reloads the model!
             let mut rx = eng.synthesize_stream(req.clone(), 4).await?;
-            let mut got_done = false;
-            while let Some(ev) = rx.recv().await {
-                match ev {
-                    StreamEvent::Chunk(_) => {}
-                    StreamEvent::Done(_) => got_done = true,
-                    StreamEvent::Error(e) => return Err(Box::new(e) as Box<dyn std::error::Error>),
-                }
-            }
+            let (_, got_done) = drain_stream_pcm(&mut rx).await?;
             assert!(got_done);
             assert!(eng.is_loaded());
 
