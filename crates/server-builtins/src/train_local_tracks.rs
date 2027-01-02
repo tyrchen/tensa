@@ -198,6 +198,7 @@ pub(crate) fn run_studio_local_track_job(
                         } else {
                             0.0
                         },
+                        fp8: None,
                     });
                 })
                 .map_err(|e| format!("ASR training failed: {e}"))?;
@@ -234,6 +235,7 @@ pub(crate) fn run_studio_local_track_job(
                 best_val_nll: None,
                 elapsed_secs,
                 comparisons: Vec::new(),
+                fp8_telemetry: None,
             })
         }
         LocalTrackMethod::Reranker {
@@ -371,6 +373,7 @@ pub(crate) fn run_studio_local_track_job(
                         } else {
                             0.0
                         },
+                        fp8: None,
                     });
                 })
                 .map_err(|e| format!("reranker training failed: {e}"))?;
@@ -408,6 +411,7 @@ pub(crate) fn run_studio_local_track_job(
                 best_val_nll: best_val,
                 elapsed_secs,
                 comparisons: Vec::new(),
+                fp8_telemetry: None,
             })
         }
     }

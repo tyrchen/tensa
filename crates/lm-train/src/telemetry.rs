@@ -14,7 +14,8 @@ use serde::{Deserialize, Serialize};
 use tensa_core::{Backend, DeviceKind};
 
 use crate::{
-    config::CausalLmConfig, error::Result, job::BeforeAfterSample, step_graph::StepGraphStats,
+    config::CausalLmConfig, error::Result, fp8_delayed::Fp8StepTelemetry, job::BeforeAfterSample,
+    step_graph::StepGraphStats,
 };
 
 /// Device peak hardware compute and memory-bandwidth envelope used to compute MFU % and HBM
@@ -352,6 +353,18 @@ pub struct MetricRecord {
     /// Completed `RolloutPhase -> TrainPhase` cycles on `SharedBaseModelBridge`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rollout_train_cycles: Option<u64>,
+    /// Cumulative native SM89+ hardware FP8 Tensor Core GEMMs executed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fp8_gemms: Option<u64>,
+    /// Cumulative deterministic emulated FP8 GEMMs executed (SM80 / Metal / CPU).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fp8_emulated_gemms: Option<u64>,
+    /// Cumulative FP8 overflow / circuit-breaker fallback count.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fp8_overflow_count: Option<u64>,
+    /// Maximum finite `amax` observed across tracked FP8 projections.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fp8_amax_max: Option<f32>,
     /// Any health warnings triggered on this step.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
@@ -390,8 +403,20 @@ impl MetricRecord {
             shared_base_vram_saved_mb: None,
             kv_invalidations: None,
             rollout_train_cycles: None,
+            fp8_gemms: None,
+            fp8_emulated_gemms: None,
+            fp8_overflow_count: None,
+            fp8_amax_max: None,
             warnings: Vec::new(),
         }
+    }
+
+    /// Populates live FP8 telemetry fields from an [`Fp8StepTelemetry`] snapshot.
+    pub fn apply_fp8_telemetry(&mut self, fp8: Fp8StepTelemetry) {
+        self.fp8_gemms = Some(fp8.fp8_gemms);
+        self.fp8_emulated_gemms = Some(fp8.fp8_emulated_gemms);
+        self.fp8_overflow_count = Some(fp8.fp8_overflow_count);
+        self.fp8_amax_max = fp8.fp8_amax_max;
     }
 }
 

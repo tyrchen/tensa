@@ -28,8 +28,8 @@ use tensa_audio_train::{
 use tensa_core::Backend;
 use tensa_lm_train::{
     ArtifactKind, BaseQuantMode, CausalExample, CausalFullConfig, CausalFullTrainer, CausalLmModel,
-    ChunkedDistillConfig, DeviceTeacherTopK, GroupAdvantageKind, OfflineTopkRecord, QatModuleSpec,
-    QatRecipe, RewardVerifier, SealArtifactParams, SftJobReport, SynthFactoryConfig,
+    ChunkedDistillConfig, DeviceTeacherTopK, Fp8TrainConfig, GroupAdvantageKind, OfflineTopkRecord,
+    QatModuleSpec, QatRecipe, RewardVerifier, SealArtifactParams, SftJobReport, SynthFactoryConfig,
     SynthPromptBatch, TaskEvalCase, TaskEvalGateConfig, ToolRegistry, TrainJobEvent,
     VarlenPackConfig, build_assistant_only_loss_mask, compute_group_advantages, evaluate_task_gate,
     load_sft_jsonl_with_template, load_synth_batches_jsonl, load_task_eval_cases_jsonl,
@@ -559,7 +559,7 @@ pub(crate) fn run_studio_full_or_distill_job(
     method: &LocalUnifiedMethod,
     epochs: usize,
     lr: f32,
-    _fp8: bool,
+    fp8_cfg: Fp8TrainConfig,
     varlen_packing: bool,
     max_seq_len: usize,
     system_prompt: Option<&str>,
@@ -608,6 +608,7 @@ pub(crate) fn run_studio_full_or_distill_job(
 
     let mut full_cfg = CausalFullConfig {
         optimizer_8bit: true,
+        fp8: fp8_cfg,
         ..CausalFullConfig::default()
     };
     if let LocalUnifiedMethod::FullQat { bits, .. } = method {
@@ -816,6 +817,8 @@ pub(crate) fn run_studio_full_or_distill_job(
             }
             final_train_nll = nll;
             let progress = (step as f64 / total_steps as f64).clamp(0.0, 1.0);
+            let sync_fp8 = step == 1 || step.is_multiple_of(5) || step as usize == total_steps;
+            let fp8_tel = trainer.fp8_telemetry(sync_fp8);
             if let Ok(mut g) = state_arc.write() {
                 g.step = step;
                 g.current_epoch = ep;
@@ -823,6 +826,9 @@ pub(crate) fn run_studio_full_or_distill_job(
                 g.train_nll = Some(nll);
                 g.tokens_per_sec = Some(tok_per_sec);
                 g.elapsed_secs = Some(started.elapsed().as_secs_f64());
+                if fp8_tel.is_some() {
+                    g.fp8_telemetry = fp8_tel;
+                }
             }
             let _ = events_tx.send(TrainJobEvent::Step {
                 epoch: ep,
@@ -834,6 +840,7 @@ pub(crate) fn run_studio_full_or_distill_job(
                 train_nll: nll,
                 grad_norm: 0.0,
                 tok_per_sec,
+                fp8: fp8_tel,
             });
         }
         if cancelled {
@@ -939,5 +946,6 @@ pub(crate) fn run_studio_full_or_distill_job(
         best_val_nll,
         elapsed_secs: started.elapsed().as_secs_f64(),
         comparisons: Vec::new(),
+        fp8_telemetry: trainer.fp8_telemetry(true),
     })
 }

@@ -98,6 +98,11 @@ pub(super) fn run_train_auto(args: TrainAutoArgs) -> Result<()> {
         }
     }
 
+    let requested_precision = args
+        .precision
+        .as_deref()
+        .map(|raw| TrainPrecision::parse_with_options(raw, 64, None, None))
+        .transpose()?;
     let checkpointing: CheckpointingMode = args.checkpointing.parse()?;
     let micro_batch_override = parse_auto_usize(&args.micro_batch, "--micro-batch", false)?;
     let pack_tokens_override = parse_auto_usize(&args.pack_tokens, "--pack-tokens", true)?;
@@ -220,11 +225,15 @@ pub(super) fn run_train_auto(args: TrainAutoArgs) -> Result<()> {
             lr: smart_rec.lr,
             weight_decay: 0.01,
             grad_clip: 1.0,
-            precision: if smart_rec.fp8 {
-                "mxfp8".to_owned()
+            precision: if let Some(p) = requested_precision {
+                p.as_str().to_owned()
+            } else if smart_rec.fp8 {
+                "fp8".to_owned()
             } else {
                 "bf16".to_owned()
             },
+            fp8_amax_history: 16,
+            fp8_margin: 0,
             stochastic_rounding: false,
             max_examples: 0,
             qat_bits,
@@ -489,11 +498,21 @@ pub(super) fn run_train_auto(args: TrainAutoArgs) -> Result<()> {
         );
     }
 
-    let quant_str = match refined.quant {
-        LmQuantMode::Bf16 => "bf16",
-        LmQuantMode::Q8 { .. } => "q8",
-        LmQuantMode::Q4 { .. } => "q4",
-        LmQuantMode::DynamicQ4 { .. } => "dynamic_q4",
+    if let Some(p) = requested_precision {
+        refined.quant = p.base_quant_mode();
+    }
+    let auto_fp8_cfg = requested_precision
+        .map(|p| p.fp8_config())
+        .unwrap_or_default();
+    let quant_str = if auto_fp8_cfg.enabled {
+        "fp8"
+    } else {
+        match refined.quant {
+            LmQuantMode::Bf16 => "bf16",
+            LmQuantMode::Q8 { .. } => "q8",
+            LmQuantMode::Q4 { .. } => "q4",
+            LmQuantMode::DynamicQ4 { .. } => "dynamic_q4",
+        }
     };
     let run_guard = TrainRunStore::open_default().map_or_else(
         |_| TrainRunGuard::noop(),
@@ -566,6 +585,7 @@ pub(super) fn run_train_auto(args: TrainAutoArgs) -> Result<()> {
     job_cfg.neftune_alpha = args.neftune;
     job_cfg.checkpointing = checkpointing;
     job_cfg.cuda_graph = !args.no_cuda_graph;
+    job_cfg.fp8 = auto_fp8_cfg;
     if let Some(ev_steps) = args.eval_every_steps {
         job_cfg.eval_every_steps = ev_steps;
     }
@@ -671,13 +691,41 @@ pub(super) fn run_train_auto(args: TrainAutoArgs) -> Result<()> {
                     train_nll,
                     grad_norm,
                     tok_per_sec,
+                    fp8,
                     ..
                 } => {
+                    let fp8_str = fp8.map_or_else(String::new, |t| {
+                        format!(
+                            " fp8({:?} hw={} emul={} ovf={} amax={})",
+                            t.active_path,
+                            t.fp8_gemms,
+                            t.fp8_emulated_gemms,
+                            t.fp8_overflow_count,
+                            t.fp8_amax_max
+                                .map_or_else(|| "n/a".to_owned(), |v| format!("{v:.3}"))
+                        )
+                    });
                     let _ = writeln!(
                         out,
                         "  [epoch {epoch}/{epochs} step {step}/{total_steps}] lr={lr:.2e} \
-                         nll={train_nll:.4} gnorm={grad_norm:.3} {tok_per_sec:.0} tok/s"
+                         nll={train_nll:.4} gnorm={grad_norm:.3} {tok_per_sec:.0} tok/s{fp8_str}"
                     );
+                    if fp8.is_some() || std::env::var_os("COLT_JOB_ID").is_some() {
+                        #[allow(clippy::cast_possible_truncation)]
+                        let _ = writeln!(
+                            out,
+                            "{}",
+                            format_colt_metric_line_with_fp8(
+                                "train",
+                                step as usize,
+                                total_steps,
+                                Some(train_nll as f32),
+                                Some(lr),
+                                None,
+                                fp8,
+                            )
+                        );
+                    }
                 }
                 TrainJobEvent::Eval {
                     epoch,

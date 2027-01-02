@@ -13,7 +13,7 @@
 
 mod common;
 
-use std::sync::Arc;
+use std::sync::{Arc, atomic::AtomicBool};
 
 use common::{
     build_synthetic_lm, cosine_sim_f32, make_causal_example, max_full_weight_snapshot_diff,
@@ -23,10 +23,12 @@ use half::bf16;
 use tensa_core::DeviceKind;
 use tensa_cpu::CpuContext;
 use tensa_lm_train::{
-    BlockPrecisionMode, CausalExample, CausalFullConfig, CausalFullTrainer, CausalLmFamily,
-    CausalLoraConfig, CausalLoraTrainer, CheckpointingMode, Fp8ProjKind, Fp8TrainConfig,
-    Fp8TrainPath, PrecisionSpecV2, QatModuleSpec, QatRecipe, QatSchemeConfig, TrainRecipeConfig,
-    TrainRecipeV2,
+    ARTIFACT_MANIFEST_FILE, ARTIFACT_SCHEMA_V1, ArtifactVerifyOptions, BlockPrecisionMode,
+    CausalExample, CausalFullConfig, CausalFullTrainer, CausalLmFamily, CausalLoraConfig,
+    CausalLoraTrainer, CheckpointingMode, Fp8ProjKind, Fp8StepTelemetry, Fp8TrainConfig,
+    Fp8TrainPath, PrecisionSpecV2, QatModuleSpec, QatRecipe, QatSchemeConfig, SftJobConfig,
+    TrainJobEvent, TrainPrecision, TrainRecipeConfig, TrainRecipeV2,
+    format_colt_metric_line_with_fp8, read_artifact_manifest, run_sft_job, verify_artifact_dir,
 };
 use tensa_ops::TrainBackend;
 
@@ -97,6 +99,24 @@ fp8_config:
     assert_eq!(resolved_v1.margin, 1);
     assert_eq!(resolved_v1.max_nan_strikes, 4);
     assert!(resolved_v1.first_last_bf16);
+
+    // v1 YAML with `precision: fp8` shorthand also migrates cleanly to v2 with BF16 base + FP8.
+    let v1_prec = tmp.path().join("v1_precision_fp8.yaml");
+    std::fs::write(
+        &v1_prec,
+        "mode: sft\nmodel: qwen3-1.7b\ndata: train.jsonl\nprecision: fp8\n",
+    )
+    .expect("write v1 precision fp8");
+    let v1_prec_v2 = TrainRecipeV2::load_from_path(&v1_prec).expect("migrate v1 precision fp8");
+    assert_eq!(v1_prec_v2.model.quant, "bf16");
+    assert_eq!(v1_prec_v2.precision.dtype, "fp8");
+    assert!(
+        v1_prec_v2
+            .precision
+            .resolve_fp8_config()
+            .expect("v1 precision fp8 resolved")
+            .enabled
+    );
 
     // Native v2 YAML with `precision.dtype: fp8` and custom `fp8AmaxHistory`.
     let v2_fp8 = tmp.path().join("v2_fp8.yaml");
@@ -698,6 +718,134 @@ fn verify_lora_fp8_and_zero_leak_sessions<B: TrainBackend>(dev: Arc<B>, label: &
     );
 }
 
+fn verify_sft_job_fp8_artifact_seal_and_telemetry<B: TrainBackend>(dev: Arc<B>, label: &str) {
+    let expect_hw = dev.caps().kind == DeviceKind::Cuda
+        && dev.caps().compute_capability.is_some_and(|cc| cc >= (8, 9));
+    let precision = TrainPrecision::parse_with_options("fp8", 64, Some(8), Some(0))
+        .expect("parse TrainPrecision::Fp8Delayed");
+    assert!(precision.is_fp8());
+    let expected_path = precision
+        .validate_for_device(&dev.caps(), true)
+        .expect("validate device");
+    assert_eq!(
+        expected_path,
+        if expect_hw {
+            Fp8TrainPath::HardwareTensorCore
+        } else {
+            Fp8TrainPath::EmulatedDequant
+        }
+    );
+
+    let cfg = synthetic_lm_cfg(2, 4, 2, 16, 48);
+    let model = Arc::new(build_synthetic_lm(Arc::clone(&dev), cfg.clone(), 707));
+    let examples: Vec<CausalExample> = (0..6)
+        .map(|i| make_causal_example(16, cfg.vocab_size, 900 + i, 3))
+        .collect();
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let out_dir = tmp.path().join("fp8_sft_artifact");
+    let job_cfg = SftJobConfig {
+        out_dir: out_dir.clone(),
+        rank: 4,
+        alpha: 8.0,
+        lora_plus: 2.0,
+        optim_8bit: false,
+        lr: 8e-3,
+        weight_decay: 0.01,
+        epochs: 3,
+        batch_size: 2,
+        micro_batch: 2,
+        pack_tokens: 0,
+        val_ratio: 0.0,
+        early_stop_patience: 0,
+        compare_samples: 0,
+        compare_max_new_tokens: 16,
+        seed: 42,
+        init_adapter: None,
+        checkpoint_dir: None,
+        resume: None,
+        targets: "all".to_owned(),
+        neftune_alpha: 0.0,
+        eval_every_steps: 0,
+        save_every_steps: 0,
+        checkpointing: CheckpointingMode::Off,
+        cuda_graph: true,
+        fp8: precision.fp8_config(),
+    };
+
+    let cancel = AtomicBool::new(false);
+    let mut step_fp8_events: Vec<Fp8StepTelemetry> = Vec::new();
+    let report = run_sft_job(model, &examples, None, &job_cfg, &cancel, |ev| {
+        if let TrainJobEvent::Step { fp8: Some(tel), .. } = ev {
+            step_fp8_events.push(tel);
+        }
+    })
+    .expect("run_sft_job with FP8");
+
+    assert!(
+        report.initial_train_nll.is_finite() && report.final_train_nll.is_finite(),
+        "[{label}] non-finite SFT FP8 NLL: init={}, final={}",
+        report.initial_train_nll,
+        report.final_train_nll
+    );
+    assert!(
+        report.final_train_nll < report.initial_train_nll,
+        "[{label}] SFT FP8 loss did not decrease: {:.4} -> {:.4}",
+        report.initial_train_nll,
+        report.final_train_nll
+    );
+    assert!(
+        !step_fp8_events.is_empty(),
+        "[{label}] expected live TrainJobEvent::Step FP8 telemetry"
+    );
+    let final_tel = report.fp8_telemetry.expect("report fp8_telemetry");
+    assert_eq!(final_tel.active_path, expected_path);
+    assert_eq!(final_tel.fp8_overflow_count, 0);
+    assert!(
+        final_tel.total_fp8_gemms() > 0,
+        "[{label}] expected > 0 FP8 GEMMs, got {final_tel:?}"
+    );
+    assert!(
+        final_tel
+            .fp8_amax_max
+            .is_some_and(|v| v.is_finite() && v > 0.0),
+        "[{label}] expected finite positive fp8_amax_max, got {final_tel:?}"
+    );
+
+    // Verify CTTP v1 @@colt-metric formatting includes FP8 telemetry keys.
+    let colt_line = format_colt_metric_line_with_fp8(
+        "train",
+        report.steps_completed as usize,
+        report.steps_completed as usize,
+        Some(report.final_train_nll as f32),
+        Some(job_cfg.lr),
+        report.best_val_nll,
+        Some(final_tel),
+    );
+    assert!(colt_line.starts_with("@@colt-metric "));
+    assert!(colt_line.contains("\"fp8_gemms\":"));
+    assert!(colt_line.contains("\"fp8_emulated_gemms\":"));
+    assert!(colt_line.contains("\"fp8_overflow_count\":0"));
+    assert!(colt_line.contains("\"fp8_amax_max\":"));
+
+    // Verify exported PEFT checkpoint + metrics.jsonl + cryptographic tensa.artifact/1 seal.
+    assert!(out_dir.join("adapter_model.safetensors").is_file());
+    assert!(out_dir.join("adapter_config.json").is_file());
+    assert!(out_dir.join(ARTIFACT_MANIFEST_FILE).is_file());
+    let metrics_raw = std::fs::read_to_string(out_dir.join("metrics.jsonl")).expect("metrics");
+    assert!(metrics_raw.contains("fp8Gemms") || metrics_raw.contains("fp8EmulatedGemms"));
+
+    let manifest = read_artifact_manifest(&out_dir)
+        .expect("read artifact manifest")
+        .expect("sealed manifest present");
+    assert_eq!(manifest.schema, ARTIFACT_SCHEMA_V1);
+    let verify = verify_artifact_dir(&out_dir, &ArtifactVerifyOptions::default())
+        .expect("verify sealed artifact");
+    assert!(
+        verify.verified,
+        "[{label}] artifact verification failed: {verify:?}"
+    );
+}
+
 // ===========================================================================
 // 3. Backend Entry Points (CPU + Apple Metal + NVIDIA CUDA)
 // ===========================================================================
@@ -710,6 +858,11 @@ fn test_fp8_full_ft_convergence_parity_and_lifecycle_cpu() {
 #[test]
 fn test_fp8_lora_convergence_and_zero_leak_cpu() {
     verify_lora_fp8_and_zero_leak_sessions(Arc::new(CpuContext::new()), "cpu");
+}
+
+#[test]
+fn test_fp8_sft_job_export_and_artifact_seal_cpu() {
+    verify_sft_job_fp8_artifact_seal_and_telemetry(Arc::new(CpuContext::new()), "cpu");
 }
 
 #[cfg(target_os = "macos")]
@@ -730,6 +883,15 @@ fn test_fp8_lora_convergence_and_zero_leak_metal() {
     verify_lora_fp8_and_zero_leak_sessions(Arc::new(metal), "metal");
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn test_fp8_sft_job_export_and_artifact_seal_metal() {
+    let Ok(metal) = tensa_metal::MetalContext::new() else {
+        return;
+    };
+    verify_sft_job_fp8_artifact_seal_and_telemetry(Arc::new(metal), "metal");
+}
+
 #[cfg(feature = "cuda")]
 #[test]
 fn test_fp8_full_ft_convergence_parity_and_lifecycle_cuda() {
@@ -746,4 +908,13 @@ fn test_fp8_lora_convergence_and_zero_leak_cuda() {
         return;
     };
     verify_lora_fp8_and_zero_leak_sessions(Arc::new(cuda), "cuda");
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn test_fp8_sft_job_export_and_artifact_seal_cuda() {
+    let Ok(cuda) = tensa_cuda::CudaContext::with_ordinal(0) else {
+        return;
+    };
+    verify_sft_job_fp8_artifact_seal_and_telemetry(Arc::new(cuda), "cuda");
 }

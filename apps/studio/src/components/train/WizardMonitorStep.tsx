@@ -6,7 +6,8 @@ import {
   Square,
   Trash2,
 } from "lucide-react";
-import type { TrainJobInfo, WorkerTaskRecord } from "../../trainApi";
+import type { Fp8StepTelemetry, TrainJobInfo, WorkerTaskRecord } from "../../trainApi";
+import { Fp8TelemetryPills } from "./FlywheelLoopTracker";
 import {
   DualLossSvg,
   HelpTip,
@@ -16,6 +17,7 @@ import {
 
 export interface WizardMonitorStepProps {
   activeJob: TrainJobInfo | null;
+  liveFp8Telemetry?: Fp8StepTelemetry | null;
   queuedTask: WorkerTaskRecord | null;
   lossPoints: LossPoint[];
   diagnosis: { tone: "good" | "warn" | "info"; headline: string; detail: string } | null;
@@ -27,9 +29,10 @@ export interface WizardMonitorStepProps {
 
 export function WizardMonitorStep(p: WizardMonitorStepProps) {
   const {
-    activeJob, queuedTask, lossPoints, diagnosis,
+    activeJob, liveFp8Telemetry, queuedTask, lossPoints, diagnosis,
     pauseBusy, handleTogglePause, handleCancelOrDelete, onOpenWorkers,
   } = p;
+  const effectiveFp8 = liveFp8Telemetry ?? activeJob?.fp8Telemetry ?? activeJob?.report?.fp8Telemetry;
   return (
     <>
         {/* Right 6 cols: Step 3 Live Monitor & Plain-English Diagnosis */}
@@ -94,7 +97,8 @@ export function WizardMonitorStep(p: WizardMonitorStepProps) {
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="font-mono text-[11px] text-[#6B6A64]">
                   Pass {activeJob.currentEpoch}/{activeJob.epochs} · Step {activeJob.step}/
-                  {activeJob.totalSteps || "…"} · {activeJob.quant.toUpperCase()} r={activeJob.rank}
+                  {activeJob.totalSteps || "…"} ·{" "}
+                  {(activeJob.precision ?? activeJob.quant).toUpperCase()} r={activeJob.rank}
                   {activeJob.status === "paused" && (
                     <span className="ml-2 rounded-full bg-amber-500/15 px-2 py-0.5 font-sans text-[10px] font-semibold text-amber-700 dark:text-amber-300">
                       Paused · GPU yielded
@@ -181,6 +185,10 @@ export function WizardMonitorStep(p: WizardMonitorStepProps) {
                   <span>{activeJob.phaseDetail}</span>
                 </div>
               )}
+              <Fp8TelemetryPills
+                precision={activeJob.precision}
+                telemetry={effectiveFp8}
+              />
               {activeJob.error && (
                 <div className="rounded-lg bg-red-500/10 px-2.5 py-1.5 text-[11px] text-red-700 dark:text-red-300">
                   {activeJob.error}

@@ -37,6 +37,16 @@ pub struct TrainSftArgs {
     /// Frozen base quantization (`bf16`, `q8`, `q4`, or `dynamic_q4`).
     #[arg(long, default_value = "q4")]
     pub quant: String,
+    /// First-class training precision (`bf16`, `fp8`, `q8`, `q4`, or `dynamic_q4`). When set,
+    /// overrides `--quant` (`fp8` enables Delayed-Scaling FP8 over BF16 base weights).
+    #[arg(long)]
+    pub precision: Option<String>,
+    /// Delayed-Scaling FP8 circular amax history length (`>= 1`, default `16`).
+    #[arg(long, default_value_t = 16)]
+    pub fp8_amax_history: usize,
+    /// Delayed-Scaling FP8 safety margin (`-8..=8`, default `0`).
+    #[arg(long, default_value_t = 0)]
+    pub fp8_margin: i32,
     /// Quantization group size (`32`, `64`, or `128`).
     #[arg(long, default_value_t = 64)]
     pub group_size: u32,
@@ -520,9 +530,15 @@ pub struct TrainFullArgs {
     /// Global L2 gradient clipping threshold (`<= 0` disables).
     #[arg(long, default_value_t = 1.0)]
     pub grad_clip: f32,
-    /// Blackwell microscaling precision mode (`bf16`, `mxfp8`, or `nvfp4`).
+    /// Training precision mode (`bf16`, `fp8`, `mxfp8`, or `nvfp4`).
     #[arg(long, default_value = "bf16")]
     pub precision: String,
+    /// Delayed-Scaling FP8 circular amax history length (`>= 1`, default `16`).
+    #[arg(long, default_value_t = 16)]
+    pub fp8_amax_history: usize,
+    /// Delayed-Scaling FP8 safety margin (`-8..=8`, default `0`).
+    #[arg(long, default_value_t = 0)]
+    pub fp8_margin: i32,
     /// Enable deterministic stochastic rounding for `nvfp4` block-16 STE projections.
     #[arg(long)]
     pub stochastic_rounding: bool,

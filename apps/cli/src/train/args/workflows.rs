@@ -320,6 +320,9 @@ pub struct TrainAutoArgs {
     /// Optional override for maximum sequence length.
     #[arg(long)]
     pub max_seq_len: Option<usize>,
+    /// Optional first-class training precision (`bf16`, `fp8`, `q8`, or `q4`).
+    #[arg(long)]
+    pub precision: Option<String>,
     /// GPU micro-batch size (`auto` runs a 2-step preflight probe with OOM backoff, or supply a
     /// positive integer).
     #[arg(long, default_value = "auto")]

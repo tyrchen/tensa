@@ -234,6 +234,7 @@ pub(super) fn run_studio_dpo_job(
                 train_nll: st.mean_loss,
                 grad_norm: f64::from(st.optim.grad_norm),
                 tok_per_sec: 0.0,
+                fp8: None,
             });
         }
         if cancelled {
@@ -343,6 +344,7 @@ pub(super) fn run_studio_dpo_job(
         best_val_nll,
         elapsed_secs,
         comparisons: comparisons.clone(),
+        fp8_telemetry: None,
     };
     let _ = std::fs::write(
         out_dir.join("eval_report.json"),
@@ -638,6 +640,7 @@ pub(super) fn run_studio_grpo_job(
                 train_nll: st.mean_loss,
                 grad_norm: f64::from(st.optim.grad_norm),
                 tok_per_sec: 0.0,
+                fp8: None,
             });
         }
         if cancelled {
@@ -770,6 +773,7 @@ pub(super) fn run_studio_grpo_job(
         best_val_nll: best_val_err,
         elapsed_secs,
         comparisons: comparisons.clone(),
+        fp8_telemetry: None,
     };
     let _ = std::fs::write(
         out_dir.join("eval_report.json"),

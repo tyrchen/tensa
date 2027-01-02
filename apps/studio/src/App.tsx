@@ -41,9 +41,11 @@ import type { RuntimeStatus } from "./runtimeApi";
 import type { PromotedTrainDataset } from "./pages/DecidePage";
 import {
   fetchFlywheelFeedback,
+  fetchMountedAdapter,
   promoteFlywheelFeedback,
   submitFlywheelFeedback,
   type FeedbackSummary,
+  type MountedAdapterStatus,
 } from "./trainApi";
 import {
   DEFAULT_SETTINGS,
@@ -207,6 +209,8 @@ export interface ChatAppProps {
   modelsRefreshNonce?: number;
   onPreferredModelConsumed?: () => void;
   onPromoteToTrain?: (dataset: PromotedTrainDataset) => void;
+  mountedAdapter?: MountedAdapterStatus | null;
+  onOpenTrain?: () => void;
 }
 
 export function App({
@@ -219,6 +223,8 @@ export function App({
   modelsRefreshNonce = 0,
   onPreferredModelConsumed,
   onPromoteToTrain,
+  mountedAdapter: mountedAdapterProp = null,
+  onOpenTrain,
 }: ChatAppProps = {}) {
   const [sidebarOpen, setSidebarOpen] = useState(
     () => typeof window === "undefined" || window.innerWidth >= 1024,
@@ -296,6 +302,8 @@ export function App({
   const [idealReplyDraft, setIdealReplyDraft] = useState<string>("");
   const [feedbackBusy, setFeedbackBusy] = useState<boolean>(false);
   const [feedbackSummary, setFeedbackSummary] = useState<FeedbackSummary | null>(null);
+  const [localMountedAdapter, setLocalMountedAdapter] = useState<MountedAdapterStatus | null>(null);
+  const activeMountedAdapter = mountedAdapterProp ?? localMountedAdapter;
   const imageInputRef = useRef<HTMLInputElement | null>(null);
 
   const abortByConvRef = useRef<Map<string, AbortController>>(new Map());
@@ -685,9 +693,14 @@ export function App({
 
   useEffect(() => {
     void refreshServerInfo();
+    if (!mountedAdapterProp) {
+      void fetchMountedAdapter()
+        .then((m) => setLocalMountedAdapter(m))
+        .catch(() => {});
+    }
     const timer = setInterval(() => void refreshServerInfo(), 10000);
     return () => clearInterval(timer);
-  }, [refreshServerInfo]);
+  }, [refreshServerInfo, mountedAdapterProp]);
 
   useEffect(() => {
     if (modelsRefreshNonce > 0) {
@@ -1408,6 +1421,52 @@ export function App({
                 : ""}
             </span>
 
+            {(() => {
+              const curModelId = (activeConv?.model ?? "").toLowerCase();
+              const caps = activeModelInfo?.tensa?.descriptor?.capabilities ?? [];
+              const isVlm =
+                caps.some((c) => c === "vision" || c === "vlm" || c === "multimodal") ||
+                curModelId.includes("vl") ||
+                curModelId.includes("gemma4") ||
+                curModelId.includes("gemma-4") ||
+                curModelId.includes("qwen4") ||
+                curModelId.includes("vision") ||
+                draftImages.length > 0;
+              if (!isVlm) return null;
+              return (
+                <span
+                  data-testid="vlm-capability-badge"
+                  className="inline-flex items-center gap-1 rounded-full border border-sky-500/35 bg-sky-500/10 px-2.5 py-0.5 text-[11px] font-medium text-sky-700 dark:text-sky-300"
+                >
+                  <ImagePlus className="h-3 w-3" />
+                  <span>
+                    VLM · Multi-Image{draftImages.length > 0 ? ` (${draftImages.length}/4)` : ""}
+                  </span>
+                </span>
+              );
+            })()}
+
+            {activeMountedAdapter && (
+              <div
+                data-testid="active-adapter-pill"
+                className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/35 bg-emerald-500/10 px-2.5 py-0.5 text-[11px] font-medium text-emerald-800 dark:text-emerald-200"
+              >
+                <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
+                <span className="font-mono">
+                  {activeMountedAdapter.modelId ?? `lora:${activeMountedAdapter.name}`}
+                </span>
+                {onOpenTrain && (
+                  <button
+                    type="button"
+                    onClick={onOpenTrain}
+                    className="ml-0.5 rounded-full bg-emerald-600/15 px-1.5 py-0.2 text-[10px] font-semibold hover:bg-emerald-600/25"
+                  >
+                    Train / Flywheel →
+                  </button>
+                )}
+              </div>
+            )}
+
             {activeConv?.activeStateId && (
               <button
                 type="button"
@@ -1429,36 +1488,52 @@ export function App({
           </div>
 
           <div className="flex items-center gap-1.5">
-            {onPromoteToTrain &&
-              feedbackSummary &&
-              (feedbackSummary.sftReady > 0 || feedbackSummary.dpoReady > 0) && (
-                <div className="inline-flex items-center gap-1 rounded-full border border-[#D97757]/35 bg-[#D97757]/10 px-2 py-0.5 text-[11px] font-medium text-[#C66545] dark:text-[#E89174]">
-                  <Flame className="h-3 w-3 shrink-0" />
+            {feedbackSummary && (
+              <div
+                data-testid="chat-flywheel-queue-indicator"
+                className="inline-flex items-center gap-1.5 rounded-full border border-[#D97757]/35 bg-[#D97757]/10 px-2.5 py-0.5 text-[11px] font-medium text-[#C66545] dark:text-[#E89174]"
+              >
+                <Flame className="h-3 w-3 shrink-0" />
+                <span>Flywheel: {feedbackSummary.total}</span>
+                {onPromoteToTrain && feedbackSummary.sftReady > 0 && (
+                  <>
+                    <span className="opacity-50">·</span>
+                    <button
+                      type="button"
+                      disabled={feedbackBusy}
+                      onClick={() => void handlePromoteChatFeedback("sft")}
+                      title="Promote thumbs-up & corrected turns as SFT dataset in Train Studio"
+                      className="hover:underline disabled:opacity-50"
+                    >
+                      SFT ({feedbackSummary.sftReady})
+                    </button>
+                  </>
+                )}
+                {onPromoteToTrain && feedbackSummary.dpoReady > 0 && (
+                  <>
+                    <span className="opacity-50">·</span>
+                    <button
+                      type="button"
+                      disabled={feedbackBusy}
+                      onClick={() => void handlePromoteChatFeedback("dpo")}
+                      title="Promote corrected turns as DPO chosen/rejected pairs in Train Studio"
+                      className="hover:underline disabled:opacity-50"
+                    >
+                      DPO ({feedbackSummary.dpoReady})
+                    </button>
+                  </>
+                )}
+                {onOpenTrain && (
                   <button
                     type="button"
-                    disabled={feedbackBusy}
-                    onClick={() => void handlePromoteChatFeedback("sft")}
-                    title="Promote thumbs-up & corrected turns as SFT dataset in Train Studio"
-                    className="hover:underline disabled:opacity-50"
+                    onClick={onOpenTrain}
+                    className="ml-0.5 rounded-full bg-[#D97757]/15 px-1.5 text-[10px] font-semibold hover:bg-[#D97757]/25"
                   >
-                    SFT ({feedbackSummary.sftReady})
+                    Open
                   </button>
-                  {feedbackSummary.dpoReady > 0 && (
-                    <>
-                      <span className="opacity-50">·</span>
-                      <button
-                        type="button"
-                        disabled={feedbackBusy}
-                        onClick={() => void handlePromoteChatFeedback("dpo")}
-                        title="Promote corrected turns as DPO chosen/rejected pairs in Train Studio"
-                        className="hover:underline disabled:opacity-50"
-                      >
-                        DPO ({feedbackSummary.dpoReady})
-                      </button>
-                    </>
-                  )}
-                </div>
-              )}
+                )}
+              </div>
+            )}
             <button
               type="button"
               onClick={() => setSettingsOpen((o) => !o)}
@@ -1479,24 +1554,26 @@ export function App({
         {bannerError && (
           <div
             role="alert"
-            className="mx-auto mb-2 flex w-full max-w-3xl items-center justify-between gap-3 rounded-xl border border-red-500/30 bg-red-500/10 px-3.5 py-2 text-xs text-red-700 dark:text-red-300"
+            className="mb-2 flex w-full items-center justify-between gap-3 px-6"
           >
-            <span>{bannerError}</span>
-            <button
-              type="button"
-              onClick={() => setBannerError(null)}
-              aria-label="Dismiss error"
-              className="rounded p-0.5 hover:bg-red-500/15"
-            >
-              <X className="h-3.5 w-3.5" />
-            </button>
+            <div className="flex w-full items-center justify-between gap-3 rounded-xl border border-red-500/30 bg-red-500/10 px-3.5 py-2 text-xs text-red-700 dark:text-red-300">
+              <span>{bannerError}</span>
+              <button
+                type="button"
+                onClick={() => setBannerError(null)}
+                aria-label="Dismiss error"
+                className="rounded p-0.5 hover:bg-red-500/15"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
           </div>
         )}
 
         {/* Scrollable Message Canvas or Anthropic Welcome Screen */}
         <div ref={scrollContainerRef} className="flex-1 overflow-y-auto">
           {!activeConv || activeConv.messages.length === 0 ? (
-            <div className="mx-auto flex min-h-full max-w-2xl flex-col items-center justify-center px-6 py-8 text-center">
+            <div className="flex min-h-full w-full flex-col items-center justify-center px-6 py-8 text-center">
               <div className="mb-4 flex items-center justify-center">
                 <TensaLogo className="h-12 w-12 drop-shadow-md" />
               </div>
@@ -1509,7 +1586,7 @@ export function App({
                 {runtimeStatus?.backend ? `(${runtimeStatus.backend})` : ""}
               </p>
 
-              <div className="mt-8 grid w-full grid-cols-1 gap-2.5 sm:grid-cols-2">
+              <div className="mt-8 grid w-full grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
                 {STARTER_PROMPTS.map((item) => (
                   <button
                     key={item.label}
@@ -1528,7 +1605,7 @@ export function App({
               </div>
             </div>
           ) : (
-            <div className="mx-auto max-w-3xl space-y-7 px-5 py-6">
+            <div className="w-full space-y-7 px-6 py-6">
               {activeConv.messages.map((msg, idx) => {
                 const isThisStreaming = msg.id === activeStreamingMsgId;
                 const isLast = idx === activeConv.messages.length - 1;
@@ -1770,9 +1847,9 @@ export function App({
           )}
         </div>
 
-        {/* Floating Claude.ai-Style Composer Card */}
-        <div className="shrink-0 px-4 pt-2 pb-4">
-          <div className="mx-auto max-w-3xl">
+        {/* Floating Claude.ai-Style Composer Card (Full Viewport Width) */}
+        <div className="shrink-0 px-6 pt-2 pb-4">
+          <div className="w-full">
             <div className="rounded-2xl border border-[#DFDCD2] bg-white px-4 pt-3 pb-2.5 shadow-sm transition focus-within:border-[#D97757]/70 dark:border-[#3D3C38] dark:bg-[#30302E] dark:focus-within:border-[#D97757]/70">
               {draftImages.length > 0 && (
                 <div className="mb-2.5 flex flex-wrap gap-2">

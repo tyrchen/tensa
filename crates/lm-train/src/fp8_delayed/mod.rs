@@ -22,6 +22,7 @@
 #![forbid(unsafe_code)]
 
 mod encode;
+pub mod precision;
 
 use std::{
     collections::HashMap,
@@ -37,6 +38,7 @@ use tensa_autograd::{Fp8ExecutionPath, Fp8LinearConfig, Fp8ScaleSnapshot};
 use tensa_core::{Backend, DeviceBuffer, DeviceKind, Placement};
 use tensa_ops::{Fp8DelayedUpdateParams, Fp8Format, SharedFp8TrainOps, TrainBackend};
 
+pub use self::precision::{Fp8StepTelemetry, TrainPrecision};
 use crate::{
     config::CausalLmConfig,
     error::{LmTrainError, Result},
@@ -418,6 +420,19 @@ impl<B: Backend> Fp8DeviceSlot<B> {
         })
     }
 
+    fn read_max_amax(&self, dev: &B) -> Result<f32> {
+        let mut bytes = vec![0_u8; self.history_len * 4];
+        dev.read_device_bytes_at(&self.amax_history, 0, &mut bytes)?;
+        let mut max_v = 0.0_f32;
+        for &chunk in bytes.as_chunks::<4>().0 {
+            let v = f32::from_ne_bytes(chunk);
+            if v.is_finite() && v > max_v {
+                max_v = v;
+            }
+        }
+        Ok(max_v)
+    }
+
     fn memory_bytes(&self) -> usize {
         self.amax_cur_bits.len_bytes()
             + self.amax_history.len_bytes()
@@ -793,6 +808,47 @@ impl<B: Backend> Fp8DelayedState<B> {
             }
         }
         Ok(out)
+    }
+
+    /// Samples live [`Fp8StepTelemetry`]. When `sync_amax` is `false`, performs zero device
+    /// synchronizations (atomic counters only); when `sync_amax` is `true` (audit/log steps),
+    /// synchronizes circuit-breaker strikes and reads the maximum finite `amax` across all
+    /// tracked projections.
+    ///
+    /// # Errors
+    ///
+    /// Propagates device readback errors when `sync_amax == true`.
+    pub fn sample_telemetry(&self, dev: &B, sync_amax: bool) -> Result<Fp8StepTelemetry> {
+        if !sync_amax {
+            return Ok(Fp8StepTelemetry::from_stats(self.stats(), 0, None));
+        }
+        let snaps = self.sync_circuit_breakers(dev)?;
+        let mut strikes = 0_u64;
+        for ps in &snaps {
+            strikes = strikes
+                .saturating_add(u64::from(ps.x.nan_strikes))
+                .saturating_add(u64::from(ps.w.nan_strikes))
+                .saturating_add(u64::from(ps.dy.nan_strikes));
+        }
+        let mut amax_max = 0.0_f32;
+        for layer_slots in &self.layers {
+            for slot in layer_slots {
+                for cur in [
+                    slot.x_slot.read_max_amax(dev)?,
+                    slot.w_slot.read_max_amax(dev)?,
+                    slot.dy_slot.read_max_amax(dev)?,
+                ] {
+                    if cur.is_finite() && cur > amax_max {
+                        amax_max = cur;
+                    }
+                }
+            }
+        }
+        Ok(Fp8StepTelemetry::from_stats(
+            self.stats(),
+            strikes,
+            (amax_max > 0.0).then_some(amax_max),
+        ))
     }
 
     /// Manually forces all tracked projections onto the BF16 circuit-breaker fallback path.

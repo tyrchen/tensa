@@ -272,6 +272,10 @@ pub struct TrainRecipeConfig {
     /// Optional hyperparameter grid for `tensa train sweep --config train.yaml`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sweep: Option<SweepGrid>,
+    /// Optional first-class precision shorthand (`"bf16"`, `"fp8"`, `"q8"`, `"q4"`). When set to
+    /// `"fp8"`, enables Delayed-Scaling FP8 over BF16 base weights.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub precision: Option<String>,
     /// Enable native Delayed-Scaling FP8 Tensor Core training (default `false` for 100%
     /// backward-compatible BF16 behavior).
     #[serde(default)]
@@ -324,6 +328,7 @@ impl Default for TrainRecipeConfig {
             checkpoint_dir: None,
             resume: None,
             sweep: None,
+            precision: None,
             fp8: false,
             fp8_config: None,
         }
@@ -414,10 +419,21 @@ impl TrainRecipeConfig {
     ///
     /// # Errors
     ///
-    /// Returns [`LmTrainError::Config`] if `fp8_config` has invalid parameters (e.g.
-    /// `amax_history_len == 0` or `first_last_bf16 == false` when enabled).
+    /// Returns [`LmTrainError::Config`] if `precision` is unsupported or `fp8_config` has invalid
+    /// parameters (e.g. `amax_history_len == 0` or `first_last_bf16 == false` when enabled).
     pub fn resolved_fp8_config(&self) -> Result<Fp8TrainConfig> {
         let mut cfg = self.fp8_config.unwrap_or_default();
+        if let Some(ref prec) = self.precision {
+            let parsed = crate::fp8_delayed::TrainPrecision::parse_with_options(
+                prec,
+                self.group_size,
+                self.fp8_config.map(|c| c.amax_history_len),
+                self.fp8_config.map(|c| c.margin),
+            )?;
+            if parsed.is_fp8() {
+                cfg.enabled = true;
+            }
+        }
         if self.fp8 {
             cfg.enabled = true;
         }

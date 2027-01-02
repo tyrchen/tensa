@@ -382,6 +382,23 @@ export interface BeforeAfterSample {
   tunedOutput: string;
 }
 
+export type TrainPrecisionMode = "bf16" | "fp8" | "q4";
+
+export type Fp8TrainPath =
+  | "disabled"
+  | "hardware_tensor_core"
+  | "emulated_dequant"
+  | "bf16_circuit_breaker";
+
+export interface Fp8StepTelemetry {
+  activePath: Fp8TrainPath;
+  hardwareFp8Supported: boolean;
+  fp8Gemms: number;
+  fp8EmulatedGemms: number;
+  fp8OverflowCount: number;
+  fp8AmaxMax?: number;
+}
+
 export interface SftJobReport {
   modelType: string;
   outDir: string;
@@ -397,6 +414,7 @@ export interface SftJobReport {
   bestValNll?: number;
   elapsedSecs: number;
   comparisons: BeforeAfterSample[];
+  fp8Telemetry?: Fp8StepTelemetry;
 }
 
 export interface TrainJobInfo {
@@ -407,6 +425,8 @@ export interface TrainJobInfo {
   model: string;
   outDir: string;
   quant: string;
+  precision?: string;
+  fp8Telemetry?: Fp8StepTelemetry;
   rank: number;
   epochs: number;
   currentEpoch: number;
@@ -637,6 +657,9 @@ export interface StartTrainJobPayload {
   inlineData?: string;
   inlineFormat?: "jsonl" | "csv" | "tsv" | "md" | "txt";
   quant?: "q4" | "dynamic_q4" | "q8" | "bf16";
+  precision?: "bf16" | "fp8" | "q4" | "q8";
+  fp8AmaxHistory?: number;
+  fp8Margin?: number;
   rank?: number;
   epochs?: number;
   lr?: number;
@@ -1979,4 +2002,165 @@ export async function runPocketPyScript(payload: {
   });
   if (!resp.ok) throw new Error(await readErrorMessage(resp));
   return (await resp.json()) as RunScriptResponse;
+}
+
+// --- Closed-Loop Flywheel Run Orchestration (/v1/train/flywheel/runs*) ---
+
+export type FlywheelRecommendedAction = "hot_mount" | "hold_for_review" | "rollback";
+
+export interface FlywheelEvalComparison {
+  baselinePassRate: number;
+  candidatePassRate: number;
+  delta: number;
+  gatePassed: boolean;
+  recommendedAction: FlywheelRecommendedAction;
+  improvedCases: number;
+  regressedCases: number;
+  totalCases: number;
+  reasons: string[];
+}
+
+export interface MountedRollbackTarget {
+  name: string;
+  adapterDir: string;
+}
+
+export type FlywheelStage =
+  | {
+      stage: "feedback_collected";
+      feedbackCount: number;
+      sftReady: number;
+      dpoReady: number;
+    }
+  | {
+      stage: "dataset_promoted";
+      datasetPath: string;
+      format: string;
+      exportedCount: number;
+      skippedDuplicates: number;
+      snapshotId: string;
+      sha256Digest: string;
+    }
+  | {
+      stage: "training";
+      datasetPath: string;
+      jobId: string;
+      precision: string;
+      step: number;
+      totalSteps: number;
+      progress: number;
+      trainNll?: number;
+      fp8Telemetry?: Fp8StepTelemetry;
+    }
+  | {
+      stage: "eval_gating";
+      jobId: string;
+      artifactDir: string;
+      evalComparison: FlywheelEvalComparison;
+    }
+  | {
+      stage: "sealed_artifact";
+      jobId: string;
+      artifactDir: string;
+      manifestSchema: string;
+      evalComparison: FlywheelEvalComparison;
+    }
+  | {
+      stage: "ready_or_mounted";
+      jobId: string;
+      artifactDir: string;
+      adapterName: string;
+      mounted: boolean;
+      previousAdapter?: MountedRollbackTarget;
+      evalComparison: FlywheelEvalComparison;
+    }
+  | {
+      stage: "cancelled";
+      lastStage: string;
+      reason: string;
+    }
+  | {
+      stage: "failed";
+      failedStage: string;
+      error: string;
+    };
+
+export interface FlywheelRunRecord {
+  runId: string;
+  model: string;
+  outDir: string;
+  precision: string;
+  format: string;
+  adapterName: string;
+  state: FlywheelStage;
+  stageHistory: string[];
+  createdAtUnixS: number;
+  updatedAtUnixS: number;
+}
+
+export interface FlywheelRunsListResponse {
+  runs: FlywheelRunRecord[];
+  feedbackSummary?: FeedbackSummary | null;
+}
+
+export interface StartFlywheelRunPayload {
+  model: string;
+  outDir: string;
+  precision?: TrainPrecisionMode;
+  source?: string;
+  format?: "sft" | "dpo" | "asr";
+  datasetPath?: string;
+  inlineData?: string;
+  adapterName?: string;
+  rank?: number;
+  epochs?: number;
+  lr?: number;
+  launchTrain?: boolean;
+}
+
+export async function fetchFlywheelRuns(): Promise<FlywheelRunsListResponse> {
+  const resp = await fetch("/v1/train/flywheel/runs");
+  if (!resp.ok) throw new Error(await readErrorMessage(resp));
+  return (await resp.json()) as FlywheelRunsListResponse;
+}
+
+export async function startFlywheelRun(
+  payload: StartFlywheelRunPayload,
+): Promise<FlywheelRunRecord> {
+  const resp = await fetch("/v1/train/flywheel/runs", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!resp.ok) throw new Error(await readErrorMessage(resp));
+  return (await resp.json()) as FlywheelRunRecord;
+}
+
+export async function mountFlywheelRun(
+  runId: string,
+  payload: { adapterName?: string; force?: boolean; reason?: string } = {},
+): Promise<FlywheelRunRecord> {
+  const resp = await fetch(`/v1/train/flywheel/runs/${encodeURIComponent(runId)}/mount`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!resp.ok) throw new Error(await readErrorMessage(resp));
+  return (await resp.json()) as FlywheelRunRecord;
+}
+
+export async function rollbackFlywheelRun(runId: string): Promise<FlywheelRunRecord> {
+  const resp = await fetch(`/v1/train/flywheel/runs/${encodeURIComponent(runId)}/rollback`, {
+    method: "POST",
+  });
+  if (!resp.ok) throw new Error(await readErrorMessage(resp));
+  return (await resp.json()) as FlywheelRunRecord;
+}
+
+export async function cancelFlywheelRun(runId: string): Promise<FlywheelRunRecord> {
+  const resp = await fetch(`/v1/train/flywheel/runs/${encodeURIComponent(runId)}/cancel`, {
+    method: "POST",
+  });
+  if (!resp.ok) throw new Error(await readErrorMessage(resp));
+  return (await resp.json()) as FlywheelRunRecord;
 }

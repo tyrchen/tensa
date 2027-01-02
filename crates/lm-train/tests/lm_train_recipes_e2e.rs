@@ -2288,6 +2288,7 @@ fn e2e_29_sft_job_runner_metrics_watchdog_and_model_card() {
         neftune_alpha: 0.0,
         eval_every_steps: 0,
         save_every_steps: 0,
+        fp8: tensa_lm_train::Fp8TrainConfig::default(),
     };
 
     let cancel = AtomicBool::new(false);

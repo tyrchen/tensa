@@ -22,12 +22,14 @@ import {
   type BeforeAfterSample,
   type CompareJobResponse,
   type DatasetPreviewResponse,
+  type Fp8StepTelemetry,
   type MergeAdapterResponse,
   type MountedChatTurn,
   type PushHubReport,
   type SmartPlanResponse,
   type SubmodulePolicy,
   type TrainJobInfo,
+  type TrainPrecisionMode,
   type TrainPresetInfo,
   type WorkerTaskRecord,
 } from "../trainApi";
@@ -101,6 +103,8 @@ export function QuickTrainWizard({
   const [showOverrides, setShowOverrides] = useState(false);
   const [showGlossary, setShowGlossary] = useState(false);
   const [quantOverride, setQuantOverride] = useState<"" | "q4" | "dynamic_q4" | "q8" | "bf16">("");
+  const [trainPrecision, setTrainPrecision] = useState<TrainPrecisionMode>("q4");
+  const [liveFp8Telemetry, setLiveFp8Telemetry] = useState<Fp8StepTelemetry | null>(null);
   const [epochsOverride, setEpochsOverride] = useState("");
   const [rankOverride, setRankOverride] = useState("");
   const [lrOverride, setLrOverride] = useState("");
@@ -226,6 +230,9 @@ export function QuickTrainWizard({
           ...prev.slice(-240),
           { step: ev.step as number, trainNll: ev.train_nll as number },
         ]);
+        if (ev.fp8 && typeof ev.fp8 === "object") {
+          setLiveFp8Telemetry(ev.fp8 as Fp8StepTelemetry);
+        }
       } else if (ty === "eval" && typeof ev.val_nll === "number") {
         setLossPoints((prev) => {
           const lastStep =
@@ -441,6 +448,7 @@ export function QuickTrainWizard({
       }
 
       setLossPoints([]);
+      setLiveFp8Telemetry(null);
       setLiveComparisons([]);
       setLiveCompare(null);
       setPushReport(null);
@@ -513,12 +521,13 @@ export function QuickTrainWizard({
           ? { teacherCache: teacherCache.trim() }
           : {}),
         ...(parsedLr && Number.isFinite(parsedLr) && parsedLr > 0 ? { lr: parsedLr } : {}),
-        ...(rec?.fp8 ? { fp8: true } : {}),
+        precision: trainPrecision,
+        ...(trainPrecision === "fp8" || rec?.fp8 ? { fp8: true } : {}),
         varlenPacking: true,
         ...(preview?.detectedKind === "grpo" && rewardRule.trim()
           ? { reward: rewardRule.trim() }
           : {}),
-        ...(quantOverride ? { quant: quantOverride } : {}),
+        ...(trainPrecision !== "fp8" && quantOverride ? { quant: quantOverride } : {}),
         ...(epochsOverride.trim() ? { epochs: Number(epochsOverride) } : {}),
         ...(rankOverride.trim() ? { rank: Number(rankOverride) } : {}),
         ...(targetsOverride !== "all" ? { targets: targetsOverride } : {}),
@@ -870,6 +879,8 @@ export function QuickTrainWizard({
             setShowOverrides={setShowOverrides}
             quantOverride={quantOverride}
             setQuantOverride={setQuantOverride}
+            trainPrecision={trainPrecision}
+            setTrainPrecision={setTrainPrecision}
             epochsOverride={epochsOverride}
             setEpochsOverride={setEpochsOverride}
             rankOverride={rankOverride}
@@ -922,6 +933,7 @@ export function QuickTrainWizard({
 
         <WizardMonitorStep
           activeJob={activeJob}
+          liveFp8Telemetry={liveFp8Telemetry}
           queuedTask={queuedTask}
           lossPoints={lossPoints}
           diagnosis={diagnosis}
