@@ -29,7 +29,7 @@ pub use tensa_metal::{
     BufferSlice, ComputePipeline as ActiveKernel, MetalContext as ActiveBackend,
     ModelMetalRuntime as ActiveRuntime, ScopedBatch, SharedBuffer,
 };
-use tensa_ops::{SharedBf16Ops, SharedF32Ops};
+use tensa_ops::{SharedBf16Ops, SharedF32Ops, SharedOpsLibrary};
 
 use crate::core::error::Result;
 
@@ -48,14 +48,23 @@ pub const GROOVA_KERNELS_CUDA_BUNDLE: CudaSourceBundle = CudaSourceBundle {
     )],
 };
 
+pub(crate) const SPLITKV_NUM_SPLITS: usize = 8;
+const SPLITKV_MAX_HEADS: usize = 64;
+const SPLITKV_MAX_HEAD_DIM: usize = 256;
+
 /// Shared Metal / CUDA compute runtime holding compiled `tensa-ops` + GroovaMusic custom kernels.
 pub struct GroovaGpu {
     rt: ActiveRuntime,
     bf16_ops: SharedBf16Ops,
     f32_ops: SharedF32Ops,
     pub(crate) dummy_buf: SharedBuffer,
+    pub(crate) splitkv_partial_o: SharedBuffer,
+    pub(crate) splitkv_partial_lse: SharedBuffer,
     pub(crate) split_qkv_rope_kv_bf16: ActiveKernel,
-    pub(crate) sdpa_causal_gqa_bf16: ActiveKernel,
+    pub(crate) nope_gqa_attn_bf16: ActiveKernel,
+    pub(crate) nope_gqa_attn_fa2_tc_bf16: Option<ActiveKernel>,
+    pub(crate) nope_splitkv_devlen_pass1_bf16: ActiveKernel,
+    pub(crate) nope_splitkv_pass2_bf16: ActiveKernel,
     pub(crate) dit_sdpa_bf16: ActiveKernel,
     pub(crate) fused_rope_dit_sdpa_bf16: ActiveKernel,
     pub(crate) history_noise_bf16: ActiveKernel,
@@ -63,11 +72,11 @@ pub struct GroovaGpu {
     pub(crate) slice_dit_tail_bf16: ActiveKernel,
     pub(crate) cfm_step_f32: ActiveKernel,
     pub(crate) fsq_tanh_round_bf16: ActiveKernel,
-    pub(crate) concat_last_bf16: ActiveKernel,
-    pub(crate) prepend_cls_bf16: ActiveKernel,
+    pub(crate) concat_channels_bf16: ActiveKernel,
+    pub(crate) copy_bf16: ActiveKernel,
     pub(crate) shift_history_f32: ActiveKernel,
     pub(crate) devpos_add_u32: ActiveKernel,
-    pub(crate) zero_f32: ActiveKernel,
+    pub(crate) zero_u32: ActiveKernel,
     pub(crate) im2col_1d_f32: ActiveKernel,
     pub(crate) conv1d_f32: ActiveKernel,
     pub(crate) conv_transpose1d_tiled_f32: ActiveKernel,
@@ -118,13 +127,23 @@ impl GroovaGpu {
     }
 
     fn from_runtime(rt: ActiveRuntime) -> Result<Self> {
+        let shared_ops = SharedOpsLibrary::for_runtime(&rt)?;
         let bf16_ops = SharedBf16Ops::for_runtime(&rt)?;
         let f32_ops = SharedF32Ops::for_runtime(&rt)?;
         let dummy_buf = rt.alloc_device_buffer(64)?;
+        let splitkv_partial_o = rt.alloc_device_buffer(
+            SPLITKV_MAX_HEADS * SPLITKV_NUM_SPLITS * SPLITKV_MAX_HEAD_DIM * 4,
+        )?;
+        let splitkv_partial_lse =
+            rt.alloc_device_buffer(SPLITKV_MAX_HEADS * SPLITKV_NUM_SPLITS * 2 * 4)?;
 
         Ok(Self {
             split_qkv_rope_kv_bf16: rt.pipeline("groova_split_qkv_rope_kv_bf16")?,
-            sdpa_causal_gqa_bf16: rt.pipeline("groova_sdpa_causal_gqa_bf16")?,
+            nope_gqa_attn_bf16: shared_ops.pipeline("nope_gqa_attn_bf16")?,
+            nope_gqa_attn_fa2_tc_bf16: shared_ops.pipeline("nope_gqa_attn_fa2_tc_bf16").ok(),
+            nope_splitkv_devlen_pass1_bf16: shared_ops
+                .pipeline("nope_gqa_decode_splitkv_devlen_pass1_bf16")?,
+            nope_splitkv_pass2_bf16: shared_ops.pipeline("nope_gqa_decode_splitkv_pass2_bf16")?,
             dit_sdpa_bf16: rt.pipeline("groova_dit_sdpa_bf16")?,
             fused_rope_dit_sdpa_bf16: rt.pipeline("groova_fused_rope_dit_sdpa_bf16")?,
             history_noise_bf16: rt.pipeline("groova_history_noise_bf16")?,
@@ -132,22 +151,24 @@ impl GroovaGpu {
             slice_dit_tail_bf16: rt.pipeline("groova_slice_dit_tail_bf16")?,
             cfm_step_f32: rt.pipeline("groova_cfm_step_f32")?,
             fsq_tanh_round_bf16: rt.pipeline("groova_fsq_tanh_round_bf16")?,
-            concat_last_bf16: rt.pipeline("groova_concat_last_bf16")?,
-            prepend_cls_bf16: rt.pipeline("groova_prepend_cls_bf16")?,
+            concat_channels_bf16: shared_ops.pipeline("vbf16_concat_channels_nhwc")?,
+            copy_bf16: shared_ops.pipeline("infer_copy_bf16")?,
             shift_history_f32: rt.pipeline("groova_shift_history_f32")?,
             devpos_add_u32: rt.pipeline("groova_devpos_add_u32")?,
-            zero_f32: rt.pipeline("groova_zero_f32")?,
+            zero_u32: shared_ops.pipeline("zero_u32")?,
             im2col_1d_f32: rt.pipeline("groova_im2col_1d_f32")?,
             conv1d_f32: rt.pipeline("groova_conv1d_f32")?,
             conv_transpose1d_tiled_f32: rt.pipeline("groova_conv_transpose1d_tiled_f32")?,
             conv_transpose1d_f32: rt.pipeline("groova_conv_transpose1d_f32")?,
             kaiser_act1d_f32: rt.pipeline("groova_kaiser_act1d_f32")?,
-            add_scaled_f32: rt.pipeline("groova_add_scaled_f32")?,
+            add_scaled_f32: shared_ops.pipeline("add_scaled_f32")?,
             final_bound_f32: rt.pipeline("groova_final_bound_f32")?,
             rt,
             bf16_ops,
             f32_ops,
             dummy_buf,
+            splitkv_partial_o,
+            splitkv_partial_lse,
         })
     }
 

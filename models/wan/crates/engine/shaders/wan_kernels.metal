@@ -22,65 +22,6 @@ static inline float gelu_tanh_f32(float x) {
     return 0.5f * x * (1.0f + tanh(inner));
 }
 
-/// LayerNorm over rows `[M, D]` with optional affine weight/bias (`has_affine`: 0 or 1).
-/// Grid: (M, 1, 1), Threadgroup: (256, 1, 1).
-kernel void wan_layernorm_bf16(
-    device const bf16_t* x [[buffer(0)]],
-    device const bf16_t* weight [[buffer(1)]],
-    device const bf16_t* bias [[buffer(2)]],
-    device bf16_t* out [[buffer(3)]],
-    constant uint& d_dim [[buffer(4)]],
-    constant float& eps [[buffer(5)]],
-    constant uint& has_affine [[buffer(6)]],
-    uint row [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]],
-    uint sg [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]]
-) {
-    threadgroup float s_sum[8];
-    threadgroup float s_sq[8];
-    ulong base = ulong(row) * ulong(d_dim);
-
-    float local_sum = 0.0f;
-    float local_sq = 0.0f;
-    for (uint c = tid; c < d_dim; c += 256u) {
-        float v = bf16_to_f32(x[base + c]);
-        local_sum += v;
-        local_sq = fma(v, v, local_sq);
-    }
-    local_sum = simd_sum(local_sum);
-    local_sq = simd_sum(local_sq);
-    if (lane == 0u) {
-        s_sum[sg] = local_sum;
-        s_sq[sg] = local_sq;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg == 0u) {
-        float sm = (lane < 8u) ? s_sum[lane] : 0.0f;
-        float sq = (lane < 8u) ? s_sq[lane] : 0.0f;
-        sm = simd_sum(sm);
-        sq = simd_sum(sq);
-        if (lane == 0u) {
-            s_sum[0] = sm;
-            s_sq[0] = sq;
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    float inv_d = 1.0f / float(d_dim);
-    float mean = s_sum[0] * inv_d;
-    float var = max(s_sq[0] * inv_d - mean * mean, 0.0f);
-    float inv_std = rsqrt(var + eps);
-
-    for (uint c = tid; c < d_dim; c += 256u) {
-        float v = (bf16_to_f32(x[base + c]) - mean) * inv_std;
-        if (has_affine != 0u) {
-            v = fma(v, bf16_to_f32(weight[c]), bf16_to_f32(bias[c]));
-        }
-        out[base + c] = f32_to_bf16(v);
-    }
-}
-
 /// Fused AdaLN-Zero modulation: `out[r, c] = LayerNorm(x[r, c]) * (1 + scale[c]) + shift[c]`.
 /// Grid: (M, 1, 1), Threadgroup: (256, 1, 1).
 kernel void wan_adaln_modulate_bf16(
@@ -180,170 +121,6 @@ kernel void wan_rope_3d_bf16(
     float x1 = bf16_to_f32(x[elem + 1u]);
     x[elem]      = f32_to_bf16(x0 * c - x1 * s);
     x[elem + 1u] = f32_to_bf16(x1 * c + x0 * s);
-}
-
-/// Tiled simdgroup_matrix FlashAttention-2 SDPA (`BQ=32, BK=32`, 4 simdgroups = 128 threads)
-/// for Wan 2.2 DiT Self-Attention and Cross-Attention (`head_dim == 64` or `128`, unmasked).
-/// Uses `half` threadgroup tiles (~24 KiB < 32 KiB Metal limit) with FP32 accumulators.
-/// Grid: (num_heads, ceil(l_q / 32), 1), Threadgroup: (128, 1, 1).
-kernel void wan_sdpa_fa2_bf16(
-    device const bf16_t* q [[buffer(0)]],
-    device const bf16_t* k [[buffer(1)]],
-    device const bf16_t* v [[buffer(2)]],
-    device bf16_t* out [[buffer(3)]],
-    constant uint& l_q [[buffer(4)]],
-    constant uint& l_k [[buffer(5)]],
-    constant uint& num_heads [[buffer(6)]],
-    constant uint& head_dim [[buffer(7)]],
-    constant float& scale [[buffer(8)]],
-    uint2 tgid [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]],
-    uint sg [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]]
-) {
-    constexpr uint BQ = 32u;
-    constexpr uint BK = 32u;
-    constexpr uint D_PAD = 136u; // 128 + 8 half padding
-
-    uint h = tgid.x;
-    uint q_base = tgid.y * BQ;
-    if (h >= num_heads || q_base >= l_q) return;
-
-    ulong stride = ulong(num_heads) * ulong(head_dim);
-    ulong h_off = ulong(h) * ulong(head_dim);
-    uint d_chunks = head_dim >> 3; // 8 (D=64) or 16 (D=128)
-
-    // Total threadgroup memory: 8704 + 8704 + 4096 + 2048 + 384 = 23,936 B (< 32,768 B limit).
-    threadgroup half sQ[BQ * D_PAD];
-    threadgroup half sK[BK * D_PAD];
-    threadgroup float sS[BQ * BK];
-    threadgroup half sP[BQ * BK];
-    threadgroup float sMax[BQ];
-    threadgroup float sSum[BQ];
-    threadgroup float sAlpha[BQ];
-
-    for (uint idx = tid; idx < BQ * head_dim; idx += 128u) {
-        uint r = idx / head_dim;
-        uint d = idx % head_dim;
-        uint gq = q_base + r;
-        float qv = (gq < l_q) ? bf16_to_f32(q[ulong(gq) * stride + h_off + d]) : 0.0f;
-        sQ[r * D_PAD + d] = half(clamp(qv, -65000.0f, 65000.0f));
-    }
-    if (tid < BQ) {
-        sMax[tid] = -INFINITY;
-        sSum[tid] = 0.0f;
-        sAlpha[tid] = 0.0f;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    // 4 simdgroups each own 8 rows of Q (sg * 8 .. sg * 8 + 8) and all D columns.
-    uint sg_q0 = sg * 8u;
-    simdgroup_float8x8 o_acc[16];
-    for (uint dc = 0u; dc < 16u; ++dc) {
-        o_acc[dc] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-    }
-
-    for (uint k0 = 0u; k0 < l_k; k0 += BK) {
-        uint k_lim = min(BK, l_k - k0);
-        for (uint idx = tid; idx < BK * head_dim; idx += 128u) {
-            uint r = idx / head_dim;
-            uint d = idx % head_dim;
-            uint gk = k0 + r;
-            float kv = (r < k_lim) ? bf16_to_f32(k[ulong(gk) * stride + h_off + d]) : 0.0f;
-            sK[r * D_PAD + d] = half(clamp(kv, -65000.0f, 65000.0f));
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        // S[8, 32] = Q[sg_q0..+8, D] @ K[0..32, D]^T (4 blocks of 8x8, FP32 accumulation)
-        simdgroup_float8x8 s_mat[4];
-        for (uint ni = 0u; ni < 4u; ++ni) {
-            s_mat[ni] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-        }
-        for (uint dc = 0u; dc < d_chunks; ++dc) {
-            uint d0 = dc * 8u;
-            simdgroup_half8x8 q_m;
-            simdgroup_load(q_m, sQ + sg_q0 * D_PAD + d0, D_PAD);
-            for (uint ni = 0u; ni < 4u; ++ni) {
-                simdgroup_half8x8 k_m;
-                simdgroup_load(k_m, sK + (ni * 8u) * D_PAD + d0, D_PAD, ulong2(0, 0), true);
-                simdgroup_multiply_accumulate(s_mat[ni], q_m, k_m, s_mat[ni]);
-            }
-        }
-        for (uint ni = 0u; ni < 4u; ++ni) {
-            simdgroup_store(s_mat[ni], sS + sg_q0 * BK + ni * 8u, BK);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        // Online softmax: each simdgroup processes its 8 rows (32 lanes = BK = 32)
-        for (uint r = sg_q0; r < sg_q0 + 8u; ++r) {
-            uint gq = q_base + r;
-            bool valid = (gq < l_q) && (lane < k_lim);
-            float sc = valid ? (sS[r * BK + lane] * scale) : -INFINITY;
-            float rmax = simd_max(sc);
-            float pmax = sMax[r];
-            float nmax = max(pmax, rmax);
-            float alpha = (pmax == -INFINITY || nmax == -INFINITY) ? 0.0f : exp(pmax - nmax);
-            float p = (valid && nmax != -INFINITY) ? exp(sc - nmax) : 0.0f;
-            float rsum = simd_sum(p);
-            sP[r * BK + lane] = half(p);
-            if (lane == 0u) {
-                sMax[r] = nmax;
-                sSum[r] = fma(sSum[r], alpha, rsum);
-                sAlpha[r] = alpha;
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        // Load V[BK, head_dim] into sK[r * D_PAD + d]
-        for (uint idx = tid; idx < BK * head_dim; idx += 128u) {
-            uint r = idx / head_dim;
-            uint d = idx % head_dim;
-            uint gk = k0 + r;
-            float vv = (r < k_lim) ? bf16_to_f32(v[ulong(gk) * stride + h_off + d]) : 0.0f;
-            sK[r * D_PAD + d] = half(clamp(vv, -65000.0f, 65000.0f));
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        // Rescale o_acc by sAlpha[sg_q0..+8] via sS scratch (each sg owns its 8 rows of sS)
-        if (k0 > 0u) {
-            for (uint dc = 0u; dc < d_chunks; ++dc) {
-                simdgroup_store(o_acc[dc], sS + sg_q0 * BK, 8u);
-                for (uint idx = lane; idx < 64u; idx += 32u) {
-                    uint lr = idx >> 3;
-                    sS[sg_q0 * BK + idx] *= sAlpha[sg_q0 + lr];
-                }
-                simdgroup_load(o_acc[dc], sS + sg_q0 * BK, 8u);
-            }
-        }
-
-        // O[8, D] += P[8, 32] @ V[32, D]
-        for (uint ki = 0u; ki < 4u; ++ki) {
-            simdgroup_half8x8 p_m;
-            simdgroup_load(p_m, sP + sg_q0 * BK + ki * 8u, BK);
-            for (uint dc = 0u; dc < d_chunks; ++dc) {
-                simdgroup_half8x8 v_m;
-                simdgroup_load(v_m, sK + (ki * 8u) * D_PAD + dc * 8u, D_PAD);
-                simdgroup_multiply_accumulate(o_acc[dc], p_m, v_m, o_acc[dc]);
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-
-    // Store normalized O[8, head_dim] directly via sS scratch (4 chunks of 8 cols at a time)
-    for (uint dc = 0u; dc < d_chunks; ++dc) {
-        simdgroup_store(o_acc[dc], sS + sg_q0 * BK, 8u);
-        uint d0 = dc * 8u;
-        for (uint idx = lane; idx < 64u; idx += 32u) {
-            uint lr = idx >> 3;
-            uint lc = idx & 7u;
-            uint r = sg_q0 + lr;
-            uint gq = q_base + r;
-            if (gq < l_q) {
-                float inv = (sSum[r] > 0.0f) ? (1.0f / sSum[r]) : 0.0f;
-                out[ulong(gq) * stride + h_off + d0 + lc] = f32_to_bf16(sS[sg_q0 * BK + idx] * inv);
-            }
-        }
-    }
 }
 
 /// Warp-parallel online-softmax SDPA for `[L_q, H, D_h]` x `[L_k, H, D_h]` (supports both Wan DiT
@@ -447,22 +224,6 @@ kernel void wan_gelu_tanh_bf16(
     }
 }
 
-/// UMT5 gated GELU: `out[i] = GELU(tanh)(a[i]) * b[i]` in BF16 (4 elems/thread).
-kernel void wan_gated_gelu_bf16(
-    device const bf16_t* a [[buffer(0)]],
-    device const bf16_t* b [[buffer(1)]],
-    device bf16_t* out [[buffer(2)]],
-    constant uint& count [[buffer(3)]],
-    uint gid [[thread_position_in_grid]]
-) {
-    uint idx4 = gid * 4u;
-    if (idx4 >= count) return;
-    uint end = min(idx4 + 4u, count);
-    for (uint i = idx4; i < end; ++i) {
-        out[i] = f32_to_bf16(gelu_tanh_f32(bf16_to_f32(a[i])) * bf16_to_f32(b[i]));
-    }
-}
-
 /// Wan 3D VAE Channel RMSNorm over `[C, T*H*W]` FP32.
 kernel void wan_vae_rmsnorm_f32(
     device const float* x [[buffer(0)]],
@@ -497,54 +258,6 @@ kernel void wan_vae_rmsnorm_f32(
         ulong idx = ulong(c) * ulong(spatial_total) + ulong(pos);
         out[idx] = x[idx] * inv_rms * gamma[c];
     }
-}
-
-/// Wan 3D VAE SiLU in FP32.
-kernel void wan_vae_silu_f32(
-    device const float* x [[buffer(0)]],
-    device float* out [[buffer(1)]],
-    constant uint& count [[buffer(2)]],
-    uint gid [[thread_position_in_grid]]
-) {
-    if (gid >= count) return;
-    float v = x[gid];
-    out[gid] = v / (1.0f + exp(-v));
-}
-
-/// Wan 3D VAE elementwise FP32 add.
-kernel void wan_vae_add_f32(
-    device const float* a [[buffer(0)]],
-    device const float* b [[buffer(1)]],
-    device float* dst [[buffer(2)]],
-    constant uint& count [[buffer(3)]],
-    uint gid [[thread_position_in_grid]]
-) {
-    if (gid >= count) return;
-    dst[gid] = a[gid] + b[gid];
-}
-
-/// Wan 3D VAE 2x spatial nearest-neighbor upsample `[C, T, H, W] -> [C, T, 2H, 2W]`.
-kernel void wan_vae_upsample2d_nearest_f32(
-    device const float* x [[buffer(0)]],
-    device float* out [[buffer(1)]],
-    constant uint& channels [[buffer(2)]],
-    constant uint& t_dim [[buffer(3)]],
-    constant uint& h_in [[buffer(4)]],
-    constant uint& w_in [[buffer(5)]],
-    uint gid [[thread_position_in_grid]]
-) {
-    uint h_out = h_in * 2u;
-    uint w_out = w_in * 2u;
-    ulong total = ulong(channels) * ulong(t_dim) * ulong(h_out) * ulong(w_out);
-    if (ulong(gid) >= total) return;
-    uint ow = gid % w_out;
-    uint rem = gid / w_out;
-    uint oh = rem % h_out;
-    rem /= h_out;
-    uint ot = rem % t_dim;
-    uint oc = rem / t_dim;
-    ulong in_idx = (((ulong(oc) * t_dim + ot) * h_in + (oh >> 1)) * w_in) + (ow >> 1);
-    out[gid] = x[in_idx];
 }
 
 struct WanConv3dParams {
@@ -656,22 +369,21 @@ struct WanIm2Col3dParams {
     uint cache_t;
 };
 
-/// Vectorized 128-bit (`uint4`, 8xBF16/thread) causal 3D im2col gather when `c_in % 8 == 0`.
-kernel void wan_im2col_3d_vec8_bf16(
-    device const uint4* x [[buffer(0)]],
-    device const uint4* cache [[buffer(1)]],
-    device uint4* cols [[buffer(2)]],
-    constant WanIm2Col3dParams& p [[buffer(3)]],
-    uint gid [[thread_position_in_grid]]
+template <typename T, uint SHIFT>
+static inline void wan_im2col_3d_impl(
+    device const T* x,
+    device const T* cache,
+    device T* cols,
+    constant WanIm2Col3dParams& p,
+    uint gid
 ) {
-    uint c8 = p.c_in >> 3;
+    uint c_vec = p.c_in >> SHIFT;
     uint k_taps = p.kt * p.kh * p.kw;
-    ulong k_total8 = ulong(k_taps) * ulong(c8);
-    ulong total8 = ulong(p.strip_rows) * k_total8;
-    if (ulong(gid) >= total8) return;
+    ulong total = ulong(p.strip_rows) * ulong(k_taps) * ulong(c_vec);
+    if (ulong(gid) >= total) return;
 
-    uint ic8 = uint(ulong(gid) % ulong(c8));
-    ulong rem = ulong(gid) / ulong(c8);
+    uint ic = uint(ulong(gid) % ulong(c_vec));
+    ulong rem = ulong(gid) / ulong(c_vec);
     uint tap = uint(rem % ulong(k_taps));
     ulong row_local = rem / ulong(k_taps);
 
@@ -691,24 +403,35 @@ kernel void wan_im2col_3d_vec8_bf16(
     int iw = int(ow * p.sw) + int(dw) - int(p.pad_w_left);
 
     if (ih < 0 || uint(ih) >= p.h_in || iw < 0 || uint(iw) >= p.w_in) {
-        cols[gid] = uint4(0u);
+        cols[gid] = T(0);
         return;
     }
 
     if (it < 0) {
         int ci = int(p.cache_t) + it;
         if (ci < 0 || uint(ci) >= p.cache_t) {
-            cols[gid] = uint4(0u);
+            cols[gid] = T(0);
             return;
         }
-        ulong idx8 = ((ulong(ci) * p.h_in + ulong(ih)) * p.w_in + ulong(iw)) * ulong(c8) + ic8;
-        cols[gid] = cache[idx8];
+        ulong idx = ((ulong(ci) * p.h_in + ulong(ih)) * p.w_in + ulong(iw)) * ulong(c_vec) + ic;
+        cols[gid] = cache[idx];
     } else if (uint(it) >= p.t_in) {
-        cols[gid] = uint4(0u);
+        cols[gid] = T(0);
     } else {
-        ulong idx8 = ((ulong(it) * p.h_in + ulong(ih)) * p.w_in + ulong(iw)) * ulong(c8) + ic8;
-        cols[gid] = x[idx8];
+        ulong idx = ((ulong(it) * p.h_in + ulong(ih)) * p.w_in + ulong(iw)) * ulong(c_vec) + ic;
+        cols[gid] = x[idx];
     }
+}
+
+/// Vectorized 128-bit (`uint4`, 8xBF16/thread) causal 3D im2col gather when `c_in % 8 == 0`.
+kernel void wan_im2col_3d_vec8_bf16(
+    device const uint4* x [[buffer(0)]],
+    device const uint4* cache [[buffer(1)]],
+    device uint4* cols [[buffer(2)]],
+    constant WanIm2Col3dParams& p [[buffer(3)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    wan_im2col_3d_impl<uint4, 3u>(x, cache, cols, p, gid);
 }
 
 kernel void wan_im2col_3d_bf16(
@@ -718,74 +441,7 @@ kernel void wan_im2col_3d_bf16(
     constant WanIm2Col3dParams& p [[buffer(3)]],
     uint gid [[thread_position_in_grid]]
 ) {
-    uint k_taps = p.kt * p.kh * p.kw;
-    ulong k_total = ulong(k_taps) * ulong(p.c_in);
-    ulong total = ulong(p.strip_rows) * k_total;
-    if (ulong(gid) >= total) return;
-
-    uint ic = uint(ulong(gid) % ulong(p.c_in));
-    ulong rem = ulong(gid) / ulong(p.c_in);
-    uint tap = uint(rem % ulong(k_taps));
-    ulong row_local = rem / ulong(k_taps);
-
-    uint dw = tap % p.kw;
-    uint rem_t = tap / p.kw;
-    uint dh = rem_t % p.kh;
-    uint dt = rem_t / p.kh;
-
-    ulong row_global = (ulong(p.t_out_start) * p.h_out + ulong(p.h_out_start)) * p.w_out + row_local;
-    uint ow = uint(row_global % ulong(p.w_out));
-    ulong row_hw = row_global / ulong(p.w_out);
-    uint oh = uint(row_hw % ulong(p.h_out));
-    uint ot = uint(row_hw / ulong(p.h_out));
-
-    int it = int(ot * p.st) + int(dt) - int(p.pad_t_left);
-    int ih = int(oh * p.sh) + int(dh) - int(p.pad_h_top);
-    int iw = int(ow * p.sw) + int(dw) - int(p.pad_w_left);
-
-    if (ih < 0 || uint(ih) >= p.h_in || iw < 0 || uint(iw) >= p.w_in) {
-        cols[gid] = 0u;
-        return;
-    }
-
-    if (it < 0) {
-        int ci = int(p.cache_t) + it;
-        if (ci < 0 || uint(ci) >= p.cache_t) {
-            cols[gid] = 0u;
-            return;
-        }
-        ulong idx = ((ulong(ci) * p.h_in + ulong(ih)) * p.w_in + ulong(iw)) * p.c_in + ic;
-        cols[gid] = cache[idx];
-    } else if (uint(it) >= p.t_in) {
-        cols[gid] = 0u;
-    } else {
-        ulong idx = ((ulong(it) * p.h_in + ulong(ih)) * p.w_in + ulong(iw)) * p.c_in + ic;
-        cols[gid] = x[idx];
-    }
-}
-
-/// Nearest-neighbor 2x spatial upsample in channel-last `[T, H, W, C]` BF16.
-kernel void wan_upsample_2x_nhwc_bf16(
-    device const ushort* x [[buffer(0)]],
-    device ushort* out [[buffer(1)]],
-    constant uint& t_dim [[buffer(2)]],
-    constant uint& h_in [[buffer(3)]],
-    constant uint& w_in [[buffer(4)]],
-    constant uint& c_dim [[buffer(5)]],
-    uint gid [[thread_position_in_grid]]
-) {
-    uint h_out = h_in * 2u;
-    uint w_out = w_in * 2u;
-    ulong total = ulong(t_dim) * h_out * w_out * c_dim;
-    if (ulong(gid) >= total) return;
-    uint ic = uint(ulong(gid) % c_dim);
-    ulong rem = ulong(gid) / c_dim;
-    uint ow = uint(rem % w_out);
-    rem /= w_out;
-    uint oh = uint(rem % h_out);
-    uint ot = uint(rem / h_out);
-    ulong src = ((ulong(ot) * h_in + (oh >> 1)) * w_in + (ow >> 1)) * c_dim + ic;
-    out[gid] = x[src];
+    wan_im2col_3d_impl<ushort, 0u>(x, cache, cols, p, gid);
 }
 
 /// Temporal 2x unshuffle `[T, H, W, 2*C] -> [2*T, H, W, C]` matching Wan `Resample::upsample3d`.
@@ -873,50 +529,5 @@ kernel void wan_vae_attn_bf16(
         if (d < c_dim) {
             o_row[d] = f32_to_bf16(acc[k] * inv_l);
         }
-    }
-}
-
-static inline float wan_fp8_e4m3_to_f32(uchar bits) {
-    uint sign = (uint(bits) & 0x80u) << 24;
-    uint exp  = (uint(bits) >> 3) & 0x0Fu;
-    uint mant = uint(bits) & 0x07u;
-    if (exp == 0x0Fu && mant == 0x07u) {
-        return as_type<float>(sign | 0x7FC00000u);
-    }
-    if (exp == 0u) {
-        float mag = float(mant) * 0.001953125f;
-        return as_type<float>(sign | as_type<uint>(mag));
-    }
-    return as_type<float>(sign | ((exp + 120u) << 23) | (mant << 20));
-}
-
-kernel void wan_fp8_add_bf16_inplace(
-    device const uchar* base_fp8 [[buffer(0)]],
-    device bf16_t* delta_bf16 [[buffer(1)]],
-    constant float& base_scale [[buffer(2)]],
-    constant uint& count [[buffer(3)]],
-    uint gid [[thread_position_in_grid]]
-) {
-    uint idx8 = gid * 8u;
-    if (idx8 >= count) return;
-    uint end = min(idx8 + 8u, count);
-    for (uint i = idx8; i < end; ++i) {
-        float v = fma(wan_fp8_e4m3_to_f32(base_fp8[i]), base_scale, bf16_to_f32(delta_bf16[i]));
-        delta_bf16[i] = f32_to_bf16(v);
-    }
-}
-
-/// Device-to-device BF16 / 16-bit slice copy (8 elements/thread).
-kernel void wan_copy_u16(
-    device const ushort* src [[buffer(0)]],
-    device ushort* dst [[buffer(1)]],
-    constant ulong& count [[buffer(2)]],
-    uint gid [[thread_position_in_grid]]
-) {
-    ulong idx8 = ulong(gid) * 8ul;
-    if (idx8 >= count) return;
-    ulong end = min(idx8 + 8ul, count);
-    for (ulong i = idx8; i < end; ++i) {
-        dst[i] = src[i];
     }
 }

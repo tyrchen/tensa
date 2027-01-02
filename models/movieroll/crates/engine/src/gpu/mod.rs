@@ -52,7 +52,6 @@ pub struct MovieRollGpu {
     adaln_modulate_bf16: ActiveKernel,
     gate_residual_bf16: ActiveKernel,
     gate_residual_vec8_bf16: ActiveKernel,
-    rmsnorm_head_bf16: ActiveKernel,
     pub(crate) split_qkv_qk_norm_bf16: ActiveKernel,
     rope_3d_bf16: ActiveKernel,
     gelu_tanh_bf16: ActiveKernel,
@@ -115,10 +114,7 @@ pub struct MovieRollGpu {
     pub(crate) add_row_bias_bf16: ActiveKernel,
     pub(crate) sdpa_bias_bf16: ActiveKernel,
     pub(crate) geglu_bf16: ActiveKernel,
-    pub(crate) add_bf16: ActiveKernel,
-    pub(crate) add_vec8_bf16: ActiveKernel,
     pub(crate) copy_bf16: ActiveKernel,
-    pub(crate) copy_vec8_bf16: ActiveKernel,
     pub(crate) vae_repeat_add_bf16: ActiveKernel,
     pub(crate) vae_upsample_dcae_bf16: ActiveKernel,
     pub(crate) vae_upsample_dcae_vec8_bf16: ActiveKernel,
@@ -235,12 +231,12 @@ impl MovieRollGpu {
         let rt = ActiveRuntime::from_shared(shared, &MOVIEROLL_KERNELS_METALLIB, "mr_sdpa_bf16")?;
 
         let ops = SharedBf16Ops::for_runtime(&rt)?;
+        let shared_ops_lib = tensa_ops::SharedOpsLibrary::for_runtime(&rt)?;
         let dummy_buf = rt.alloc_device_buffer(64)?;
 
         let adaln_modulate_bf16 = rt.pipeline("mr_adaln_modulate_bf16")?;
         let gate_residual_bf16 = rt.pipeline("mr_gate_residual_bf16")?;
         let gate_residual_vec8_bf16 = rt.pipeline("mr_gate_residual_vec8_bf16")?;
-        let rmsnorm_head_bf16 = rt.pipeline("mr_rmsnorm_head_bf16")?;
         let split_qkv_qk_norm_bf16 = rt.pipeline("mr_split_qkv_qk_norm_bf16")?;
         let rope_3d_bf16 = rt.pipeline("mr_rope_3d_bf16")?;
         let gelu_tanh_bf16 = rt.pipeline("mr_gelu_tanh_bf16")?;
@@ -289,7 +285,7 @@ impl MovieRollGpu {
             (
                 Some(rt.pipeline("mr_sdpa_fa2_nax_bf16")?),
                 Some(rt.pipeline("mr_sdpa_sparge_nax_bf16")?),
-                Some(rt.pipeline("mr_gemm_nn_bf16_nax")?),
+                Some(shared_ops_lib.pipeline("bf16_gemm_nn_nax_bm64")?),
                 Some(rt.pipeline("mr_vae_conv3d_nax_bf16")?),
                 Some(rt.pipeline("mr_causal_gqa_fa2_nax_bf16")?),
                 Some(rt.pipeline("mr_qmm_i8_rowwise_nax_bf16")?),
@@ -308,14 +304,11 @@ impl MovieRollGpu {
         let vae_im2col_causal_3d_bf16 = rt.pipeline("mr_vae_im2col_causal_3d_bf16")?;
         let vae_im2col_causal_3d_vec8_bf16 = rt.pipeline("mr_vae_im2col_causal_3d_vec8_bf16")?;
         let row_softmax_scale_bf16 = rt.pipeline("mr_row_softmax_scale_bf16")?;
-        let layernorm_affine_bf16 = rt.pipeline("mr_layernorm_affine_bf16")?;
-        let add_row_bias_bf16 = rt.pipeline("mr_add_row_bias_bf16")?;
+        let layernorm_affine_bf16 = shared_ops_lib.pipeline("audio_infer_layer_norm_bf16")?;
+        let add_row_bias_bf16 = shared_ops_lib.pipeline("bias_add_rows_bf16")?;
         let sdpa_bias_bf16 = rt.pipeline("mr_sdpa_bias_bf16")?;
-        let geglu_bf16 = rt.pipeline("mr_geglu_bf16")?;
-        let add_bf16 = rt.pipeline("mr_add_bf16")?;
-        let add_vec8_bf16 = rt.pipeline("mr_add_vec8_bf16")?;
-        let copy_bf16 = rt.pipeline("mr_copy_bf16")?;
-        let copy_vec8_bf16 = rt.pipeline("mr_copy_vec8_bf16")?;
+        let geglu_bf16 = shared_ops_lib.pipeline("geglu_bf16")?;
+        let copy_bf16 = shared_ops_lib.pipeline("infer_copy_bf16")?;
         let vae_repeat_add_bf16 = rt.pipeline("mr_vae_repeat_add_bf16")?;
         let vae_upsample_dcae_bf16 = rt.pipeline("mr_vae_upsample_dcae_bf16")?;
         let vae_upsample_dcae_vec8_bf16 = rt.pipeline("mr_vae_upsample_dcae_vec8_bf16")?;
@@ -348,7 +341,7 @@ impl MovieRollGpu {
         #[cfg(feature = "cuda")]
         let sdpa_sage2_fp8_d128_bf16 = rt.pipeline("mr_sdpa_sage2_fp8_d128_bf16")?;
         #[cfg(feature = "cuda")]
-        let dequant_fp8_rowwise_bf16 = rt.pipeline("mr_dequant_fp8_rowwise_bf16")?;
+        let dequant_fp8_rowwise_bf16 = shared_ops_lib.pipeline("fp8_e4m3_to_bf16")?;
         #[cfg(feature = "cuda")]
         let quantize_rowwise_fp8 = rt.pipeline("mr_quantize_rowwise_fp8")?;
         #[cfg(feature = "cuda")]
@@ -372,7 +365,6 @@ impl MovieRollGpu {
             adaln_modulate_bf16,
             gate_residual_bf16,
             gate_residual_vec8_bf16,
-            rmsnorm_head_bf16,
             split_qkv_qk_norm_bf16,
             rope_3d_bf16,
             gelu_tanh_bf16,
@@ -435,10 +427,7 @@ impl MovieRollGpu {
             add_row_bias_bf16,
             sdpa_bias_bf16,
             geglu_bf16,
-            add_bf16,
-            add_vec8_bf16,
             copy_bf16,
-            copy_vec8_bf16,
             vae_repeat_add_bf16,
             vae_upsample_dcae_bf16,
             vae_upsample_dcae_vec8_bf16,
@@ -812,7 +801,7 @@ impl MovieRollGpu {
         Ok(())
     }
 
-    /// Dispatches per-head QK-RMSNorm `mr_rmsnorm_head_bf16` over `[rows, head_dim]` (1 warp/head).
+    /// Dispatches per-head QK-RMSNorm over `[rows, head_dim]` via `SharedBf16Ops`.
     #[allow(clippy::too_many_arguments)]
     pub fn rmsnorm_head_bf16(
         &self,
@@ -827,18 +816,8 @@ impl MovieRollGpu {
         if rows == 0 || head_dim == 0 {
             return Ok(());
         }
-        let rows_u = u32::try_from(rows)
-            .map_err(|_| MovieRollError::Invariant("rows overflows u32".to_owned()))?;
-        let hd_u = u32::try_from(head_dim)
-            .map_err(|_| MovieRollError::Invariant("head_dim overflows u32".to_owned()))?;
-        batch.set_pipeline(&self.rmsnorm_head_bf16);
-        batch.set_slice(0, x);
-        batch.set_slice(1, weight);
-        batch.set_slice(2, out);
-        batch.set_bytes(3, &rows_u);
-        batch.set_bytes(4, &hd_u);
-        batch.set_bytes(5, &eps);
-        batch.dispatch_threadgroups((rows.div_ceil(4), 1, 1), (128, 1, 1));
+        self.ops
+            .rmsnorm_bf16_slices(batch, x, weight, out, rows, head_dim, eps)?;
         Ok(())
     }
 

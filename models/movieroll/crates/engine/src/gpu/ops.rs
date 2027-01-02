@@ -221,7 +221,7 @@ impl MovieRollGpu {
         Ok(())
     }
 
-    /// Dispatches elementwise BF16 add `out = a + b` (128-bit `uint4` fast path on CUDA).
+    /// Dispatches elementwise BF16 add `out = a + b` via `SharedBf16Ops`.
     ///
     /// # Errors
     /// Returns [`MovieRollError`] on dimension overflow.
@@ -236,35 +236,12 @@ impl MovieRollGpu {
         if total == 0 {
             return Ok(());
         }
-        if total.is_multiple_of(8)
-            && a.offset().is_multiple_of(16)
-            && b.offset().is_multiple_of(16)
-            && out.offset().is_multiple_of(16)
-        {
-            let total8 = total / 8;
-            let t8_u = u32::try_from(total8)
-                .map_err(|_| MovieRollError::Invariant("total8 overflows u32".to_owned()))?;
-            batch.set_pipeline(&self.add_vec8_bf16);
-            batch.set_slice(0, a);
-            batch.set_slice(1, b);
-            batch.set_slice(2, out);
-            batch.set_bytes(3, &t8_u);
-            batch.dispatch_threadgroups((total8.div_ceil(256), 1, 1), (256, 1, 1));
-            return Ok(());
-        }
-        let t_u = u32::try_from(total)
-            .map_err(|_| MovieRollError::Invariant("total overflows u32".to_owned()))?;
-        batch.set_pipeline(&self.add_bf16);
-        batch.set_slice(0, a);
-        batch.set_slice(1, b);
-        batch.set_slice(2, out);
-        batch.set_bytes(3, &t_u);
-        batch.dispatch_threadgroups((total.div_ceil(256), 1, 1), (256, 1, 1));
+        self.ops.add_scaled_bf16(batch, a, b, out, 1.0, total)?;
         Ok(())
     }
 
-    /// Copies `total` BF16 elements from `src` to `dst` on device (128-bit `uint4` fast path on
-    /// CUDA).
+    /// Copies `total` BF16 elements from `src` to `dst` on device via `tensa-ops`
+    /// `infer_copy_bf16`.
     ///
     /// # Errors
     /// Returns [`MovieRollError`] on dimension overflow.
@@ -276,20 +253,6 @@ impl MovieRollGpu {
         total: usize,
     ) -> Result<()> {
         if total == 0 {
-            return Ok(());
-        }
-        if total.is_multiple_of(8)
-            && src.offset().is_multiple_of(16)
-            && dst.offset().is_multiple_of(16)
-        {
-            let total8 = total / 8;
-            let t8_u = u32::try_from(total8)
-                .map_err(|_| MovieRollError::Invariant("total8 overflows u32".to_owned()))?;
-            batch.set_pipeline(&self.copy_vec8_bf16);
-            batch.set_slice(0, src);
-            batch.set_slice(1, dst);
-            batch.set_bytes(2, &t8_u);
-            batch.dispatch_threadgroups((total8.div_ceil(256), 1, 1), (256, 1, 1));
             return Ok(());
         }
         let t_u = u32::try_from(total)
@@ -675,7 +638,8 @@ impl MovieRollGpu {
         Ok(())
     }
 
-    /// Dispatches affine LayerNorm over `[rows, dim]` BF16 (`(x - mean) * inv_std * w + b`).
+    /// Dispatches affine LayerNorm over `[rows, dim]` BF16 via `tensa-ops`
+    /// `audio_infer_layer_norm_bf16` (1-warp zero-barrier).
     ///
     /// # Errors
     /// Returns [`MovieRollError`] on dimension overflow.
@@ -694,20 +658,25 @@ impl MovieRollGpu {
         if rows == 0 || dim == 0 {
             return Ok(());
         }
-        let d_u = u32::try_from(dim)
-            .map_err(|_| MovieRollError::Invariant("dim overflows u32".to_owned()))?;
+        let params = tensa_ops::AudioInferNormParams {
+            m: u32::try_from(rows)
+                .map_err(|_| MovieRollError::Invariant("rows overflows u32".to_owned()))?,
+            d: u32::try_from(dim)
+                .map_err(|_| MovieRollError::Invariant("dim overflows u32".to_owned()))?,
+            eps,
+        };
         batch.set_pipeline(&self.layernorm_affine_bf16);
         batch.set_slice(0, x);
         batch.set_slice(1, weight);
         batch.set_slice(2, bias);
         batch.set_slice(3, out);
-        batch.set_bytes(4, &d_u);
-        batch.set_bytes(5, &eps);
-        batch.dispatch_threadgroups((rows, 1, 1), (256, 1, 1));
+        batch.set_bytes(4, &params);
+        batch.dispatch_threadgroups((rows, 1, 1), (32, 1, 1));
         Ok(())
     }
 
-    /// Broadcasts `row_bias[dim]` onto every row of `x[rows, dim]` BF16.
+    /// Broadcasts `row_bias[dim]` onto every row of `x[rows, dim]` BF16 via `tensa-ops`
+    /// `infer_copy_bf16` + `bias_add_rows_bf16`.
     ///
     /// # Errors
     /// Returns [`MovieRollError`] on dimension overflow.
@@ -724,17 +693,17 @@ impl MovieRollGpu {
         if total == 0 {
             return Ok(());
         }
-        let tot_u = u32::try_from(total)
-            .map_err(|_| MovieRollError::Invariant("total overflows u32".to_owned()))?;
+        let r_u = u32::try_from(rows)
+            .map_err(|_| MovieRollError::Invariant("rows overflows u32".to_owned()))?;
         let d_u = u32::try_from(dim)
             .map_err(|_| MovieRollError::Invariant("dim overflows u32".to_owned()))?;
+        self.copy_bf16(batch, x, out, total)?;
         batch.set_pipeline(&self.add_row_bias_bf16);
-        batch.set_slice(0, x);
+        batch.set_slice(0, out);
         batch.set_slice(1, row_bias);
-        batch.set_slice(2, out);
-        batch.set_bytes(3, &tot_u);
-        batch.set_bytes(4, &d_u);
-        batch.dispatch_threadgroups((total.div_ceil(256), 1, 1), (256, 1, 1));
+        batch.set_bytes(2, &r_u);
+        batch.set_bytes(3, &d_u);
+        batch.dispatch_threadgroups((dim.div_ceil(16), rows.div_ceil(16), 1), (16, 16, 1));
         Ok(())
     }
 
@@ -1058,13 +1027,21 @@ impl MovieRollGpu {
             batch.dispatch_threadgroups((hw, 1, 1), (256, 1, 1));
 
             // 3. O_f[hw, c] = S[hw, max_k_rows] @ V[max_k_rows, c] (zero-barrier NAX NN GEMM)
+            let gemm_params = tensa_ops::GemmTrainParams {
+                m: rows_u,
+                k: mk_u,
+                n: c_u,
+                alpha: 1.0,
+                beta: 0.0,
+                _pad0: 0,
+                _pad1: 0,
+                _pad2: 0,
+            };
             batch.set_pipeline(nn_pipe);
             batch.set_slice(0, s_f);
             batch.set_slice(1, v_f);
             batch.set_slice(2, o_f);
-            batch.set_bytes(3, &rows_u);
-            batch.set_bytes(4, &mk_u);
-            batch.set_bytes(5, &c_u);
+            batch.set_bytes(3, &gemm_params);
             batch.dispatch_threadgroups((c_dim.div_ceil(64), hw.div_ceil(64), 1), (128, 1, 1));
         }
         Ok(true)
@@ -1323,7 +1300,8 @@ impl MovieRollGpu {
         Ok(true)
     }
 
-    /// Fallback rowwise FP8 E4M3 -> BF16 weight dequantization on CUDA (when cuBLASLt is off).
+    /// Fallback rowwise FP8 E4M3 -> BF16 weight dequantization on CUDA via `tensa-ops`
+    /// `fp8_e4m3_to_bf16` (when cuBLASLt is off).
     #[cfg(feature = "cuda")]
     pub fn dequant_fp8_rowwise_bf16(
         &self,
@@ -1338,16 +1316,18 @@ impl MovieRollGpu {
         if total == 0 {
             return Ok(());
         }
-        let r_u = u32::try_from(rows)
-            .map_err(|_| MovieRollError::Invariant("rows overflows u32".to_owned()))?;
-        let c_u = u32::try_from(cols)
+        let k_u = u32::try_from(cols.max(1))
             .map_err(|_| MovieRollError::Invariant("cols overflows u32".to_owned()))?;
+        let count_u = u32::try_from(total)
+            .map_err(|_| MovieRollError::Invariant("total overflows u32".to_owned()))?;
+        let per_channel = 1u32;
         batch.set_pipeline(&self.dequant_fp8_rowwise_bf16);
         batch.set_slice(0, w_fp8);
         batch.set_slice(1, scales_f32);
         batch.set_slice(2, out_bf16);
-        batch.set_bytes(3, &r_u);
-        batch.set_bytes(4, &c_u);
+        batch.set_bytes(3, &k_u);
+        batch.set_bytes(4, &count_u);
+        batch.set_bytes(5, &per_channel);
         batch.dispatch_threadgroups((total.div_ceil(256), 1, 1), (256, 1, 1));
         Ok(())
     }
