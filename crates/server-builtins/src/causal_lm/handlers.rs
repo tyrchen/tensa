@@ -23,9 +23,10 @@ use crate::chat_runtime::{
     ChatCompletionOutput, ChatFinishReason, ChatStreamDelta, ChatStreamEvent, ChatUsage,
     new_wire_id,
     openai::{
-        ChatSseConfig, ChatSseUsageMode, OpenAiStreamOptions, build_chat_completion_json,
-        build_chat_completion_sse, json_ok, validate_max_tokens, validate_message_count,
-        validate_prompt_bytes, validate_sampling_bounds,
+        ChatSseConfig, ChatSseUsageMode, OpenAiChatRequest, OpenAiStreamOptions,
+        build_chat_completion_json, build_chat_completion_sse, extract_text_content, json_ok,
+        validate_max_tokens, validate_message_count, validate_prompt_bytes,
+        validate_sampling_bounds,
     },
     unix_timestamp,
 };
@@ -214,28 +215,109 @@ async fn ask_actor<T>(
     })
 }
 
+async fn fetch_status(state: &TensaServerState) -> Result<super::CausalLmStatus, Response> {
+    let svc = require_service(state)?;
+    ask_actor(&svc, |reply| ActorCmd::Status { reply }).await
+}
+
 async fn get_lm_models(State(state): State<TensaServerState>) -> Response {
-    let svc = match require_service(&state) {
-        Ok(s) => s,
-        Err(resp) => return resp,
-    };
-    match ask_actor(&svc, |reply| ActorCmd::Status { reply }).await {
+    match fetch_status(&state).await {
         Ok(status) => (StatusCode::OK, Json(status)).into_response(),
         Err(resp) => resp,
     }
 }
 
 async fn list_adapters(State(state): State<TensaServerState>) -> Response {
-    let svc = match require_service(&state) {
+    match fetch_status(&state).await {
+        Ok(status) => json_ok(serde_json::json!({ "adapters": status.adapters })),
+        Err(resp) => resp,
+    }
+}
+
+async fn register_artifact(
+    state: &TensaServerState,
+    req: RegisterArtifactRequest,
+    is_cartridge: bool,
+) -> Response {
+    let svc = match require_service(state) {
         Ok(s) => s,
         Err(resp) => return resp,
     };
-    match ask_actor(&svc, |reply| ActorCmd::Status { reply }).await {
-        Ok(status) => (
+    if let Err(e) = validate_registry_name(&req.name) {
+        return api_error(StatusCode::BAD_REQUEST, "invalid_name", e.to_string());
+    }
+    let dir = match validate_artifact_path(&req.path, svc.allowed_artifact_root.as_deref()) {
+        Ok(d) => d,
+        Err((code, msg)) => return api_error(code, "invalid_path", msg),
+    };
+    let (err_code, res) = if is_cartridge {
+        (
+            "cartridge_load_failed",
+            ask_actor(&svc, |reply| ActorCmd::RegisterCartridge {
+                name: req.name,
+                dir,
+                reply,
+            })
+            .await
+            .map(|r| r.map(|info| serde_json::json!(info))),
+        )
+    } else {
+        (
+            "adapter_load_failed",
+            ask_actor(&svc, |reply| ActorCmd::RegisterAdapter {
+                name: req.name,
+                dir,
+                reply,
+            })
+            .await
+            .map(|r| r.map(|info| serde_json::json!(info))),
+        )
+    };
+    match res {
+        Ok(Ok(info)) => (StatusCode::CREATED, Json(info)).into_response(),
+        Ok(Err(e)) => api_error(StatusCode::BAD_REQUEST, err_code, e),
+        Err(resp) => resp,
+    }
+}
+
+async fn remove_artifact(state: &TensaServerState, name: String, is_cartridge: bool) -> Response {
+    let svc = match require_service(state) {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    if let Err(e) = validate_registry_name(&name) {
+        return api_error(StatusCode::BAD_REQUEST, "invalid_name", e.to_string());
+    }
+    let res = ask_actor(&svc, |reply| {
+        if is_cartridge {
+            ActorCmd::RemoveCartridge {
+                name: name.clone(),
+                reply,
+            }
+        } else {
+            ActorCmd::RemoveAdapter {
+                name: name.clone(),
+                reply,
+            }
+        }
+    })
+    .await;
+    let (code, kind) = if is_cartridge {
+        ("cartridge_not_found", "cartridge")
+    } else {
+        ("adapter_not_found", "adapter")
+    };
+    match res {
+        Ok(true) => (
             StatusCode::OK,
-            Json(serde_json::json!({ "adapters": status.adapters })),
+            Json(serde_json::json!({ "deleted": true, "name": name })),
         )
             .into_response(),
+        Ok(false) => api_error(
+            StatusCode::NOT_FOUND,
+            code,
+            format!("{kind} `{name}` is not registered"),
+        ),
         Err(resp) => resp,
     }
 }
@@ -244,72 +326,19 @@ async fn register_adapter(
     State(state): State<TensaServerState>,
     Json(req): Json<RegisterArtifactRequest>,
 ) -> Response {
-    let svc = match require_service(&state) {
-        Ok(s) => s,
-        Err(resp) => return resp,
-    };
-    if let Err(e) = validate_registry_name(&req.name) {
-        return api_error(StatusCode::BAD_REQUEST, "invalid_name", e.to_string());
-    }
-    let dir = match validate_artifact_path(&req.path, svc.allowed_artifact_root.as_deref()) {
-        Ok(d) => d,
-        Err((code, msg)) => return api_error(code, "invalid_path", msg),
-    };
-    match ask_actor(&svc, |reply| ActorCmd::RegisterAdapter {
-        name: req.name,
-        dir,
-        reply,
-    })
-    .await
-    {
-        Ok(Ok(info)) => (StatusCode::CREATED, Json(info)).into_response(),
-        Ok(Err(e)) => api_error(StatusCode::BAD_REQUEST, "adapter_load_failed", e),
-        Err(resp) => resp,
-    }
+    register_artifact(&state, req, false).await
 }
 
 async fn remove_adapter(
     State(state): State<TensaServerState>,
     Path(name): Path<String>,
 ) -> Response {
-    let svc = match require_service(&state) {
-        Ok(s) => s,
-        Err(resp) => return resp,
-    };
-    if let Err(e) = validate_registry_name(&name) {
-        return api_error(StatusCode::BAD_REQUEST, "invalid_name", e.to_string());
-    }
-    match ask_actor(&svc, |reply| ActorCmd::RemoveAdapter {
-        name: name.clone(),
-        reply,
-    })
-    .await
-    {
-        Ok(true) => (
-            StatusCode::OK,
-            Json(serde_json::json!({ "deleted": true, "name": name })),
-        )
-            .into_response(),
-        Ok(false) => api_error(
-            StatusCode::NOT_FOUND,
-            "adapter_not_found",
-            format!("adapter `{name}` is not registered"),
-        ),
-        Err(resp) => resp,
-    }
+    remove_artifact(&state, name, false).await
 }
 
 async fn list_cartridges(State(state): State<TensaServerState>) -> Response {
-    let svc = match require_service(&state) {
-        Ok(s) => s,
-        Err(resp) => return resp,
-    };
-    match ask_actor(&svc, |reply| ActorCmd::Status { reply }).await {
-        Ok(status) => (
-            StatusCode::OK,
-            Json(serde_json::json!({ "cartridges": status.cartridges })),
-        )
-            .into_response(),
+    match fetch_status(&state).await {
+        Ok(status) => json_ok(serde_json::json!({ "cartridges": status.cartridges })),
         Err(resp) => resp,
     }
 }
@@ -318,59 +347,14 @@ async fn register_cartridge(
     State(state): State<TensaServerState>,
     Json(req): Json<RegisterArtifactRequest>,
 ) -> Response {
-    let svc = match require_service(&state) {
-        Ok(s) => s,
-        Err(resp) => return resp,
-    };
-    if let Err(e) = validate_registry_name(&req.name) {
-        return api_error(StatusCode::BAD_REQUEST, "invalid_name", e.to_string());
-    }
-    let dir = match validate_artifact_path(&req.path, svc.allowed_artifact_root.as_deref()) {
-        Ok(d) => d,
-        Err((code, msg)) => return api_error(code, "invalid_path", msg),
-    };
-    match ask_actor(&svc, |reply| ActorCmd::RegisterCartridge {
-        name: req.name,
-        dir,
-        reply,
-    })
-    .await
-    {
-        Ok(Ok(info)) => (StatusCode::CREATED, Json(info)).into_response(),
-        Ok(Err(e)) => api_error(StatusCode::BAD_REQUEST, "cartridge_load_failed", e),
-        Err(resp) => resp,
-    }
+    register_artifact(&state, req, true).await
 }
 
 async fn remove_cartridge(
     State(state): State<TensaServerState>,
     Path(name): Path<String>,
 ) -> Response {
-    let svc = match require_service(&state) {
-        Ok(s) => s,
-        Err(resp) => return resp,
-    };
-    if let Err(e) = validate_registry_name(&name) {
-        return api_error(StatusCode::BAD_REQUEST, "invalid_name", e.to_string());
-    }
-    match ask_actor(&svc, |reply| ActorCmd::RemoveCartridge {
-        name: name.clone(),
-        reply,
-    })
-    .await
-    {
-        Ok(true) => (
-            StatusCode::OK,
-            Json(serde_json::json!({ "deleted": true, "name": name })),
-        )
-            .into_response(),
-        Ok(false) => api_error(
-            StatusCode::NOT_FOUND,
-            "cartridge_not_found",
-            format!("cartridge `{name}` is not registered"),
-        ),
-        Err(resp) => resp,
-    }
+    remove_artifact(&state, name, true).await
 }
 
 async fn route_query(
@@ -439,42 +423,46 @@ pub(crate) async fn chat_for_mounted_adapter(
     forced_adapter: Option<String>,
     default_system_prompt: Option<String>,
 ) -> Response {
-    let Some(obj) = body.as_object() else {
+    if !body.is_object() {
         return api_error(
             StatusCode::BAD_REQUEST,
             "invalid_request",
             "chat completions body must be a JSON object",
         );
-    };
-    let Some(raw_msgs) = obj.get("messages").and_then(serde_json::Value::as_array) else {
+    }
+    if body
+        .get("messages")
+        .and_then(serde_json::Value::as_array)
+        .is_none()
+    {
         return api_error(
             StatusCode::BAD_REQUEST,
             "invalid_messages",
             "`messages` array is required",
         );
-    };
-    let mut messages = Vec::with_capacity(raw_msgs.len() + 1);
-    for item in raw_msgs {
-        let role = item
-            .get("role")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("user")
-            .to_owned();
-        let content = match item.get("content") {
-            Some(serde_json::Value::String(s)) => s.clone(),
-            Some(serde_json::Value::Array(parts)) => parts
-                .iter()
-                .filter_map(|p| {
-                    p.get("text")
-                        .and_then(serde_json::Value::as_str)
-                        .or_else(|| p.as_str())
-                })
-                .collect::<Vec<_>>()
-                .join("\n"),
-            _ => String::new(),
-        };
-        messages.push(OpenAiMessage { role, content });
     }
+    let Ok(parsed) = serde_json::from_value::<OpenAiChatRequest>(body) else {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "invalid chat completions request body",
+        );
+    };
+    let mut messages: Vec<OpenAiMessage> = parsed
+        .messages
+        .iter()
+        .map(|item| OpenAiMessage {
+            role: item
+                .get("role")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("user")
+                .to_owned(),
+            content: item
+                .get("content")
+                .map(extract_text_content)
+                .unwrap_or_default(),
+        })
+        .collect();
     if !messages.iter().any(|m| m.role == "system")
         && let Some(sys) = default_system_prompt
             .as_deref()
@@ -489,43 +477,16 @@ pub(crate) async fn chat_for_mounted_adapter(
             },
         );
     }
-
-    let max_tokens = obj
-        .get("max_tokens")
-        .or_else(|| obj.get("max_completion_tokens"))
-        .and_then(serde_json::Value::as_u64)
-        .and_then(|v| usize::try_from(v).ok());
-    let temperature = obj
-        .get("temperature")
-        .and_then(serde_json::Value::as_f64)
-        .map(|v| v as f32);
-    let top_p = obj
-        .get("top_p")
-        .and_then(serde_json::Value::as_f64)
-        .map(|v| v as f32);
-    let top_k = obj
-        .get("top_k")
-        .and_then(serde_json::Value::as_u64)
-        .and_then(|v| usize::try_from(v).ok());
-    let seed = obj.get("seed").and_then(serde_json::Value::as_u64);
-    let stream = obj
-        .get("stream")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false);
-    let stream_options = obj
-        .get("stream_options")
-        .and_then(|v| serde_json::from_value::<OpenAiStreamOptions>(v.clone()).ok());
-
     let req = LmChatRequest {
         model: Some(response_model),
         messages,
-        max_tokens,
-        temperature,
-        top_p,
-        top_k,
-        seed,
-        stream,
-        stream_options,
+        max_tokens: parsed.max_completion_tokens.or(parsed.max_tokens),
+        temperature: parsed.temperature,
+        top_p: parsed.top_p,
+        top_k: parsed.top_k,
+        seed: parsed.seed,
+        stream: parsed.stream,
+        stream_options: parsed.stream_options,
         reasoning_effort: None,
         stop: None,
         n: None,
@@ -636,31 +597,32 @@ pub(crate) async fn chat_for_service(svc: &CausalLmService, req: LmChatRequest) 
     let completion_id = new_wire_id("chatcmpl", '-');
     let created = unix_timestamp();
 
-    if req.stream {
-        let (stx, srx) = mpsc::unbounded_channel::<StreamTokenEvent>();
-        let (ready_tx, ready_rx) = oneshot::channel();
-        let (reply_tx, _reply_rx) = oneshot::channel();
-        if svc
-            .tx
-            .send(ActorCmd::Generate {
-                messages,
-                params,
-                adapter,
-                cartridge: req.cartridge,
-                seed,
-                ready_tx: Some(ready_tx),
-                stream_tx: Some(stx),
-                reply: reply_tx,
-            })
-            .await
-            .is_err()
-        {
-            return api_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "actor_stopped",
-                "Causal LM worker exited",
-            );
-        }
+    let (reply_tx, reply_rx) = oneshot::channel();
+    let (stream_tx, srx) = req.stream.then(mpsc::unbounded_channel).unzip();
+    let (ready_tx, rrx) = req.stream.then(oneshot::channel).unzip();
+    if svc
+        .tx
+        .send(ActorCmd::Generate {
+            messages,
+            params,
+            adapter,
+            cartridge: req.cartridge,
+            seed,
+            ready_tx,
+            stream_tx,
+            reply: reply_tx,
+        })
+        .await
+        .is_err()
+    {
+        return api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "actor_stopped",
+            "Causal LM worker exited",
+        );
+    }
+
+    if let (Some(srx), Some(ready_rx)) = (srx, rrx) {
         match ready_rx.await {
             Ok(Ok(())) => {}
             Ok(Err(e)) => return api_error(StatusCode::BAD_REQUEST, "generation_failed", e),
@@ -672,7 +634,6 @@ pub(crate) async fn chat_for_service(svc: &CausalLmService, req: LmChatRequest) 
                 );
             }
         }
-
         let usage_mode = if req.stream_options.is_none_or(|s| s.include_usage) {
             ChatSseUsageMode::InlineFinalChunk
         } else {
@@ -693,29 +654,6 @@ pub(crate) async fn chat_for_service(svc: &CausalLmService, req: LmChatRequest) 
             None,
             None,
             map_lm_stream_event,
-        );
-    }
-
-    let (reply_tx, reply_rx) = oneshot::channel();
-    if svc
-        .tx
-        .send(ActorCmd::Generate {
-            messages,
-            params,
-            adapter,
-            cartridge: req.cartridge,
-            seed,
-            ready_tx: None,
-            stream_tx: None,
-            reply: reply_tx,
-        })
-        .await
-        .is_err()
-    {
-        return api_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "actor_stopped",
-            "Causal LM worker exited",
         );
     }
 

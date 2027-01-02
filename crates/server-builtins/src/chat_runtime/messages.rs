@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 
 use super::{
     ChatApiError,
-    anthropic::{NormalizedAnthropicBlock, extract_anthropic_system, parse_anthropic_messages},
+    anthropic::{NormalizedAnthropicBlock, extract_anthropic_system, parse_anthropic_messages_ext},
     openai::{DEFAULT_MAX_CONTENT_PARTS, extract_image_url, validate_message_count},
 };
 
@@ -24,6 +24,28 @@ pub enum NormalizedRole {
     Tool,
 }
 
+/// Rejects remote URL schemes (`http://`, `https://`, `file://`, `ftp://`) at HTTP boundaries
+/// to prevent SSRF when accepting inline base64 image payloads.
+///
+/// # Errors
+///
+/// Returns `400 Bad Request` if `raw` begins with a disallowed remote scheme.
+pub fn reject_remote_image_url(raw: &str) -> Result<(), ChatApiError> {
+    let lower = raw.get(..16).unwrap_or(raw).to_ascii_lowercase();
+    if lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("file://")
+        || lower.starts_with("ftp://")
+        || (lower.starts_with("data:") && !lower.starts_with("data:image/"))
+    {
+        return Err(ChatApiError::bad_request(
+            "remote HTTP(S), file://, ftp://, or non-image URLs are not fetched by tensa-server; \
+             pass inline base64 `data:image/...;base64,...` data instead",
+        ));
+    }
+    Ok(())
+}
+
 /// Ordered content fragment preserving text/image interleaving for multimodal backends.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NormalizedContentPart {
@@ -31,6 +53,15 @@ pub enum NormalizedContentPart {
     Text(String),
     /// Validated inline image payload / data URI.
     Image(String),
+    /// Inline image payload with optional OpenAI/Responses `detail` hint (`auto`/`low`/`high`).
+    DetailedImage {
+        /// Image data URI or base64 payload.
+        url: String,
+        /// Optional resolution hint.
+        detail: Option<String>,
+    },
+    /// Deterministic omission placeholder (e.g. `"[image omitted]"`).
+    Placeholder(&'static str),
 }
 
 /// Normalized inbound assistant tool call parsed from OpenAI Chat, Responses, or Anthropic.
@@ -123,7 +154,9 @@ impl NormalizedMessage {
             .iter()
             .filter_map(|p| match p {
                 NormalizedContentPart::Text(t) => Some(t.as_str()),
-                NormalizedContentPart::Image(_) => None,
+                NormalizedContentPart::Image(_)
+                | NormalizedContentPart::DetailedImage { .. }
+                | NormalizedContentPart::Placeholder(_) => None,
             })
             .collect()
     }
@@ -135,7 +168,9 @@ impl NormalizedMessage {
         for p in self.parts {
             match p {
                 NormalizedContentPart::Text(t) => text.push_str(&t),
-                NormalizedContentPart::Image(u) => images.push(u),
+                NormalizedContentPart::Image(u)
+                | NormalizedContentPart::DetailedImage { url: u, .. } => images.push(u),
+                NormalizedContentPart::Placeholder(ph) => text.push_str(ph),
             }
         }
         (text, images)
@@ -173,6 +208,15 @@ pub struct MessageParsePolicy {
     pub require_non_empty_responses_string: bool,
     /// Fold Anthropic `thinking` blocks into text.
     pub fold_anthropic_thinking_into_text: bool,
+    /// Emit deterministic `Placeholder` parts for omitted media attachments.
+    pub emit_omitted_placeholders: bool,
+    /// Preserve optional OpenAI/Responses `detail` hints via `DetailedImage`.
+    pub capture_image_detail: bool,
+    /// Merge consecutive Responses `function_call` items into the trailing assistant turn and
+    /// ignore replayed `reasoning` items.
+    pub qwen4_responses_mode: bool,
+    /// Accept inline `system`/`developer` roles inside Anthropic `messages`.
+    pub allow_anthropic_system_role: bool,
 }
 
 impl MessageParsePolicy {
@@ -190,6 +234,10 @@ impl MessageParsePolicy {
         strict_responses_items: false,
         require_non_empty_responses_string: false,
         fold_anthropic_thinking_into_text: false,
+        emit_omitted_placeholders: false,
+        capture_image_detail: false,
+        qwen4_responses_mode: false,
+        allow_anthropic_system_role: false,
     };
 }
 
@@ -228,7 +276,8 @@ fn parse_content_parts(
         }
         Some(Value::String(_)) => {}
         Some(Value::Array(raw)) => {
-            if raw.len() > DEFAULT_MAX_CONTENT_PARTS && (p.strict_content_parts || p.accept_images)
+            if raw.len() > DEFAULT_MAX_CONTENT_PARTS
+                && (p.strict_content_parts || p.accept_images || p.emit_omitted_placeholders)
             {
                 return Err(ChatApiError::bad_request(format!(
                     "at most {DEFAULT_MAX_CONTENT_PARTS} content parts are accepted per message"
@@ -243,9 +292,9 @@ fn parse_content_parts(
                     None => "text",
                 };
                 match kind {
-                    "image_url" | "input_image" if p.accept_images => {
-                        let url = part
-                            .get("image_url")
+                    "image_url" | "input_image" | "image" if p.accept_images => {
+                        let img_field = part.get("image_url");
+                        let url = img_field
                             .and_then(extract_image_url)
                             .or_else(|| {
                                 p.allow_image_part_top_url
@@ -262,9 +311,37 @@ fn parse_content_parts(
                             None => url.trim().to_owned(),
                         };
                         has_image = true;
-                        parts.push(NormalizedContentPart::Image(validated));
+                        if p.capture_image_detail {
+                            let detail = img_field
+                                .and_then(|v| v.get("detail"))
+                                .and_then(Value::as_str)
+                                .or_else(|| part.get("detail").and_then(Value::as_str))
+                                .map(str::to_owned);
+                            parts.push(NormalizedContentPart::DetailedImage {
+                                url: validated,
+                                detail,
+                            });
+                        } else {
+                            parts.push(NormalizedContentPart::Image(validated));
+                        }
+                    }
+                    "image_url" | "input_image" | "image" if p.emit_omitted_placeholders => {
+                        parts.push(NormalizedContentPart::Placeholder("[image omitted]"));
+                    }
+                    "input_audio" if p.emit_omitted_placeholders => {
+                        parts.push(NormalizedContentPart::Placeholder("[audio omitted]"));
+                    }
+                    "file" | "document" | "input_file" if p.emit_omitted_placeholders => {
+                        parts.push(NormalizedContentPart::Placeholder("[file omitted]"));
                     }
                     "text" | "input_text" | "output_text" => {
+                        if let Some(t) = part.get("text").and_then(Value::as_str)
+                            && !t.is_empty()
+                        {
+                            parts.push(NormalizedContentPart::Text(t.to_owned()));
+                        }
+                    }
+                    "summary_text" | "reasoning_text" if p.emit_omitted_placeholders => {
                         if let Some(t) = part.get("text").and_then(Value::as_str)
                             && !t.is_empty()
                         {
@@ -276,6 +353,7 @@ fn parse_content_parts(
                             "unsupported content part type `{other}`"
                         )));
                     }
+                    _ if p.emit_omitted_placeholders => {}
                     _ => {
                         if let Some(t) = part.get("text").and_then(Value::as_str)
                             && !t.is_empty()
@@ -354,6 +432,7 @@ pub fn parse_openai_messages(
             parts,
             reasoning: msg
                 .get("reasoning_content")
+                .or_else(|| msg.get("reasoning"))
                 .and_then(Value::as_str)
                 .map(str::to_owned),
             tool_calls,
@@ -408,42 +487,63 @@ pub fn parse_responses_messages(
                 let kind = obj.get("type").and_then(Value::as_str);
                 match kind {
                     Some("function_call") => {
-                        let name = obj.get("name").and_then(Value::as_str).ok_or_else(|| {
-                            ChatApiError::bad_request("function_call item missing `name`")
-                        })?;
+                        let name = obj
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .filter(|n| !n.is_empty())
+                            .ok_or_else(|| {
+                                ChatApiError::bad_request("function_call item missing `name`")
+                            })?;
                         check_tool_name(p, "function_call name", name)?;
-                        out.push(NormalizedMessage {
-                            role: NormalizedRole::Assistant,
-                            tool_calls: vec![NormalizedInboundToolCall {
-                                id: obj
-                                    .get("call_id")
-                                    .or_else(|| obj.get("id"))
-                                    .and_then(Value::as_str)
-                                    .map(str::to_owned),
-                                name: name.to_owned(),
-                                arguments: obj.get("arguments").cloned().unwrap_or(Value::Null),
-                            }],
-                            ..NormalizedMessage::default()
-                        });
+                        let tc = NormalizedInboundToolCall {
+                            id: obj
+                                .get("call_id")
+                                .or_else(|| obj.get("id"))
+                                .and_then(Value::as_str)
+                                .map(str::to_owned),
+                            name: name.to_owned(),
+                            arguments: obj.get("arguments").cloned().unwrap_or(Value::Null),
+                        };
+                        if p.qwen4_responses_mode
+                            && let Some(last) = out
+                                .last_mut()
+                                .filter(|m| m.role == NormalizedRole::Assistant)
+                        {
+                            last.tool_calls.push(tc);
+                        } else {
+                            out.push(NormalizedMessage {
+                                role: NormalizedRole::Assistant,
+                                tool_calls: vec![tc],
+                                ..NormalizedMessage::default()
+                            });
+                        }
                     }
                     Some("function_call_output") => {
                         let name = obj.get("name").and_then(Value::as_str).map(str::to_owned);
                         if let Some(ref n) = name {
                             check_tool_name(p, "function_call_output name", n)?;
                         }
+                        let call_id = obj
+                            .get("call_id")
+                            .and_then(Value::as_str)
+                            .filter(|c| !c.is_empty())
+                            .map(str::to_owned);
+                        if p.qwen4_responses_mode && !p.accept_images && call_id.is_none() {
+                            return Err(ChatApiError::bad_request(
+                                "function_call_output item requires `call_id`",
+                            ));
+                        }
                         let (parts, _) =
                             parse_content_parts(obj.get("output"), p, &mut image_count)?;
                         out.push(NormalizedMessage {
                             role: NormalizedRole::Tool,
                             parts,
-                            tool_call_id: obj
-                                .get("call_id")
-                                .and_then(Value::as_str)
-                                .map(str::to_owned),
+                            tool_call_id: call_id,
                             name,
                             ..NormalizedMessage::default()
                         });
                     }
+                    Some("reasoning") if p.qwen4_responses_mode => {}
                     Some("message") | None
                         if obj.contains_key("role") || kind == Some("message") =>
                     {
@@ -460,6 +560,7 @@ pub fn parse_responses_messages(
                         }
                         out.push(NormalizedMessage::with_parts(role, parts));
                     }
+                    Some(_) if p.qwen4_responses_mode && p.accept_images => {}
                     Some(other) => {
                         return Err(ChatApiError::bad_request(format!(
                             "unsupported responses input item type `{other}`"
@@ -492,7 +593,13 @@ pub fn parse_anthropic_as_messages(
     raw_messages: &[Value],
     p: &MessageParsePolicy,
 ) -> Result<Vec<NormalizedMessage>, ChatApiError> {
-    let normalized = parse_anthropic_messages(raw_messages, p.accept_images, p.validate_tool_name)?;
+    let normalized = parse_anthropic_messages_ext(
+        raw_messages,
+        p.accept_images,
+        p.validate_tool_name,
+        p.allow_anthropic_system_role,
+        p.emit_omitted_placeholders,
+    )?;
     if p.max_messages < usize::MAX && normalized.len() > p.max_messages {
         return Err(ChatApiError::bad_request(format!(
             "messages length must be 1..={}",
@@ -505,10 +612,10 @@ pub fn parse_anthropic_as_messages(
     }
     let mut image_count = 0usize;
     for msg in normalized {
-        let role = if msg.role == "assistant" {
-            NormalizedRole::Assistant
-        } else {
-            NormalizedRole::User
+        let role = match msg.role {
+            "assistant" => NormalizedRole::Assistant,
+            "system" => NormalizedRole::System,
+            _ => NormalizedRole::User,
         };
         let (mut parts, mut reasoning, mut tool_calls, mut saw_tool_result) =
             (Vec::new(), Option::<String>::None, Vec::new(), false);
@@ -534,11 +641,14 @@ pub fn parse_anthropic_as_messages(
                     content,
                 } => {
                     saw_tool_result = true;
-                    if !parts.is_empty() {
-                        out.push(NormalizedMessage::with_parts(
+                    if !parts.is_empty() || reasoning.is_some() || !tool_calls.is_empty() {
+                        out.push(NormalizedMessage {
                             role,
-                            std::mem::take(&mut parts),
-                        ));
+                            parts: std::mem::take(&mut parts),
+                            reasoning: reasoning.take(),
+                            tool_calls: std::mem::take(&mut tool_calls),
+                            ..NormalizedMessage::default()
+                        });
                     }
                     let mut tm = NormalizedMessage::text_msg(NormalizedRole::Tool, content);
                     tm.tool_call_id = (!tool_use_id.is_empty()).then_some(tool_use_id);
@@ -552,6 +662,9 @@ pub fn parse_anthropic_as_messages(
                     parts.push(NormalizedContentPart::Image(validated));
                 }
                 NormalizedAnthropicBlock::ImageDataUri(_) => {}
+                NormalizedAnthropicBlock::Placeholder(ph) => {
+                    parts.push(NormalizedContentPart::Placeholder(ph));
+                }
             }
         }
         if !parts.is_empty()

@@ -2,7 +2,10 @@
 //! non-streaming collector backed by [`crate::chat_runtime::drive_sse_stream`].
 #![forbid(unsafe_code)]
 
-use std::collections::VecDeque;
+use std::{
+    collections::VecDeque,
+    sync::{Arc, OnceLock},
+};
 
 use axum::response::{Response, sse::Event};
 use serde_json::{Value, json};
@@ -111,22 +114,59 @@ where
     }
 }
 
+/// Optional crate-internal extensions for [`build_chat_completion_sse_with_extras`].
+#[derive(Debug, Default)]
+pub(crate) struct ChatSseExtras {
+    pub(crate) system_fingerprint: Option<String>,
+    pub(crate) saved_state_id: Option<Arc<OnceLock<String>>>,
+}
+
+fn attach_extras(chunk: &mut Value, fp: Option<&str>, state_id: Option<&str>) {
+    if let Some(obj) = chunk.as_object_mut() {
+        if let Some(fp) = fp {
+            obj.insert(
+                "system_fingerprint".to_owned(),
+                Value::String(fp.to_owned()),
+            );
+        }
+        if let Some(sid) = state_id {
+            obj.insert("state_id".to_owned(), Value::String(sid.to_owned()));
+        }
+    }
+}
+
 struct OpenAiChatSseEncoder {
     cfg: ChatSseConfig,
+    extras: ChatSseExtras,
     tool_call_index: usize,
+}
+
+impl OpenAiChatSseEncoder {
+    fn emit(
+        &self,
+        delta: Value,
+        finish: Option<&str>,
+        usage: Option<Value>,
+        sid: Option<&str>,
+        out: &mut VecDeque<Event>,
+    ) {
+        let mut chunk = build_chat_completion_chunk(
+            &self.cfg.id,
+            self.cfg.created,
+            &self.cfg.model,
+            delta,
+            finish,
+            usage,
+        );
+        attach_extras(&mut chunk, self.extras.system_fingerprint.as_deref(), sid);
+        out.push_back(sse_data_event(&chunk));
+    }
 }
 
 impl SseEventEncoder for OpenAiChatSseEncoder {
     fn push_initial(&mut self, out: &mut VecDeque<Event>) {
         if self.cfg.emit_initial_role {
-            out.push_back(sse_data_event(&build_chat_completion_chunk(
-                &self.cfg.id,
-                self.cfg.created,
-                &self.cfg.model,
-                json!({ "role": "assistant" }),
-                None,
-                None,
-            )));
+            self.emit(json!({ "role": "assistant" }), None, None, None, out);
         }
     }
 
@@ -142,39 +182,36 @@ impl SseEventEncoder for OpenAiChatSseEncoder {
                 } else {
                     tc.id
                 };
-                let args_str =
-                    serde_json::to_string(&tc.arguments).unwrap_or_else(|_| "{}".to_owned());
+                let args = serde_json::to_string(&tc.arguments).unwrap_or_else(|_| "{}".to_owned());
                 json!({
                     "tool_calls": [{
                         "index": idx,
                         "id": id,
                         "type": "function",
-                        "function": { "name": tc.name, "arguments": args_str }
+                        "function": { "name": tc.name, "arguments": args }
                     }]
                 })
             }
         };
-        out.push_back(sse_data_event(&build_chat_completion_chunk(
-            &self.cfg.id,
-            self.cfg.created,
-            &self.cfg.model,
-            delta_json,
-            None,
-            None,
-        )));
+        self.emit(delta_json, None, None, None, out);
     }
 
     fn on_done(&mut self, done: ChatCompletionOutput, out: &mut VecDeque<Event>) {
         let inline_usage = (self.cfg.usage_mode == ChatSseUsageMode::InlineFinalChunk)
             .then(|| build_openai_usage_json(&done, self.cfg.include_cached_details));
-        out.push_back(sse_data_event(&build_chat_completion_chunk(
-            &self.cfg.id,
-            self.cfg.created,
-            &self.cfg.model,
+        let sid = self
+            .extras
+            .saved_state_id
+            .as_ref()
+            .and_then(|s| s.get())
+            .map(String::as_str);
+        self.emit(
             json!({}),
             Some(done.finish_reason.as_openai_str()),
             inline_usage,
-        )));
+            sid,
+            out,
+        );
         if self.cfg.usage_mode == ChatSseUsageMode::SeparateUsageChunk {
             out.push_back(sse_data_event(&json!({
                 "id": self.cfg.id,
@@ -209,6 +246,30 @@ where
     S: ChatEventSource,
     F: FnMut(S::Item) -> Option<ChatStreamEvent> + Send + 'static,
 {
+    build_chat_completion_sse_with_extras(
+        cfg,
+        ChatSseExtras::default(),
+        rx,
+        shutdown_rx,
+        guard,
+        map_event,
+    )
+}
+
+/// Crate-internal variant of [`build_chat_completion_sse`] attaching optional fingerprint and
+/// post-generation `state_id`.
+pub(crate) fn build_chat_completion_sse_with_extras<S, F>(
+    cfg: ChatSseConfig,
+    extras: ChatSseExtras,
+    rx: S,
+    shutdown_rx: Option<watch::Receiver<bool>>,
+    guard: Option<RequestLifecycleGuard>,
+    map_event: F,
+) -> Response
+where
+    S: ChatEventSource,
+    F: FnMut(S::Item) -> Option<ChatStreamEvent> + Send + 'static,
+{
     let keep_alive = cfg.keep_alive_secs;
     drive_sse_stream(
         rx,
@@ -218,6 +279,7 @@ where
         map_event,
         OpenAiChatSseEncoder {
             cfg,
+            extras,
             tool_call_index: 0,
         },
     )
@@ -240,43 +302,97 @@ pub struct TextCompletionSseConfig {
     pub keep_alive_secs: Option<u64>,
 }
 
-struct TextCompletionSseEncoder(TextCompletionSseConfig);
+/// Optional crate-internal extensions for [`build_text_completion_sse_with_extras`].
+#[derive(Debug, Default)]
+pub(crate) struct TextCompletionSseExtras {
+    pub(crate) system_fingerprint: Option<String>,
+    pub(crate) echo_prefix: Option<String>,
+    pub(crate) include_logprobs_null: bool,
+    pub(crate) include_cached_details: Option<bool>,
+    pub(crate) saved_state_id: Option<Arc<OnceLock<String>>>,
+}
+
+struct TextCompletionSseEncoder {
+    cfg: TextCompletionSseConfig,
+    extras: TextCompletionSseExtras,
+}
+
+impl TextCompletionSseEncoder {
+    fn emit(
+        &self,
+        text: &str,
+        finish: Option<&str>,
+        usage: Option<Value>,
+        sid: Option<&str>,
+        out: &mut VecDeque<Event>,
+    ) {
+        let mut choice = json!({
+            "index": 0,
+            "text": text,
+            "finish_reason": finish.map_or(Value::Null, |r| Value::String(r.to_owned())),
+        });
+        if self.extras.include_logprobs_null
+            && let Some(obj) = choice.as_object_mut()
+        {
+            obj.insert("logprobs".to_owned(), Value::Null);
+        }
+        let mut chunk = json!({
+            "id": self.cfg.id,
+            "object": "text_completion",
+            "created": self.cfg.created,
+            "model": self.cfg.model,
+            "choices": [choice],
+        });
+        attach_extras(&mut chunk, self.extras.system_fingerprint.as_deref(), sid);
+        if let Some(u) = usage
+            && let Some(obj) = chunk.as_object_mut()
+        {
+            obj.insert("usage".to_owned(), u);
+        }
+        out.push_back(sse_data_event(&chunk));
+    }
+}
 
 impl SseEventEncoder for TextCompletionSseEncoder {
+    fn push_initial(&mut self, out: &mut VecDeque<Event>) {
+        if let Some(prefix) = self.extras.echo_prefix.take() {
+            self.emit(&prefix, None, None, None, out);
+        }
+    }
+
     fn on_delta(&mut self, delta: ChatStreamDelta, out: &mut VecDeque<Event>) {
         if let ChatStreamDelta::Text(text) = delta {
-            out.push_back(sse_data_event(&json!({
-                "id": self.0.id,
-                "object": "text_completion",
-                "created": self.0.created,
-                "model": self.0.model,
-                "choices": [{ "index": 0, "text": text, "finish_reason": Value::Null }],
-            })));
+            self.emit(&text, None, None, None, out);
         }
     }
 
     fn on_done(&mut self, done: ChatCompletionOutput, out: &mut VecDeque<Event>) {
-        let mut chunk = json!({
-            "id": self.0.id,
-            "object": "text_completion",
-            "created": self.0.created,
-            "model": self.0.model,
-            "choices": [{ "index": 0, "text": "", "finish_reason": done.finish_reason.as_openai_str() }],
+        let usage = self.cfg.include_final_usage.then(|| {
+            build_openai_usage_json(
+                &done,
+                self.extras
+                    .include_cached_details
+                    .unwrap_or(done.usage.cached_tokens > 0),
+            )
         });
-        if self.0.include_final_usage
-            && let Some(obj) = chunk.as_object_mut()
-        {
-            obj.insert(
-                "usage".to_owned(),
-                build_openai_usage_json(&done, done.usage.cached_tokens > 0),
-            );
-        }
-        out.push_back(sse_data_event(&chunk));
+        let sid = self
+            .extras
+            .saved_state_id
+            .as_ref()
+            .and_then(|s| s.get())
+            .map(String::as_str);
+        self.emit(
+            "",
+            Some(done.finish_reason.as_openai_str()),
+            usage,
+            sid,
+            out,
+        );
         out.push_back(sse_done_event());
     }
 
     fn on_error(&mut self, err: ChatApiError, out: &mut VecDeque<Event>) {
-        push_openai_error(err, self.0.emit_done_on_error, out);
+        push_openai_error(err, self.cfg.emit_done_on_error, out);
     }
 
     fn on_eof(&mut self, out: &mut VecDeque<Event>) {
@@ -296,6 +412,30 @@ where
     S: ChatEventSource,
     F: FnMut(S::Item) -> Option<ChatStreamEvent> + Send + 'static,
 {
+    build_text_completion_sse_with_extras(
+        cfg,
+        TextCompletionSseExtras::default(),
+        rx,
+        shutdown_rx,
+        guard,
+        map_event,
+    )
+}
+
+/// Crate-internal variant of [`build_text_completion_sse`] attaching optional echo prefix,
+/// fingerprint, `logprobs: null`, and post-generation `state_id`.
+pub(crate) fn build_text_completion_sse_with_extras<S, F>(
+    cfg: TextCompletionSseConfig,
+    extras: TextCompletionSseExtras,
+    rx: S,
+    shutdown_rx: Option<watch::Receiver<bool>>,
+    guard: Option<RequestLifecycleGuard>,
+    map_event: F,
+) -> Response
+where
+    S: ChatEventSource,
+    F: FnMut(S::Item) -> Option<ChatStreamEvent> + Send + 'static,
+{
     let keep_alive = cfg.keep_alive_secs;
     drive_sse_stream(
         rx,
@@ -303,7 +443,7 @@ where
         guard,
         keep_alive,
         map_event,
-        TextCompletionSseEncoder(cfg),
+        TextCompletionSseEncoder { cfg, extras },
     )
 }
 

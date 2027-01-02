@@ -27,7 +27,10 @@ use crate::chat_runtime::{
     dispatch::{
         ChatProtocolService, NormalizedChatRequest, NormalizedCompletionRequest, ProtocolPolicy,
     },
-    messages::{MessageParsePolicy, NormalizedContentPart, NormalizedMessage, NormalizedRole},
+    messages::{
+        MessageParsePolicy, NormalizedContentPart, NormalizedMessage, NormalizedRole,
+        reject_remote_image_url,
+    },
     openai::{
         ChatSseUsageMode, DEFAULT_MAX_CHAT_MESSAGES, DEFAULT_MAX_STOP_BYTES,
         DEFAULT_MAX_STOP_SEQUENCES, resolve_enable_thinking,
@@ -67,18 +70,7 @@ fn validate_inline_image(raw: &str, image_count: &mut usize) -> Result<String, G
             "image payload must be non-empty and within 16 MiB base64 limit",
         ));
     }
-    let lower = trimmed.get(..16).unwrap_or(trimmed).to_ascii_lowercase();
-    if lower.starts_with("http://")
-        || lower.starts_with("https://")
-        || lower.starts_with("file://")
-        || lower.starts_with("ftp://")
-        || (lower.starts_with("data:") && !lower.starts_with("data:image/"))
-    {
-        return Err(Gemma4ApiError::bad_request(
-            "remote HTTP(S), file://, ftp://, or non-image URLs are not fetched by tensa-server; \
-             pass inline base64 `data:image/...;base64,...` data instead",
-        ));
-    }
+    reject_remote_image_url(trimmed)?;
     *image_count = image_count.saturating_add(1);
     if *image_count > MAX_IMAGES {
         return Err(Gemma4ApiError::bad_request(format!(
@@ -167,7 +159,9 @@ fn lower_tools_and_messages(
             .into_iter()
             .map(|p| match p {
                 NormalizedContentPart::Text(t) => ContentPart::Text(t),
-                NormalizedContentPart::Image(u) => ContentPart::Image(u),
+                NormalizedContentPart::Image(u)
+                | NormalizedContentPart::DetailedImage { url: u, .. } => ContentPart::Image(u),
+                NormalizedContentPart::Placeholder(ph) => ContentPart::Text(ph.to_owned()),
             })
             .collect();
         if msg.role == NormalizedRole::Assistant {
