@@ -984,5 +984,40 @@ mod tests {
         assert_eq!(ctc_ids, vec![1, 2]);
         assert!(conf > 0.9);
         assert_eq!(sample_top_k_top_p(&[-1.0, 3.0, 2.0], 0.0, 1, 1.0, 0.5), 1);
+
+        let mut g_in = [0.0f32, 2.0, -1.0, 0.5, 1.5];
+        let up = [5.0f32, 3.0, 2.0, -4.0, 1.0];
+        let mut g_ref = [0.0f32; 5];
+        swiglu_f32(&g_in, &up, &mut g_ref);
+        swiglu_inplace_f32(&mut g_in, &up);
+        for (a, b) in g_in.iter().zip(g_ref.iter()) {
+            assert!((a - b).abs() < 1e-5);
+        }
+
+        let mut acc = [1.0f32, 2.0, 3.0, 4.0, 5.0];
+        axpy4_f32(
+            &mut acc, &[1.0; 5], 0.5, &[2.0; 5], 0.25, &[4.0; 5], 0.125, &[8.0; 5], 0.0625,
+        );
+        for (i, &v) in acc.iter().enumerate() {
+            assert!((v - ((i + 1) as f32 + 2.0)).abs() < 1e-5);
+        }
+
+        let w = [
+            1.0f32, 2.0, 3.0, 4.0, // row 0
+            -1.0, 0.5, 2.0, -0.5, // row 1
+            0.25, 0.25, 0.25, 0.25, // row 2
+            2.0, -1.0, 0.0, 3.0, // row 3
+            -2.0, -1.0, 1.0, 2.0, // row 4
+        ];
+        let b = [0.1f32, 0.2, 0.3, 0.4, 0.5];
+        let xv = [1.0f32, -2.0, 3.0, 0.5];
+        let idx = [4u16, 1, 3, 0, 2];
+        let mut sub_out = [0.0f32; 5];
+        linear_subset_f32(&w, Some(&b), &xv, 4, &idx, &mut sub_out);
+        for (i, &r) in idx.iter().enumerate() {
+            let ri = usize::from(r);
+            let exp = dot_f32(&w[ri * 4..(ri + 1) * 4], &xv) + b[ri];
+            assert!((sub_out[i] - exp).abs() < 1e-5);
+        }
     }
 }

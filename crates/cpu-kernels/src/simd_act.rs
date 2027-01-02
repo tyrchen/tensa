@@ -775,6 +775,32 @@ pub fn swiglu_f32(gate: &[f32], up: &[f32], out: &mut [f32]) {
     }
 }
 
+/// In-place SwiGLU gated activation: `gate[i] = silu(gate[i]) * up[i]` (4-wide SIMD128 on
+/// `wasm32`), avoiding a separate output buffer when `gate` is not needed afterwards.
+#[inline]
+pub fn swiglu_inplace_f32(gate: &mut [f32], up: &[f32]) {
+    let n = gate.len().min(up.len());
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        let (gc, gr) = gate[..n].as_chunks_mut::<4>();
+        let (uc, ur) = up[..n].as_chunks::<4>();
+        for (gv, uv) in gc.iter_mut().zip(uc.iter()) {
+            let vg = f32x4(gv[0], gv[1], gv[2], gv[3]);
+            let vu = f32x4(uv[0], uv[1], uv[2], uv[3]);
+            store_v4(gv, f32x4_mul(silu_x4(vg), vu));
+        }
+        for (g, &u) in gr.iter_mut().zip(ur.iter()) {
+            *g = silu(*g) * u;
+        }
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        for (g, &u) in gate[..n].iter_mut().zip(up[..n].iter()) {
+            *g = silu(*g) * u;
+        }
+    }
+}
+
 /// Temporal statistics pooling over `[channels, len]` -> `[2 * channels]` (`[mean_0..C,
 /// std_0..C]`), used by speaker embedding models (`CAM++`, `WeSpeaker`, `ECAPA-TDNN`).
 #[inline]
@@ -921,4 +947,121 @@ pub fn sample_top_k_top_p(
         }
     }
     pairs[cut - 1].0
+}
+
+/// 4-way fused weighted vector accumulation (cuts `dst` load/store traffic by 4× during
+/// multi-head attention value accumulation):
+/// `dst[i] += w0 * v0[i] + w1 * v1[i] + w2 * v2[i] + w3 * v3[i]`.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub fn axpy4_f32(
+    dst: &mut [f32],
+    v0: &[f32],
+    w0: f32,
+    v1: &[f32],
+    w1: f32,
+    v2: &[f32],
+    w2: f32,
+    v3: &[f32],
+    w3: f32,
+) {
+    let n = dst
+        .len()
+        .min(v0.len())
+        .min(v1.len())
+        .min(v2.len())
+        .min(v3.len());
+    let (dc, dr) = dst[..n].as_chunks_mut::<4>();
+    let (c0, r0) = v0[..n].as_chunks::<4>();
+    let (c1, r1) = v1[..n].as_chunks::<4>();
+    let (c2, r2) = v2[..n].as_chunks::<4>();
+    let (c3, r3) = v3[..n].as_chunks::<4>();
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        let vw0 = f32x4_splat(w0);
+        let vw1 = f32x4_splat(w1);
+        let vw2 = f32x4_splat(w2);
+        let vw3 = f32x4_splat(w3);
+        for ((((dv, s0), s1), s2), s3) in dc
+            .iter_mut()
+            .zip(c0.iter())
+            .zip(c1.iter())
+            .zip(c2.iter())
+            .zip(c3.iter())
+        {
+            let mut acc = f32x4(dv[0], dv[1], dv[2], dv[3]);
+            acc = fma_x4(f32x4(s0[0], s0[1], s0[2], s0[3]), vw0, acc);
+            acc = fma_x4(f32x4(s1[0], s1[1], s1[2], s1[3]), vw1, acc);
+            acc = fma_x4(f32x4(s2[0], s2[1], s2[2], s2[3]), vw2, acc);
+            acc = fma_x4(f32x4(s3[0], s3[1], s3[2], s3[3]), vw3, acc);
+            store_v4(dv, acc);
+        }
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        for ((((dv, s0), s1), s2), s3) in dc
+            .iter_mut()
+            .zip(c0.iter())
+            .zip(c1.iter())
+            .zip(c2.iter())
+            .zip(c3.iter())
+        {
+            for k in 0..4 {
+                dv[k] += w0 * s0[k] + w1 * s1[k] + w2 * s2[k] + w3 * s3[k];
+            }
+        }
+    }
+    for ((((d, &s0), &s1), &s2), &s3) in dr
+        .iter_mut()
+        .zip(r0.iter())
+        .zip(r1.iter())
+        .zip(r2.iter())
+        .zip(r3.iter())
+    {
+        *d += w0 * s0 + w1 * s1 + w2 * s2 + w3 * s3;
+    }
+}
+
+/// 4-row-tiled indexed row-subset FP32 linear projection (e.g. lexical shortlist / sparse output
+/// head): `out[i] = dot_f32(w[row_indices[i]], x) + bias[row_indices[i]]`.
+#[inline]
+pub fn linear_subset_f32(
+    w: &[f32],
+    bias: Option<&[f32]>,
+    x: &[f32],
+    cols: usize,
+    row_indices: &[u16],
+    out: &mut [f32],
+) {
+    let n = row_indices.len().min(out.len());
+    let x_slice = &x[..cols];
+    let mut i = 0usize;
+    while i + 4 <= n {
+        let t0 = usize::from(row_indices[i]);
+        let t1 = usize::from(row_indices[i + 1]);
+        let t2 = usize::from(row_indices[i + 2]);
+        let t3 = usize::from(row_indices[i + 3]);
+        let dots = crate::simd::dot4_f32(
+            &w[t0 * cols..(t0 + 1) * cols],
+            &w[t1 * cols..(t1 + 1) * cols],
+            &w[t2 * cols..(t2 + 1) * cols],
+            &w[t3 * cols..(t3 + 1) * cols],
+            x_slice,
+        );
+        let b0 = bias.map_or(0.0, |b| b[t0]);
+        let b1 = bias.map_or(0.0, |b| b[t1]);
+        let b2 = bias.map_or(0.0, |b| b[t2]);
+        let b3 = bias.map_or(0.0, |b| b[t3]);
+        out[i] = dots[0] + b0;
+        out[i + 1] = dots[1] + b1;
+        out[i + 2] = dots[2] + b2;
+        out[i + 3] = dots[3] + b3;
+        i += 4;
+    }
+    while i < n {
+        let tid = usize::from(row_indices[i]);
+        let b = bias.map_or(0.0, |bs| bs[tid]);
+        out[i] = crate::simd::dot_f32(&w[tid * cols..(tid + 1) * cols], x_slice) + b;
+        i += 1;
+    }
 }

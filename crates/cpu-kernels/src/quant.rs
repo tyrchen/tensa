@@ -19,9 +19,18 @@ use crate::{
     packed_gemm::{EpilogueAct, linear_batch_packed, pack_rhs_f32, packed_rhs_len},
 };
 pub use crate::{
+    quant_i8::{
+        dot_i8, linear_q8_i8_batch_prequant, linear_q8_i8_subset, linear_q8_i8_subset_pair,
+        linear_q8_i8_vec, linear_q8_i8_vec_prequant, quantize_vec_i8,
+    },
     quant_packed::{
         PackedQ4Rhs, linear_q4_group_batch_prequant_row_range, linear_q4_group_vec_prequant,
         linear_q4_packed_vec, linear_q4_packed_vec_prequant, pack_q4_rhs_4row,
+    },
+    quant_q4_split16::{
+        dequant_row_q4_split16_g64, dot_q4_split16_g64_i8, linear_q4_split16_g64_batch_prequant,
+        linear_q4_split16_g64_subset, linear_q4_split16_g64_subset_pair,
+        linear_q4_split16_g64_vec_prequant,
     },
     quant_sdot::{QuantizedActivationsI8, quantize_activations_group_i8},
 };
