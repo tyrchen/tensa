@@ -223,9 +223,8 @@ pub fn encode_f32_to_f16(
     check_aligned(src, count.saturating_mul(4), 4, "src")?;
     check_aligned(dst, count.saturating_mul(2), 2, "dst")?;
 
-    let pso = ctx.pipeline("f32_to_f16")?;
     let c_u32 = checked_u32(count, "count")?;
-    batch.set_pipeline(&pso);
+    batch.set_pipeline(&ctx.shared_slices().f32_to_f16);
     batch.set_slice(0, src);
     batch.set_slice(1, dst);
     batch.set_bytes(2, &c_u32);
@@ -288,9 +287,8 @@ pub fn encode_f16_to_f32(
     check_aligned(src, count.saturating_mul(2), 2, "src")?;
     check_aligned(dst, count.saturating_mul(4), 4, "dst")?;
 
-    let pso = ctx.pipeline("f16_to_f32")?;
     let c_u32 = checked_u32(count, "count")?;
-    batch.set_pipeline(&pso);
+    batch.set_pipeline(&ctx.shared_slices().f16_to_f32);
     batch.set_slice(0, src);
     batch.set_slice(1, dst);
     batch.set_bytes(2, &c_u32);

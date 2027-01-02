@@ -33,10 +33,7 @@ pub const UNLIMITED_SVG_CUDA_BUNDLE: tensa_core::CudaSourceBundle = tensa_core::
     name: "unlimited_svg_kernels.cu",
     prelude_name: "common.cuh",
     prelude: tensa_ops::TENSA_CUDA_PRELUDE,
-    sources: &[
-        ("vision_ops.cu", include_str!("../../cuda/vision_ops.cu")),
-        ("moe_ops.cu", include_str!("../../cuda/moe_ops.cu")),
-    ],
+    sources: &[("vision_ops.cu", include_str!("../../cuda/vision_ops.cu"))],
 };
 
 /// Maximum static position ramp length (`0..POS_RAMP_LEN`) pre-allocated for zero-allocation

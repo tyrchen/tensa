@@ -1414,14 +1414,17 @@ pub fn moe_grouped_prefill(
     batch.set_bytes(4, &params)?;
     batch.dispatch_threadgroups((1, 1, 1), (e.max(64), 1, 1))?;
 
-    // 2. Gather x[sorted_tokens] -> x_grouped[S * top_k, D]
-    let p_gath = ctx.pipeline("moe_gather_bf16")?;
-    batch.set_kernel(&p_gath)?;
-    batch.set_buffer(0, x)?;
-    batch.set_buffer(1, sorted_tokens)?;
-    batch.set_buffer(2, x_or_down_grouped)?;
-    batch.set_bytes(3, &params)?;
-    batch.dispatch_threads((d, s * top_k, 1), (64.min(d.max(1)), 4, 1))?;
+    // 2. Gather x[sorted_tokens] -> x_grouped[S * top_k, D] via shared tensa-ops embed_lookup_bf16
+    ctx.shared_dense().embed_lookup_bf16(
+        batch,
+        sorted_tokens,
+        x,
+        x_or_down_grouped,
+        s * top_k,
+        d,
+        s,
+        1.0,
+    )?;
 
     // 3. Grouped Gate + Up + SwiGLU (32x weight reuse)
     let max_m_tiles = s.div_ceil(32);

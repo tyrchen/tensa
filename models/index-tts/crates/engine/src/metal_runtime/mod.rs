@@ -20,18 +20,10 @@ pub const ITTS_CUDA_BUNDLE: tensa_core::CudaSourceBundle = tensa_core::CudaSourc
     name: "itts_kernels.cu",
     prelude_name: "common.cuh",
     prelude: tensa_ops::TENSA_CUDA_PRELUDE,
-    sources: &[
-        ("dense_ops.cu", include_str!("../../cuda/dense_ops.cu")),
-        (
-            "attention_ops.cu",
-            include_str!("../../cuda/attention_ops.cu"),
-        ),
-        (
-            "conv_audio_ops.cu",
-            include_str!("../../cuda/conv_audio_ops.cu"),
-        ),
-        ("asr_f16_ops.cu", include_str!("../../cuda/asr_f16_ops.cu")),
-    ],
+    sources: &[(
+        "conv_audio_ops.cu",
+        include_str!("../../cuda/conv_audio_ops.cu"),
+    )],
 };
 
 /// Errors produced by the native Apple Metal runtime and safetensors loader.
@@ -160,11 +152,10 @@ mod cuda_bundle_tests {
         assert!(!tu.is_empty());
         for kernel in [
             "groupnorm1_f32",
-            "sdpa_full_d64_f32",
+            "sdpa_full_f32",
             "rel_key_attn_f32",
             "kaiser_upsample_2x_snake_f32",
-            "f16_gemm",
-            "f16_gemm_nax",
+            "add_bias_f32_to_f16",
             "sensevoice_ctc_emissions_f16",
         ] {
             assert!(
