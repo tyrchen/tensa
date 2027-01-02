@@ -11,8 +11,12 @@
 #![warn(rust_2024_compatibility, missing_docs, missing_debug_implementations)]
 #![allow(clippy::disallowed_methods)]
 
-use std::{collections::BTreeMap, io::Cursor};
+mod common;
 
+use common::{
+    TestResult, assert_preprocessed_canvas, encode_image, svg::scan_svg_active_content,
+    write_stub_model_dir,
+};
 use image::{DynamicImage, ImageFormat, Rgb, RgbImage, Rgba, RgbaImage};
 use tensa_unlimited_svg::{
     core::{
@@ -23,52 +27,13 @@ use tensa_unlimited_svg::{
         },
     },
     engine::{
-        CANVAS_SIZE, EngineConfig, Precision, StreamEvent, SvgEngine, TraceMetrics, TraceOptions,
-        TraceResult,
+        EngineConfig, Precision, StreamEvent, SvgEngine, TraceMetrics, TraceOptions, TraceResult,
         bicubic::{f32_to_bf16_vec, interpolate_1d_linear, interpolate_2d_bicubic_hwc},
         extract_and_validate_svg, extract_svg,
         hub::{ModelFiles, resolve_local_only},
         preprocess_bytes, preprocess_file, validate_and_analyze_svg,
     },
 };
-
-type TestResult = Result<(), Box<dyn std::error::Error>>;
-
-fn encode_image(
-    img: &DynamicImage,
-    format: ImageFormat,
-) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
-    let mut cursor = Cursor::new(Vec::new());
-    img.write_to(&mut cursor, format)?;
-    Ok(cursor.into_inner())
-}
-
-fn audit_svg_xss_safe(svg: &str) -> Result<Vec<String>, Box<dyn std::error::Error>> {
-    let doc = roxmltree::Document::parse(svg)?;
-    let mut findings = Vec::new();
-    for node in doc.descendants().filter(|n| n.is_element()) {
-        let tag = node.tag_name().name().to_ascii_lowercase();
-        if matches!(
-            tag.as_str(),
-            "script" | "foreignobject" | "iframe" | "object" | "embed"
-        ) {
-            findings.push(format!("forbidden element <{tag}>"));
-        }
-        for attr in node.attributes() {
-            let name = attr.name().to_ascii_lowercase();
-            let val = attr.value().trim().to_ascii_lowercase();
-            if name.starts_with("on") {
-                findings.push(format!("event handler attribute {name}"));
-            }
-            if matches!(name.as_str(), "href" | "xlink:href")
-                && (val.starts_with("javascript:") || val.starts_with("data:text/html"))
-            {
-                findings.push(format!("unsafe href scheme on {name}"));
-            }
-        }
-    }
-    Ok(findings)
-}
 
 // ============================================================================
 // 1. Raster Image Preprocessing & Interpolation (7 tests)
@@ -80,27 +45,15 @@ fn e2e_preprocess_png_jpeg_bmp_rgb_rgba_bytes_and_file_roundtrip() -> TestResult
     let rgba = DynamicImage::ImageRgba8(RgbaImage::from_pixel(32, 64, Rgba([200, 50, 10, 255])));
 
     let png_bytes = encode_image(&rgba, ImageFormat::Png)?;
-    let jpeg_bytes = encode_image(&rgb, ImageFormat::Jpeg)?;
-    let bmp_bytes = encode_image(&rgb, ImageFormat::Bmp)?;
-
     let pre_png = preprocess_bytes(&png_bytes)?;
-    assert_eq!(pre_png.orig_size, (32, 64));
-    assert_eq!(pre_png.canvas_size, CANVAS_SIZE);
-    assert_eq!(
-        pre_png.chw_f32.len(),
-        3 * (CANVAS_SIZE as usize) * (CANVAS_SIZE as usize)
-    );
-    assert!(
-        pre_png
-            .chw_f32
-            .iter()
-            .all(|&v| v.is_finite() && (-1.001..=1.001).contains(&v))
-    );
+    assert_preprocessed_canvas(&pre_png, (32, 64));
 
-    let pre_jpg = preprocess_bytes(&jpeg_bytes)?;
-    assert_eq!(pre_jpg.orig_size, (64, 32));
-    let pre_bmp = preprocess_bytes(&bmp_bytes)?;
-    assert_eq!(pre_bmp.orig_size, (64, 32));
+    for fmt in [ImageFormat::Jpeg, ImageFormat::Bmp] {
+        assert_eq!(
+            preprocess_bytes(&encode_image(&rgb, fmt)?)?.orig_size,
+            (64, 32)
+        );
+    }
 
     let dir = tempfile::tempdir()?;
     let img_path = dir.path().join("sample.png");
@@ -114,9 +67,9 @@ fn e2e_preprocess_png_jpeg_bmp_rgb_rgba_bytes_and_file_roundtrip() -> TestResult
 #[test]
 fn e2e_preprocess_alpha_compositing_onto_white_exact_pil_formula() {
     let mut img = RgbaImage::new(3, 1);
-    img.put_pixel(0, 0, Rgba([10, 20, 30, 0])); // fully transparent -> solid white
-    img.put_pixel(1, 0, Rgba([10, 20, 30, 255])); // opaque -> exact color
-    img.put_pixel(2, 0, Rgba([0, 100, 200, 128])); // semi-transparent -> exact PIL blend
+    img.put_pixel(0, 0, Rgba([10, 20, 30, 0]));
+    img.put_pixel(1, 0, Rgba([10, 20, 30, 255]));
+    img.put_pixel(2, 0, Rgba([0, 100, 200, 128]));
 
     let flat = flatten_alpha_onto_white(&DynamicImage::ImageRgba8(img));
     assert_eq!(flat.get_pixel(0, 0).0, [255, 255, 255]);
@@ -131,17 +84,13 @@ fn e2e_preprocess_alpha_compositing_onto_white_exact_pil_formula() {
 
 #[test]
 fn e2e_preprocess_aspect_ratio_landscape_and_portrait_gray_padding() {
-    // Landscape 400x100 -> fits 128x32 centered vertically; top/bottom borders must be gray.
-    let wide = RgbImage::from_pixel(400, 100, Rgb([20, 200, 40]));
-    let pad_wide = pad_to_canvas(&wide, 128);
+    let pad_wide = pad_to_canvas(&RgbImage::from_pixel(400, 100, Rgb([20, 200, 40])), 128);
     assert_eq!(pad_wide.dimensions(), (128, 128));
     assert_eq!(pad_wide.get_pixel(64, 0).0, [127, 127, 127]);
     assert_eq!(pad_wide.get_pixel(64, 127).0, [127, 127, 127]);
     assert_eq!(pad_wide.get_pixel(64, 64).0, [20, 200, 40]);
 
-    // Portrait 100x400 -> fits 32x128 centered horizontally; left/right borders must be gray.
-    let tall = RgbImage::from_pixel(100, 400, Rgb([220, 30, 180]));
-    let pad_tall = pad_to_canvas(&tall, 128);
+    let pad_tall = pad_to_canvas(&RgbImage::from_pixel(100, 400, Rgb([220, 30, 180])), 128);
     assert_eq!(pad_tall.get_pixel(0, 64).0, [127, 127, 127]);
     assert_eq!(pad_tall.get_pixel(127, 64).0, [127, 127, 127]);
     assert_eq!(pad_tall.get_pixel(64, 64).0, [220, 30, 180]);
@@ -157,25 +106,28 @@ fn e2e_preprocess_rgb_to_normalized_chw_planar_layout_and_extremes() {
 
     let chw = rgb_to_normalized_chw(&rgb);
     assert_eq!(chw.len(), 3 * 4);
-    // R plane [0..4]
-    assert!((chw[0] - (-1.0)).abs() < 1e-6);
-    assert!((chw[1] - 1.0).abs() < 1e-6);
-    // G plane [4..8]
-    assert!((chw[4] - 1.0).abs() < 1e-6);
-    assert!((chw[5] - (-1.0)).abs() < 1e-6);
-    // B plane [8..12]
-    assert!((chw[8] - (127.0 * 2.0 / 255.0 - 1.0)).abs() < 1e-6);
-    assert!((chw[9] - 1.0).abs() < 1e-6);
-    assert!((chw[11] - (-1.0)).abs() < 1e-6);
+    for (idx, want) in [
+        (0, -1.0_f32),
+        (1, 1.0),
+        (4, 1.0),
+        (5, -1.0),
+        (8, 127.0 * 2.0 / 255.0 - 1.0),
+        (9, 1.0),
+        (11, -1.0),
+    ] {
+        assert!((chw[idx] - want).abs() < 1e-6);
+    }
 }
 
 #[test]
 fn e2e_preprocess_rejects_empty_corrupt_and_zero_dimension_images() -> TestResult {
-    assert!(preprocess_bytes(&[]).is_err());
-    assert!(preprocess_bytes(b"not a valid image payload").is_err());
-    // Truncated PNG signature only.
-    assert!(preprocess_bytes(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]).is_err());
-
+    for bad in [
+        &[][..],
+        b"not a valid image payload",
+        &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A],
+    ] {
+        assert!(preprocess_bytes(bad).is_err());
+    }
     let zero_img = DynamicImage::ImageRgb8(RgbImage::new(0, 0));
     assert!(matches!(
         preprocess_dynamic_image(&zero_img),
@@ -184,7 +136,6 @@ fn e2e_preprocess_rejects_empty_corrupt_and_zero_dimension_images() -> TestResul
             height: 0
         })
     ));
-
     let dir = tempfile::tempdir()?;
     assert!(preprocess_file(&dir.path().join("missing.png")).is_err());
     Ok(())
@@ -192,11 +143,9 @@ fn e2e_preprocess_rejects_empty_corrupt_and_zero_dimension_images() -> TestResul
 
 #[test]
 fn e2e_bicubic_2d_interpolation_identity_constant_and_symmetry() {
-    // Identity preserves values bit-exactly.
     let src: Vec<f32> = (0..(8 * 8 * 3)).map(|i| (i as f32) * 0.1 - 3.0).collect();
     assert_eq!(interpolate_2d_bicubic_hwc(&src, 8, 8, 8, 8, 3), src);
 
-    // Upsampling and downsampling preserve constant fields.
     let constant = vec![2.25_f32; 8 * 8 * 4];
     let up = interpolate_2d_bicubic_hwc(&constant, 8, 8, 16, 16, 4);
     assert_eq!(up.len(), 16 * 16 * 4);
@@ -206,23 +155,15 @@ fn e2e_bicubic_2d_interpolation_identity_constant_and_symmetry() {
     assert_eq!(down.len(), 6 * 6 * 4);
     assert!(down.iter().all(|&v| (v - 2.25).abs() < 1e-4));
 
-    // Symmetric 2D bump stays symmetric after 2D bicubic upsampling.
-    let mut sym = vec![0.0_f32; 4 * 4];
-    sym[5] = 1.0;
-    sym[6] = 1.0;
-    sym[9] = 1.0;
-    sym[10] = 1.0;
+    let mut sym = vec![0.0_f32; 16];
+    for idx in [5, 6, 9, 10] {
+        sym[idx] = 1.0;
+    }
     let ups = interpolate_2d_bicubic_hwc(&sym, 4, 4, 8, 8, 1);
     for y in 0..8 {
         for x in 0..8 {
-            assert!(
-                (ups[y * 8 + x] - ups[y * 8 + (7 - x)]).abs() < 1e-5,
-                "horizontal asymmetry at ({x},{y})"
-            );
-            assert!(
-                (ups[y * 8 + x] - ups[(7 - y) * 8 + x]).abs() < 1e-5,
-                "vertical asymmetry at ({x},{y})"
-            );
+            assert!((ups[y * 8 + x] - ups[y * 8 + (7 - x)]).abs() < 1e-5);
+            assert!((ups[y * 8 + x] - ups[(7 - y) * 8 + x]).abs() < 1e-5);
         }
     }
 }
@@ -234,7 +175,6 @@ fn e2e_linear_1d_interpolation_and_bf16_conversion_invariants() {
 
     let up = interpolate_1d_linear(&ramp, 10, 20, 1);
     assert_eq!(up.len(), 20);
-    // Monotonically non-decreasing and bounded by [0.0, 9.0].
     assert!(up.windows(2).all(|w| w[0] <= w[1] + 1e-6));
     assert!(up.iter().all(|&v| (0.0..=9.0).contains(&v)));
 
@@ -271,19 +211,16 @@ fn e2e_svg_extract_and_validate_multi_path_commands_m_l_c_q_z() -> TestResult {
 Done."##;
 
     let (svg, stats) = extract_and_validate_svg(raw)?;
-    assert!(svg.starts_with("<svg "));
-    assert!(svg.ends_with("</svg>"));
+    assert!(svg.starts_with("<svg ") && svg.ends_with("</svg>"));
     assert_eq!(stats.bytes, svg.len());
     assert_eq!(stats.view_box.as_deref(), Some("0 0 2048 2048"));
     assert_eq!(stats.width.as_deref(), Some("2048"));
     assert_eq!(stats.height.as_deref(), Some("2048"));
-    assert_eq!(stats.tag_counts.get("path"), Some(&1));
-    assert_eq!(stats.tag_counts.get("rect"), Some(&1));
-    assert_eq!(stats.tag_counts.get("circle"), Some(&1));
-    assert_eq!(stats.tag_counts.get("polygon"), Some(&1));
+    for tag in ["path", "rect", "circle", "polygon"] {
+        assert_eq!(stats.tag_counts.get(tag), Some(&1));
+    }
     assert_eq!(stats.total_elements, 10);
 
-    // Independently verify well-formed XML and path commands via roxmltree.
     let doc = roxmltree::Document::parse(&svg)?;
     let path_d = doc
         .descendants()
@@ -298,16 +235,12 @@ Done."##;
 
 #[test]
 fn e2e_svg_extract_handles_multiline_first_block_and_word_boundary() -> TestResult {
-    // Multiline <svg\n ...> extracts cleanly and picks ONLY the first </svg>.
     let raw = "noise <svg\n\tviewBox=\"0 0 64 64\"><rect width=\"64\" height=\"64\"/></svg> mid \
                <svg><circle/></svg>";
-    let extracted = extract_svg(raw)?;
     assert_eq!(
-        extracted,
+        extract_svg(raw)?,
         "<svg\n\tviewBox=\"0 0 64 64\"><rect width=\"64\" height=\"64\"/></svg>"
     );
-
-    // Non-word-boundary <svgfoo> must be rejected.
     assert!(matches!(
         extract_svg("<svgfoo><rect/></svg>"),
         Err(CoreError::IncompleteSvg)
@@ -317,25 +250,21 @@ fn e2e_svg_extract_handles_multiline_first_block_and_word_boundary() -> TestResu
 
 #[test]
 fn e2e_svg_rejects_unclosed_malformed_xml_and_non_svg_root() {
-    assert!(matches!(
-        extract_svg("<svg viewBox=\"0 0 10 10\"><path d=\"M0 0\"/>"),
-        Err(CoreError::IncompleteSvg)
-    ));
-    assert!(matches!(
-        extract_svg("no svg anywhere"),
-        Err(CoreError::IncompleteSvg)
-    ));
-    // Mismatched closing tag.
-    assert!(matches!(
-        extract_and_validate_svg("<svg><g><rect/></svg>"),
-        Err(CoreError::InvalidSvgXml(_))
-    ));
-    // Unescaped ampersand in attribute.
-    assert!(matches!(
-        extract_and_validate_svg("<svg><text title=\"a&b\">hi</text></svg>"),
-        Err(CoreError::InvalidSvgXml(_))
-    ));
-    // Valid XML whose root is not <svg>.
+    for raw in [
+        "<svg viewBox=\"0 0 10 10\"><path d=\"M0 0\"/>",
+        "no svg anywhere",
+    ] {
+        assert!(matches!(extract_svg(raw), Err(CoreError::IncompleteSvg)));
+    }
+    for raw in [
+        "<svg><g><rect/></svg>",
+        "<svg><text title=\"a&b\">hi</text></svg>",
+    ] {
+        assert!(matches!(
+            extract_and_validate_svg(raw),
+            Err(CoreError::InvalidSvgXml(_))
+        ));
+    }
     assert!(matches!(
         validate_and_analyze_svg("<html><body><svg/></body></html>"),
         Err(CoreError::InvalidSvgXml(_))
@@ -349,8 +278,9 @@ fn e2e_svg_viewbox_and_coordinate_bounds_verification() -> TestResult {
         <path d="M 0 0 L 2048 0 L 2048 2048 L 0 2048 Z" fill="none"/>
     </svg>"##;
     let (_, stats) = extract_and_validate_svg(svg)?;
-    let vb = stats.view_box.ok_or("missing viewBox")?;
-    let nums: Vec<f64> = vb
+    let nums: Vec<f64> = stats
+        .view_box
+        .ok_or("missing viewBox")?
         .split_whitespace()
         .map(str::parse::<f64>)
         .collect::<Result<Vec<_>, _>>()?;
@@ -360,10 +290,9 @@ fn e2e_svg_viewbox_and_coordinate_bounds_verification() -> TestResult {
 
     let doc = roxmltree::Document::parse(svg)?;
     for node in doc.descendants().filter(|n| n.tag_name().name() == "rect") {
-        let x: f64 = node.attribute("x").unwrap_or("0").parse()?;
-        let y: f64 = node.attribute("y").unwrap_or("0").parse()?;
-        let w: f64 = node.attribute("width").unwrap_or("0").parse()?;
-        let h: f64 = node.attribute("height").unwrap_or("0").parse()?;
+        let [x, y, w, h] =
+            ["x", "y", "width", "height"].map(|a| node.attribute(a).unwrap_or("0").parse::<f64>());
+        let (x, y, w, h) = (x?, y?, w?, h?);
         assert!(x >= min_x && y >= min_y && x + w <= max_x && y + h <= max_y);
     }
     Ok(())
@@ -371,29 +300,22 @@ fn e2e_svg_viewbox_and_coordinate_bounds_verification() -> TestResult {
 
 #[test]
 fn e2e_svg_xss_safety_audit_detects_script_and_event_handlers() -> TestResult {
-    let clean_svg = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
-        <path d="M10 10 L90 90" stroke="#000000"/>
-    </svg>"##;
-    assert!(audit_svg_xss_safe(clean_svg)?.is_empty());
+    let clean = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><path d="M10 10 L90 90" stroke="#000000"/></svg>"##;
+    assert!(scan_svg_active_content(clean)?.is_empty());
 
-    let hostile_script =
-        r#"<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>"#;
-    assert!(!audit_svg_xss_safe(hostile_script)?.is_empty());
-
-    let hostile_onload =
-        r#"<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)"><rect/></svg>"#;
-    assert!(!audit_svg_xss_safe(hostile_onload)?.is_empty());
-
-    let hostile_href = r#"<svg xmlns="http://www.w3.org/2000/svg"><a href="javascript:alert(1)"><rect/></a></svg>"#;
-    assert!(!audit_svg_xss_safe(hostile_href)?.is_empty());
+    for hostile in [
+        r#"<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>"#,
+        r#"<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)"><rect/></svg>"#,
+        r#"<svg xmlns="http://www.w3.org/2000/svg"><a href="javascript:alert(1)"><rect/></a></svg>"#,
+    ] {
+        assert!(!scan_svg_active_content(hostile)?.is_empty());
+    }
     Ok(())
 }
 
 #[test]
 fn e2e_svg_xml_entities_and_unicode_text_roundtrip() -> TestResult {
-    let raw = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 100">
-        <text x="10" y="50">Tensa &amp; Unlimited-SVG &lt;矢量图&gt;</text>
-    </svg>"#;
+    let raw = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 100"><text x="10" y="50">Tensa &amp; Unlimited-SVG &lt;矢量图&gt;</text></svg>"#;
     let (svg, stats) = extract_and_validate_svg(raw)?;
     assert_eq!(stats.tag_counts.get("text"), Some(&1));
     let doc = roxmltree::Document::parse(&svg)?;
@@ -412,24 +334,25 @@ fn e2e_svg_empty_root_element_stats_invariants() -> TestResult {
     assert_eq!(svg, "<svg></svg>");
     assert_eq!(stats.total_elements, 1);
     assert_eq!(stats.tag_counts.get("svg"), Some(&1));
-    assert!(stats.view_box.is_none());
-    assert!(stats.width.is_none());
-    assert!(stats.height.is_none());
+    assert!(stats.view_box.is_none() && stats.width.is_none() && stats.height.is_none());
     Ok(())
 }
 
 #[test]
 fn e2e_svg_nested_groups_and_color_palette_hex_attributes() -> TestResult {
     let palette = ["#0d1b2a", "#1b263b", "#415a77", "#778da9", "#e0e1dd"];
-    let mut paths = String::new();
-    for (idx, hex) in palette.iter().enumerate() {
-        let x = idx * 40;
-        paths.push_str(&format!(
-            "<path d=\"M{x} 0 L{} 0 L{} 40 L{x} 40 Z\" fill=\"{hex}\"/>",
-            x + 40,
-            x + 40
-        ));
-    }
+    let paths: String = palette
+        .iter()
+        .enumerate()
+        .map(|(i, hex)| {
+            let x = i * 40;
+            format!(
+                "<path d=\"M{x} 0 L{} 0 L{} 40 L{x} 40 Z\" fill=\"{hex}\"/>",
+                x + 40,
+                x + 40
+            )
+        })
+        .collect();
     let svg = format!(
         "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 200 40\"><g id=\"outer\"><g \
          id=\"palette\">{paths}</g></g></svg>"
@@ -439,54 +362,59 @@ fn e2e_svg_nested_groups_and_color_palette_hex_attributes() -> TestResult {
     assert_eq!(stats.tag_counts.get("path"), Some(&palette.len()));
 
     let doc = roxmltree::Document::parse(&svg)?;
-    let extracted_fills: Vec<&str> = doc
+    let fills: Vec<&str> = doc
         .descendants()
         .filter(|n| n.tag_name().name() == "path")
         .filter_map(|n| n.attribute("fill"))
         .collect();
-    assert_eq!(extracted_fills, palette);
+    assert_eq!(fills, palette);
     Ok(())
 }
 
 #[test]
 fn e2e_svg_stats_trace_result_and_stream_events_serde_roundtrip() -> TestResult {
-    let mut tags = BTreeMap::new();
-    tags.insert("svg".to_owned(), 1);
-    tags.insert("path".to_owned(), 4);
     let metrics = TraceMetrics::new(12.5, 85.0, 40.0, 210.0, 347.5, 128, 609.5, Precision::Q8);
-    let (_, stats) =
-        extract_and_validate_svg("<svg viewBox=\"0 0 10 10\"><path d=\"M0 0\"/></svg>")?;
+    let raw_svg = "<svg viewBox=\"0 0 10 10\"><path d=\"M0 0\"/></svg>";
+    let (_, stats) = extract_and_validate_svg(raw_svg)?;
     let res = TraceResult::new(
-        Some("<svg viewBox=\"0 0 10 10\"><path d=\"M0 0\"/></svg>".to_owned()),
-        "<svg viewBox=\"0 0 10 10\"><path d=\"M0 0\"/></svg>".to_owned(),
+        Some(raw_svg.to_owned()),
+        raw_svg.to_owned(),
         Some(stats.clone()),
         (512, 512),
         metrics,
     );
 
-    let json = serde_json::to_string(&res)?;
-    let round: TraceResult = serde_json::from_str(&json)?;
+    let round: TraceResult = serde_json::from_str(&serde_json::to_string(&res)?)?;
     assert_eq!(round.input_dimensions, (512, 512));
     assert_eq!(round.metrics.precision, Precision::Q8);
     assert_eq!(round.stats, Some(stats));
 
-    let ev_vis = StreamEvent::VisionComplete {
-        preprocess_ms: 1.0,
-        vision_ms: 2.0,
-        prefill_ms: 3.0,
-    };
-    let ev_tok = StreamEvent::Token {
-        text: "<path".to_owned(),
-        tokens_generated: 5,
-        tokens_per_sec: 120.0,
-    };
-    let ev_done = StreamEvent::Done {
-        result: Box::new(round),
-    };
-    assert!(serde_json::to_string(&ev_vis)?.contains("\"vision_complete\""));
-    assert!(serde_json::to_string(&ev_tok)?.contains("\"token\""));
-    assert!(serde_json::to_string(&ev_done)?.contains("\"done\""));
-    let _ = tags;
+    for (ev, tag) in [
+        (
+            StreamEvent::VisionComplete {
+                preprocess_ms: 1.0,
+                vision_ms: 2.0,
+                prefill_ms: 3.0,
+            },
+            "\"vision_complete\"",
+        ),
+        (
+            StreamEvent::Token {
+                text: "<path".to_owned(),
+                tokens_generated: 5,
+                tokens_per_sec: 120.0,
+            },
+            "\"token\"",
+        ),
+        (
+            StreamEvent::Done {
+                result: Box::new(round),
+            },
+            "\"done\"",
+        ),
+    ] {
+        assert!(serde_json::to_string(&ev)?.contains(tag));
+    }
     Ok(())
 }
 
@@ -510,9 +438,14 @@ fn e2e_precision_parse_label_aliases_and_canonical_strings() {
         assert_eq!(Precision::parse_label(alias), Some(expected));
     }
     assert_eq!(Precision::parse_label("fp32"), None);
-    assert_eq!(Precision::Bf16.as_str(), "bf16");
-    assert_eq!(Precision::Q8.as_str(), "q8");
-    assert_eq!(Precision::Q4.as_str(), "q4");
+    assert_eq!(
+        [
+            Precision::Bf16.as_str(),
+            Precision::Q8.as_str(),
+            Precision::Q4.as_str()
+        ],
+        ["bf16", "q8", "q4"]
+    );
 }
 
 #[test]
@@ -529,48 +462,19 @@ fn e2e_trace_options_validation_boundaries() {
     opt.temperature = 2.0;
     assert!(opt.validate().is_ok());
 
-    for bad in [
-        {
-            let mut o = TraceOptions::default();
-            o.max_new_tokens = 0;
-            o
-        },
-        {
-            let mut o = TraceOptions::default();
-            o.max_new_tokens = 30_001;
-            o
-        },
-        {
-            let mut o = TraceOptions::default();
-            o.temperature = -0.01;
-            o
-        },
-        {
-            let mut o = TraceOptions::default();
-            o.temperature = 2.01;
-            o
-        },
-        {
-            let mut o = TraceOptions::default();
-            o.temperature = f32::NAN;
-            o
-        },
-        {
-            let mut o = TraceOptions::default();
-            o.top_p = 0.0;
-            o
-        },
-        {
-            let mut o = TraceOptions::default();
-            o.top_p = 1.01;
-            o
-        },
-        {
-            let mut o = TraceOptions::default();
-            o.top_p = f32::INFINITY;
-            o
-        },
-    ] {
+    let invalids: [fn(&mut TraceOptions); 8] = [
+        |o| o.max_new_tokens = 0,
+        |o| o.max_new_tokens = 30_001,
+        |o| o.temperature = -0.01,
+        |o| o.temperature = 2.01,
+        |o| o.temperature = f32::NAN,
+        |o| o.top_p = 0.0,
+        |o| o.top_p = 1.01,
+        |o| o.top_p = f32::INFINITY,
+    ];
+    for f in invalids {
+        let mut bad = TraceOptions::default();
+        f(&mut bad);
         assert!(
             bad.validate().is_err(),
             "expected validation failure for {bad:?}"
@@ -590,22 +494,22 @@ fn e2e_engine_config_builder_and_hub_local_resolution() -> TestResult {
 
     let dir = tempfile::tempdir()?;
     assert!(ModelFiles::from_dir(dir.path()).is_err());
-
     std::fs::write(dir.path().join("config.json"), "{}")?;
     assert!(ModelFiles::from_dir(dir.path()).is_err());
-
     std::fs::write(dir.path().join("tokenizer.json"), "{}")?;
     assert!(ModelFiles::from_dir(dir.path()).is_err());
-
     std::fs::write(
         dir.path().join("model-00001-of-000001.safetensors"),
         b"stub",
     )?;
+
     let resolved = resolve_local_only(dir.path().to_str())?;
     assert_eq!(resolved.root_dir, dir.path());
-    assert!(resolved.config_path.is_file());
-    assert!(resolved.tokenizer_path.is_file());
-    assert!(resolved.weights_path.is_file());
+    assert!(
+        resolved.config_path.is_file()
+            && resolved.tokenizer_path.is_file()
+            && resolved.weights_path.is_file()
+    );
     Ok(())
 }
 
@@ -614,21 +518,14 @@ fn e2e_svg_engine_from_dir_rejects_missing_and_corrupt_artifacts() -> TestResult
     let empty = tempfile::tempdir()?;
     assert!(SvgEngine::from_dir(empty.path(), Precision::Bf16, 2048).is_err());
 
-    // Directory with corrupt config/tokenizer/safetensors must fail cleanly without panic.
     let corrupt = tempfile::tempdir()?;
-    std::fs::write(corrupt.path().join("config.json"), "{bad")?;
-    std::fs::write(corrupt.path().join("tokenizer.json"), "{bad")?;
-    std::fs::write(
-        corrupt.path().join("model-00001-of-000001.safetensors"),
-        b"bad",
-    )?;
+    write_stub_model_dir(corrupt.path(), "{bad", "{bad", b"bad")?;
     assert!(SvgEngine::from_dir(corrupt.path(), Precision::Q8, 2048).is_err());
     Ok(())
 }
 
 #[test]
 fn e2e_raster_color_palette_quantization_preserves_distinct_levels() -> TestResult {
-    // 4-quadrant flat-color synthetic graphic quantized to 4 palette colors.
     let mut img = RgbImage::new(64, 64);
     let colors = [
         Rgb([0u8, 0, 0]),
@@ -638,44 +535,29 @@ fn e2e_raster_color_palette_quantization_preserves_distinct_levels() -> TestResu
     ];
     for y in 0..64 {
         for x in 0..64 {
-            let idx = (usize::from(y >= 32) << 1) | usize::from(x >= 32);
-            img.put_pixel(x, y, colors[idx]);
+            img.put_pixel(
+                x,
+                y,
+                colors[(usize::from(y >= 32) << 1) | usize::from(x >= 32)],
+            );
         }
     }
     let pre = preprocess_dynamic_image(&DynamicImage::ImageRgb8(img))?;
-    let side = pre.canvas_size as usize;
-    let plane = side * side;
-    // Sample the centers of all 4 quadrants in the 2048x2048 CHW tensor.
-    let sample = |qx: usize, qy: usize| -> (f32, f32, f32) {
-        let px = qx * (side / 2) + side / 4;
-        let py = qy * (side / 2) + side / 4;
-        let i = py * side + px;
-        (
-            pre.chw_f32[i],
-            pre.chw_f32[plane + i],
-            pre.chw_f32[2 * plane + i],
-        )
-    };
-    let (r0, g0, b0) = sample(0, 0);
-    assert!(
-        r0 < -0.95 && g0 < -0.95 && b0 < -0.95,
-        "top-left must be black"
-    );
-    let (r1, g1, b1) = sample(1, 0);
-    assert!(
-        r1 > 0.95 && g1 < -0.95 && b1 < -0.95,
-        "top-right must be red"
-    );
-    let (r2, g2, b2) = sample(0, 1);
-    assert!(
-        r2 < -0.95 && g2 > 0.95 && b2 < -0.95,
-        "bottom-left must be green"
-    );
-    let (r3, g3, b3) = sample(1, 1);
-    assert!(
-        r3 < -0.95 && g3 < -0.95 && b3 > 0.95,
-        "bottom-right must be blue"
-    );
+    let (side, plane) = (pre.canvas_size as usize, (pre.canvas_size as usize).pow(2));
+    for (qx, qy, signs, name) in [
+        (0usize, 0usize, [-1.0_f32, -1.0, -1.0], "black"),
+        (1, 0, [1.0, -1.0, -1.0], "red"),
+        (0, 1, [-1.0, 1.0, -1.0], "green"),
+        (1, 1, [-1.0, -1.0, 1.0], "blue"),
+    ] {
+        let i = (qy * (side / 2) + side / 4) * side + (qx * (side / 2) + side / 4);
+        for (ch, s) in signs.into_iter().enumerate() {
+            assert!(
+                pre.chw_f32[ch * plane + i] * s > 0.95,
+                "quadrant ({qx},{qy}) must be {name}"
+            );
+        }
+    }
     Ok(())
 }
 
@@ -688,178 +570,123 @@ mod macos_metal_e2e {
     use half::bf16;
     use tensa_unlimited_svg::{
         engine::Precision,
-        metal_runtime::{CommandList, DeviceBuffer, MetalContext, StorageMode, WeightMatrix, ops},
+        metal_runtime::{DeviceBuffer, WeightMatrix, ops},
     };
 
-    use super::TestResult;
-
-    fn read_bf16_vec(
-        buf: &tensa_unlimited_svg::metal_runtime::MetalBuffer,
-        len: usize,
-    ) -> Result<Vec<bf16>, Box<dyn std::error::Error>> {
-        let mut out = vec![bf16::ZERO; len];
-        buf.read_into(&mut out)?;
-        Ok(out)
-    }
+    use super::common::{
+        TestResult,
+        cpu_ref::{layer_norm_f32, matmul_nt_f32, rms_norm_f32},
+        max_abs_diff_f32,
+        metal::{alloc_s, ctx, read_bf16, read_bf16_raw, run_batch},
+        to_bf16, wave_bf16,
+    };
 
     #[test]
     fn e2e_unlimited_svg_metal_rmsnorm_and_layernorm_parity() -> TestResult {
-        let ctx = MetalContext::new()?;
-        let rows = 4usize;
-        let dim = 64usize;
-        let eps = 1e-5_f32;
+        let c = ctx();
+        let (rows, dim, eps) = (4usize, 64usize, 1e-5_f32);
+        let x_bf16 = wave_bf16(rows * dim, 0.17, 1.2, false);
+        let w_bf16 = to_bf16(
+            &(0..dim)
+                .map(|k| 0.9 + (k as f32) * 0.005)
+                .collect::<Vec<_>>(),
+        );
+        let b_bf16 = to_bf16(
+            &(0..dim)
+                .map(|k| -0.1 + (k as f32) * 0.003)
+                .collect::<Vec<_>>(),
+        );
 
-        let x_f32: Vec<f32> = (0..(rows * dim))
-            .map(|i| ((i as f32) * 0.17).sin() * 1.2)
-            .collect();
-        let w_f32: Vec<f32> = (0..dim).map(|c| 0.9 + (c as f32) * 0.005).collect();
-        let b_f32: Vec<f32> = (0..dim).map(|c| -0.1 + (c as f32) * 0.003).collect();
+        let xb = c.buffer_from_slice(&x_bf16)?;
+        let wb = c.buffer_from_slice(&w_bf16)?;
+        let bb = c.buffer_from_slice(&b_bf16)?;
+        let rms_out = alloc_s(c, rows * dim * 2)?;
+        let ln_out = alloc_s(c, rows * dim * 2)?;
 
-        let x_bf16: Vec<bf16> = x_f32.iter().map(|&v| bf16::from_f32(v)).collect();
-        let w_bf16: Vec<bf16> = w_f32.iter().map(|&v| bf16::from_f32(v)).collect();
-        let b_bf16: Vec<bf16> = b_f32.iter().map(|&v| bf16::from_f32(v)).collect();
+        run_batch(c, |b| {
+            ops::rms_norm_bf16(c, b, xb.view(), wb.view(), rms_out.view(), rows, dim, eps)?;
+            ops::layer_norm_bf16(
+                c,
+                b,
+                xb.view(),
+                wb.view(),
+                bb.view(),
+                ln_out.view(),
+                rows,
+                dim,
+                eps,
+            )?;
+            Ok(())
+        })?;
 
-        let x_buf = ctx.buffer_from_slice(&x_bf16)?;
-        let w_buf = ctx.buffer_from_slice(&w_bf16)?;
-        let b_buf = ctx.buffer_from_slice(&b_bf16)?;
-        let rms_out = ctx.alloc_buffer(rows * dim * 2, StorageMode::Shared)?;
-        let ln_out = ctx.alloc_buffer(rows * dim * 2, StorageMode::Shared)?;
-
-        let mut batch = ctx.begin_batch()?;
-        ops::rms_norm_bf16(
-            &ctx,
-            &mut batch,
-            x_buf.view(),
-            w_buf.view(),
-            rms_out.view(),
-            rows,
-            dim,
-            eps,
-        )?;
-        ops::layer_norm_bf16(
-            &ctx,
-            &mut batch,
-            x_buf.view(),
-            w_buf.view(),
-            b_buf.view(),
-            ln_out.view(),
-            rows,
-            dim,
-            eps,
-        )?;
-        batch.commit_and_wait()?;
-
-        let got_rms = read_bf16_vec(&rms_out, rows * dim)?;
-        let got_ln = read_bf16_vec(&ln_out, rows * dim)?;
+        let got_rms = read_bf16(&rms_out, rows * dim)?;
+        let got_ln = read_bf16(&ln_out, rows * dim)?;
         for r in 0..rows {
             let row: Vec<f32> = x_bf16[r * dim..(r + 1) * dim]
                 .iter()
                 .map(|v| v.to_f32())
                 .collect();
-            let mean = row.iter().sum::<f32>() / dim as f32;
-            let var = row.iter().map(|&v| (v - mean) * (v - mean)).sum::<f32>() / dim as f32;
-            let inv_std = 1.0 / (var + eps).sqrt();
-            let rms_inv = 1.0 / (row.iter().map(|&v| v * v).sum::<f32>() / dim as f32 + eps).sqrt();
-            for c in 0..dim {
-                let exp_rms = row[c] * rms_inv * w_bf16[c].to_f32();
-                let exp_ln = (row[c] - mean) * inv_std * w_bf16[c].to_f32() + b_bf16[c].to_f32();
-                assert!((got_rms[r * dim + c].to_f32() - exp_rms).abs() < 3e-2);
-                assert!((got_ln[r * dim + c].to_f32() - exp_ln).abs() < 3e-2);
-            }
+            let exp_rms = rms_norm_f32(&row, &w_bf16, eps);
+            let exp_ln = layer_norm_f32(&row, &w_bf16, &b_bf16, eps);
+            assert!(max_abs_diff_f32(&got_rms[r * dim..(r + 1) * dim], &exp_rms) < 3e-2);
+            assert!(max_abs_diff_f32(&got_ln[r * dim..(r + 1) * dim], &exp_ln) < 3e-2);
         }
         Ok(())
     }
 
     #[test]
     fn e2e_unlimited_svg_metal_quick_gelu_swiglu_and_residual_add_parity() -> TestResult {
-        let ctx = MetalContext::new()?;
+        let c = ctx();
         let n = 64usize;
-        let a_bf16: Vec<bf16> = (0..n)
-            .map(|i| bf16::from_f32((i as f32 - 32.0) * 0.1))
-            .collect();
-        let b_bf16: Vec<bf16> = (0..n)
-            .map(|i| bf16::from_f32(((i as f32) * 0.13).cos()))
-            .collect();
+        let a_bf16 = to_bf16(&(0..n).map(|i| (i as f32 - 32.0) * 0.1).collect::<Vec<_>>());
+        let b_bf16 = wave_bf16(n, 0.13, 1.0, true);
 
-        let qgelu_buf = ctx.buffer_from_slice(&a_bf16)?;
-        let res_dst = ctx.buffer_from_slice(&a_bf16)?;
-        let gate_buf = ctx.buffer_from_slice(&a_bf16)?;
-        let up_buf = ctx.buffer_from_slice(&b_bf16)?;
-        let swiglu_out = ctx.alloc_buffer(n * 2, StorageMode::Shared)?;
+        let qgelu = c.buffer_from_slice(&a_bf16)?;
+        let res_dst = c.buffer_from_slice(&a_bf16)?;
+        let gate = c.buffer_from_slice(&a_bf16)?;
+        let up = c.buffer_from_slice(&b_bf16)?;
+        let sw_out = alloc_s(c, n * 2)?;
 
-        let mut batch = ctx.begin_batch()?;
-        ops::quick_gelu_bf16(&ctx, &mut batch, qgelu_buf.view(), n)?;
-        ops::residual_add_bf16(&ctx, &mut batch, res_dst.view(), up_buf.view(), n)?;
-        ops::swiglu_bf16(
-            &ctx,
-            &mut batch,
-            gate_buf.view(),
-            up_buf.view(),
-            swiglu_out.view(),
-            n,
-        )?;
-        batch.commit_and_wait()?;
+        run_batch(c, |b| {
+            ops::quick_gelu_bf16(c, b, qgelu.view(), n)?;
+            ops::residual_add_bf16(c, b, res_dst.view(), up.view(), n)?;
+            ops::swiglu_bf16(c, b, gate.view(), up.view(), sw_out.view(), n)?;
+            Ok(())
+        })?;
 
-        let got_qg = read_bf16_vec(&qgelu_buf, n)?;
-        let got_res = read_bf16_vec(&res_dst, n)?;
-        let got_sw = read_bf16_vec(&swiglu_out, n)?;
+        let got_qg = read_bf16(&qgelu, n)?;
+        let got_res = read_bf16(&res_dst, n)?;
+        let got_sw = read_bf16(&sw_out, n)?;
         for i in 0..n {
-            let a = a_bf16[i].to_f32();
-            let b = b_bf16[i].to_f32();
-            let exp_qg = a / (1.0 + (-1.702 * a).exp());
-            let exp_sw = (a / (1.0 + (-a).exp())) * b;
-            assert!((got_qg[i].to_f32() - exp_qg).abs() < 3e-2);
-            assert!((got_res[i].to_f32() - (a + b)).abs() < 3e-2);
-            assert!((got_sw[i].to_f32() - exp_sw).abs() < 3e-2);
+            let (a, b) = (a_bf16[i].to_f32(), b_bf16[i].to_f32());
+            assert!((got_qg[i] - a / (1.0 + (-1.702 * a).exp())).abs() < 3e-2);
+            assert!((got_res[i] - (a + b)).abs() < 3e-2);
+            assert!((got_sw[i] - (a / (1.0 + (-a).exp())) * b).abs() < 3e-2);
         }
         Ok(())
     }
 
     #[test]
     fn e2e_unlimited_svg_metal_linear_bf16_q8_q4_parity() -> TestResult {
-        let ctx = MetalContext::new()?;
-        let m = 2usize;
-        let n = 16usize;
-        let k = 64usize; // multiple of QUANT_GROUP_SIZE = 64
+        let c = ctx();
+        let (m, n, k) = (2usize, 16usize, 64usize);
+        let x_bf16 = wave_bf16(m * k, 0.11, 0.5, false);
+        let w_bf16 = wave_bf16(n * k, 0.07, 0.4, true);
+        let expected = matmul_nt_f32(&x_bf16, &w_bf16, None, m, n, k);
+        let xb = c.buffer_from_slice(&x_bf16)?;
 
-        let x_bf16: Vec<bf16> = (0..(m * k))
-            .map(|i| bf16::from_f32(((i as f32) * 0.11).sin() * 0.5))
-            .collect();
-        let w_bf16: Vec<bf16> = (0..(n * k))
-            .map(|i| bf16::from_f32(((i as f32) * 0.07).cos() * 0.4))
-            .collect();
-
-        let mut expected = vec![0.0_f32; m * n];
-        for r in 0..m {
-            for c in 0..n {
-                let mut acc = 0.0_f32;
-                for kk in 0..k {
-                    acc += x_bf16[r * k + kk].to_f32() * w_bf16[c * k + kk].to_f32();
-                }
-                expected[r * n + c] = acc;
-            }
-        }
-
-        let x_buf = ctx.buffer_from_slice(&x_bf16)?;
         for (prec, tol) in [
             (Precision::Bf16, 5e-2_f32),
-            (Precision::Q8, 8e-2_f32),
-            (Precision::Q4, 0.30_f32),
+            (Precision::Q8, 8e-2),
+            (Precision::Q4, 0.30),
         ] {
-            let w_src = ctx.buffer_from_slice(&w_bf16)?;
-            let w_mat = WeightMatrix::from_bf16_buffer(&ctx, w_src, n, k, prec)?;
-            let y_buf = ctx.alloc_buffer(m * n * 2, StorageMode::Shared)?;
-
-            let mut batch = ctx.begin_batch()?;
-            ops::linear_weight(&ctx, &mut batch, x_buf.view(), &w_mat, y_buf.view(), m)?;
-            batch.commit_and_wait()?;
-
-            let got = read_bf16_vec(&y_buf, m * n)?;
-            let max_err = got
-                .iter()
-                .zip(&expected)
-                .map(|(g, &e)| (g.to_f32() - e).abs())
-                .fold(0.0_f32, f32::max);
+            let wm = WeightMatrix::from_bf16_buffer(c, c.buffer_from_slice(&w_bf16)?, n, k, prec)?;
+            let yb = alloc_s(c, m * n * 2)?;
+            run_batch(c, |b| {
+                ops::linear_weight(c, b, xb.view(), &wm, yb.view(), m)?;
+                Ok(())
+            })?;
+            let max_err = max_abs_diff_f32(&read_bf16(&yb, m * n)?, &expected);
             assert!(max_err < tol, "prec={prec:?} max_err={max_err} tol={tol}");
         }
         Ok(())
@@ -867,67 +694,34 @@ mod macos_metal_e2e {
 
     #[test]
     fn e2e_unlimited_svg_metal_window_partition_roundtrip_and_argmax() -> TestResult {
-        let ctx = MetalContext::new()?;
+        let c = ctx();
+        let (h, w, hp, wp, ws, ch) = (6usize, 6usize, 8usize, 8usize, 4usize, 8usize);
+        let input = to_bf16(
+            &(0..(h * w * ch))
+                .map(|i| (i as f32) * 0.03 - 1.0)
+                .collect::<Vec<_>>(),
+        );
+        let xb = c.buffer_from_slice(&input)?;
+        let win = alloc_s(c, hp * wp * ch * 2)?;
+        let out = alloc_s(c, h * w * ch * 2)?;
 
-        // Window partition -> unpartition must be an exact identity on [H=6, W=6, C=8] with ws=4
-        // (hp=8, wp=8).
-        let (h, w, hp, wp, ws, c) = (6usize, 6usize, 8usize, 8usize, 4usize, 8usize);
-        let input: Vec<bf16> = (0..(h * w * c))
-            .map(|i| bf16::from_f32((i as f32) * 0.03 - 1.0))
-            .collect();
-        let x_buf = ctx.buffer_from_slice(&input)?;
-        let win_buf = ctx.alloc_buffer(hp * wp * c * 2, StorageMode::Shared)?;
-        let out_buf = ctx.alloc_buffer(h * w * c * 2, StorageMode::Shared)?;
-
-        // Argmax over 1024 BF16 logits with unique peak at index 731.
         let vocab = 1024usize;
         let mut logits = vec![bf16::from_f32(-2.0); vocab];
         logits[731] = bf16::from_f32(9.5);
-        let logits_buf = ctx.buffer_from_slice(&logits)?;
-        let blk_vals = ctx.alloc_buffer(256 * 4, StorageMode::Shared)?;
-        let blk_ids = ctx.alloc_buffer(256 * 4, StorageMode::Shared)?;
-        let out_tok = ctx.alloc_buffer(4, StorageMode::Shared)?;
+        let lb = c.buffer_from_slice(&logits)?;
+        let bv = alloc_s(c, 256 * 4)?;
+        let bi = alloc_s(c, 256 * 4)?;
+        let tok = alloc_s(c, 4)?;
 
-        let mut batch = ctx.begin_batch()?;
-        ops::window_partition_bf16(
-            &ctx,
-            &mut batch,
-            x_buf.view(),
-            win_buf.view(),
-            h,
-            w,
-            hp,
-            wp,
-            ws,
-            c,
-        )?;
-        ops::window_unpartition_bf16(
-            &ctx,
-            &mut batch,
-            win_buf.view(),
-            out_buf.view(),
-            h,
-            w,
-            hp,
-            wp,
-            ws,
-            c,
-        )?;
-        ops::argmax_bf16(
-            &ctx,
-            &mut batch,
-            logits_buf.view(),
-            blk_vals.view(),
-            blk_ids.view(),
-            out_tok.view(),
-            vocab,
-        )?;
-        batch.commit_and_wait()?;
+        run_batch(c, |b| {
+            ops::window_partition_bf16(c, b, xb.view(), win.view(), h, w, hp, wp, ws, ch)?;
+            ops::window_unpartition_bf16(c, b, win.view(), out.view(), h, w, hp, wp, ws, ch)?;
+            ops::argmax_bf16(c, b, lb.view(), bv.view(), bi.view(), tok.view(), vocab)?;
+            Ok(())
+        })?;
 
-        let roundtrip = read_bf16_vec(&out_buf, h * w * c)?;
-        assert_eq!(roundtrip, input);
-        let winner: u32 = out_tok.read_scalar(0)?;
-        assert_eq!(winner, 731);
+        assert_eq!(read_bf16_raw(&out, h * w * ch)?, input);
+        assert_eq!(tok.read_scalar::<u32>(0)?, 731);
         Ok(())
     }
 }

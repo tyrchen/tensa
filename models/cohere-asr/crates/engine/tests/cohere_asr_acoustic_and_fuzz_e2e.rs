@@ -33,100 +33,20 @@
 #![forbid(unsafe_code)]
 #![allow(clippy::disallowed_methods)]
 
+mod common;
+
 use std::{f64::consts::PI, path::Path};
 
+use common::{TestResult, build_raw_wav, rms, sine_wave, wt};
 use tempfile::tempdir;
 use tensa_cohere_asr::core::{
-    AlignmentParams, CoreError, DiffKind, MelConfig, SAMPLE_RATE, WordTimestamp,
+    AlignmentParams, CoreError, DiffKind, MelConfig, SAMPLE_RATE,
     align::{log_softmax_rows, normalize_for_alignment},
     align_words_single_chunk, ctc_forced_align, decode_audio_bytes, decode_audio_file,
     diff_verbatim_clean, extract_filler_spans, extract_log_mel, format_srt, format_vtt,
     is_cjk_or_kana_char, is_cjk_or_kana_script, merge_ctc_tokens, place_word_boundaries,
     resample_to_16k, slaney_mel_filter_bank, split_audio_chunks_energy,
 };
-
-type TestResult = Result<(), Box<dyn std::error::Error>>;
-
-// ---------------------------------------------------------------------------
-// Pure-Rust DSP & RIFF/WAVE builders
-// ---------------------------------------------------------------------------
-
-fn sine_wave(freq_hz: f64, sr: u32, duration_s: f64, amp: f32) -> Vec<f32> {
-    let n = (duration_s * f64::from(sr)).round() as usize;
-    (0..n)
-        .map(|i| {
-            let t = (i as f64) / f64::from(sr);
-            ((2.0 * PI * freq_hz * t).sin() as f32) * amp
-        })
-        .collect()
-}
-
-fn rms(samples: &[f32]) -> f64 {
-    if samples.is_empty() {
-        return 0.0;
-    }
-    let sum_sq: f64 = samples.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
-    (sum_sq / (samples.len() as f64)).sqrt()
-}
-
-#[allow(clippy::too_many_arguments)]
-fn build_raw_wav(
-    audio_format: u16,
-    channels: u16,
-    sample_rate: u32,
-    bits_per_sample: u16,
-    pcm_data: &[u8],
-    declared_data_size: Option<u32>,
-    declared_riff_size: Option<u32>,
-    prefix_chunks: &[(&[u8; 4], &[u8])],
-) -> Vec<u8> {
-    let block_align = channels.saturating_mul(bits_per_sample / 8);
-    let byte_rate = sample_rate.saturating_mul(u32::from(block_align));
-    let mut body = Vec::new();
-    body.extend_from_slice(b"WAVE");
-
-    for &(tag, payload) in prefix_chunks {
-        body.extend_from_slice(tag);
-        body.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-        body.extend_from_slice(payload);
-        if payload.len() % 2 == 1 {
-            body.push(0);
-        }
-    }
-
-    body.extend_from_slice(b"fmt ");
-    body.extend_from_slice(&16_u32.to_le_bytes());
-    body.extend_from_slice(&audio_format.to_le_bytes());
-    body.extend_from_slice(&channels.to_le_bytes());
-    body.extend_from_slice(&sample_rate.to_le_bytes());
-    body.extend_from_slice(&byte_rate.to_le_bytes());
-    body.extend_from_slice(&block_align.to_le_bytes());
-    body.extend_from_slice(&bits_per_sample.to_le_bytes());
-
-    let data_sz = declared_data_size.unwrap_or(pcm_data.len() as u32);
-    body.extend_from_slice(b"data");
-    body.extend_from_slice(&data_sz.to_le_bytes());
-    body.extend_from_slice(pcm_data);
-    if pcm_data.len() % 2 == 1 {
-        body.push(0);
-    }
-
-    let riff_sz = declared_riff_size.unwrap_or(body.len() as u32);
-    let mut out = Vec::with_capacity(8 + body.len());
-    out.extend_from_slice(b"RIFF");
-    out.extend_from_slice(&riff_sz.to_le_bytes());
-    out.extend_from_slice(&body);
-    out
-}
-
-fn wt(text: &str, start: f64, end: f64) -> WordTimestamp {
-    WordTimestamp {
-        text: text.to_owned(),
-        start,
-        end,
-        score: None,
-    }
-}
 
 // ===========================================================================
 // 1. Acoustic Physics & DSP Invariants (Tests 1-14)

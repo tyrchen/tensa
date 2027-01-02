@@ -9,8 +9,12 @@
 
 #![forbid(unsafe_code)]
 
-use std::io::Cursor;
+mod common;
 
+use common::{
+    TestResult, assert_preprocessed_canvas, assert_trace_options_roundtrip, encode_image,
+    svg::nested_groups_svg,
+};
 use image::{DynamicImage, ImageBuffer, ImageFormat, Luma, LumaA, Rgb, RgbImage, Rgba};
 use tensa_unlimited_svg::core::{
     CANVAS_SIZE, CoreError, DEFAULT_MODEL_REPO, Precision, StreamEvent, SvgStats, TraceMetrics,
@@ -21,17 +25,6 @@ use tensa_unlimited_svg::core::{
     },
     validate_and_analyze_svg,
 };
-
-type TestResult = std::result::Result<(), Box<dyn std::error::Error>>;
-
-fn encode_format(
-    img: &DynamicImage,
-    fmt: ImageFormat,
-) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
-    let mut cur = Cursor::new(Vec::new());
-    img.write_to(&mut cur, fmt)?;
-    Ok(cur.into_inner())
-}
 
 #[test]
 fn e2e_core_constants_precision_default_and_serde_roundtrip() -> TestResult {
@@ -67,15 +60,7 @@ fn e2e_core_trace_options_serde_roundtrip_and_non_finite_rejections() -> TestRes
     opt.top_p = 0.85;
     opt.seed = Some(1337);
     opt.stop_on_svg_close = false;
-    opt.validate()?;
-
-    let json = serde_json::to_string(&opt)?;
-    let back: TraceOptions = serde_json::from_str(&json)?;
-    assert_eq!(back.max_new_tokens, 2048);
-    assert!((back.temperature - 0.45).abs() < 1e-6);
-    assert!((back.top_p - 0.85).abs() < 1e-6);
-    assert_eq!(back.seed, Some(1337));
-    assert!(!back.stop_on_svg_close);
+    assert_trace_options_roundtrip(&opt)?;
 
     for bad_t in [f32::NEG_INFINITY, f32::INFINITY, f32::NAN] {
         let mut bad = TraceOptions::default();
@@ -120,25 +105,10 @@ fn e2e_core_error_display_and_io_conversion() {
 #[test]
 fn e2e_core_preprocess_webp_and_gif_formats_bytes() -> TestResult {
     let img = DynamicImage::ImageRgb8(RgbImage::from_pixel(40, 24, Rgb([180, 90, 45])));
-
-    let webp_bytes = encode_format(&img, ImageFormat::WebP)?;
-    let gif_bytes = encode_format(&img, ImageFormat::Gif)?;
-
-    let pre_webp = preprocess_bytes(&webp_bytes)?;
-    let pre_gif = preprocess_bytes(&gif_bytes)?;
-
-    for pre in [&pre_webp, &pre_gif] {
-        assert_eq!(pre.orig_size, (40, 24));
-        assert_eq!(pre.canvas_size, CANVAS_SIZE);
-        assert_eq!(
-            pre.chw_f32.len(),
-            3 * (CANVAS_SIZE as usize) * (CANVAS_SIZE as usize)
-        );
-        assert!(
-            pre.chw_f32
-                .iter()
-                .all(|&v| v.is_finite() && (-1.001..=1.001).contains(&v))
-        );
+    for fmt in [ImageFormat::WebP, ImageFormat::Gif] {
+        let bytes = encode_image(&img, fmt)?;
+        let pre = preprocess_bytes(&bytes)?;
+        assert_preprocessed_canvas(&pre, (40, 24));
     }
     Ok(())
 }
@@ -260,10 +230,7 @@ fn e2e_core_rgb_to_normalized_chw_monotonicity_across_all_256_levels() {
     let chw = rgb_to_normalized_chw(&grad);
     assert_eq!(chw.len(), 3 * 256);
 
-    let r = &chw[0..256];
-    let g = &chw[256..512];
-    let b = &chw[512..768];
-
+    let (r, g, b) = (&chw[0..256], &chw[256..512], &chw[512..768]);
     assert!((r[0] - (-1.0)).abs() < 1e-6);
     assert!((r[255] - 1.0).abs() < 1e-6);
     assert!(r.windows(2).all(|w| w[1] > w[0]));
@@ -298,21 +265,9 @@ fn e2e_core_extract_svg_xml_declaration_crlf_tab_and_self_closing_boundary() -> 
 
 #[test]
 fn e2e_core_extract_svg_case_sensitivity_hyphen_collision_and_inverted_tags() {
-    // Case-sensitive lowercase `<svg` match.
-    assert!(matches!(
-        extract_svg("<SVG></SVG>"),
-        Err(CoreError::IncompleteSvg)
-    ));
-    // Hyphenated tag `<svg-icon>` fails word-boundary check.
-    assert!(matches!(
-        extract_svg("<svg-icon></svg-icon>"),
-        Err(CoreError::IncompleteSvg)
-    ));
-    // Closing tag appearing BEFORE opening tag has no closing tag after `<svg`.
-    assert!(matches!(
-        extract_svg("</svg><svg><rect/>"),
-        Err(CoreError::IncompleteSvg)
-    ));
+    for raw in ["<SVG></SVG>", "<svg-icon></svg-icon>", "</svg><svg><rect/>"] {
+        assert!(matches!(extract_svg(raw), Err(CoreError::IncompleteSvg)));
+    }
 }
 
 #[test]
@@ -328,8 +283,10 @@ fn e2e_core_validate_svg_namespaces_comments_and_cdata_excluded_from_counts() ->
     let (_, stats) = extract_and_validate_svg(svg)?;
     // Elements: svg, defs, style, circle, use => 5 total.
     assert_eq!(stats.total_elements, 5);
-    let sum_counts: usize = stats.tag_counts.values().sum();
-    assert_eq!(sum_counts, stats.total_elements);
+    assert_eq!(
+        stats.tag_counts.values().sum::<usize>(),
+        stats.total_elements
+    );
     assert_eq!(stats.tag_counts.get("style"), Some(&1));
     assert_eq!(stats.tag_counts.get("use"), Some(&1));
     assert_eq!(stats.tag_counts.get("circle"), Some(&1));
@@ -339,17 +296,9 @@ fn e2e_core_validate_svg_namespaces_comments_and_cdata_excluded_from_counts() ->
 #[test]
 fn e2e_core_validate_svg_deeply_nested_groups_and_partial_attrs() -> TestResult {
     let depth = 32usize;
-    let mut svg = String::from("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"512\">");
-    for i in 0..depth {
-        svg.push_str(&format!("<g id=\"g{i}\">"));
-    }
-    svg.push_str("<ellipse cx=\"10\" cy=\"10\" rx=\"5\" ry=\"3\"/>");
-    svg.push_str("<line x1=\"0\" y1=\"0\" x2=\"10\" y2=\"10\"/>");
-    svg.push_str("<polyline points=\"0,0 5,5 10,0\"/>");
-    for _ in 0..depth {
-        svg.push_str("</g>");
-    }
-    svg.push_str("</svg>");
+    let inner = "<ellipse cx=\"10\" cy=\"10\" rx=\"5\" ry=\"3\"/><line x1=\"0\" y1=\"0\" \
+                 x2=\"10\" y2=\"10\"/><polyline points=\"0,0 5,5 10,0\"/>";
+    let svg = nested_groups_svg(depth, "width=\"512\"", inner, true);
 
     let stats = validate_and_analyze_svg(&svg)?;
     assert_eq!(stats.tag_counts.get("g"), Some(&depth));
@@ -397,8 +346,7 @@ fn e2e_core_trace_metrics_default_and_stream_event_full_serde_roundtrip() -> Tes
     ];
 
     for ev in events {
-        let json = serde_json::to_string(&ev)?;
-        let decoded: StreamEvent = serde_json::from_str(&json)?;
+        let decoded: StreamEvent = serde_json::from_str(&serde_json::to_string(&ev)?)?;
         match decoded {
             StreamEvent::VisionComplete { vision_ms, .. } => {
                 assert!((vision_ms - 52.0).abs() < 1e-6)

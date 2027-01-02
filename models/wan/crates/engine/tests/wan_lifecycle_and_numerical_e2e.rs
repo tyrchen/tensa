@@ -17,10 +17,16 @@
 #![forbid(unsafe_code)]
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
-use std::{fs, path::Path};
+mod common;
 
+use std::fs;
+
+use common::{
+    TestResult,
+    ckpt::{f32_bytes, write_st_entries},
+};
 use half::bf16;
-use safetensors::{Dtype, tensor::TensorView};
+use safetensors::Dtype;
 use tempfile::tempdir;
 use tensa_core::{f8e4m3_to_f32, quantize_f32_to_f8e4m3_per_tensor};
 use tensa_wan::{
@@ -35,24 +41,6 @@ use tensa_wan::{
     },
     umt5::{build_umt5_rel_pos_bias, umt5_relative_position_bucket},
 };
-
-type TestResult = std::result::Result<(), Box<dyn std::error::Error>>;
-
-fn f32_bytes(vals: &[f32]) -> Vec<u8> {
-    vals.iter().flat_map(|v| v.to_le_bytes()).collect()
-}
-
-fn write_st(
-    path: &Path,
-    entries: &[(&str, Dtype, Vec<usize>, Vec<u8>)],
-) -> std::result::Result<(), Box<dyn std::error::Error>> {
-    let mut views = Vec::with_capacity(entries.len());
-    for (name, dtype, shape, bytes) in entries {
-        views.push((*name, TensorView::new(*dtype, shape.clone(), bytes)?));
-    }
-    safetensors::serialize_to_file(views, None, path)?;
-    Ok(())
-}
 
 // ============================================================================
 // 1. Cross-Platform CPU ODE Physics, Validation & Security Tests (25 tests)
@@ -138,8 +126,6 @@ fn e2e_flow_match_unipc_exact_x0_recovery_across_step_counts() -> TestResult {
 
 #[test]
 fn e2e_flow_match_unipc_vs_euler_convergence_across_step_counts() -> TestResult {
-    // Smooth nonlinear ODE: x(s) = x0 + s*(eps - x0) + 0.8*s*(1-s)*a + 0.4*s^2*(1-s)*b
-    // dx/ds = (eps - x0) + 0.8*(1 - 2*s)*a + 0.4*(2*s - 3*s^2)*b
     let x0 = [1.2_f32, -0.8, 0.4, -1.7, 2.3, 0.1, -0.9, 1.5];
     let eps = [-0.6_f32, 1.4, -1.1, 0.9, -0.4, 1.8, 0.7, -1.2];
     let a = [0.7_f32, -0.5, 0.9, -0.6, 0.4, -0.8, 0.3, 0.5];
@@ -167,10 +153,12 @@ fn e2e_flow_match_unipc_vs_euler_convergence_across_step_counts() -> TestResult 
     };
 
     for use_unipc in [false, true] {
-        let e4 = eval_err(4, use_unipc)?;
-        let e8 = eval_err(8, use_unipc)?;
-        let e16 = eval_err(16, use_unipc)?;
-        let e30 = eval_err(30, use_unipc)?;
+        let (e4, e8, e16, e30) = (
+            eval_err(4, use_unipc)?,
+            eval_err(8, use_unipc)?,
+            eval_err(16, use_unipc)?,
+            eval_err(30, use_unipc)?,
+        );
         assert!(
             e4 > e8 && e8 > e16 && e16 > e30,
             "use_unipc={use_unipc}: error must decrease monotonically: {e4} -> {e8} -> {e16} -> \
@@ -205,20 +193,18 @@ fn e2e_flow_match_shift_parameter_strict_monotonicity_across_grid() -> TestResul
             assert!(sigmas[k] > sigmas[k + 1], "not strictly descending");
         }
         if idx > 0 {
-            let prev = &schedules[idx - 1];
             for k in 1..steps {
                 assert!(
-                    sigmas[k] > prev[k],
+                    sigmas[k] > schedules[idx - 1][k],
                     "shift monotonicity failed between {} and {} at k={k}: {} <= {}",
                     shifts[idx - 1],
                     shift,
                     sigmas[k],
-                    prev[k]
+                    schedules[idx - 1][k]
                 );
             }
         }
     }
-    // Sub-unity shifts lie strictly below the linear schedule (shift = 1.0).
     for k in 1..steps {
         assert!(schedules[0][k] < schedules[2][k]);
         assert!(schedules[1][k] < schedules[2][k]);
@@ -268,20 +254,14 @@ fn e2e_flow_match_scheduler_timestep_mapping_and_history_reset_on_final() -> Tes
     assert_eq!(sched.timestep(sched.num_steps()), 0.0);
     assert_eq!(sched.timestep(sched.num_steps() + 99), 0.0);
 
-    let clone_a = sched.clone();
+    let mut sched2 = sched.clone();
     let v = [0.25_f32; 8];
-    let mut s1 = [1.0_f32; 8];
+    let (mut s1, mut s2, mut s3) = ([1.0_f32; 8], [1.0_f32; 8], [1.0_f32; 8]);
     for i in 0..sched.num_steps() {
         sched.step(i, &v, &mut s1)?;
     }
-    // After final step, prev_x0/prev_sigma are cleared so re-running 0..steps matches fresh clone.
-    let mut s2 = [1.0_f32; 8];
-    let mut sched2 = clone_a;
     for i in 0..sched.num_steps() {
         sched.step(i, &v, &mut s2)?;
-    }
-    let mut s3 = [1.0_f32; 8];
-    for i in 0..sched2.num_steps() {
         sched2.step(i, &v, &mut s3)?;
     }
     assert_eq!(s2, s3);
@@ -290,25 +270,14 @@ fn e2e_flow_match_scheduler_timestep_mapping_and_history_reset_on_final() -> Tes
 
 #[test]
 fn e2e_moe_expert_boundary_precision_i2v_t2v_ti2v() {
-    // I2V-A14B: boundary 0.900 -> 900.0
-    assert_eq!(
-        select_moe_expert(900.0, WanVariant::I2vA14b.default_boundary_ratio()),
-        WanExpertSlot::HighNoise
+    let (i2v_b, t2v_b) = (
+        WanVariant::I2vA14b.default_boundary_ratio(),
+        WanVariant::T2vA14b.default_boundary_ratio(),
     );
-    assert_eq!(
-        select_moe_expert(899.999, WanVariant::I2vA14b.default_boundary_ratio()),
-        WanExpertSlot::LowNoise
-    );
-    // T2V-A14B: boundary 0.875 -> 875.0
-    assert_eq!(
-        select_moe_expert(875.0, WanVariant::T2vA14b.default_boundary_ratio()),
-        WanExpertSlot::HighNoise
-    );
-    assert_eq!(
-        select_moe_expert(874.999, WanVariant::T2vA14b.default_boundary_ratio()),
-        WanExpertSlot::LowNoise
-    );
-    // Custom extreme boundaries
+    assert_eq!(select_moe_expert(900.0, i2v_b), WanExpertSlot::HighNoise);
+    assert_eq!(select_moe_expert(899.999, i2v_b), WanExpertSlot::LowNoise);
+    assert_eq!(select_moe_expert(875.0, t2v_b), WanExpertSlot::HighNoise);
+    assert_eq!(select_moe_expert(874.999, t2v_b), WanExpertSlot::LowNoise);
     assert_eq!(select_moe_expert(0.0, Some(0.0)), WanExpertSlot::HighNoise);
     assert_eq!(select_moe_expert(999.9, Some(1.0)), WanExpertSlot::LowNoise);
     assert_eq!(
@@ -324,14 +293,13 @@ fn e2e_moe_expert_boundary_precision_i2v_t2v_ti2v() {
 
 #[test]
 fn e2e_t2v_i2v_geometry_and_latent_grid_validation_matrix() {
-    let i2v_dit = WanDitConfig::i2v_a14b();
-    let t2v_dit = WanDitConfig::t2v_a14b();
-    let ti2v_dit = WanDitConfig::ti2v_5b();
-    let vae21 = WanVaeConfig::wan21();
-    let vae22 = WanVaeConfig::wan22();
+    let (i2v_dit, t2v_dit, ti2v_dit) = (
+        WanDitConfig::i2v_a14b(),
+        WanDitConfig::t2v_a14b(),
+        WanDitConfig::ti2v_5b(),
+    );
+    let (vae21, vae22) = (WanVaeConfig::wan21(), WanVaeConfig::wan22());
 
-    // Standard Wan resolutions: 720x1280 is divisible by 16 (A14B) but NOT by 32 (TI2V-5B)!
-    // 704x1280 and 480x832 are divisible by 32? 480%32=0, 832%32=0!
     for &(w, h, ok_a14b, ok_5b) in &[
         (16usize, 16usize, true, false),
         (32, 32, true, true),
@@ -371,9 +339,7 @@ fn e2e_t2v_i2v_geometry_and_latent_grid_validation_matrix() {
 
 #[test]
 fn e2e_generation_request_fps_steps_cfg_shift_seed_matrix() {
-    let dit = WanDitConfig::i2v_a14b();
-    let vae = WanVaeConfig::wan21();
-
+    let (dit, vae) = (WanDitConfig::i2v_a14b(), WanVaeConfig::wan21());
     for &(steps, fps, ok) in &[
         (1usize, 16.0_f32, true),
         (50, 24.0, true),
@@ -411,25 +377,26 @@ fn e2e_generation_request_fps_steps_cfg_shift_seed_matrix() {
 
 #[test]
 fn e2e_generation_request_prompt_unicode_cjk_emoji_whitespace_contracts() {
-    let dit = WanDitConfig::t2v_a14b();
-    let vae = WanVaeConfig::wan21();
+    let (dit, vae) = (WanDitConfig::t2v_a14b(), WanVaeConfig::wan21());
+    let make_req = |prompt: &str, neg: &str| WanGenerationRequest {
+        prompt: prompt.to_owned(),
+        negative_prompt: neg.to_owned(),
+        width: 64,
+        height: 64,
+        num_frames: 5,
+        ..WanGenerationRequest::default()
+    };
 
-    // All whitespace-only prompts (ASCII & Unicode) MUST be rejected.
     for bad_prompt in ["", " ", "   ", "\t\n\r", "\u{3000}", "\u{00A0}\u{2003}"] {
-        let req = WanGenerationRequest {
-            prompt: bad_prompt.to_owned(),
-            width: 64,
-            height: 64,
-            num_frames: 5,
-            ..WanGenerationRequest::default()
-        };
         assert!(
-            matches!(req.validate(&dit, &vae), Err(WanError::InvalidInput(_))),
+            matches!(
+                make_req(bad_prompt, "").validate(&dit, &vae),
+                Err(WanError::InvalidInput(_))
+            ),
             "whitespace prompt {bad_prompt:?} should fail"
         );
     }
 
-    // Valid CJK, emoji, RTL, long prompts, and empty negative prompt accepted.
     let long_prompt = "cinematic mountain vista ".repeat(200);
     for good_prompt in [
         "水墨丹青江南烟雨小桥流水",
@@ -437,33 +404,24 @@ fn e2e_generation_request_prompt_unicode_cjk_emoji_whitespace_contracts() {
         "مشهد سينمائي لجبال الألب",
         long_prompt.as_str(),
     ] {
-        let req = WanGenerationRequest {
-            prompt: good_prompt.to_owned(),
-            negative_prompt: String::new(),
-            width: 64,
-            height: 64,
-            num_frames: 5,
-            ..WanGenerationRequest::default()
-        };
-        assert!(req.validate(&dit, &vae).is_ok());
+        assert!(make_req(good_prompt, "").validate(&dit, &vae).is_ok());
     }
-    // Default negative_prompt is non-empty Chinese guidance text.
     assert!(!WanGenerationRequest::default().negative_prompt.is_empty());
 }
 
 #[test]
 fn e2e_cwe22_model_registry_traversal_and_null_byte_paths_rejected() -> TestResult {
     let dir = tempdir()?;
-    let traversal = dir.path().join("../../../etc/nonexistent_wan_ckpt_dir");
     assert!(matches!(
-        WanModelRegistry::new(traversal).discover(),
+        WanModelRegistry::new(dir.path().join("../../../etc/nonexistent_wan_ckpt_dir")).discover(),
         Err(WanError::Weight(_))
     ));
+    assert!(
+        WanModelRegistry::new(dir.path().join("wan\0evil"))
+            .discover()
+            .is_err()
+    );
 
-    let nul_path = dir.path().join("wan\0evil");
-    assert!(WanModelRegistry::new(nul_path).discover().is_err());
-
-    // Passing a regular file instead of a directory must return an I/O error cleanly.
     let regular_file = dir.path().join("not_a_dir.txt");
     fs::write(&regular_file, b"hello")?;
     assert!(WanModelRegistry::new(regular_file).discover().is_err());
@@ -473,18 +431,20 @@ fn e2e_cwe22_model_registry_traversal_and_null_byte_paths_rejected() -> TestResu
 #[test]
 fn e2e_cwe22_muxer_empty_frames_and_invalid_output_paths_rejected() -> TestResult {
     let dir = tempdir()?;
-    let out_mp4 = dir.path().join("empty.mp4");
     assert!(matches!(
-        mux_rgb_frames_to_mp4(&out_mp4, &[], 16.0),
+        mux_rgb_frames_to_mp4(&dir.path().join("empty.mp4"), &[], 16.0),
         Err(WanError::Muxer(_))
     ));
 
     let frame = RgbFrame::new(16, 16, vec![128u8; 16 * 16 * 3])?;
-    // NUL byte in output path must fail cleanly before/during fs ops.
-    let nul_out = dir.path().join("evil\0.mp4");
-    assert!(mux_rgb_frames_to_mp4(&nul_out, std::slice::from_ref(&frame), 16.0).is_err());
-
-    // Directory passed as output file must fail cleanly.
+    assert!(
+        mux_rgb_frames_to_mp4(
+            &dir.path().join("evil\0.mp4"),
+            std::slice::from_ref(&frame),
+            16.0
+        )
+        .is_err()
+    );
     assert!(mux_rgb_frames_to_mp4(dir.path(), &[frame], 16.0).is_err());
     Ok(())
 }
@@ -492,36 +452,29 @@ fn e2e_cwe22_muxer_empty_frames_and_invalid_output_paths_rejected() -> TestResul
 #[test]
 fn e2e_corrupt_safetensors_and_lora_header_truncation_matrix() -> TestResult {
     let dir = tempdir()?;
+    let mut non_utf8 = 4u64.to_le_bytes().to_vec();
+    non_utf8.extend_from_slice(&[0xFF, 0xFE, 0xFD, 0xFC]);
 
-    // 1) Empty 0-byte file
-    let empty = dir.path().join("empty.safetensors");
-    fs::write(&empty, b"")?;
-    assert!(WanLoraSet::load(&empty, 1.0).is_err());
+    for (name, bytes) in [
+        ("empty.safetensors", b"".as_slice()),
+        ("trunc7.safetensors", &[1u8, 2, 3, 4, 5, 6, 7]),
+        ("dos_len.safetensors", &u64::MAX.to_le_bytes()),
+        ("non_utf8.safetensors", &non_utf8),
+    ] {
+        let p = dir.path().join(name);
+        fs::write(&p, bytes)?;
+        assert!(WanLoraSet::load(&p, 1.0).is_err());
+    }
+    assert!(
+        WanLoraSet::load(
+            &dir.path().join("../../../../etc/no_such_lora.safetensors"),
+            1.0
+        )
+        .is_err()
+    );
 
-    // 2) Truncated 7-byte header (< 8-byte u64 length prefix)
-    let trunc = dir.path().join("trunc7.safetensors");
-    fs::write(&trunc, [1u8, 2, 3, 4, 5, 6, 7])?;
-    assert!(WanLoraSet::load(&trunc, 1.0).is_err());
-
-    // 3) Absurd header size (u64::MAX) DoS bomb
-    let dos = dir.path().join("dos_len.safetensors");
-    fs::write(&dos, u64::MAX.to_le_bytes())?;
-    assert!(WanLoraSet::load(&dos, 1.0).is_err());
-
-    // 4) Non-UTF8 header bytes
-    let non_utf8 = dir.path().join("non_utf8.safetensors");
-    let mut raw = 4u64.to_le_bytes().to_vec();
-    raw.extend_from_slice(&[0xFF, 0xFE, 0xFD, 0xFC]);
-    fs::write(&non_utf8, raw)?;
-    assert!(WanLoraSet::load(&non_utf8, 1.0).is_err());
-
-    // 5) CWE-22 traversal nonexistent path
-    let trav = dir.path().join("../../../../etc/no_such_lora.safetensors");
-    assert!(WanLoraSet::load(&trav, 1.0).is_err());
-
-    // 6) Valid empty safetensors produces an empty WanLoraSet cleanly
     let empty_valid = dir.path().join("empty_valid.safetensors");
-    write_st(&empty_valid, &[])?;
+    write_st_entries(&empty_valid, &[])?;
     let loaded = WanLoraSet::load(&empty_valid, 1.0)?;
     assert!(loaded.is_empty());
     assert_eq!(loaded.len(), 0);
@@ -551,9 +504,6 @@ fn e2e_model_registry_nested_t2v_loras_case_insensitive_and_partial_rejection() 
     assert!(paths.lora_high_path.is_some());
     assert!(paths.lora_low_path.is_some());
 
-    // Remove low_noise DiT (and low_noise LoRA, because WanModelRegistry::discover_variant
-    // currently does not exclude `lora` filenames when matching DiT checkpoints — tracked bug) ->
-    // partial A14B pair MUST be rejected!
     fs::remove_file(root.join("a/b/WAN2.2_T2V_LOW_NOISE_14B_FP8.SAFETENSORS"))?;
     fs::remove_file(root.join("a/b/c/wan2.2_t2v_lora_low_noise.safetensors"))?;
     assert!(reg.discover().is_err());
@@ -578,16 +528,14 @@ fn e2e_model_registry_fallback_tokenizer_rejects_directory_and_missing() -> Test
     }
     let reg = WanModelRegistry::new(root);
 
-    // Directory fallback MUST be rejected (not a regular file).
     let fake_tok_dir = dir.path().join("tok_as_dir");
     fs::create_dir_all(&fake_tok_dir)?;
     assert!(reg.discover_variant(None, Some(&fake_tok_dir)).is_err());
+    assert!(
+        reg.discover_variant(None, Some(&dir.path().join("missing_tokenizer.json")))
+            .is_err()
+    );
 
-    // Missing fallback file MUST be rejected.
-    let missing = dir.path().join("missing_tokenizer.json");
-    assert!(reg.discover_variant(None, Some(&missing)).is_err());
-
-    // Valid fallback file MUST succeed.
     let valid_tok = dir.path().join("shared_tokenizer.json");
     fs::write(&valid_tok, b"{}")?;
     let paths = reg.discover_variant(None, Some(&valid_tok))?;
@@ -598,37 +546,29 @@ fn e2e_model_registry_fallback_tokenizer_rejects_directory_and_missing() -> Test
 
 #[test]
 fn e2e_rgb_frame_overflow_and_resize_portrait_to_square_and_upscale() -> TestResult {
-    // Arithmetic overflow rejected cleanly.
     assert!(matches!(
         RgbFrame::new(usize::MAX, 2, Vec::new()),
         Err(WanError::InvalidInput(_))
     ));
 
-    // Tall portrait 4x16 with blue top/bottom margins (y < 6 || y >= 10) and yellow center (6..10).
     let mut rgb = vec![0u8; 4 * 16 * 3];
     for y in 0..16 {
+        let px = if (6..10).contains(&y) {
+            [250u8, 250, 0]
+        } else {
+            [0, 0, 250]
+        };
         for x in 0..4 {
             let off = (y * 4 + x) * 3;
-            if (6..10).contains(&y) {
-                rgb[off] = 250;
-                rgb[off + 1] = 250;
-                rgb[off + 2] = 0;
-            } else {
-                rgb[off] = 0;
-                rgb[off + 1] = 0;
-                rgb[off + 2] = 250;
-            }
+            rgb[off..off + 3].copy_from_slice(&px);
         }
     }
-    let tall = RgbFrame::new(4, 16, rgb)?;
-    let sq = resize_center_crop_rgb(&tall, 4, 4)?;
+    let sq = resize_center_crop_rgb(&RgbFrame::new(4, 16, rgb)?, 4, 4)?;
     for px in sq.rgb.as_chunks::<3>().0 {
         assert_eq!(*px, [250, 250, 0], "blue margin leaked into portrait crop");
     }
 
-    // 1x1 pixel upscaled to 8x8 preserves constant RGB everywhere.
-    let one = RgbFrame::new(1, 1, vec![17, 99, 211])?;
-    let up = resize_center_crop_rgb(&one, 8, 8)?;
+    let up = resize_center_crop_rgb(&RgbFrame::new(1, 1, vec![17, 99, 211])?, 8, 8)?;
     assert_eq!((up.width, up.height), (8, 8));
     for px in up.rgb.as_chunks::<3>().0 {
         assert_eq!(*px, [17, 99, 211]);
@@ -642,11 +582,9 @@ fn e2e_standard_normal_sampler_seed_extremes_and_prefix_consistency() {
     let mut draws: Vec<Vec<f32>> = Vec::new();
     for &seed in &seeds {
         let s50 = sample_standard_normal(seed, 50);
-        let s20 = sample_standard_normal(seed, 20);
         assert_eq!(s50.len(), 50);
         assert!(s50.iter().all(|v| v.is_finite()));
-        // Prefix consistency: even-length prefix matches identically.
-        assert_eq!(&s50[..20], &s20[..]);
+        assert_eq!(&s50[..20], &sample_standard_normal(seed, 20)[..]);
         draws.push(s50);
     }
     for i in 0..draws.len() {
@@ -669,28 +607,26 @@ fn e2e_wan_dit_config_presets_clone_eq_and_invalid_dimensions() {
         assert_eq!(cfg.patch_size, [1, 2, 2]);
         assert!(!format!("{cfg:?}").is_empty());
     }
-
-    let mut zero_dim = WanDitConfig::t2v_a14b();
-    zero_dim.dim = 0;
-    assert!(matches!(
-        zero_dim.validate(),
-        Err(WanError::InvalidConfig(_))
-    ));
-
-    let mut zero_hd = WanDitConfig::t2v_a14b();
-    zero_hd.head_dim = 0;
-    assert!(matches!(
-        zero_hd.validate(),
-        Err(WanError::InvalidConfig(_))
-    ));
-
-    let mut bad_pt = WanDitConfig::ti2v_5b();
-    bad_pt.patch_size = [0, 2, 2];
-    assert!(matches!(bad_pt.validate(), Err(WanError::InvalidConfig(_))));
-
-    let mut bad_pw = WanDitConfig::ti2v_5b();
-    bad_pw.patch_size = [1, 2, 0];
-    assert!(matches!(bad_pw.validate(), Err(WanError::InvalidConfig(_))));
+    for bad in [
+        WanDitConfig {
+            dim: 0,
+            ..WanDitConfig::t2v_a14b()
+        },
+        WanDitConfig {
+            head_dim: 0,
+            ..WanDitConfig::t2v_a14b()
+        },
+        WanDitConfig {
+            patch_size: [0, 2, 2],
+            ..WanDitConfig::ti2v_5b()
+        },
+        WanDitConfig {
+            patch_size: [1, 2, 0],
+            ..WanDitConfig::ti2v_5b()
+        },
+    ] {
+        assert!(matches!(bad.validate(), Err(WanError::InvalidConfig(_))));
+    }
 }
 
 #[test]
@@ -700,23 +636,27 @@ fn e2e_wan_umt5_config_invariants_and_rel_pos_bucket_monotonicity() {
     assert_eq!(cfg.d_model, cfg.num_heads * cfg.d_kv);
     assert!(cfg.layer_norm_epsilon > 0.0 && cfg.layer_norm_epsilon.is_finite());
 
-    // Exact linear identity for small positive distances 0..8 -> buckets 16..24 (when d > 0).
     let (nb, md) = (32usize, 128usize);
-    let mut prev_pos = umt5_relative_position_bucket(1, nb, md);
-    let mut prev_neg = umt5_relative_position_bucket(-1, nb, md);
+    let (mut prev_pos, mut prev_neg) = (
+        umt5_relative_position_bucket(1, nb, md),
+        umt5_relative_position_bucket(-1, nb, md),
+    );
     for d in 2..=150i32 {
-        let bp = umt5_relative_position_bucket(d, nb, md);
-        let bn = umt5_relative_position_bucket(-d, nb, md);
+        let (bp, bn) = (
+            umt5_relative_position_bucket(d, nb, md),
+            umt5_relative_position_bucket(-d, nb, md),
+        );
         assert!(bp >= prev_pos && bp < nb);
         assert!(bn >= prev_neg && bn < nb / 2);
         prev_pos = bp;
         prev_neg = bn;
     }
 
-    // Degenerate seq_len = 1 produces exact bucket-0 bias per head.
     let table: Vec<f32> = (0..(nb * 3)).map(|i| i as f32 * 0.1).collect();
-    let b1 = build_umt5_rel_pos_bias(&table, 1, 3, nb, md);
-    assert_eq!(b1, vec![table[0], table[1], table[2]]);
+    assert_eq!(
+        build_umt5_rel_pos_bias(&table, 1, 3, nb, md),
+        vec![table[0], table[1], table[2]]
+    );
 }
 
 #[test]
@@ -726,31 +666,23 @@ fn e2e_wan_3d_rope_group_homomorphism_and_theta_scaling() -> TestResult {
     let (cos, sin) = build_wan_rope_3d_tables(gt, gh, gw, hd, 10_000.0)?;
     let idx = |t: usize, h: usize, w: usize| ((t * gh + h) * gw + w) * half;
 
-    // Complex rotation group law: R(t1, h1, w1) * R(t2, h2, w2) == R(t1+t2, h1+h2, w1+w2)
-    let r_a = idx(1, 1, 2);
-    let r_b = idx(2, 1, 1);
-    let r_sum = idx(3, 2, 3);
+    let (r_a, r_b, r_sum) = (idx(1, 1, 2), idx(2, 1, 1), idx(3, 2, 3));
     for p in 0..half {
-        let ca = cos[r_a + p];
-        let sa = sin[r_a + p];
-        let cb = cos[r_b + p];
-        let sb = sin[r_b + p];
-        let prod_c = ca * cb - sa * sb;
-        let prod_s = ca * sb + sa * cb;
+        let (ca, sa, cb, sb) = (cos[r_a + p], sin[r_a + p], cos[r_b + p], sin[r_b + p]);
         assert!(
-            (prod_c - cos[r_sum + p]).abs() < 1e-4,
+            ((ca * cb - sa * sb) - cos[r_sum + p]).abs() < 1e-4,
             "RoPE cos group law failed at p={p}"
         );
         assert!(
-            (prod_s - sin[r_sum + p]).abs() < 1e-4,
+            ((ca * sb + sa * cb) - sin[r_sum + p]).abs() < 1e-4,
             "RoPE sin group law failed at p={p}"
         );
     }
 
-    // Distinct rope_theta produces distinct frequencies.
-    let (cos_lo, _) = build_wan_rope_3d_tables(2, 2, 2, 64, 1_000.0)?;
-    let (cos_hi, _) = build_wan_rope_3d_tables(2, 2, 2, 64, 100_000.0)?;
-    assert_ne!(cos_lo, cos_hi);
+    assert_ne!(
+        build_wan_rope_3d_tables(2, 2, 2, 64, 1_000.0)?.0,
+        build_wan_rope_3d_tables(2, 2, 2, 64, 100_000.0)?.0
+    );
     Ok(())
 }
 
@@ -761,15 +693,15 @@ fn e2e_wan_sinusoidal_timestep_even_odd_symmetry_and_odd_dim() {
     assert!(e0[..64].iter().all(|&c| (c - 1.0).abs() < 1e-6));
     assert!(e0[64..].iter().all(|&s| s.abs() < 1e-6));
 
-    // Even cosine half, odd sine half: cos(-t) == cos(t), sin(-t) == -sin(t).
-    let ep = sinusoidal_timestep_embedding(321.5, 128);
-    let en = sinusoidal_timestep_embedding(-321.5, 128);
+    let (ep, en) = (
+        sinusoidal_timestep_embedding(321.5, 128),
+        sinusoidal_timestep_embedding(-321.5, 128),
+    );
     for i in 0..64 {
         assert!((ep[i] - en[i]).abs() < 1e-5);
         assert!((ep[64 + i] + en[64 + i]).abs() < 1e-5);
     }
 
-    // Odd embedding dim pads last element with 0.0 cleanly.
     let odd = sinusoidal_timestep_embedding(500.0, 65);
     assert_eq!(odd.len(), 65);
     assert_eq!(odd[64], 0.0);
@@ -779,7 +711,7 @@ fn e2e_wan_sinusoidal_timestep_even_odd_symmetry_and_odd_dim() {
 fn e2e_wan_lora_bf16_cancellation_and_misaligned_slice_safety() -> TestResult {
     let dir = tempdir()?;
     let path = dir.path().join("cancel_lora.safetensors");
-    write_st(
+    write_st_entries(
         &path,
         &[
             (
@@ -803,8 +735,10 @@ fn e2e_wan_lora_bf16_cancellation_and_misaligned_slice_safety() -> TestResult {
         ],
     )?;
 
-    let pos = WanLoraSet::load(&path, 0.75)?;
-    let neg = WanLoraSet::load(&path, -0.75)?;
+    let (pos, neg) = (
+        WanLoraSet::load(&path, 0.75)?,
+        WanLoraSet::load(&path, -0.75)?,
+    );
     let orig: Vec<u16> = [1.0_f32, -2.0, 0.5, 3.0, -0.25, 1.5, 0.0, -1.0]
         .iter()
         .map(|&v| bf16::from_f32(v).to_bits())
@@ -818,7 +752,6 @@ fn e2e_wan_lora_bf16_cancellation_and_misaligned_slice_safety() -> TestResult {
         assert!(diff <= 0.05, "LoRA +s/-s cancellation drift {diff}");
     }
 
-    // Wrong dimensions or unknown prefix is a safe no-op.
     let mut untouched = orig.clone();
     pos.merge_into_bf16("blocks.0.self_attn.v", &mut untouched, 4, 2);
     pos.merge_into_bf16("blocks.99.missing", &mut untouched, 2, 4);
@@ -830,14 +763,14 @@ fn e2e_wan_lora_bf16_cancellation_and_misaligned_slice_safety() -> TestResult {
 fn e2e_wan_lora_fp8_merge_exact_zero_cancellation_and_row_isolation() -> TestResult {
     let dir = tempdir()?;
     let path = dir.path().join("fp8_row0.safetensors");
-    write_st(
+    write_st_entries(
         &path,
         &[
             (
                 "blocks.0.ffn.2.lora_down.weight",
                 Dtype::F32,
                 vec![1, 4],
-                f32_bytes(&[1.0, 1.0, 1.0, 1.0]),
+                f32_bytes(&[1.0; 4]),
             ),
             (
                 "blocks.0.ffn.2.lora_up.weight",
@@ -849,7 +782,6 @@ fn e2e_wan_lora_fp8_merge_exact_zero_cancellation_and_row_isolation() -> TestRes
     )?;
     let set = WanLoraSet::load(&path, 1.0)?;
 
-    // Row 0 = +2.0 (cancels to 0.0), rows 1..4 = +0.5 (preserved).
     let mut base = vec![0.5_f32; 16];
     base[0..4].fill(2.0);
     let (q, scale) = quantize_f32_to_f8e4m3_per_tensor(&base);
@@ -877,7 +809,6 @@ fn e2e_wan_variant_default_flow_shift_and_vae_alignment_correspondence() {
         assert_eq!(cfg.latents_mean.len(), cfg.z_dim);
         assert_eq!(cfg.latents_std.len(), cfg.z_dim);
     }
-    // Alignment match: A14B -> 8 * 2 = 16, TI2V-5B -> 16 * 2 = 32.
     assert_eq!(
         WanVaeConfig::wan21().spatial_scale * WanDitConfig::i2v_a14b().patch_size[1],
         16
@@ -891,8 +822,10 @@ fn e2e_wan_variant_default_flow_shift_and_vae_alignment_correspondence() {
 #[test]
 fn e2e_wan_progress_stats_and_model_paths_metadata_contracts() -> TestResult {
     let dir = tempdir()?;
-    let reg = WanModelRegistry::new(dir.path().to_path_buf());
-    assert_eq!(reg.root_dir(), dir.path());
+    assert_eq!(
+        WanModelRegistry::new(dir.path().to_path_buf()).root_dir(),
+        dir.path()
+    );
 
     let prog = WanProgress {
         stage: "Denoising".to_owned(),
@@ -940,15 +873,12 @@ fn e2e_wan_progress_stats_and_model_paths_metadata_contracts() -> TestResult {
 #[cfg(all(target_os = "macos", not(feature = "cuda")))]
 mod metal_e2e {
     use std::{
-        collections::BTreeMap,
-        path::{Path, PathBuf},
+        path::PathBuf,
         sync::{Arc, Mutex, OnceLock, atomic::AtomicBool},
     };
 
-    use half::bf16;
-    use safetensors::{Dtype, tensor::TensorView};
     use tempfile::{TempDir, tempdir};
-    use tensa_core::{Backend, quantize_f32_to_f8e4m3_per_tensor};
+    use tensa_core::Backend;
     use tensa_wan::{
         core::{
             ActiveBackend, FlowMatchScheduler, WanDitConfig, WanError, WanGenerationRequest,
@@ -959,352 +889,17 @@ mod metal_e2e {
         umt5::WanUmt5Encoder,
     };
 
-    use super::TestResult;
-
-    struct OwnedTensor {
-        dtype: Dtype,
-        shape: Vec<usize>,
-        bytes: Vec<u8>,
-    }
-
-    fn det_vec(seed: u64, len: usize, scale: f32) -> Vec<f32> {
-        let mut s = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        (0..len)
-            .map(|_| {
-                s = s.wrapping_add(0x9E37_79B9_7F4A_7C15);
-                let mut z = s;
-                z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-                z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-                z ^= z >> 31;
-                let u = ((z >> 11) as f64) / ((1u64 << 53) as f64);
-                ((u * 2.0 - 1.0) as f32) * scale
-            })
-            .collect()
-    }
-
-    fn f32_t(shape: Vec<usize>, vals: &[f32]) -> OwnedTensor {
-        OwnedTensor {
-            dtype: Dtype::F32,
-            shape,
-            bytes: vals.iter().flat_map(|v| v.to_le_bytes()).collect(),
-        }
-    }
-
-    fn bf16_t(shape: Vec<usize>, vals: &[f32]) -> OwnedTensor {
-        OwnedTensor {
-            dtype: Dtype::BF16,
-            shape,
-            bytes: vals
-                .iter()
-                .flat_map(|&v| bf16::from_f32(v).to_le_bytes())
-                .collect(),
-        }
-    }
-
-    fn add_fp8_lin(
-        map: &mut BTreeMap<String, OwnedTensor>,
-        prefix: &str,
-        out_f: usize,
-        in_f: usize,
-        w_f32: &[f32],
-        b_f32: Option<&[f32]>,
-    ) {
-        let (q, scale) = quantize_f32_to_f8e4m3_per_tensor(w_f32);
-        map.insert(
-            format!("{prefix}.weight"),
-            OwnedTensor {
-                dtype: Dtype::F8_E4M3,
-                shape: vec![out_f, in_f],
-                bytes: q,
+    use super::{
+        TestResult,
+        common::{
+            ckpt::{det_vec, l2_diff, write_st_map},
+            dit_umt5::{
+                build_umt5_tensors, tiny_dit_cfg, tiny_umt5_cfg, write_dit_ckpt,
+                write_wordlevel_tokenizer,
             },
-        );
-        map.insert(format!("{prefix}.scale_weight"), f32_t(vec![], &[scale]));
-        if let Some(b) = b_f32 {
-            map.insert(format!("{prefix}.bias"), bf16_t(vec![out_f], b));
-        }
-    }
-
-    fn write_st_map(
-        path: &Path,
-        tensors: &BTreeMap<String, OwnedTensor>,
-    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
-        let mut views = Vec::with_capacity(tensors.len());
-        for (k, t) in tensors {
-            views.push((
-                k.as_str(),
-                TensorView::new(t.dtype, t.shape.clone(), &t.bytes)?,
-            ));
-        }
-        safetensors::serialize_to_file(views, None, path)?;
-        Ok(())
-    }
-
-    fn tiny_dit_cfg() -> WanDitConfig {
-        WanDitConfig {
-            variant: WanVariant::T2vA14b,
-            dim: 128,
-            ffn_dim: 256,
-            num_heads: 2,
-            head_dim: 64,
-            num_layers: 1,
-            in_dim: 16,
-            out_dim: 16,
-            freq_dim: 64,
-            text_dim: 64,
-            text_len: 8,
-            patch_size: [1, 2, 2],
-            eps: 1e-6,
-            rope_theta: 10_000.0,
-            boundary_ratio: Some(0.875),
-        }
-    }
-
-    fn tiny_umt5_cfg() -> WanUmt5Config {
-        WanUmt5Config {
-            vocab_size: 16,
-            d_model: 64,
-            d_ff: 128,
-            num_heads: 2,
-            d_kv: 32,
-            num_layers: 1,
-            relative_attention_num_buckets: 32,
-            relative_attention_max_distance: 128,
-            layer_norm_epsilon: 1e-6,
-            max_seq_len: 8,
-            eos_token_id: 1,
-            pad_token_id: 0,
-        }
-    }
-
-    fn write_tiny_dit(
-        path: &Path,
-        cfg: &WanDitConfig,
-        seed_offset: u64,
-    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
-        let d = cfg.dim;
-        let ffn_d = cfg.ffn_dim;
-        let patch_in = cfg.in_dim * 4;
-        let patch_out = cfg.out_dim * 4;
-        let mut t = BTreeMap::new();
-
-        t.insert(
-            "patch_embedding.weight".to_owned(),
-            bf16_t(
-                vec![d, cfg.in_dim, 1, 2, 2],
-                &det_vec(1 + seed_offset, d * patch_in, 0.08),
-            ),
-        );
-        t.insert(
-            "patch_embedding.bias".to_owned(),
-            bf16_t(vec![d], &det_vec(2 + seed_offset, d, 0.02)),
-        );
-        add_fp8_lin(
-            &mut t,
-            "time_embedding.0",
-            d,
-            cfg.freq_dim,
-            &det_vec(3 + seed_offset, d * cfg.freq_dim, 0.08),
-            Some(&det_vec(4 + seed_offset, d, 0.02)),
-        );
-        add_fp8_lin(
-            &mut t,
-            "time_embedding.2",
-            d,
-            d,
-            &det_vec(5 + seed_offset, d * d, 0.08),
-            Some(&det_vec(6 + seed_offset, d, 0.02)),
-        );
-        add_fp8_lin(
-            &mut t,
-            "time_projection.1",
-            6 * d,
-            d,
-            &det_vec(7 + seed_offset, 6 * d * d, 0.05),
-            Some(&det_vec(8 + seed_offset, 6 * d, 0.01)),
-        );
-        add_fp8_lin(
-            &mut t,
-            "text_embedding.0",
-            d,
-            cfg.text_dim,
-            &det_vec(9 + seed_offset, d * cfg.text_dim, 0.08),
-            Some(&det_vec(10 + seed_offset, d, 0.01)),
-        );
-        add_fp8_lin(
-            &mut t,
-            "text_embedding.2",
-            d,
-            d,
-            &det_vec(11 + seed_offset, d * d, 0.08),
-            Some(&det_vec(12 + seed_offset, d, 0.01)),
-        );
-        t.insert(
-            "blocks.0.modulation".to_owned(),
-            f32_t(vec![1, 6, d], &det_vec(13 + seed_offset, 6 * d, 0.05)),
-        );
-        for (idx, name) in [
-            "self_attn.q",
-            "self_attn.k",
-            "self_attn.v",
-            "self_attn.o",
-            "cross_attn.q",
-            "cross_attn.k",
-            "cross_attn.v",
-            "cross_attn.o",
-        ]
-        .iter()
-        .enumerate()
-        {
-            let s = 20 + seed_offset + (idx as u64) * 2;
-            add_fp8_lin(
-                &mut t,
-                &format!("blocks.0.{name}"),
-                d,
-                d,
-                &det_vec(s, d * d, 0.08),
-                Some(&det_vec(s + 1, d, 0.02)),
-            );
-        }
-        for (idx, name) in [
-            "self_attn.norm_q.weight",
-            "self_attn.norm_k.weight",
-            "cross_attn.norm_q.weight",
-            "cross_attn.norm_k.weight",
-            "norm3.weight",
-        ]
-        .iter()
-        .enumerate()
-        {
-            let ones: Vec<f32> = det_vec(40 + seed_offset + idx as u64, d, 0.1)
-                .into_iter()
-                .map(|v| v + 1.0)
-                .collect();
-            t.insert(format!("blocks.0.{name}"), bf16_t(vec![d], &ones));
-        }
-        t.insert(
-            "blocks.0.norm3.bias".to_owned(),
-            bf16_t(vec![d], &det_vec(46 + seed_offset, d, 0.02)),
-        );
-        add_fp8_lin(
-            &mut t,
-            "blocks.0.ffn.0",
-            ffn_d,
-            d,
-            &det_vec(50 + seed_offset, ffn_d * d, 0.08),
-            Some(&det_vec(51 + seed_offset, ffn_d, 0.02)),
-        );
-        add_fp8_lin(
-            &mut t,
-            "blocks.0.ffn.2",
-            d,
-            ffn_d,
-            &det_vec(52 + seed_offset, d * ffn_d, 0.08),
-            Some(&det_vec(53 + seed_offset, d, 0.02)),
-        );
-        t.insert(
-            "head.modulation".to_owned(),
-            f32_t(vec![1, 2, d], &det_vec(60 + seed_offset, 2 * d, 0.05)),
-        );
-        add_fp8_lin(
-            &mut t,
-            "head.head",
-            patch_out,
-            d,
-            &det_vec(61 + seed_offset, patch_out * d, 0.08),
-            Some(&det_vec(62 + seed_offset, patch_out, 0.02)),
-        );
-        write_st_map(path, &t)
-    }
-
-    fn write_tiny_umt5(
-        ckpt: &Path,
-        tok_path: &Path,
-        cfg: &WanUmt5Config,
-    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
-        let (d, dff) = (cfg.d_model, cfg.d_ff);
-        let mut t = BTreeMap::new();
-        t.insert(
-            "shared.weight".to_owned(),
-            bf16_t(
-                vec![cfg.vocab_size, d],
-                &det_vec(900, cfg.vocab_size * d, 0.5),
-            ),
-        );
-        let p = "encoder.block.0";
-        let ones_d = vec![1.0_f32; d];
-        t.insert(
-            format!("{p}.layer.0.layer_norm.weight"),
-            bf16_t(vec![d], &ones_d),
-        );
-        for (idx, sub) in ["q", "k", "v", "o"].iter().enumerate() {
-            add_fp8_lin(
-                &mut t,
-                &format!("{p}.layer.0.SelfAttention.{sub}"),
-                d,
-                d,
-                &det_vec(901 + idx as u64, d * d, 0.1),
-                None,
-            );
-        }
-        t.insert(
-            format!("{p}.layer.0.SelfAttention.relative_attention_bias.weight"),
-            bf16_t(
-                vec![32, cfg.num_heads],
-                &det_vec(905, 32 * cfg.num_heads, 0.2),
-            ),
-        );
-        t.insert(
-            format!("{p}.layer.1.layer_norm.weight"),
-            bf16_t(vec![d], &ones_d),
-        );
-        add_fp8_lin(
-            &mut t,
-            &format!("{p}.layer.1.DenseReluDense.wi_0"),
-            dff,
-            d,
-            &det_vec(906, dff * d, 0.1),
-            None,
-        );
-        add_fp8_lin(
-            &mut t,
-            &format!("{p}.layer.1.DenseReluDense.wi_1"),
-            dff,
-            d,
-            &det_vec(907, dff * d, 0.1),
-            None,
-        );
-        add_fp8_lin(
-            &mut t,
-            &format!("{p}.layer.1.DenseReluDense.wo"),
-            d,
-            dff,
-            &det_vec(908, d * dff, 0.1),
-            None,
-        );
-        t.insert(
-            "encoder.final_layer_norm.weight".to_owned(),
-            bf16_t(vec![d], &ones_d),
-        );
-        write_st_map(ckpt, &t)?;
-
-        let tok_json = r#"{
-          "version": "1.0", "truncation": null, "padding": null,
-          "added_tokens": [
-            {"id": 0, "content": "<pad>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
-            {"id": 1, "content": "</s>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}
-          ],
-          "normalizer": null,
-          "pre_tokenizer": {"type": "Whitespace"},
-          "post_processor": null, "decoder": null,
-          "model": {
-            "type": "WordLevel",
-            "vocab": {"<pad>": 0, "</s>": 1, "ocean": 2, "waves": 3, "sunset": 4, "mountain": 5, "烟雨": 6},
-            "unk_token": "<pad>"
-          }
-        }"#;
-        std::fs::write(tok_path, tok_json)?;
-        Ok(())
-    }
+            gpu::{assert_vram_reclaimed, open_gpu},
+        },
+    };
 
     struct SharedWanFixture {
         backend: Arc<ActiveBackend>,
@@ -1320,9 +915,61 @@ mod metal_e2e {
         umt5: WanUmt5Encoder,
     }
 
-    // Serialize Metal GPU tests on the shared `ActiveBackend` because `WanDitBlock` submits
-    // multi-batch `commit_async()` chains on Metal 4's `MTL4CommandQueue` without inter-commit
-    // `waitEvent` barriers (documented real production bug).
+    impl SharedWanFixture {
+        fn make_paths(&self, variant: WanVariant, with_lora_hi: bool) -> WanModelPaths {
+            WanModelPaths {
+                variant,
+                dit_high_paths: vec![self.dit_hi_path.clone()],
+                dit_low_paths: vec![self.dit_lo_path.clone()],
+                lora_high_path: with_lora_hi.then(|| self.dit_hi_path.clone()),
+                lora_low_path: None,
+                umt5_paths: vec![self.umt5_path.clone()],
+                tokenizer_path: self.tok_path.clone(),
+                vae_path: self.dit_hi_path.clone(),
+            }
+        }
+
+        fn make_dual(&self) -> WanDualExpertDit {
+            WanDualExpertDit::new(
+                self.dit_cfg.clone(),
+                vec![self.dit_hi_path.clone()],
+                vec![self.dit_lo_path.clone()],
+                None,
+                None,
+                1.0,
+            )
+        }
+
+        fn run_flow_loop(
+            &self,
+            seed: u64,
+            steps: usize,
+            use_unipc: bool,
+            prompt: &str,
+        ) -> Result<Vec<f32>, Box<dyn std::error::Error>> {
+            let (t_lat, h_lat, w_lat) = (1usize, 4usize, 4usize);
+            let mut lat =
+                sample_standard_normal(seed, self.dit_cfg.out_dim * t_lat * h_lat * w_lat);
+            let text = self.umt5.encode(&self.gpu, prompt)?;
+            let mut sched = FlowMatchScheduler::new(steps, 5.0, use_unipc)?;
+            for i in 0..steps {
+                let vel = self.dit.forward(
+                    &self.gpu,
+                    &lat,
+                    t_lat,
+                    h_lat,
+                    w_lat,
+                    sched.timestep(i),
+                    &text,
+                    self.dit_cfg.text_len,
+                )?;
+                sched.step(i, &vel, &mut lat)?;
+            }
+            Ok(lat)
+        }
+    }
+
+    // Serialize Metal GPU tests on the shared `ActiveBackend`.
     static GPU_LOCK: Mutex<()> = Mutex::new(());
     static FIXTURE: OnceLock<SharedWanFixture> = OnceLock::new();
 
@@ -1330,18 +977,21 @@ mod metal_e2e {
         if let Some(f) = FIXTURE.get() {
             return Ok(f);
         }
-        let backend = Arc::new(ActiveBackend::open()?);
-        let gpu = WanGpu::from_shared(Arc::clone(&backend))?;
+        let (backend, gpu) = open_gpu()?;
         let dir = tempdir()?;
-        let dit_cfg = tiny_dit_cfg();
-        let umt5_cfg = tiny_umt5_cfg();
+        let dit_cfg = tiny_dit_cfg(WanVariant::T2vA14b, 128, 1, 16, 16, 8);
+        let umt5_cfg = tiny_umt5_cfg(16, 64, 1, 8);
         let dit_hi_path = dir.path().join("dit_hi.safetensors");
         let dit_lo_path = dir.path().join("dit_lo.safetensors");
         let umt5_path = dir.path().join("umt5.safetensors");
         let tok_path = dir.path().join("tokenizer.json");
-        write_tiny_dit(&dit_hi_path, &dit_cfg, 0)?;
-        write_tiny_dit(&dit_lo_path, &dit_cfg, 300)?;
-        write_tiny_umt5(&umt5_path, &tok_path, &umt5_cfg)?;
+        write_dit_ckpt(&dit_hi_path, &dit_cfg, 0, true)?;
+        write_dit_ckpt(&dit_lo_path, &dit_cfg, 300, true)?;
+        write_st_map(
+            &umt5_path,
+            &build_umt5_tensors(&umt5_cfg, "shared.weight", false, true, 900),
+        )?;
+        write_wordlevel_tokenizer(&tok_path, &["ocean", "waves", "sunset", "mountain", "烟雨"])?;
         let dit = WanDitModel::load(
             &gpu,
             dit_cfg.clone(),
@@ -1375,9 +1025,6 @@ mod metal_e2e {
         let _g = GPU_LOCK.lock().map_err(|e| e.to_string())?;
         let f = fixture()?;
 
-        // PR #201 regression lock: `alloc_buffer` & `alloc_zeroed_buffer` create
-        // `Placement::Device` buffers. `write_device_slice` MUST succeed on them via staging blit,
-        // not fail requiring `Placement::Host`!
         let mut f32_dev = f.gpu.alloc_buffer(64)?;
         let f32_payload = [1.5_f32, -2.25, 3.75, 0.0, 42.0, -0.125, 100.5, -99.25];
         f.gpu.write_device_slice(&mut f32_dev, &f32_payload)?;
@@ -1398,9 +1045,11 @@ mod metal_e2e {
         f.gpu.sync()?;
         assert_eq!(f.gpu.read_device_u8(&u8_dev, 0, 24)?, u8_payload);
 
-        // Oversized payload onto Placement::Device buffer MUST return Err cleanly.
-        let oversized = vec![1.0_f32; 64]; // 256 bytes > 64 bytes
-        assert!(f.gpu.write_device_slice(&mut f32_dev, &oversized).is_err());
+        assert!(
+            f.gpu
+                .write_device_slice(&mut f32_dev, &vec![1.0_f32; 64])
+                .is_err()
+        );
         Ok(())
     }
 
@@ -1415,7 +1064,6 @@ mod metal_e2e {
                 .map(|i| (cycle as f32) * 10.0 + (i as f32) * 0.5)
                 .collect();
             f.gpu.write_device_slice(&mut dev, &payload)?;
-            // Empty slice write must be a safe no-op leaving buffer intact.
             f.gpu.write_device_slice::<f32>(&mut dev, &[])?;
             f.gpu.sync()?;
             assert_eq!(f.gpu.read_device_f32(&dev, 0, 16)?, payload);
@@ -1427,17 +1075,10 @@ mod metal_e2e {
     fn e2e_metal_pipeline_from_paths_metadata_and_evict_cache() -> TestResult {
         let _g = GPU_LOCK.lock().map_err(|e| e.to_string())?;
         let f = fixture()?;
-        let paths = WanModelPaths {
-            variant: WanVariant::T2vA14b,
-            dit_high_paths: vec![f.dit_hi_path.clone()],
-            dit_low_paths: vec![f.dit_lo_path.clone()],
-            lora_high_path: None,
-            lora_low_path: None,
-            umt5_paths: vec![f.umt5_path.clone()],
-            tokenizer_path: f.tok_path.clone(),
-            vae_path: f.dit_hi_path.clone(),
-        };
-        let pipe = WanPipeline::from_paths(Arc::clone(&f.backend), paths)?;
+        let pipe = WanPipeline::from_paths(
+            Arc::clone(&f.backend),
+            f.make_paths(WanVariant::T2vA14b, false),
+        )?;
         assert_eq!(pipe.variant(), WanVariant::T2vA14b);
         assert!(!pipe.has_distilled_lora());
         assert!(!pipe.device_name().is_empty());
@@ -1453,20 +1094,12 @@ mod metal_e2e {
         let f = fixture()?;
         let dir = tempdir()?;
         let out = dir.path().join("cancelled.mp4");
-        let paths = WanModelPaths {
-            variant: WanVariant::I2vA14b,
-            dit_high_paths: vec![f.dit_hi_path.clone()],
-            dit_low_paths: vec![f.dit_lo_path.clone()],
-            lora_high_path: Some(f.dit_hi_path.clone()),
-            lora_low_path: None,
-            umt5_paths: vec![f.umt5_path.clone()],
-            tokenizer_path: f.tok_path.clone(),
-            vae_path: f.dit_hi_path.clone(),
-        };
-        let pipe = WanPipeline::from_paths(Arc::clone(&f.backend), paths)?;
+        let pipe = WanPipeline::from_paths(
+            Arc::clone(&f.backend),
+            f.make_paths(WanVariant::I2vA14b, true),
+        )?;
         assert!(pipe.has_distilled_lora());
 
-        // Invalid geometry rejected before any GPU work.
         let bad_req = WanGenerationRequest {
             prompt: "ocean waves".to_owned(),
             width: 17,
@@ -1479,7 +1112,6 @@ mod metal_e2e {
             Err(WanError::InvalidInput(_))
         ));
 
-        // Pre-set cancellation token aborts immediately with WanError::Cancelled.
         let good_req = WanGenerationRequest {
             prompt: "ocean waves".to_owned(),
             width: 64,
@@ -1490,15 +1122,17 @@ mod metal_e2e {
         };
         let cancel = AtomicBool::new(true);
         let mut progress_count = 0usize;
-        let res = pipe.generate(
-            &good_req,
-            &out,
-            |_| {
-                progress_count += 1;
-            },
-            Some(&cancel),
-        );
-        assert!(matches!(res, Err(WanError::Cancelled)));
+        assert!(matches!(
+            pipe.generate(
+                &good_req,
+                &out,
+                |_| {
+                    progress_count += 1;
+                },
+                Some(&cancel)
+            ),
+            Err(WanError::Cancelled)
+        ));
         assert_eq!(progress_count, 0);
         assert!(!out.exists());
         Ok(())
@@ -1544,34 +1178,10 @@ mod metal_e2e {
     fn e2e_metal_dit_seed_determinism_vs_divergence_flow_loop() -> TestResult {
         let _g = GPU_LOCK.lock().map_err(|e| e.to_string())?;
         let f = fixture()?;
-        let (t_lat, h_lat, w_lat) = (1usize, 4usize, 4usize);
-        let elems = f.dit_cfg.out_dim * t_lat * h_lat * w_lat;
-        let text = f.umt5.encode(&f.gpu, "mountain sunset")?;
-
-        let run_seed = |seed: u64| -> std::result::Result<Vec<f32>, Box<dyn std::error::Error>> {
-            let mut lat = sample_standard_normal(seed, elems);
-            let mut sched = FlowMatchScheduler::new(4, 5.0, true)?;
-            for i in 0..4 {
-                let vel = f.dit.forward(
-                    &f.gpu,
-                    &lat,
-                    t_lat,
-                    h_lat,
-                    w_lat,
-                    sched.timestep(i),
-                    &text,
-                    f.dit_cfg.text_len,
-                )?;
-                sched.step(i, &vel, &mut lat)?;
-            }
-            Ok(lat)
-        };
-
-        let a1 = run_seed(42)?;
-        let a2 = run_seed(42)?;
-        let b = run_seed(43)?;
-        assert!(a1.iter().all(|v| v.is_finite()));
-        assert!(b.iter().all(|v| v.is_finite()));
+        let a1 = f.run_flow_loop(42, 4, true, "mountain sunset")?;
+        let a2 = f.run_flow_loop(42, 4, true, "mountain sunset")?;
+        let b = f.run_flow_loop(43, 4, true, "mountain sunset")?;
+        assert!(a1.iter().all(|v| v.is_finite()) && b.iter().all(|v| v.is_finite()));
         assert_eq!(a1, a2, "same seed must yield bit-identical latent");
         assert_ne!(a1, b, "distinct seeds must diverge");
         Ok(())
@@ -1614,23 +1224,10 @@ mod metal_e2e {
                 .map(|(&u, &c)| u + scale * (c - u))
                 .collect()
         };
-        let v1 = cfg_vel(1.0);
-        let v5 = cfg_vel(5.0);
-        let v9 = cfg_vel(9.0);
+        let (v1, v5, v9) = (cfg_vel(1.0), cfg_vel(5.0), cfg_vel(9.0));
         assert_eq!(v1, vc);
         assert_ne!(v5, v1);
-        let d1: f64 = v1
-            .iter()
-            .zip(&vu)
-            .map(|(&a, &b)| (f64::from(a) - f64::from(b)).powi(2))
-            .sum::<f64>()
-            .sqrt();
-        let d9: f64 = v9
-            .iter()
-            .zip(&vu)
-            .map(|(&a, &b)| (f64::from(a) - f64::from(b)).powi(2))
-            .sum::<f64>()
-            .sqrt();
+        let (d1, d9) = (l2_diff(&v1, &vu), l2_diff(&v9, &vu));
         assert!(d1 > 1e-4);
         assert!(((d9 / d1) - 9.0).abs() < 1e-4);
         Ok(())
@@ -1640,14 +1237,7 @@ mod metal_e2e {
     fn e2e_metal_dit_first_frame_zero_timestep_ti2v_option() -> TestResult {
         let _g = GPU_LOCK.lock().map_err(|e| e.to_string())?;
         let f = fixture()?;
-        let mut dual = WanDualExpertDit::new(
-            f.dit_cfg.clone(),
-            vec![f.dit_hi_path.clone()],
-            vec![f.dit_lo_path.clone()],
-            None,
-            None,
-            1.0,
-        );
+        let mut dual = f.make_dual();
         let (t_lat, h_lat, w_lat) = (2usize, 4usize, 4usize);
         let lat = det_vec(1020, f.dit_cfg.in_dim * t_lat * h_lat * w_lat, 0.5);
         let text = f.umt5.encode(&f.gpu, "ocean waves")?;
@@ -1687,15 +1277,7 @@ mod metal_e2e {
     fn e2e_metal_dual_expert_keep_both_resident_lifecycle() -> TestResult {
         let _g = GPU_LOCK.lock().map_err(|e| e.to_string())?;
         let f = fixture()?;
-        let mut dual = WanDualExpertDit::new(
-            f.dit_cfg.clone(),
-            vec![f.dit_hi_path.clone()],
-            vec![f.dit_lo_path.clone()],
-            None,
-            None,
-            1.0,
-        )
-        .with_keep_both_resident(true);
+        let mut dual = f.make_dual().with_keep_both_resident(true);
         let (t_lat, h_lat, w_lat) = (1usize, 4usize, 4usize);
         let lat = det_vec(1030, f.dit_cfg.in_dim * t_lat * h_lat * w_lat, 0.4);
         let text = f.umt5.encode(&f.gpu, "sunset")?;
@@ -1731,7 +1313,6 @@ mod metal_e2e {
         );
         assert_ne!(hi1, lo1);
 
-        // Switching back to high-noise hits cache and reproduces hi1 bit-exactly.
         let hi2 = dual.forward_for_timestep(
             &f.gpu,
             &lat,
@@ -1755,19 +1336,17 @@ mod metal_e2e {
         let f = fixture()?;
         let dir = tempdir()?;
 
-        // Missing checkpoint rejected cleanly.
         assert!(
             WanDitModel::load(
                 &f.gpu,
                 f.dit_cfg.clone(),
                 &[dir.path().join("missing.safetensors")],
-                None,
+                None
             )
             .is_err()
         );
 
         let text = f.umt5.encode(&f.gpu, "ocean")?;
-        // Wrong latent length rejected.
         assert!(
             f.dit
                 .forward(
@@ -1782,7 +1361,6 @@ mod metal_e2e {
                 )
                 .is_err()
         );
-        // Odd spatial dimension not divisible by patch_size=2 rejected.
         assert!(
             f.dit
                 .forward(
@@ -1793,12 +1371,11 @@ mod metal_e2e {
                     4,
                     500.0,
                     &text,
-                    f.dit_cfg.text_len,
+                    f.dit_cfg.text_len
                 )
                 .is_err()
         );
 
-        // Immediate recovery: valid forward succeeds cleanly.
         let valid_lat = det_vec(1040, f.dit_cfg.in_dim * 4 * 4, 0.3);
         let out = f.dit.forward(
             &f.gpu,
@@ -1819,8 +1396,7 @@ mod metal_e2e {
     fn e2e_metal_umt5_10_cycle_reuse_determinism_and_cjk_isolation() -> TestResult {
         let _g = GPU_LOCK.lock().map_err(|e| e.to_string())?;
         let f = fixture()?;
-        let d = f.umt5_cfg.d_model;
-        let max_len = f.umt5_cfg.max_seq_len;
+        let (d, max_len) = (f.umt5_cfg.d_model, f.umt5_cfg.max_seq_len);
 
         let ref_a = f
             .gpu
@@ -1833,7 +1409,6 @@ mod metal_e2e {
             .read_bf16_as_f32(&f.umt5.encode(&f.gpu, "")?, max_len * d)?;
         assert_ne!(ref_a, ref_b);
         assert_ne!(ref_a, ref_empty);
-        // Empty prompt has 1 active token (EOS) and exact zeros for 1..max_len.
         assert!(ref_empty[d..].iter().all(|&v| v == 0.0));
 
         for cycle in 0..10usize {
@@ -1842,8 +1417,9 @@ mod metal_e2e {
             } else {
                 ("烟雨 mountain", &ref_b)
             };
-            let buf = f.umt5.encode(&f.gpu, prompt)?;
-            let got = f.gpu.read_bf16_as_f32(&buf, max_len * d)?;
+            let got = f
+                .gpu
+                .read_bf16_as_f32(&f.umt5.encode(&f.gpu, prompt)?, max_len * d)?;
             assert_eq!(&got, expected, "UMT5 drift on cycle {cycle}");
         }
         Ok(())
@@ -1861,7 +1437,7 @@ mod metal_e2e {
                 &f.gpu,
                 f.umt5_cfg.clone(),
                 std::slice::from_ref(&f.umt5_path),
-                &bad_tok,
+                &bad_tok
             )
             .is_err()
         );
@@ -1870,15 +1446,14 @@ mod metal_e2e {
                 &f.gpu,
                 f.umt5_cfg.clone(),
                 &[dir.path().join("missing_umt5.safetensors")],
-                &f.tok_path,
+                &f.tok_path
             )
             .is_err()
         );
-        // Live encoder remains completely healthy.
-        let buf = f.umt5.encode(&f.gpu, "sunset")?;
-        let vals = f
-            .gpu
-            .read_bf16_as_f32(&buf, f.umt5_cfg.max_seq_len * f.umt5_cfg.d_model)?;
+        let vals = f.gpu.read_bf16_as_f32(
+            &f.umt5.encode(&f.gpu, "sunset")?,
+            f.umt5_cfg.max_seq_len * f.umt5_cfg.d_model,
+        )?;
         assert!(vals.iter().all(|v| v.is_finite()));
         Ok(())
     }
@@ -1936,32 +1511,8 @@ mod metal_e2e {
     fn e2e_metal_dit_euler_vs_unipc_6step_stability() -> TestResult {
         let _g = GPU_LOCK.lock().map_err(|e| e.to_string())?;
         let f = fixture()?;
-        let (t_lat, h_lat, w_lat) = (1usize, 4usize, 4usize);
-        let elems = f.dit_cfg.out_dim * t_lat * h_lat * w_lat;
-        let text = f.umt5.encode(&f.gpu, "ocean waves")?;
-
-        let run_solver =
-            |use_unipc: bool| -> std::result::Result<Vec<f32>, Box<dyn std::error::Error>> {
-                let mut lat = sample_standard_normal(777, elems);
-                let mut sched = FlowMatchScheduler::new(6, 5.0, use_unipc)?;
-                for i in 0..6 {
-                    let v = f.dit.forward(
-                        &f.gpu,
-                        &lat,
-                        t_lat,
-                        h_lat,
-                        w_lat,
-                        sched.timestep(i),
-                        &text,
-                        f.dit_cfg.text_len,
-                    )?;
-                    sched.step(i, &v, &mut lat)?;
-                }
-                Ok(lat)
-            };
-
-        let euler = run_solver(false)?;
-        let unipc = run_solver(true)?;
+        let euler = f.run_flow_loop(777, 6, false, "ocean waves")?;
+        let unipc = f.run_flow_loop(777, 6, true, "ocean waves")?;
         assert!(euler.iter().all(|v| v.is_finite() && v.abs() < 1e4));
         assert!(unipc.iter().all(|v| v.is_finite() && v.abs() < 1e4));
         assert_ne!(euler, unipc);
@@ -1997,11 +1548,7 @@ mod metal_e2e {
         }
         f.gpu.clear_scratch();
         f.gpu.sync()?;
-        let after = f.backend.current_allocated_bytes();
-        assert!(
-            after <= before + 2 * 1024 * 1024,
-            "Wan DiT+UMT5 teardown leaked GPU memory: before={before}, after={after}"
-        );
+        assert_vram_reclaimed(&f.backend, before, 2 * 1024 * 1024, "Wan DiT+UMT5 teardown");
         Ok(())
     }
 }

@@ -8,15 +8,16 @@
 #![warn(rust_2024_compatibility, missing_docs, missing_debug_implementations)]
 #![allow(clippy::disallowed_methods)]
 
+mod common;
+
 use std::{
-    f32::consts::PI,
     fs,
-    io::Cursor,
     sync::{Arc, Barrier},
     thread,
 };
 
-use hound::{SampleFormat, WavSpec, WavWriter};
+use common::{TestResult, encode_wav_spec_mono, make_sine_wav_bytes, rms, synth_sine, voice_input};
+use hound::SampleFormat;
 use tensa_voxcpm::core::{
     ClipId, ClipQuality, DatasetName, DatasetStore, RecordingStyle, SaveVoiceInput, VoiceAudioKind,
     VoiceName, VoiceStore, VoxCpmError,
@@ -30,38 +31,12 @@ use tensa_voxcpm::core::{
     voices::{MAX_DESCRIPTION_BYTES, MAX_PROMPT_TEXT_BYTES},
 };
 
-type TestResult = Result<(), Box<dyn std::error::Error>>;
-
-fn synth_sine(sample_rate: u32, freq_hz: f32, secs: f32, amp: f32) -> Vec<f32> {
-    #[allow(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        clippy::cast_precision_loss
-    )]
-    let n = (sample_rate as f32 * secs).round() as usize;
-    #[allow(clippy::cast_precision_loss)]
-    (0..n)
-        .map(|i| (2.0 * PI * freq_hz * (i as f32) / (sample_rate as f32)).sin() * amp)
-        .collect()
-}
-
-fn rms(samples: &[f32]) -> f32 {
-    if samples.is_empty() {
-        return 0.0;
-    }
-    let sum_sq: f64 = samples.iter().map(|&s| f64::from(s) * f64::from(s)).sum();
-    #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
-    let out = (sum_sq / (samples.len() as f64)).sqrt() as f32;
-    out
-}
-
 fn make_valid_wav_bytes(
     sample_rate: u32,
     secs: f32,
     freq_hz: f32,
 ) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
-    let samples = synth_sine(sample_rate, freq_hz, secs, 0.35);
-    Ok(encode_wav_pcm16_bytes(&samples, sample_rate)?)
+    make_sine_wav_bytes(sample_rate, freq_hz, secs, 0.35)
 }
 
 // ============================================================================
@@ -258,69 +233,39 @@ fn adv_voxcpm_voice_name_cwe22_traversal_and_oversized_fields() -> TestResult {
     let name = VoiceName::parse("valid_voice")?;
     let wav = make_valid_wav_bytes(16_000, 1.0, 440.0)?;
 
-    // Oversized description, instruct, prompt_text rejected.
-    assert!(matches!(
-        store.save(SaveVoiceInput {
-            name: name.clone(),
+    // Oversized description, instruct, prompt_text, empty, and prompt_audio without prompt_text.
+    let invalid_inputs = [
+        SaveVoiceInput {
             description: Some("d".repeat(MAX_DESCRIPTION_BYTES + 1)),
             instruct: Some("calm".into()),
-            ref_wav_bytes: None,
-            prompt_wav_bytes: None,
-            prompt_text: None,
-            trim_silence_vad: true,
-        }),
-        Err(VoxCpmError::InvalidInput(_))
-    ));
-    assert!(matches!(
-        store.save(SaveVoiceInput {
-            name: name.clone(),
-            description: None,
+            ..voice_input(name.clone())
+        },
+        SaveVoiceInput {
             instruct: Some("i".repeat(MAX_INSTRUCT_BYTES + 1)),
-            ref_wav_bytes: None,
-            prompt_wav_bytes: None,
-            prompt_text: None,
-            trim_silence_vad: true,
-        }),
-        Err(VoxCpmError::InvalidInput(_))
-    ));
-    assert!(matches!(
-        store.save(SaveVoiceInput {
-            name: name.clone(),
-            description: None,
-            instruct: None,
-            ref_wav_bytes: None,
+            ..voice_input(name.clone())
+        },
+        SaveVoiceInput {
             prompt_wav_bytes: Some(wav.clone()),
             prompt_text: Some("p".repeat(MAX_PROMPT_TEXT_BYTES + 1)),
-            trim_silence_vad: true,
-        }),
-        Err(VoxCpmError::InvalidInput(_))
-    ));
-    // Missing all of ref/prompt/instruct rejected.
-    assert!(matches!(
-        store.save(SaveVoiceInput {
-            name: name.clone(),
+            ..voice_input(name.clone())
+        },
+        SaveVoiceInput {
             description: Some("empty".into()),
             instruct: Some("   ".into()),
-            ref_wav_bytes: None,
-            prompt_wav_bytes: None,
-            prompt_text: None,
-            trim_silence_vad: true,
-        }),
-        Err(VoxCpmError::InvalidInput(_))
-    ));
-    // prompt_audio without prompt_text rejected.
-    assert!(matches!(
-        store.save(SaveVoiceInput {
-            name,
-            description: None,
-            instruct: None,
-            ref_wav_bytes: None,
+            ..voice_input(name.clone())
+        },
+        SaveVoiceInput {
             prompt_wav_bytes: Some(wav),
             prompt_text: Some("  ".into()),
-            trim_silence_vad: true,
-        }),
-        Err(VoxCpmError::InvalidInput(_))
-    ));
+            ..voice_input(name)
+        },
+    ];
+    for input in invalid_inputs {
+        assert!(matches!(
+            store.save(input),
+            Err(VoxCpmError::InvalidInput(_))
+        ));
+    }
     Ok(())
 }
 
@@ -393,13 +338,8 @@ fn adv_voxcpm_voice_corrupt_profile_json_and_missing_wav_resilience() -> TestRes
     let good_name = VoiceName::parse("good_voice")?;
     let wav = make_valid_wav_bytes(16_000, 1.5, 330.0)?;
     store.save(SaveVoiceInput {
-        name: good_name.clone(),
-        description: None,
-        instruct: None,
         ref_wav_bytes: Some(wav),
-        prompt_wav_bytes: None,
-        prompt_text: None,
-        trim_silence_vad: true,
+        ..voice_input(good_name.clone())
     })?;
 
     // Plant corrupt profile.json sibling.
@@ -430,13 +370,12 @@ fn adv_voxcpm_voice_store_overwrite_symmetry_zero_orphan_wavs() -> TestResult {
 
     // 1. Save with BOTH ref.wav and prompt.wav.
     let meta1 = store.save(SaveVoiceInput {
-        name: name.clone(),
         description: Some("v1".into()),
         instruct: Some("warm".into()),
         ref_wav_bytes: Some(wav.clone()),
         prompt_wav_bytes: Some(wav),
         prompt_text: Some("hello world".into()),
-        trim_silence_vad: true,
+        ..voice_input(name.clone())
     })?;
     assert!(meta1.has_ref_audio && meta1.has_prompt_audio);
     let voice_dir = dir.path().join(name.as_str());
@@ -445,13 +384,10 @@ fn adv_voxcpm_voice_store_overwrite_symmetry_zero_orphan_wavs() -> TestResult {
 
     // 2. Overwrite with instruct-only -> BOTH old WAV files must be removed (zero orphans!).
     let meta2 = store.save(SaveVoiceInput {
-        name: name.clone(),
         description: Some("v2".into()),
         instruct: Some("calm narrator".into()),
-        ref_wav_bytes: None,
-        prompt_wav_bytes: None,
-        prompt_text: None,
         trim_silence_vad: false,
+        ..voice_input(name.clone())
     })?;
     assert!(!meta2.has_ref_audio && !meta2.has_prompt_audio);
     assert!(
@@ -533,13 +469,10 @@ fn adv_voxcpm_voice_store_8_thread_concurrent_read_write_overwrite_stress() -> T
                 let with_audio = round % 2 == 0;
                 store_ref
                     .save(SaveVoiceInput {
-                        name: name.clone(),
                         description: Some(format!("round {round}")),
                         instruct: Some("calm".into()),
                         ref_wav_bytes: with_audio.then(|| (*wav_ref).clone()),
-                        prompt_wav_bytes: None,
-                        prompt_text: None,
-                        trim_silence_vad: true,
+                        ..voice_input(name.clone())
                     })
                     .map_err(|e| e.to_string())?;
                 let meta = store_ref.get(&name).map_err(|e| e.to_string())?;
@@ -744,49 +677,6 @@ fn adv_voxcpm_wav_8_16_24_32_bit_and_float32_decode_roundtrip() -> TestResult {
     let sr = 16_000_u32;
     let tone = synth_sine(sr, 440.0, 0.1, 0.5);
 
-    // Helper to build in-memory WAV bytes with a specific spec.
-    let encode_spec = |bits: u16,
-                       fmt: SampleFormat,
-                       channels: u16|
-     -> Result<Vec<u8>, Box<dyn std::error::Error>> {
-        let mut cursor = Cursor::new(Vec::new());
-        let spec = WavSpec {
-            channels,
-            sample_rate: sr,
-            bits_per_sample: bits,
-            sample_format: fmt,
-        };
-        {
-            let mut w = WavWriter::new(&mut cursor, spec)?;
-            for &s in &tone {
-                for _ in 0..channels {
-                    match (fmt, bits) {
-                        (SampleFormat::Float, 32) => w.write_sample(s)?,
-                        (SampleFormat::Int, 8) => {
-                            #[allow(clippy::cast_possible_truncation)]
-                            w.write_sample((s * 127.0).round() as i8)?;
-                        }
-                        (SampleFormat::Int, 16) => {
-                            #[allow(clippy::cast_possible_truncation)]
-                            w.write_sample((s * 32_767.0).round() as i16)?;
-                        }
-                        (SampleFormat::Int, 24) => {
-                            #[allow(clippy::cast_possible_truncation)]
-                            w.write_sample((s * 8_388_607.0).round() as i32)?;
-                        }
-                        (SampleFormat::Int, 32) => {
-                            #[allow(clippy::cast_possible_truncation)]
-                            w.write_sample((f64::from(s) * 2_147_483_647.0).round() as i32)?;
-                        }
-                        _ => return Err("unsupported test spec".into()),
-                    }
-                }
-            }
-            w.finalize()?;
-        }
-        Ok(cursor.into_inner())
-    };
-
     for (bits, fmt, channels, tol) in [
         (8_u16, SampleFormat::Int, 1_u16, 0.02_f32),
         (16, SampleFormat::Int, 1, 1e-3),
@@ -794,7 +684,7 @@ fn adv_voxcpm_wav_8_16_24_32_bit_and_float32_decode_roundtrip() -> TestResult {
         (32, SampleFormat::Int, 1, 1e-5),
         (32, SampleFormat::Float, 2, 1e-6),
     ] {
-        let bytes = encode_spec(bits, fmt, channels)?;
+        let bytes = encode_wav_spec_mono(&tone, sr, bits, fmt, channels)?;
         let (decoded, out_sr) = read_wav_mono_bytes(&bytes)?;
         assert_eq!(out_sr, sr);
         assert_eq!(decoded.len(), tone.len());
@@ -911,286 +801,26 @@ mod metal_e2e {
         sync::{Arc, OnceLock},
     };
 
-    use half::bf16;
     use tempfile::TempDir;
     use tensa_voxcpm::{
         core::{
             AudioChunk, InferenceEngine, ResolvedModelFiles, StreamEvent, SynthesisRequest,
-            VoxCpm2Model, VoxCpmConfig, VoxCpmError,
-            config::{AudioVaeConfig, LmConfig},
-            model::metal_vae::MetalAudioVae,
+            VoxCpm2Model, VoxCpmError, config::AudioVaeConfig, model::metal_vae::MetalAudioVae,
         },
         metal_runtime::{AudioVaeOps, MetalContext, SafetensorsReader},
     };
 
-    use super::TestResult;
-
-    fn det_f32(len: usize, scale: f32, seed: u64) -> Vec<f32> {
-        let mut s = 0x9e37_79b9_7f4a_7c15_u64 ^ seed;
-        (0..len)
-            .map(|_| {
-                s = s
-                    .wrapping_mul(6_364_136_223_846_793_005)
-                    .wrapping_add(1_442_695_040_888_963_407);
-                #[allow(clippy::cast_precision_loss)]
-                let u = (((s >> 32) as u32) as f32) / (u32::MAX as f32) * 2.0 - 1.0;
-                u * scale
-            })
-            .collect()
-    }
-
-    fn to_bf16(vals: &[f32]) -> Vec<bf16> {
-        vals.iter().map(|&v| bf16::from_f32(v)).collect()
-    }
-
-    fn bf16_bytes(vals: &[bf16]) -> Vec<u8> {
-        let mut out = Vec::with_capacity(vals.len() * 2);
-        for &v in vals {
-            out.extend_from_slice(&v.to_le_bytes());
-        }
-        out
-    }
-
-    fn f32_bytes(vals: &[f32]) -> Vec<u8> {
-        let mut out = Vec::with_capacity(vals.len() * 4);
-        for &v in vals {
-            out.extend_from_slice(&v.to_le_bytes());
-        }
-        out
-    }
-
-    struct StBuilder {
-        tensors: Vec<(String, String, Vec<usize>, Vec<u8>)>,
-    }
-
-    impl StBuilder {
-        fn new() -> Self {
-            Self {
-                tensors: Vec::new(),
-            }
-        }
-
-        fn add_bf16(&mut self, name: impl Into<String>, shape: Vec<usize>, vals: &[bf16]) {
-            self.tensors
-                .push((name.into(), "BF16".into(), shape, bf16_bytes(vals)));
-        }
-
-        fn add_f32(&mut self, name: impl Into<String>, shape: Vec<usize>, vals: &[f32]) {
-            self.tensors
-                .push((name.into(), "F32".into(), shape, f32_bytes(vals)));
-        }
-
-        fn write(&self, path: &Path) -> Result<(), std::io::Error> {
-            let mut header = String::from("{");
-            let mut data = Vec::new();
-            for (idx, (name, dtype, shape, bytes)) in self.tensors.iter().enumerate() {
-                if idx > 0 {
-                    header.push(',');
-                }
-                let start = data.len();
-                data.extend_from_slice(bytes);
-                let end = data.len();
-                let shape_s = shape
-                    .iter()
-                    .map(usize::to_string)
-                    .collect::<Vec<_>>()
-                    .join(",");
-                header.push_str(&format!(
-                    "\"{name}\":{{\"dtype\":\"{dtype}\",\"shape\":[{shape_s}],\"data_offsets\":\
-                     [{start},{end}]}}"
-                ));
-            }
-            header.push('}');
-            let hb = header.as_bytes();
-            let mut out = Vec::with_capacity(8 + hb.len() + data.len());
-            out.extend_from_slice(&(hb.len() as u64).to_le_bytes());
-            out.extend_from_slice(hb);
-            out.extend_from_slice(&data);
-            std::fs::write(path, out)
-        }
-    }
-
-    fn add_linear_bf16(
-        st: &mut StBuilder,
-        prefix: &str,
-        out_f: usize,
-        in_f: usize,
-        bias: bool,
-        seed: u64,
-    ) {
-        let w = to_bf16(&det_f32(out_f * in_f, 0.15, seed));
-        st.add_bf16(format!("{prefix}.weight"), vec![out_f, in_f], &w);
-        if bias {
-            let b = to_bf16(&det_f32(out_f, 0.05, seed + 1));
-            st.add_bf16(format!("{prefix}.bias"), vec![out_f], &b);
-        }
-    }
-
-    fn add_minicpm_weights(st: &mut StBuilder, prefix: &str, cfg: &LmConfig, seed: u64) {
-        let h = cfg.hidden_size;
-        let hd = cfg.head_dim();
-        let q_out = cfg.num_attention_heads * hd;
-        let kv_out = cfg.num_key_value_heads * hd;
-        let inter = cfg.intermediate_size;
-        if cfg.vocab_size > 0 {
-            let emb = to_bf16(&det_f32(cfg.vocab_size * h, 0.2, seed));
-            st.add_bf16(
-                format!("{prefix}.embed_tokens.weight"),
-                vec![cfg.vocab_size, h],
-                &emb,
-            );
-        }
-        for i in 0..cfg.num_hidden_layers {
-            let lp = format!("{prefix}.layers.{i}");
-            let s = seed + (i as u64 + 1) * 31;
-            add_linear_bf16(st, &format!("{lp}.self_attn.q_proj"), q_out, h, false, s);
-            add_linear_bf16(
-                st,
-                &format!("{lp}.self_attn.k_proj"),
-                kv_out,
-                h,
-                false,
-                s + 2,
-            );
-            add_linear_bf16(
-                st,
-                &format!("{lp}.self_attn.v_proj"),
-                kv_out,
-                h,
-                false,
-                s + 4,
-            );
-            add_linear_bf16(
-                st,
-                &format!("{lp}.self_attn.o_proj"),
-                h,
-                q_out,
-                false,
-                s + 6,
-            );
-            add_linear_bf16(st, &format!("{lp}.mlp.gate_proj"), inter, h, false, s + 8);
-            add_linear_bf16(st, &format!("{lp}.mlp.up_proj"), inter, h, false, s + 10);
-            add_linear_bf16(st, &format!("{lp}.mlp.down_proj"), h, inter, false, s + 12);
-            let ones = vec![bf16::from_f32(1.0); h];
-            st.add_bf16(format!("{lp}.input_layernorm.weight"), vec![h], &ones);
-            st.add_bf16(
-                format!("{lp}.post_attention_layernorm.weight"),
-                vec![h],
-                &ones,
-            );
-        }
-        let ones = vec![bf16::from_f32(1.0); h];
-        st.add_bf16(format!("{prefix}.norm.weight"), vec![h], &ones);
-    }
-
-    fn add_res_unit_f32(st: &mut StBuilder, prefix: &str, ch: usize, seed: u64) {
-        let alpha = vec![1.0_f32; ch];
-        st.add_f32(format!("{prefix}.snake1.alpha"), vec![ch], &alpha);
-        st.add_f32(
-            format!("{prefix}.conv1.weight"),
-            vec![ch, 7, ch],
-            &det_f32(ch * 7 * ch, 0.08, seed),
-        );
-        st.add_f32(
-            format!("{prefix}.conv1.bias"),
-            vec![ch],
-            &det_f32(ch, 0.02, seed + 1),
-        );
-        st.add_f32(format!("{prefix}.snake2.alpha"), vec![ch], &alpha);
-        st.add_f32(
-            format!("{prefix}.conv2.weight"),
-            vec![ch, 1, ch],
-            &det_f32(ch * ch, 0.08, seed + 2),
-        );
-        st.add_f32(
-            format!("{prefix}.conv2.bias"),
-            vec![ch],
-            &det_f32(ch, 0.02, seed + 3),
-        );
-    }
-
-    fn add_tiny_vae_weights(st: &mut StBuilder, prefix: &str, seed: u64) {
-        let enc = format!("{prefix}.encoder");
-        st.add_f32(
-            format!("{enc}.conv_in.weight"),
-            vec![4, 7, 1],
-            &det_f32(4 * 7, 0.1, seed),
-        );
-        st.add_f32(
-            format!("{enc}.conv_in.bias"),
-            vec![4],
-            &det_f32(4, 0.02, seed + 1),
-        );
-        let eb = format!("{enc}.blocks.layers.0");
-        add_res_unit_f32(st, &format!("{eb}.res1"), 4, seed + 10);
-        add_res_unit_f32(st, &format!("{eb}.res2"), 4, seed + 20);
-        add_res_unit_f32(st, &format!("{eb}.res3"), 4, seed + 30);
-        st.add_f32(format!("{eb}.snake.alpha"), vec![4], &[1.0; 4]);
-        st.add_f32(
-            format!("{eb}.conv.weight"),
-            vec![8, 4, 4],
-            &det_f32(8 * 4 * 4, 0.1, seed + 40),
-        );
-        st.add_f32(
-            format!("{eb}.conv.bias"),
-            vec![8],
-            &det_f32(8, 0.02, seed + 41),
-        );
-        st.add_f32(
-            format!("{enc}.fc_mu.weight"),
-            vec![8, 3, 8],
-            &det_f32(8 * 3 * 8, 0.1, seed + 50),
-        );
-        st.add_f32(
-            format!("{enc}.fc_mu.bias"),
-            vec![8],
-            &det_f32(8, 0.02, seed + 51),
-        );
-
-        let dec = format!("{prefix}.decoder");
-        st.add_f32(
-            format!("{dec}.conv_in.weight"),
-            vec![16, 7, 8],
-            &det_f32(16 * 7 * 8, 0.08, seed + 60),
-        );
-        st.add_f32(
-            format!("{dec}.conv_in.bias"),
-            vec![16],
-            &det_f32(16, 0.02, seed + 61),
-        );
-        st.add_f32(
-            format!("{dec}.sr_cond_layers.0.scale_embed.weight"),
-            vec![4, 16],
-            &vec![1.0_f32; 4 * 16],
-        );
-        st.add_f32(
-            format!("{dec}.sr_cond_layers.0.bias_embed.weight"),
-            vec![4, 16],
-            &det_f32(4 * 16, 0.02, seed + 62),
-        );
-        let db = format!("{dec}.blocks.layers.0");
-        st.add_f32(format!("{db}.snake.alpha"), vec![16], &[1.0; 16]);
-        st.add_f32(
-            format!("{db}.conv_t.weight"),
-            vec![8, 4, 16],
-            &det_f32(8 * 4 * 16, 0.08, seed + 70),
-        );
-        st.add_f32(
-            format!("{db}.conv_t.bias"),
-            vec![8],
-            &det_f32(8, 0.02, seed + 71),
-        );
-        add_res_unit_f32(st, &format!("{db}.res1"), 8, seed + 80);
-        add_res_unit_f32(st, &format!("{db}.res2"), 8, seed + 90);
-        add_res_unit_f32(st, &format!("{db}.res3"), 8, seed + 100);
-        st.add_f32(format!("{dec}.snake_out.alpha"), vec![8], &[1.0; 8]);
-        st.add_f32(
-            format!("{dec}.conv_out.weight"),
-            vec![1, 7, 8],
-            &det_f32(7 * 8, 0.08, seed + 110),
-        );
-        st.add_f32(format!("{dec}.conv_out.bias"), vec![1], &[0.0_f32]);
-    }
+    use super::{
+        TestResult,
+        common::{
+            ckpt::{
+                StBuilder, add_tiny_vae_weights, tiny_synthesis_req, tiny_vae_config,
+                write_lora_safetensors, write_tiny_voxcpm2_checkpoint,
+            },
+            det_f32,
+            metal::{assert_streaming_vae_matches_batch, drain_stream_pcm},
+        },
+    };
 
     struct SharedSyntheticFixtures {
         _temp: TempDir,
@@ -1217,258 +847,35 @@ mod metal_e2e {
     fn build_fixtures() -> Result<SharedSyntheticFixtures, Box<dyn std::error::Error>> {
         let temp = tempfile::tempdir()?;
         let model_dir = temp.path().join("tiny_voxcpm2");
-        std::fs::create_dir_all(&model_dir)?;
-
-        let config_json = r#"{
-            "architecture": "voxcpm2",
-            "lm_config": {
-                "hidden_size": 32,
-                "num_hidden_layers": 1,
-                "num_attention_heads": 4,
-                "num_key_value_heads": 2,
-                "intermediate_size": 64,
-                "vocab_size": 128,
-                "kv_channels": 8,
-                "max_position_embeddings": 256
-            },
-            "patch_size": 2,
-            "feat_dim": 8,
-            "scalar_quantization_latent_dim": 16,
-            "scalar_quantization_scale": 4,
-            "residual_lm_num_layers": 1,
-            "residual_lm_no_rope": true,
-            "encoder_config": {
-                "hidden_dim": 16,
-                "ffn_dim": 32,
-                "num_heads": 2,
-                "num_layers": 1,
-                "kv_channels": 8
-            },
-            "dit_config": {
-                "hidden_dim": 16,
-                "ffn_dim": 32,
-                "num_heads": 2,
-                "num_layers": 1,
-                "kv_channels": 8
-            },
-            "audio_vae_config": {
-                "encoder_dim": 4,
-                "encoder_rates": [2],
-                "latent_dim": 8,
-                "decoder_dim": 16,
-                "decoder_rates": [2],
-                "depthwise": false,
-                "sample_rate": 16000,
-                "out_sample_rate": 48000,
-                "use_noise_block": false,
-                "sr_bin_boundaries": [20000, 30000, 40000],
-                "cond_type": "scale_bias",
-                "cond_out_layer": false
-            }
-        }"#;
-        let cfg_path = model_dir.join("config.json");
-        std::fs::write(&cfg_path, config_json)?;
-        let cfg = VoxCpmConfig::from_file(&cfg_path)?;
-
-        let tok_path = model_dir.join("tokenizer.json");
-        std::fs::write(
-            &tok_path,
-            r#"{
-                "version": "1.0",
-                "truncation": null,
-                "padding": null,
-                "added_tokens": [],
-                "normalizer": null,
-                "pre_tokenizer": {"type": "WhitespaceSplit"},
-                "post_processor": null,
-                "decoder": null,
-                "model": {
-                    "type": "WordLevel",
-                    "vocab": { "<unk>": 0, "hello": 5, "world": 6, "tensa": 7 },
-                    "unk_token": "<unk>"
-                }
-            }"#,
-        )?;
-
-        let weights_path = model_dir.join("model.safetensors");
-        let mut st = StBuilder::new();
+        let (cfg, resolved) = write_tiny_voxcpm2_checkpoint(&model_dir)?;
         let lm_h = cfg.lm_config.hidden_size;
         let enc_h = cfg.encoder_config.hidden_dim;
         let dit_h = cfg.dit_config.hidden_dim;
-        let feat_dim = cfg.feat_dim;
-
-        add_minicpm_weights(&mut st, "base_lm", &cfg.lm_config, 100);
-        add_minicpm_weights(&mut st, "residual_lm", &cfg.residual_lm_config(), 200);
-        st.add_bf16(
-            "feat_encoder.special_token",
-            vec![1, 1, enc_h],
-            &to_bf16(&det_f32(enc_h, 0.2, 300)),
-        );
-        add_linear_bf16(&mut st, "feat_encoder.in_proj", enc_h, feat_dim, true, 301);
-        add_minicpm_weights(
-            &mut st,
-            "feat_encoder.encoder",
-            &cfg.loc_enc_lm_config(),
-            310,
-        );
-
-        add_linear_bf16(
-            &mut st,
-            "feat_decoder.estimator.in_proj",
-            dit_h,
-            feat_dim,
-            true,
-            400,
-        );
-        add_linear_bf16(
-            &mut st,
-            "feat_decoder.estimator.cond_proj",
-            dit_h,
-            feat_dim,
-            true,
-            401,
-        );
-        add_linear_bf16(
-            &mut st,
-            "feat_decoder.estimator.out_proj",
-            feat_dim,
-            dit_h,
-            true,
-            402,
-        );
-        add_linear_bf16(
-            &mut st,
-            "feat_decoder.estimator.time_mlp.linear_1",
-            dit_h,
-            dit_h,
-            true,
-            403,
-        );
-        add_linear_bf16(
-            &mut st,
-            "feat_decoder.estimator.time_mlp.linear_2",
-            dit_h,
-            dit_h,
-            true,
-            404,
-        );
-        add_linear_bf16(
-            &mut st,
-            "feat_decoder.estimator.delta_time_mlp.linear_1",
-            dit_h,
-            dit_h,
-            true,
-            405,
-        );
-        add_linear_bf16(
-            &mut st,
-            "feat_decoder.estimator.delta_time_mlp.linear_2",
-            dit_h,
-            dit_h,
-            true,
-            406,
-        );
-        add_minicpm_weights(
-            &mut st,
-            "feat_decoder.estimator.decoder",
-            &cfg.loc_dit_lm_config(),
-            410,
-        );
-
-        add_linear_bf16(
-            &mut st,
-            "fsq_layer.in_proj",
-            cfg.scalar_quantization_latent_dim,
-            lm_h,
-            true,
-            500,
-        );
-        add_linear_bf16(
-            &mut st,
-            "fsq_layer.out_proj",
-            lm_h,
-            cfg.scalar_quantization_latent_dim,
-            true,
-            502,
-        );
-        add_linear_bf16(&mut st, "enc_to_lm_proj", lm_h, enc_h, true, 510);
-        add_linear_bf16(&mut st, "lm_to_dit_proj", dit_h, lm_h, true, 512);
-        add_linear_bf16(&mut st, "res_to_dit_proj", dit_h, lm_h, true, 514);
-        add_linear_bf16(&mut st, "fusion_concat_proj", lm_h, lm_h * 2, true, 516);
-        add_linear_bf16(&mut st, "stop_proj", lm_h, lm_h, true, 518);
-        add_linear_bf16(&mut st, "stop_head", 2, lm_h, false, 520);
-        add_tiny_vae_weights(&mut st, "audio_vae", 600);
-        st.write(&weights_path)?;
 
         // LoRA A: strong non-zero shift on lm_to_dit_proj + enc_to_lm_proj
         let lora_a = temp.path().join("lora_a.safetensors");
-        let mut sta = StBuilder::new();
-        sta.add_bf16(
-            "lm_to_dit_proj.lora_A.weight",
-            vec![4, lm_h],
-            &to_bf16(&det_f32(4 * lm_h, 0.8, 701)),
-        );
-        sta.add_bf16(
-            "lm_to_dit_proj.lora_B.weight",
-            vec![dit_h, 4],
-            &to_bf16(&det_f32(dit_h * 4, 0.8, 702)),
-        );
-        sta.add_bf16(
-            "enc_to_lm_proj.lora_A.weight",
-            vec![2, enc_h],
-            &to_bf16(&det_f32(2 * enc_h, 0.8, 703)),
-        );
-        sta.add_bf16(
-            "enc_to_lm_proj.lora_B.weight",
-            vec![lm_h, 2],
-            &to_bf16(&det_f32(lm_h * 2, 0.8, 704)),
-        );
-        sta.write(&lora_a)?;
+        write_lora_safetensors(
+            &lora_a,
+            &[
+                ("lm_to_dit_proj", 4, lm_h, dit_h, 0.8, 701),
+                ("enc_to_lm_proj", 2, enc_h, lm_h, 0.8, 703),
+            ],
+        )?;
 
         // LoRA B: distinct weights from LoRA A
         let lora_b = temp.path().join("lora_b.safetensors");
-        let mut stb = StBuilder::new();
-        stb.add_bf16(
-            "lm_to_dit_proj.lora_A.weight",
-            vec![4, lm_h],
-            &to_bf16(&det_f32(4 * lm_h, 0.9, 801)),
-        );
-        stb.add_bf16(
-            "lm_to_dit_proj.lora_B.weight",
-            vec![dit_h, 4],
-            &to_bf16(&det_f32(dit_h * 4, 0.9, 802)),
-        );
-        stb.write(&lora_b)?;
+        write_lora_safetensors(&lora_b, &[("lm_to_dit_proj", 4, lm_h, dit_h, 0.9, 801)])?;
 
         // Bad shape LoRA (wrong in_features on enc_to_lm_proj)
         let lora_bad_shape = temp.path().join("lora_bad_shape.safetensors");
-        let mut st_bad = StBuilder::new();
-        st_bad.add_bf16(
-            "enc_to_lm_proj.lora_A.weight",
-            vec![2, enc_h + 4],
-            &to_bf16(&det_f32(2 * (enc_h + 4), 0.3, 901)),
-        );
-        st_bad.add_bf16(
-            "enc_to_lm_proj.lora_B.weight",
-            vec![lm_h, 2],
-            &to_bf16(&det_f32(lm_h * 2, 0.3, 902)),
-        );
-        st_bad.write(&lora_bad_shape)?;
+        write_lora_safetensors(
+            &lora_bad_shape,
+            &[("enc_to_lm_proj", 2, enc_h + 4, lm_h, 0.3, 901)],
+        )?;
 
         // Unmatched key LoRA
         let lora_unmatched = temp.path().join("lora_unmatched.safetensors");
-        let mut st_un = StBuilder::new();
-        st_un.add_bf16(
-            "nonexistent_layer.lora_A.weight",
-            vec![2, 8],
-            &to_bf16(&det_f32(16, 0.2, 911)),
-        );
-        st_un.add_bf16(
-            "nonexistent_layer.lora_B.weight",
-            vec![8, 2],
-            &to_bf16(&det_f32(16, 0.2, 912)),
-        );
-        st_un.write(&lora_unmatched)?;
+        write_lora_safetensors(&lora_unmatched, &[("nonexistent_layer", 2, 8, 8, 0.2, 911)])?;
 
         // Corrupt LoRA file
         let lora_corrupt = temp.path().join("lora_corrupt.safetensors");
@@ -1480,29 +887,6 @@ mod metal_e2e {
         add_tiny_vae_weights(&mut st_vae, "vae", 991);
         st_vae.write(&vae_path)?;
 
-        let vae_cfg = AudioVaeConfig {
-            encoder_dim: 4,
-            encoder_rates: vec![2],
-            latent_dim: 8,
-            decoder_dim: 16,
-            decoder_rates: vec![2],
-            depthwise: false,
-            sample_rate: 16_000,
-            out_sample_rate: 48_000,
-            use_noise_block: false,
-            sr_bin_boundaries: Some(vec![20_000, 30_000, 40_000]),
-            cond_type: "scale_bias".into(),
-            cond_dim: 8,
-            cond_out_layer: false,
-        };
-
-        let resolved = ResolvedModelFiles {
-            model_dir: model_dir.clone(),
-            config_path: cfg_path,
-            tokenizer_path: tok_path,
-            weight_files: vec![weights_path],
-        };
-
         Ok(SharedSyntheticFixtures {
             _temp: temp,
             model_dir,
@@ -1513,20 +897,12 @@ mod metal_e2e {
             lora_unmatched,
             lora_corrupt,
             vae_path,
-            vae_cfg,
+            vae_cfg: tiny_vae_config(),
         })
     }
 
     fn tiny_req(seed: u64) -> SynthesisRequest {
-        SynthesisRequest::builder()
-            .text("hello world")
-            .inference_timesteps(2)
-            .min_tokens(2)
-            .max_tokens(3)
-            .stream_chunk_patches(1)
-            .retry_badcase(false)
-            .seed(seed)
-            .build()
+        tiny_synthesis_req(seed, 2, 3)
     }
 
     fn load_shared_vae() -> Result<MetalAudioVae, Box<dyn std::error::Error>> {
@@ -1549,32 +925,7 @@ mod metal_e2e {
         total_frames: usize,
         chunk_sizes: &[usize],
     ) -> TestResult {
-        let batch = vae.decode(latents, total_frames)?;
-        assert_eq!(batch.len(), total_frames * vae.decode_chunk_size);
-        assert!(batch.iter().all(|v| v.is_finite()));
-
-        let mut decoder = vae.streaming_decoder();
-        let mut streamed = Vec::with_capacity(batch.len());
-        let mut off = 0_usize;
-        let mut idx = 0_usize;
-        while off < total_frames {
-            let take = chunk_sizes[idx % chunk_sizes.len()].min(total_frames - off);
-            let slice = &latents[off * 8..(off + take) * 8];
-            streamed.extend(decoder.decode_chunk(slice, take)?);
-            off += take;
-            idx += 1;
-        }
-        assert_eq!(streamed.len(), batch.len());
-        let max_err = batch
-            .iter()
-            .zip(&streamed)
-            .map(|(&a, &b)| (a - b).abs())
-            .fold(0.0_f32, f32::max);
-        assert!(
-            max_err < 1e-4,
-            "streaming AudioVAE diverged for chunk schedule {chunk_sizes:?}: max_err={max_err}"
-        );
-        Ok(())
+        assert_streaming_vae_matches_batch(vae, latents, total_frames, chunk_sizes)
     }
 
     #[test]
@@ -1635,17 +986,7 @@ mod metal_e2e {
 
                 // 4. Transparent reload on synthesize_stream completes cleanly with Done.
                 let mut rx = eng.synthesize_stream(req.clone(), 4).await?;
-                let mut got_done = false;
-                let mut streamed_samples = Vec::new();
-                while let Some(ev) = rx.recv().await {
-                    match ev {
-                        StreamEvent::Chunk(c) => streamed_samples.extend_from_slice(&c.samples),
-                        StreamEvent::Done(_) => got_done = true,
-                        StreamEvent::Error(e) => {
-                            return Err(Box::new(e) as Box<dyn std::error::Error>);
-                        }
-                    }
-                }
+                let (streamed_samples, got_done) = drain_stream_pcm(&mut rx).await?;
                 assert!(got_done, "cycle {cycle}: missing Done event");
                 assert!(
                     eng.is_loaded(),
@@ -1838,19 +1179,8 @@ mod metal_e2e {
             let handle = InferenceEngine::spawn(model_str, 2).await?;
             let eng = handle.engine();
             let (golden_batch, _) = eng.synthesize(req.clone()).await?;
-            let mut golden_stream = Vec::new();
-            {
-                let mut rx = eng.synthesize_stream(req.clone(), 2).await?;
-                while let Some(ev) = rx.recv().await {
-                    match ev {
-                        StreamEvent::Chunk(c) => golden_stream.extend_from_slice(&c.samples),
-                        StreamEvent::Done(_) => break,
-                        StreamEvent::Error(err) => {
-                            return Err(Box::new(err) as Box<dyn std::error::Error>);
-                        }
-                    }
-                }
-            }
+            let mut rx = eng.synthesize_stream(req.clone(), 2).await?;
+            let (golden_stream, _) = drain_stream_pcm(&mut rx).await?;
 
             let mut tasks = Vec::with_capacity(8);
             for i in 0_usize..8 {
@@ -1863,14 +1193,7 @@ mod metal_e2e {
                         Ok::<(bool, Vec<f32>), VoxCpmError>((true, pcm))
                     } else {
                         let mut rx = e.synthesize_stream(r, 2).await?;
-                        let mut out = Vec::new();
-                        while let Some(ev) = rx.recv().await {
-                            match ev {
-                                StreamEvent::Chunk(c) => out.extend_from_slice(&c.samples),
-                                StreamEvent::Done(_) => break,
-                                StreamEvent::Error(err) => return Err(err),
-                            }
-                        }
+                        let (out, _) = drain_stream_pcm(&mut rx).await?;
                         Ok((false, out))
                     }
                 }));

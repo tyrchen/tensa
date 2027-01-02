@@ -2,17 +2,6 @@
 //! `StrandsAgents/strands-decider-E2B-gemma4-v2-2611` on Apple Metal 4 NAX and NVIDIA CUDA SM80+
 //! (`clade:RFC-135`, `clade:RES-206`).
 //!
-//! Verifies:
-//! 1. 100% exact `strands-chat` token-ID & image-span parity across ALL 490 `golden_vectors.jsonl`
-//!    (430 text-only + 60 multimodal image vectors).
-//! 2. Real GPU probability & Top-1 parity on text vectors AND all 60 multimodal image vectors
-//!    (including single-question `StateSplit` vs multi-question `shared_prefix` cross-check).
-//! 3. Warm hardware latency for:
-//!    - 1 text question (173 tokens)
-//!    - 30 text questions sharing 1 state (2,625 tokens)
-//!    - 1 image + text question (266 soft tokens / 2,394 patches)
-//!    - 1 image + 10 text questions sharing 1 image state
-//!
 //! Run serially on a 64 GB Mac (`--test-threads=1`):
 //! ```bash
 //! cargo test --release -p strands-decider --test golden_real_e2b -- --ignored --nocapture --test-threads=1
@@ -22,7 +11,12 @@
 //! cargo test --release -p strands-decider --features cuda --test golden_real_e2b -- --ignored --nocapture --test-threads=1
 //! ```
 #![cfg(any(target_os = "macos", feature = "cuda"))]
-#![allow(clippy::disallowed_methods, clippy::unwrap_used, clippy::expect_used)]
+#![allow(
+    clippy::disallowed_methods,
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::print_stdout
+)]
 
 use std::{
     path::{Path, PathBuf},
@@ -32,7 +26,7 @@ use std::{
 
 use serde::Deserialize;
 use tensa_strands_decider::{
-    DecideRequest, OrderedMap, QuestionSpec, StrandsDeciderModel, render_request,
+    DecideRequest, DecideResponse, OrderedMap, QuestionSpec, StrandsDeciderModel, render_request,
 };
 
 #[derive(Debug, Deserialize)]
@@ -56,14 +50,106 @@ struct GoldenVector {
     questions: OrderedMap<GoldenQuestion>,
 }
 
+#[derive(Default)]
+struct ParityStats {
+    total_q: usize,
+    top1_matches: usize,
+    decisive_q: usize,
+    decisive_matches: usize,
+    max_prob_diff: f64,
+    max_single_vs_shared_diff: f64,
+}
+
+impl ParityStats {
+    fn record_vector(
+        &mut self,
+        vi: usize,
+        label: &str,
+        decisive_margin: f64,
+        gv: &GoldenVector,
+        shared_probs: &[Vec<f64>],
+        mut single_eval: impl FnMut(usize) -> Option<Vec<f64>>,
+    ) {
+        for (qi, ((qname, gq), probs)) in gv.questions.iter().zip(shared_probs).enumerate() {
+            let pred_top = argmax(probs);
+            let ref_top = argmax(&gq.probabilities);
+            let mut sorted_ref = gq.probabilities.clone();
+            sorted_ref.sort_by(|a, b| b.total_cmp(a));
+            let ref_margin = sorted_ref.first().copied().unwrap_or(0.0)
+                - sorted_ref.get(1).copied().unwrap_or(0.0);
+            if pred_top == ref_top {
+                self.top1_matches += 1;
+            } else {
+                println!(
+                    "  [{label} Near-tie v{vi}/{qname}, margin={ref_margin:.4}] pred={pred_top} \
+                     ({:.4}) vs ref={ref_top} ({:.4})",
+                    probs[pred_top], gq.probabilities[ref_top],
+                );
+            }
+            if ref_margin > decisive_margin {
+                self.decisive_q += 1;
+                if pred_top == ref_top {
+                    self.decisive_matches += 1;
+                }
+            }
+            for (&p, &r) in probs.iter().zip(&gq.probabilities) {
+                self.max_prob_diff = self.max_prob_diff.max((p - r).abs());
+            }
+            self.total_q += 1;
+
+            if let Some(single_probs) = single_eval(qi) {
+                for (&ps, &pb) in single_probs.iter().zip(probs.iter()) {
+                    self.max_single_vs_shared_diff =
+                        self.max_single_vs_shared_diff.max((ps - pb).abs());
+                }
+            }
+        }
+    }
+
+    fn report_and_assert(
+        &self,
+        stage: &str,
+        backend_label: &str,
+        vectors: usize,
+        max_prob_tol: f64,
+        max_split_tol: f64,
+    ) {
+        println!(
+            "[{stage} | {backend_label}] vectors={vectors}, questions={}, top1={}/{} ({:.1}%), \
+             decisive={}/{}, max_prob_diff={:.5}, single_vs_shared_diff={:.6}",
+            self.total_q,
+            self.top1_matches,
+            self.total_q,
+            (self.top1_matches as f64 / self.total_q as f64) * 100.0,
+            self.decisive_matches,
+            self.decisive_q,
+            self.max_prob_diff,
+            self.max_single_vs_shared_diff,
+        );
+        assert_eq!(
+            self.decisive_matches, self.decisive_q,
+            "{stage} decisive mismatch"
+        );
+        assert!(
+            self.max_prob_diff < max_prob_tol,
+            "{stage} max_prob_diff too large: {}",
+            self.max_prob_diff
+        );
+        assert!(
+            self.max_single_vs_shared_diff < max_split_tol,
+            "{stage} single vs shared diverged: {}",
+            self.max_single_vs_shared_diff
+        );
+    }
+}
+
 fn find_hf_snapshot(repo_slug: &str) -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let snaps = Path::new(&home)
+    let snaps = Path::new(&std::env::var_os("HOME")?)
         .join(".cache/huggingface/hub")
         .join(format!("models--{repo_slug}"))
         .join("snapshots");
-    let entries = std::fs::read_dir(&snaps).ok()?;
-    let mut dirs: Vec<PathBuf> = entries
+    let mut dirs: Vec<PathBuf> = std::fs::read_dir(&snaps)
+        .ok()?
         .flatten()
         .map(|e| e.path())
         .filter(|p| p.is_dir())
@@ -79,13 +165,13 @@ fn argmax(xs: &[f64]) -> usize {
         .map_or(0, |(i, _)| i)
 }
 
-fn median_ms(times: &mut [f64]) -> f64 {
-    times.sort_by(f64::total_cmp);
-    times[times.len() / 2]
-}
+#[cfg(feature = "cuda")]
+type GpuBackend = tensa_cuda::CudaContext;
+#[cfg(all(target_os = "macos", not(feature = "cuda")))]
+type GpuBackend = tensa_metal::MetalContext;
 
 #[cfg(feature = "cuda")]
-fn open_backend() -> (Arc<tensa_cuda::CudaContext>, &'static str) {
+fn open_backend() -> (Arc<GpuBackend>, &'static str) {
     (
         Arc::new(tensa_cuda::CudaContext::with_ordinal(0).expect("CudaContext")),
         "CUDA SM80+",
@@ -93,11 +179,41 @@ fn open_backend() -> (Arc<tensa_cuda::CudaContext>, &'static str) {
 }
 
 #[cfg(all(target_os = "macos", not(feature = "cuda")))]
-fn open_backend() -> (Arc<tensa_metal::MetalContext>, &'static str) {
+fn open_backend() -> (Arc<GpuBackend>, &'static str) {
     (
         Arc::new(tensa_metal::MetalContext::new().expect("MetalContext")),
         "Metal 4 NAX",
     )
+}
+
+fn bench_decide(
+    model: &StrandsDeciderModel<GpuBackend>,
+    state: &str,
+    questions: OrderedMap<QuestionSpec>,
+    images: Vec<String>,
+    runs: usize,
+    label: &str,
+) -> (DecideResponse, f64, f64) {
+    let req = DecideRequest {
+        state: serde_json::Value::String(state.to_owned()),
+        questions,
+        model: None,
+        images,
+    };
+    let warm = model
+        .decide(&req, "strands-decider-e2b")
+        .unwrap_or_else(|e| panic!("warmup {label}: {e}"));
+    let mut times: Vec<f64> = (0..runs)
+        .map(|_| {
+            model
+                .decide(&req, "strands-decider-e2b")
+                .unwrap_or_else(|e| panic!("run {label}: {e}"))
+                .usage
+                .latency_ms
+        })
+        .collect();
+    times.sort_by(f64::total_cmp);
+    (warm, times[times.len() / 2], times[0])
 }
 
 #[test]
@@ -113,14 +229,12 @@ fn test_should_match_official_e2b_golden_vectors_and_benchmark_on_gpu() {
     let (dev, backend_label) = open_backend();
     let t_load = Instant::now();
     let model = StrandsDeciderModel::load(dev, &model_dir).expect("load StrandsDeciderModel");
-    let load_s = t_load.elapsed().as_secs_f64();
-    let mem_gib = model.memory_bytes() as f64 / (1024.0 * 1024.0 * 1024.0);
     println!(
         "\n[Strands Decider v2 E2B | {backend_label}] Loaded from {} in {:.2}s (GPU weights: \
          {:.2} GiB, vision={})",
         model_dir.display(),
-        load_s,
-        mem_gib,
+        t_load.elapsed().as_secs_f64(),
+        model.memory_bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
         model.supports_images(),
     );
     assert!(
@@ -146,11 +260,8 @@ fn test_should_match_official_e2b_golden_vectors_and_benchmark_on_gpu() {
     assert!(!text_vectors.is_empty(), "no text golden vectors");
     assert!(!image_vectors.is_empty(), "no image golden vectors");
 
-    // -----------------------------------------------------------------------
     // 1. 100% Exact `strands-chat` token-ID & image-span parity across ALL 490 vectors
-    // -----------------------------------------------------------------------
-    let mut tok_mismatches = 0_usize;
-    let mut span_mismatches = 0_usize;
+    let (mut tok_mismatches, mut span_mismatches) = (0_usize, 0_usize);
     for (vi, gv) in all_vectors.iter().enumerate() {
         let rendered = render_request(
             &gv.request,
@@ -202,17 +313,9 @@ fn test_should_match_official_e2b_golden_vectors_and_benchmark_on_gpu() {
     assert_eq!(tok_mismatches, 0, "all 490 prompts must match 100%");
     assert_eq!(span_mismatches, 0, "all 60 image spans must match 100%");
 
-    // -----------------------------------------------------------------------
     // 2. Real GPU Text Parity (25 vectors = ~75 questions)
-    // -----------------------------------------------------------------------
     let eval_text = text_vectors.len().min(25);
-    let mut total_q = 0_usize;
-    let mut top1_matches = 0_usize;
-    let mut decisive_q = 0_usize;
-    let mut decisive_matches = 0_usize;
-    let mut max_prob_diff = 0.0_f64;
-    let mut max_single_vs_shared_diff = 0.0_f64;
-
+    let mut text_stats = ParityStats::default();
     for (vi, gv) in text_vectors.iter().take(eval_text).enumerate() {
         let q_slices: Vec<&[u32]> = gv
             .questions
@@ -220,73 +323,28 @@ fn test_should_match_official_e2b_golden_vectors_and_benchmark_on_gpu() {
             .map(|(_, q)| q.question_ids.as_slice())
             .collect();
         let opt_counts: Vec<usize> = gv.questions.iter().map(|(_, q)| q.codes.len()).collect();
-
         let shared_probs = model
             .forward_token_ids(&gv.state_ids, &q_slices, &opt_counts)
             .expect("forward_shared_prefix");
-
-        for (qi, ((qname, gq), probs)) in gv.questions.iter().zip(&shared_probs).enumerate() {
-            let pred_top = argmax(probs);
-            let ref_top = argmax(&gq.probabilities);
-            let mut sorted_ref = gq.probabilities.clone();
-            sorted_ref.sort_by(|a, b| b.total_cmp(a));
-            let ref_margin = sorted_ref.first().copied().unwrap_or(0.0)
-                - sorted_ref.get(1).copied().unwrap_or(0.0);
-            if pred_top == ref_top {
-                top1_matches += 1;
-            } else {
-                println!(
-                    "  [Text Near-tie v{vi}/{qname}, margin={ref_margin:.4}] pred={pred_top} vs \
-                     ref={ref_top}"
-                );
-            }
-            if ref_margin > 0.03 {
-                decisive_q += 1;
-                if pred_top == ref_top {
-                    decisive_matches += 1;
-                }
-            }
-            for (&p, &r) in probs.iter().zip(&gq.probabilities) {
-                max_prob_diff = max_prob_diff.max((p - r).abs());
-            }
-            total_q += 1;
-
-            if vi < 3 {
-                let single_probs = model
+        text_stats.record_vector(vi, "Text", 0.03, gv, &shared_probs, |qi| {
+            (vi < 3).then(|| {
+                model
                     .forward_token_ids(&gv.state_ids, &[q_slices[qi]], &[opt_counts[qi]])
-                    .expect("forward_single");
-                for (&ps, &pb) in single_probs[0].iter().zip(probs.iter()) {
-                    max_single_vs_shared_diff = max_single_vs_shared_diff.max((ps - pb).abs());
-                }
-            }
-        }
+                    .expect("forward_single")
+                    .remove(0)
+            })
+        });
     }
-    println!(
-        "[2/4 Text Golden Parity | {backend_label}] vectors={eval_text}, questions={total_q}, \
-         top1={top1_matches}/{total_q} ({:.1}%), decisive={decisive_matches}/{decisive_q}, \
-         max_prob_diff={max_prob_diff:.5}, single_vs_shared_diff={max_single_vs_shared_diff:.6}",
-        (top1_matches as f64 / total_q as f64) * 100.0,
-    );
-    assert_eq!(decisive_matches, decisive_q);
-    assert!(
-        max_prob_diff < 0.025,
-        "text max_prob_diff too large: {max_prob_diff}"
-    );
-    assert!(
-        max_single_vs_shared_diff < 0.015,
-        "text single vs shared diverged: {max_single_vs_shared_diff}"
+    text_stats.report_and_assert(
+        "2/4 Text Golden Parity",
+        backend_label,
+        eval_text,
+        0.025,
+        0.015,
     );
 
-    // -----------------------------------------------------------------------
-    // 3. Real GPU Multimodal Vision Parity across ALL 60 Image Golden Vectors!
-    // -----------------------------------------------------------------------
-    let mut img_total_q = 0_usize;
-    let mut img_top1 = 0_usize;
-    let mut img_decisive_q = 0_usize;
-    let mut img_decisive_ok = 0_usize;
-    let mut img_max_prob_diff = 0.0_f64;
-    let mut img_single_vs_shared = 0.0_f64;
-
+    // 3. Real GPU Multimodal Vision Parity across ALL 60 Image Golden Vectors
+    let mut img_stats = ParityStats::default();
     for (vi, gv) in image_vectors.iter().enumerate() {
         let rendered = render_request(
             &gv.request,
@@ -300,7 +358,6 @@ fn test_should_match_official_e2b_golden_vectors_and_benchmark_on_gpu() {
             .map(|q| q.question_ids.as_slice())
             .collect();
         let opt_counts: Vec<usize> = rendered.questions.iter().map(|q| q.options.len()).collect();
-
         let shared_probs = model
             .forward_token_ids_with_images(
                 &rendered.state_ids,
@@ -309,72 +366,29 @@ fn test_should_match_official_e2b_golden_vectors_and_benchmark_on_gpu() {
                 &opt_counts,
             )
             .expect("forward image shared_prefix");
-
-        for (qi, ((qname, gq), probs)) in gv.questions.iter().zip(&shared_probs).enumerate() {
-            let pred_top = argmax(probs);
-            let ref_top = argmax(&gq.probabilities);
-            let mut sorted_ref = gq.probabilities.clone();
-            sorted_ref.sort_by(|a, b| b.total_cmp(a));
-            let ref_margin = sorted_ref.first().copied().unwrap_or(0.0)
-                - sorted_ref.get(1).copied().unwrap_or(0.0);
-            if pred_top == ref_top {
-                img_top1 += 1;
-            } else {
-                println!(
-                    "  [Vision Near-tie v{vi}/{qname}, margin={ref_margin:.4}] pred={pred_top} \
-                     ({:.4}) vs ref={ref_top} ({:.4})\n    ours={probs:.4?}\n    ref ={:.4?}",
-                    probs[pred_top], gq.probabilities[ref_top], gq.probabilities
-                );
-            }
-            if ref_margin > 0.05 {
-                img_decisive_q += 1;
-                if pred_top == ref_top {
-                    img_decisive_ok += 1;
-                }
-            }
-            for (&p, &r) in probs.iter().zip(&gq.probabilities) {
-                img_max_prob_diff = img_max_prob_diff.max((p - r).abs());
-            }
-            img_total_q += 1;
-
-            if vi < 2 && q_slices.len() > 1 {
-                let single_probs = model
+        img_stats.record_vector(vi, "Vision", 0.05, gv, &shared_probs, |qi| {
+            (vi < 2 && q_slices.len() > 1).then(|| {
+                model
                     .forward_token_ids_with_images(
                         &rendered.state_ids,
                         &rendered.images,
                         &[q_slices[qi]],
                         &[opt_counts[qi]],
                     )
-                    .expect("forward image single");
-                for (&ps, &pb) in single_probs[0].iter().zip(probs.iter()) {
-                    img_single_vs_shared = img_single_vs_shared.max((ps - pb).abs());
-                }
-            }
-        }
+                    .expect("forward image single")
+                    .remove(0)
+            })
+        });
     }
-    println!(
-        "[3/4 Vision Golden Parity | {backend_label}] vectors={}, questions={img_total_q}, \
-         top1={img_top1}/{img_total_q} ({:.1}%), decisive={img_decisive_ok}/{img_decisive_q}, \
-         max_prob_diff={img_max_prob_diff:.5}, single_vs_shared_diff={img_single_vs_shared:.6}",
+    img_stats.report_and_assert(
+        "3/4 Vision Golden Parity",
+        backend_label,
         image_vectors.len(),
-        (img_top1 as f64 / img_total_q as f64) * 100.0,
-    );
-    assert_eq!(
-        img_decisive_ok, img_decisive_q,
-        "all decisive vision Top-1 decisions must match golden vectors"
-    );
-    assert!(
-        img_max_prob_diff < 0.05,
-        "vision max_prob_diff too large: {img_max_prob_diff}"
-    );
-    assert!(
-        img_single_vs_shared < 0.015,
-        "vision single vs shared diverged: {img_single_vs_shared}"
+        0.05,
+        0.015,
     );
 
-    // -----------------------------------------------------------------------
     // 4. Latency Benchmarks: Text (1q & 30q) + Vision (1q & 10q)
-    // -----------------------------------------------------------------------
     let bench_state = "Customer ticket #84729: Hi team, my company's automated payouts have been \
                        failing with HTTP 502 since Tuesday morning. We have 140 contractors \
                        waiting on invoices totaling 82,000 USD and our finance director is \
@@ -387,31 +401,14 @@ fn test_should_match_official_e2b_golden_vectors_and_benchmark_on_gpu() {
         QuestionSpec::choice(
             "Which team should handle this ticket?",
             vec![
-                (
-                    "billing".to_owned(),
-                    Some("payouts, invoices, ledger".to_owned()),
-                ),
-                ("sales".to_owned(), Some("pricing and contracts".to_owned())),
-                ("security".to_owned(), Some("account compromise".to_owned())),
-                ("support".to_owned(), Some("general questions".to_owned())),
+                ("billing".into(), Some("payouts, invoices, ledger".into())),
+                ("sales".into(), Some("pricing and contracts".into())),
+                ("security".into(), Some("account compromise".into())),
+                ("support".into(), Some("general questions".into())),
             ],
         ),
     );
-    let req_1 = DecideRequest {
-        state: serde_json::Value::String(bench_state.to_owned()),
-        questions: q1_map,
-        model: None,
-        images: Vec::new(),
-    };
-    let warm_1 = model
-        .decide(&req_1, "strands-decider-e2b")
-        .expect("warmup 1");
-    let mut times_1 = Vec::new();
-    for _ in 0..7 {
-        let r = model.decide(&req_1, "strands-decider-e2b").expect("run 1");
-        times_1.push(r.usage.latency_ms);
-    }
-    let med_1 = median_ms(&mut times_1);
+    let (warm_1, med_1, min_1) = bench_decide(&model, bench_state, q1_map, Vec::new(), 7, "1");
 
     let mut q30_map = OrderedMap::new();
     for i in 0..30 {
@@ -420,59 +417,31 @@ fn test_should_match_official_e2b_golden_vectors_and_benchmark_on_gpu() {
             QuestionSpec::choice(
                 format!("Classify routing facet #{i} for this escalation ticket."),
                 vec![
-                    ("billing".to_owned(), Some("payouts and ledger".to_owned())),
-                    (
-                        "legal".to_owned(),
-                        Some("contract or legal threat".to_owned()),
-                    ),
-                    ("infra".to_owned(), Some("HTTP 502 or webhook".to_owned())),
-                    ("support".to_owned(), Some("general inquiry".to_owned())),
+                    ("billing".into(), Some("payouts and ledger".into())),
+                    ("legal".into(), Some("contract or legal threat".into())),
+                    ("infra".into(), Some("HTTP 502 or webhook".into())),
+                    ("support".into(), Some("general inquiry".into())),
                 ],
             ),
         );
     }
-    let req_30 = DecideRequest {
-        state: serde_json::Value::String(bench_state.to_owned()),
-        questions: q30_map,
-        model: None,
-        images: Vec::new(),
-    };
-    let warm_30 = model
-        .decide(&req_30, "strands-decider-e2b")
-        .expect("warmup 30");
-    let mut times_30 = Vec::new();
-    for _ in 0..5 {
-        let r = model
-            .decide(&req_30, "strands-decider-e2b")
-            .expect("run 30");
-        times_30.push(r.usage.latency_ms);
-    }
-    let med_30 = median_ms(&mut times_30);
+    let (warm_30, med_30, _) = bench_decide(&model, bench_state, q30_map, Vec::new(), 5, "30");
 
-    // Vision benchmark using the first real 266-soft-token image from golden_vectors.jsonl!
     let sample_img = image_vectors[0].request.images[0].clone();
+    let vis_state = "Inspect the attached screenshot.";
     let mut qv1_map = OrderedMap::new();
     qv1_map.push(
         "inspect",
         QuestionSpec::noul("Does this image show an error state or warning alert?"),
     );
-    let req_v1 = DecideRequest {
-        state: serde_json::Value::String("Inspect the attached screenshot.".to_owned()),
-        questions: qv1_map,
-        model: None,
-        images: vec![sample_img.clone()],
-    };
-    let warm_v1 = model
-        .decide(&req_v1, "strands-decider-e2b")
-        .expect("warmup v1");
-    let mut times_v1 = Vec::new();
-    for _ in 0..5 {
-        let r = model
-            .decide(&req_v1, "strands-decider-e2b")
-            .expect("run v1");
-        times_v1.push(r.usage.latency_ms);
-    }
-    let med_v1 = median_ms(&mut times_v1);
+    let (warm_v1, med_v1, min_v1) = bench_decide(
+        &model,
+        vis_state,
+        qv1_map,
+        vec![sample_img.clone()],
+        5,
+        "v1",
+    );
 
     let mut qv10_map = OrderedMap::new();
     for i in 0..10 {
@@ -483,23 +452,8 @@ fn test_should_match_official_e2b_golden_vectors_and_benchmark_on_gpu() {
             )),
         );
     }
-    let req_v10 = DecideRequest {
-        state: serde_json::Value::String("Inspect the attached screenshot.".to_owned()),
-        questions: qv10_map,
-        model: None,
-        images: vec![sample_img],
-    };
-    let warm_v10 = model
-        .decide(&req_v10, "strands-decider-e2b")
-        .expect("warmup v10");
-    let mut times_v10 = Vec::new();
-    for _ in 0..5 {
-        let r = model
-            .decide(&req_v10, "strands-decider-e2b")
-            .expect("run v10");
-        times_v10.push(r.usage.latency_ms);
-    }
-    let med_v10 = median_ms(&mut times_v10);
+    let (warm_v10, med_v10, _) =
+        bench_decide(&model, vis_state, qv10_map, vec![sample_img], 5, "v10");
 
     println!(
         "\n[4/4 {backend_label} Warm Latency Benchmarks]\n  Text  1 question  ({} tok) : {:.2} \
@@ -509,7 +463,7 @@ fn test_should_match_official_e2b_golden_vectors_and_benchmark_on_gpu() {
          ms/q)\n",
         warm_1.usage.total_tokens,
         med_1,
-        times_1[0],
+        min_1,
         warm_30.usage.state_tokens,
         warm_30.usage.question_tokens,
         warm_30.usage.total_tokens,
@@ -520,7 +474,7 @@ fn test_should_match_official_e2b_golden_vectors_and_benchmark_on_gpu() {
         warm_v1.usage.question_tokens,
         warm_v1.usage.total_tokens,
         med_v1,
-        times_v1[0],
+        min_v1,
         warm_v10.usage.state_tokens,
         warm_v10.usage.question_tokens,
         warm_v10.usage.total_tokens,

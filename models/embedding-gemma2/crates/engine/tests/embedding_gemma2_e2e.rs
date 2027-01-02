@@ -26,68 +26,25 @@
     clippy::disallowed_methods
 )]
 
-use std::io::Cursor;
+mod common;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
-use half::bf16;
-use image::{ImageFormat, Rgb, RgbImage, Rgba, RgbaImage};
+use common::{
+    assert_unit_norm, bf16_bytes,
+    image::{craft_png_header, encode_solid_rgb_image, encode_solid_rgba_png},
+    img_part, l2_norm, minimal_config_json, mm, parse_config_with_prompts, txt_part,
+    write_config_dir,
+};
+use image::ImageFormat;
 use serde_json::json;
 use tensa_embedding_gemma2::{
-    EmbedInput, EmbedLoadOptions, EmbedOptions, EmbedPart, EmbeddingGemma2Config,
-    EmbeddingGemma2Error, MAX_SEQ_LEN, builtin_prompts, cosine_similarity, l2_normalize_inplace,
-    mean_pool_truncate_normalize,
+    EmbedLoadOptions, EmbedOptions, EmbeddingGemma2Config, EmbeddingGemma2Error, MAX_SEQ_LEN,
+    builtin_prompts, cosine_similarity, l2_normalize_inplace, mean_pool_truncate_normalize,
 };
 use tensa_gemma4_backbone::{
     Gemma4Error, LayerAttentionType, MAX_IMAGE_BYTES, decode_and_prepare_image, resized_size,
     soft_tokens,
 };
-
-// ---------------------------------------------------------------------------
-// Shared cross-platform helpers
-// ---------------------------------------------------------------------------
-
-fn minimal_config_json() -> serde_json::Value {
-    json!({
-        "model_type": "embedding_gemma2",
-        "text_config": {
-            "hidden_size": 512,
-            "intermediate_size": 2048,
-            "num_hidden_layers": 6,
-            "num_attention_heads": 4,
-            "num_key_value_heads": 2
-        }
-    })
-}
-
-fn parse_config_with_prompts(val: &serde_json::Value) -> EmbeddingGemma2Config {
-    let mut cfg: EmbeddingGemma2Config =
-        serde_json::from_value(val.clone()).expect("valid EmbeddingGemma2Config JSON");
-    cfg.prompts = builtin_prompts();
-    cfg
-}
-
-fn encode_solid_rgb_image(w: u32, h: u32, rgb: [u8; 3], fmt: ImageFormat) -> String {
-    let img = RgbImage::from_pixel(w, h, Rgb(rgb));
-    let mut buf = Cursor::new(Vec::new());
-    img.write_to(&mut buf, fmt).expect("encode rgb image");
-    BASE64_STANDARD.encode(buf.into_inner())
-}
-
-fn encode_solid_rgba_png(w: u32, h: u32, rgba: [u8; 4]) -> String {
-    let img = RgbaImage::from_pixel(w, h, Rgba(rgba));
-    let mut buf = Cursor::new(Vec::new());
-    img.write_to(&mut buf, ImageFormat::Png)
-        .expect("encode rgba png");
-    BASE64_STANDARD.encode(buf.into_inner())
-}
-
-fn bf16_bytes(vals: &[f32]) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(vals.len() * 2);
-    for &v in vals {
-        bytes.extend_from_slice(&bf16::from_f32(v).to_le_bytes());
-    }
-    bytes
-}
 
 // ===========================================================================
 // Group A: Config Parsing, Validation, Layer Overrides, & RoPE Tables (11)
@@ -168,23 +125,16 @@ fn test_config_parse_with_nested_vision_config() {
 
 #[test]
 fn test_config_from_dir_loads_and_merges_sentence_transformers_prompts() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    std::fs::write(
-        dir.path().join("config.json"),
-        minimal_config_json().to_string(),
-    )
-    .expect("write config.json");
     let st_json = json!({
         "prompts": {
             "query": "custom-query-prefix: ",
             "LegalCitation": "task: legal citation | query: "
         }
     });
-    std::fs::write(
-        dir.path().join("config_sentence_transformers.json"),
-        st_json.to_string(),
-    )
-    .expect("write config_sentence_transformers.json");
+    let dir = write_config_dir(
+        &minimal_config_json().to_string(),
+        Some(&st_json.to_string()),
+    );
 
     let cfg = EmbeddingGemma2Config::from_dir(dir.path()).expect("from_dir");
     assert_eq!(
@@ -206,18 +156,10 @@ fn test_config_from_dir_loads_and_merges_sentence_transformers_prompts() {
 
 #[test]
 fn test_config_from_dir_rejects_wrong_model_type() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let bad = json!({
-        "model_type": "gemma4",
-        "text_config": {
-            "hidden_size": 512,
-            "intermediate_size": 2048,
-            "num_hidden_layers": 2,
-            "num_attention_heads": 4,
-            "num_key_value_heads": 2
-        }
-    });
-    std::fs::write(dir.path().join("config.json"), bad.to_string()).expect("write");
+    let mut bad = minimal_config_json();
+    bad["model_type"] = json!("gemma4");
+    bad["text_config"]["num_hidden_layers"] = json!(2);
+    let dir = write_config_dir(&bad.to_string(), None);
     let err = EmbeddingGemma2Config::from_dir(dir.path()).expect_err("wrong model_type");
     assert!(
         matches!(err, EmbeddingGemma2Error::InvalidConfig(ref m) if m.contains("embedding_gemma2")),
@@ -231,22 +173,11 @@ fn test_config_from_dir_rejects_missing_and_malformed_json_and_ignores_bad_st_js
     let err = EmbeddingGemma2Config::from_dir(empty_dir.path()).expect_err("missing config");
     assert!(matches!(err, EmbeddingGemma2Error::Io(_)));
 
-    let bad_dir = tempfile::tempdir().expect("tempdir");
-    std::fs::write(bad_dir.path().join("config.json"), "{not valid json").expect("write");
+    let bad_dir = write_config_dir("{not valid json", None);
     let err = EmbeddingGemma2Config::from_dir(bad_dir.path()).expect_err("malformed json");
     assert!(matches!(err, EmbeddingGemma2Error::Json(_)));
 
-    let partial_dir = tempfile::tempdir().expect("tempdir");
-    std::fs::write(
-        partial_dir.path().join("config.json"),
-        minimal_config_json().to_string(),
-    )
-    .expect("write config");
-    std::fs::write(
-        partial_dir.path().join("config_sentence_transformers.json"),
-        "{corrupt",
-    )
-    .expect("write bad st json");
+    let partial_dir = write_config_dir(&minimal_config_json().to_string(), Some("{corrupt"));
     let cfg = EmbeddingGemma2Config::from_dir(partial_dir.path())
         .expect("corrupt st json falls back to builtins");
     assert_eq!(
@@ -267,8 +198,7 @@ fn test_config_validate_rejects_zero_core_dimensions() {
     ] {
         let mut val = minimal_config_json();
         val["text_config"][field] = json!(0);
-        let cfg = parse_config_with_prompts(&val);
-        let err = cfg
+        let err = parse_config_with_prompts(&val)
             .text_config
             .validate()
             .expect_err(&format!("{field}=0 must fail validation"));
@@ -305,23 +235,19 @@ fn test_config_validate_rejects_indivisible_kv_heads_and_bad_head_dim() {
     }
 
     // Bad per-layer override head_dim (640 > 512) and kv_heads (3 does not divide 4)
-    let mut ov_hd = minimal_config_json();
-    ov_hd["text_config"]["per_layer_config"] = json!({ "00": { "head_dim": 640 } });
-    assert!(
-        parse_config_with_prompts(&ov_hd)
-            .text_config
-            .validate()
-            .is_err()
-    );
-
-    let mut ov_kv = minimal_config_json();
-    ov_kv["text_config"]["per_layer_config"] = json!({ "00": { "num_key_value_heads": 3 } });
-    assert!(
-        parse_config_with_prompts(&ov_kv)
-            .text_config
-            .validate()
-            .is_err()
-    );
+    for ov in [
+        json!({ "00": { "head_dim": 640 } }),
+        json!({ "00": { "num_key_value_heads": 3 } }),
+    ] {
+        let mut v = minimal_config_json();
+        v["text_config"]["per_layer_config"] = ov;
+        assert!(
+            parse_config_with_prompts(&v)
+                .text_config
+                .validate()
+                .is_err()
+        );
+    }
 }
 
 #[test]
@@ -358,21 +284,12 @@ fn test_config_layer_type_default_5_to_1_schedule_and_explicit_override() {
 
 #[test]
 fn test_config_per_layer_override_two_digit_and_single_digit_keys_and_max_helpers() {
-    let val = json!({
-        "model_type": "embedding_gemma2",
-        "text_config": {
-            "hidden_size": 512,
-            "intermediate_size": 2048,
-            "num_hidden_layers": 6,
-            "num_attention_heads": 4,
-            "num_key_value_heads": 2,
-            "head_dim": 128,
-            "per_layer_config": {
-                "01": { "head_dim": 384, "num_key_value_heads": 4 },
-                "1":  { "head_dim": 256, "num_key_value_heads": 1 },
-                "3":  { "head_dim": 256, "num_key_value_heads": 1 }
-            }
-        }
+    let mut val = minimal_config_json();
+    val["text_config"]["head_dim"] = json!(128);
+    val["text_config"]["per_layer_config"] = json!({
+        "01": { "head_dim": 384, "num_key_value_heads": 4 },
+        "1":  { "head_dim": 256, "num_key_value_heads": 1 },
+        "3":  { "head_dim": 256, "num_key_value_heads": 1 }
     });
     let cfg = parse_config_with_prompts(&val);
     cfg.text_config.validate().expect("valid overrides");
@@ -536,26 +453,25 @@ fn test_format_prompt_case_insensitive_lookup_and_whitespace_trimming() {
 #[test]
 fn test_format_prompt_document_with_title_vs_without_title() {
     let cfg = parse_config_with_prompts(&minimal_config_json());
-    assert_eq!(
-        cfg.format_prompt("body", None, Some("  My Title  "))
-            .expect("title only"),
-        "title: My Title | text: body"
-    );
-    assert_eq!(
-        cfg.format_prompt("body", Some("document"), Some("Report"))
-            .expect("document+title"),
-        "title: Report | text: body"
-    );
-    assert_eq!(
-        cfg.format_prompt("body", Some("RETRIEVAL-DOCUMENT"), Some("Spec"))
-            .expect("retrieval-doc+title"),
-        "title: Spec | text: body"
-    );
-    assert_eq!(
-        cfg.format_prompt("body", Some("document"), None)
-            .expect("document no title"),
-        "title: none | text: body"
-    );
+    for (task, title, expected) in [
+        (None, Some("  My Title  "), "title: My Title | text: body"),
+        (
+            Some("document"),
+            Some("Report"),
+            "title: Report | text: body",
+        ),
+        (
+            Some("RETRIEVAL-DOCUMENT"),
+            Some("Spec"),
+            "title: Spec | text: body",
+        ),
+        (Some("document"), None, "title: none | text: body"),
+    ] {
+        assert_eq!(
+            cfg.format_prompt("body", task, title).expect("format"),
+            expected
+        );
+    }
 }
 
 #[test]
@@ -618,10 +534,7 @@ fn test_embed_options_load_options_and_input_enum_defaults_and_constants() {
     assert!(load_opts.load_vision);
     assert_eq!(MAX_SEQ_LEN, 8192);
 
-    let inp = EmbedInput::Multimodal(vec![
-        EmbedPart::Text("hi".to_owned()),
-        EmbedPart::ImageBase64("AAAA".to_owned()),
-    ]);
+    let inp = mm(vec![txt_part("hi"), img_part("AAAA".to_owned())]);
     assert_eq!(inp.clone(), inp);
 }
 
@@ -632,8 +545,7 @@ fn test_embed_options_load_options_and_input_enum_defaults_and_constants() {
 #[test]
 fn test_mean_pool_single_token_unnormalized_exact_bf16_values() {
     let vals = [1.5_f32, -2.25, 0.5, 4.0, -0.125, 3.0, 0.0, 7.5];
-    let bytes = bf16_bytes(&vals);
-    let pooled = mean_pool_truncate_normalize(&bytes, 1, 8, 8, false);
+    let pooled = mean_pool_truncate_normalize(&bf16_bytes(&vals), 1, 8, 8, false);
     assert_eq!(pooled.len(), 8);
     for (got, expected) in pooled.iter().zip(vals.iter()) {
         assert!(
@@ -650,8 +562,7 @@ fn test_mean_pool_multi_token_average_and_mrl_prefix_consistency() {
     let mut vals = Vec::with_capacity(seq_len * full_dim);
     for s in 0..seq_len {
         for d in 0..full_dim {
-            let v = ((s as f32 + 1.0) * 0.25) * (((d % 17) as f32) - 8.0) * 0.1;
-            vals.push(v);
+            vals.push(((s as f32 + 1.0) * 0.25) * (((d % 17) as f32) - 8.0) * 0.1);
         }
     }
     let bytes = bf16_bytes(&vals);
@@ -669,11 +580,7 @@ fn test_mean_pool_multi_token_average_and_mrl_prefix_consistency() {
         }
 
         let trunc_norm = mean_pool_truncate_normalize(&bytes, seq_len, full_dim, target_dim, true);
-        let norm: f32 = trunc_norm.iter().map(|x| x * x).sum::<f32>().sqrt();
-        assert!(
-            (norm - 1.0).abs() < 1e-5,
-            "MRL dim={target_dim} norm={norm}"
-        );
+        assert_unit_norm(&trunc_norm, 1e-5);
     }
 }
 
@@ -681,20 +588,20 @@ fn test_mean_pool_multi_token_average_and_mrl_prefix_consistency() {
 fn test_mean_pool_zero_seq_len_zero_target_dim_and_oversized_target_dim() {
     let bytes = bf16_bytes(&[1.0, 2.0, 3.0, 4.0]);
 
-    let z_seq = mean_pool_truncate_normalize(&bytes, 0, 4, 4, true);
-    assert_eq!(z_seq, vec![0.0_f32; 4]);
-
-    let z_dim = mean_pool_truncate_normalize(&bytes, 1, 4, 0, true);
-    assert!(z_dim.is_empty());
-
-    let clamped = mean_pool_truncate_normalize(&bytes, 1, 4, 99, false);
-    assert_eq!(clamped.len(), 4);
+    assert_eq!(
+        mean_pool_truncate_normalize(&bytes, 0, 4, 4, true),
+        vec![0.0_f32; 4]
+    );
+    assert!(mean_pool_truncate_normalize(&bytes, 1, 4, 0, true).is_empty());
+    assert_eq!(
+        mean_pool_truncate_normalize(&bytes, 1, 4, 99, false).len(),
+        4
+    );
 }
 
 #[test]
 fn test_mean_pool_all_zero_input_with_normalize_safe_guard_no_nan() {
-    let bytes = bf16_bytes(&[0.0; 16]);
-    let pooled = mean_pool_truncate_normalize(&bytes, 2, 8, 8, true);
+    let pooled = mean_pool_truncate_normalize(&bf16_bytes(&[0.0; 16]), 2, 8, 8, true);
     assert_eq!(pooled.len(), 8);
     assert!(pooled.iter().all(|&x| x == 0.0 && x.is_finite()));
 }
@@ -704,8 +611,7 @@ fn test_l2_normalize_inplace_unit_norm_idempotence_and_scaling_invariance() {
     let base = [3.0_f32, -4.0, 12.0, 0.0];
     let mut v1 = base;
     l2_normalize_inplace(&mut v1);
-    let norm: f32 = v1.iter().map(|x| x * x).sum::<f32>().sqrt();
-    assert!((norm - 1.0).abs() < 1e-6);
+    assert!((l2_norm(&v1) - 1.0).abs() < 1e-6);
 
     // Idempotence
     let mut v2 = v1;
@@ -715,13 +621,12 @@ fn test_l2_normalize_inplace_unit_norm_idempotence_and_scaling_invariance() {
     }
 
     // Positive scale invariance (1e-4 and 1e4)
-    let mut small: Vec<f32> = base.iter().map(|x| x * 1e-4).collect();
-    let mut large: Vec<f32> = base.iter().map(|x| x * 1e4).collect();
-    l2_normalize_inplace(&mut small);
-    l2_normalize_inplace(&mut large);
-    for i in 0..base.len() {
-        assert!((small[i] - v1[i]).abs() < 1e-5);
-        assert!((large[i] - v1[i]).abs() < 1e-5);
+    for scale in [1e-4_f32, 1e4] {
+        let mut scaled: Vec<f32> = base.iter().map(|x| x * scale).collect();
+        l2_normalize_inplace(&mut scaled);
+        for (a, b) in scaled.iter().zip(v1.iter()) {
+            assert!((a - b).abs() < 1e-5);
+        }
     }
 
     // Empty and below-epsilon guard (no NaN)
@@ -744,9 +649,7 @@ fn test_cosine_similarity_mathematical_properties() {
     assert!((cosine_similarity(&a, &b) - cosine_similarity(&b, &a)).abs() < 1e-6);
     assert!((cosine_similarity(&a, &b) - cosine_similarity(&a, &scaled_b)).abs() < 1e-6);
 
-    let orth_a = [1.0_f32, 0.0, -1.0, 0.0];
-    let orth_b = [0.0_f32, 1.0, 0.0, 1.0];
-    assert!(cosine_similarity(&orth_a, &orth_b).abs() < 1e-6);
+    assert!(cosine_similarity(&[1.0_f32, 0.0, -1.0, 0.0], &[0.0_f32, 1.0, 0.0, 1.0]).abs() < 1e-6);
 }
 
 #[test]
@@ -831,8 +734,8 @@ fn test_image_preprocess_data_uri_prefix_variants_and_whitespace() {
 #[test]
 fn test_image_preprocess_rgba_alpha_compositing_onto_opaque_white() {
     // Fully transparent black (0, 0, 0, 0) composites onto white (255, 255, 255) -> +1.0
-    let transp = encode_solid_rgba_png(32, 32, [0, 0, 0, 0]);
-    let prep_t = decode_and_prepare_image(&transp, 16, 2, 4).expect("transparent");
+    let prep_t = decode_and_prepare_image(&encode_solid_rgba_png(32, 32, [0, 0, 0, 0]), 16, 2, 4)
+        .expect("transparent");
     for &p in &prep_t.patches_bf16 {
         assert!(
             (p.to_f32() - 1.0).abs() < 0.02,
@@ -842,8 +745,8 @@ fn test_image_preprocess_rgba_alpha_compositing_onto_opaque_white() {
     }
 
     // Opaque black (0, 0, 0, 255) -> -1.0
-    let opaque = encode_solid_rgba_png(32, 32, [0, 0, 0, 255]);
-    let prep_o = decode_and_prepare_image(&opaque, 16, 2, 4).expect("opaque");
+    let prep_o = decode_and_prepare_image(&encode_solid_rgba_png(32, 32, [0, 0, 0, 255]), 16, 2, 4)
+        .expect("opaque");
     for &p in &prep_o.patches_bf16 {
         assert!(
             (p.to_f32() + 1.0).abs() < 0.02,
@@ -853,8 +756,8 @@ fn test_image_preprocess_rgba_alpha_compositing_onto_opaque_white() {
     }
 
     // Half-alpha black (0, 0, 0, 128) composites onto white -> ~mid-gray (~0.0)
-    let half = encode_solid_rgba_png(32, 32, [0, 0, 0, 128]);
-    let prep_h = decode_and_prepare_image(&half, 16, 2, 4).expect("half alpha");
+    let prep_h = decode_and_prepare_image(&encode_solid_rgba_png(32, 32, [0, 0, 0, 128]), 16, 2, 4)
+        .expect("half alpha");
     let mean: f32 = prep_h.patches_bf16.iter().map(|v| v.to_f32()).sum::<f32>()
         / prep_h.patches_bf16.len() as f32;
     assert!(mean.abs() < 0.08, "expected mid-gray near 0.0, got {mean}");
@@ -862,7 +765,9 @@ fn test_image_preprocess_rgba_alpha_compositing_onto_opaque_white() {
 
 #[test]
 fn test_image_preprocess_resized_size_and_soft_tokens_aspect_ratios() {
-    let cases = [
+    let (patch_size, pool, max_soft) = (16, 3, 280);
+    let side = patch_size * pool;
+    for (w, h) in [
         (1000, 1000),
         (1920, 1080),
         (1080, 1920),
@@ -871,12 +776,7 @@ fn test_image_preprocess_resized_size_and_soft_tokens_aspect_ratios() {
         (8, 8),
         (1, 500),
         (500, 1),
-    ];
-    let patch_size = 16;
-    let pool = 3;
-    let side = patch_size * pool;
-    let max_soft = 280;
-    for (w, h) in cases {
+    ] {
         let (tw, th) = resized_size(w, h, patch_size, pool, max_soft);
         assert!(
             tw >= side && tw.is_multiple_of(side),
@@ -919,21 +819,17 @@ fn test_image_preprocess_different_pixel_colors_produce_distinct_patches() {
 
 #[test]
 fn test_image_preprocess_rejects_invalid_base64_and_corrupt_bytes() {
-    assert!(matches!(
-        decode_and_prepare_image("!!!not-base64!!!", 16, 3, 280),
-        Err(Gemma4Error::InvalidRequest(_))
-    ));
-    let garbage = BASE64_STANDARD.encode(b"this is definitely not an image header");
-    assert!(matches!(
-        decode_and_prepare_image(&garbage, 16, 3, 280),
-        Err(Gemma4Error::InvalidRequest(_))
-    ));
-    // Truncated PNG signature only
-    let trunc = BASE64_STANDARD.encode([0x89_u8, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
-    assert!(matches!(
-        decode_and_prepare_image(&trunc, 16, 3, 280),
-        Err(Gemma4Error::InvalidRequest(_))
-    ));
+    let payloads = [
+        "!!!not-base64!!!".to_owned(),
+        BASE64_STANDARD.encode(b"this is definitely not an image header"),
+        BASE64_STANDARD.encode([0x89_u8, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]),
+    ];
+    for p in &payloads {
+        assert!(matches!(
+            decode_and_prepare_image(p, 16, 3, 280),
+            Err(Gemma4Error::InvalidRequest(_))
+        ));
+    }
 }
 
 #[test]
@@ -957,35 +853,10 @@ fn test_image_preprocess_rejects_oversized_base64_payload() {
     );
 }
 
-fn craft_png_header_only(w: u32, h: u32) -> Vec<u8> {
-    let mut png = Vec::new();
-    png.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
-    let mut ihdr = Vec::new();
-    ihdr.extend_from_slice(b"IHDR");
-    ihdr.extend_from_slice(&w.to_be_bytes());
-    ihdr.extend_from_slice(&h.to_be_bytes());
-    ihdr.extend_from_slice(&[8, 2, 0, 0, 0]); // 8-bit RGB
-    png.extend_from_slice(&13_u32.to_be_bytes());
-    png.extend_from_slice(&ihdr);
-    png.extend_from_slice(&crc32_ieee(&ihdr).to_be_bytes());
-
-    // Minimal IDAT + IEND chunks so `PngDecoder::new` parses dimensions without allocating pixels.
-    let idat = b"IDAT";
-    png.extend_from_slice(&0_u32.to_be_bytes());
-    png.extend_from_slice(idat);
-    png.extend_from_slice(&crc32_ieee(idat).to_be_bytes());
-
-    let iend = b"IEND";
-    png.extend_from_slice(&0_u32.to_be_bytes());
-    png.extend_from_slice(iend);
-    png.extend_from_slice(&crc32_ieee(iend).to_be_bytes());
-    png
-}
-
 #[test]
 fn test_image_preprocess_rejects_extreme_dimensions_above_max_pixels() {
     // 5000x5000 exceeds MAX_IMAGE_PIXELS (4096*4096 = 16_777_216)
-    let b64_px = BASE64_STANDARD.encode(craft_png_header_only(5000, 5000));
+    let b64_px = BASE64_STANDARD.encode(craft_png_header(5000, 5000, true));
     let err_px =
         decode_and_prepare_image(&b64_px, 16, 3, 280).expect_err("5000x5000 bomb rejected");
     assert!(
@@ -994,28 +865,13 @@ fn test_image_preprocess_rejects_extreme_dimensions_above_max_pixels() {
     );
 
     // 20000x1 exceeds MAX_IMAGE_SIDE (16384)
-    let b64_side = BASE64_STANDARD.encode(craft_png_header_only(20_000, 1));
+    let b64_side = BASE64_STANDARD.encode(craft_png_header(20_000, 1, true));
     let err_side =
         decode_and_prepare_image(&b64_side, 16, 3, 280).expect_err("20000x1 side limit rejected");
     assert!(
         matches!(err_side, Gemma4Error::InvalidRequest(ref m) if m.contains("side") || m.contains("limit")),
         "unexpected error: {err_side:?}"
     );
-}
-
-fn crc32_ieee(data: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFF_u32;
-    for &b in data {
-        crc ^= u32::from(b);
-        for _ in 0..8 {
-            if (crc & 1) != 0 {
-                crc = (crc >> 1) ^ 0xEDB8_8320;
-            } else {
-                crc >>= 1;
-            }
-        }
-    }
-    !crc
 }
 
 // ===========================================================================
@@ -1025,488 +881,23 @@ fn crc32_ieee(data: &[u8]) -> u32 {
 
 #[cfg(all(target_os = "macos", not(feature = "cuda")))]
 mod metal_e2e {
-    use std::{collections::BTreeMap, path::Path, sync::Arc};
+    use std::sync::Arc;
 
-    use half::bf16;
     use image::ImageFormat;
-    use safetensors::{Dtype, tensor::TensorView};
-    use serde_json::json;
+    use safetensors::tensor::TensorView;
     use tensa_embedding_gemma2::{
-        EmbedInput, EmbedLoadOptions, EmbedOptions, EmbedPart, EmbeddingGemma2Error,
-        EmbeddingGemma2Model, MAX_SEQ_LEN, cosine_similarity,
+        EmbedInput, EmbedLoadOptions, EmbedOptions, EmbeddingGemma2Error, EmbeddingGemma2Model,
+        MAX_SEQ_LEN, cosine_similarity,
     };
-    use tensa_metal::MetalContext;
 
-    use super::{encode_solid_rgb_image, encode_solid_rgba_png};
-
-    const VOCAB_SIZE: usize = 64;
-    const HIDDEN_SIZE: usize = 128;
-    const EMBED_DIM: usize = 256;
-    const INTER_SIZE: usize = 256;
-    const SL_HEAD_DIM: usize = 128;
-    const FL_HEAD_DIM: usize = 256;
-    const N_HEADS: usize = 2;
-    const SL_KV_HEADS: usize = 2;
-    const FL_KV_HEADS: usize = 1;
-    const BOI_ID: u32 = 50;
-    const IMG_ID: u32 = 51;
-    const EOI_ID: u32 = 52;
-
-    const VIS_HIDDEN: usize = 128;
-    const VIS_INTER: usize = 256;
-    const VIS_HEADS: usize = 2;
-    const VIS_HEAD_DIM: usize = 64;
-    const VIS_PATCH: usize = 16;
-    const VIS_POOL: usize = 2;
-    const VIS_POS_LEN: usize = 64;
-
-    #[derive(Clone, Copy)]
-    struct SyntheticSpec {
-        ple_dim: usize,
-        with_vision: bool,
-        unprefixed_text: bool,
-        layer_scalar: Option<f32>,
-    }
-
-    impl Default for SyntheticSpec {
-        fn default() -> Self {
-            Self {
-                ple_dim: 64,
-                with_vision: false,
-                unprefixed_text: false,
-                layer_scalar: None,
-            }
-        }
-    }
-
-    fn det_bf16_tensor(seed: u64, len: usize, scale: f32) -> Vec<u8> {
-        let mut x = seed ^ 0x9E37_79B9_7F4A_7C15;
-        let mut out = Vec::with_capacity(len * 2);
-        for _ in 0..len {
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            let u = ((x >> 40) as f32) / ((1_u32 << 24) as f32) * 2.0 - 1.0;
-            out.extend_from_slice(&bf16::from_f32(u * scale).to_le_bytes());
-        }
-        out
-    }
-
-    fn const_bf16_tensor(val: f32, len: usize) -> Vec<u8> {
-        let bits = bf16::from_f32(val).to_le_bytes();
-        let mut out = Vec::with_capacity(len * 2);
-        for _ in 0..len {
-            out.extend_from_slice(&bits);
-        }
-        out
-    }
-
-    fn build_synthetic_tokenizer_json() -> String {
-        let mut vocab = serde_json::Map::new();
-        let base_tokens = [
-            "<pad>",
-            "<eos>",
-            "<bos>",
-            "<unk>",
-            "hello",
-            "world",
-            "apple",
-            "orange",
-            "costco",
-            "receipt",
-            "milk",
-            "blood",
-            "pressure",
-            "task:",
-            "search",
-            "result",
-            "|",
-            "query:",
-            "title:",
-            "none",
-            "text:",
-            "cat",
-            "dog",
-            "rust",
-            "metal",
-            "gpu",
-            "kernel",
-            "matrix",
-            "vector",
-            "alpha",
-            "beta",
-            "gamma",
-            "delta",
-            "invoice",
-            "report",
-            "paper",
-            "red",
-            "blue",
-            "image",
-            "photo",
-            "你好",
-            "世界",
-            "测试",
-            "小票",
-            "牛奶",
-            "苹果",
-            "one",
-            "two",
-            "three",
-            "four",
-            "<|image>",
-            "<|image|>",
-            "<image|>",
-        ];
-        for (i, tok) in base_tokens.iter().enumerate() {
-            vocab.insert((*tok).to_owned(), json!(i));
-        }
-        for i in base_tokens.len()..VOCAB_SIZE {
-            vocab.insert(format!("tok_{i}"), json!(i));
-        }
-        json!({
-            "version": "1.0",
-            "truncation": null,
-            "padding": null,
-            "added_tokens": [
-                {"id": 0, "content": "<pad>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
-                {"id": 1, "content": "<eos>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
-                {"id": 2, "content": "<bos>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}
-            ],
-            "normalizer": null,
-            "pre_tokenizer": { "type": "WhitespaceSplit" },
-            "post_processor": {
-                "type": "TemplateProcessing",
-                "single": [
-                    { "SpecialToken": { "id": "<bos>", "type_id": 0 } },
-                    { "Sequence": { "id": "A", "type_id": 0 } },
-                    { "SpecialToken": { "id": "<eos>", "type_id": 0 } }
-                ],
-                "pair": [
-                    { "SpecialToken": { "id": "<bos>", "type_id": 0 } },
-                    { "Sequence": { "id": "A", "type_id": 0 } },
-                    { "SpecialToken": { "id": "<eos>", "type_id": 0 } }
-                ],
-                "special_tokens": {
-                    "<bos>": { "id": "<bos>", "ids": [2], "tokens": ["<bos>"] },
-                    "<eos>": { "id": "<eos>", "ids": [1], "tokens": ["<eos>"] }
-                }
-            },
-            "decoder": null,
-            "model": {
-                "type": "WordLevel",
-                "vocab": vocab,
-                "unk_token": "<unk>"
-            }
-        })
-        .to_string()
-    }
-
-    fn write_synthetic_checkpoint(dir: &Path, spec: SyntheticSpec) {
-        let mut cfg = json!({
-            "model_type": "embedding_gemma2",
-            "boi_token_id": BOI_ID,
-            "image_token_id": IMG_ID,
-            "eoi_token_id": EOI_ID,
-            "vision_soft_tokens_per_image": 16,
-            "text_config": {
-                "model_type": "embedding_gemma2_text",
-                "hidden_size": HIDDEN_SIZE,
-                "embedding_dim": EMBED_DIM,
-                "intermediate_size": INTER_SIZE,
-                "num_hidden_layers": 2,
-                "num_attention_heads": N_HEADS,
-                "num_key_value_heads": SL_KV_HEADS,
-                "head_dim": SL_HEAD_DIM,
-                "hidden_size_per_layer_input": spec.ple_dim,
-                "sliding_window": 4,
-                "vocab_size": VOCAB_SIZE,
-                "max_position_embeddings": 8192,
-                "rms_norm_eps": 1e-6,
-                "pad_token_id": 0,
-                "bos_token_id": 2,
-                "eos_token_id": 1,
-                "layer_types": ["sliding_attention", "full_attention"],
-                "per_layer_config": {
-                    "01": { "head_dim": FL_HEAD_DIM, "num_key_value_heads": FL_KV_HEADS }
-                }
-            }
-        });
-        if spec.with_vision {
-            cfg["vision_config"] = json!({
-                "hidden_size": VIS_HIDDEN,
-                "intermediate_size": VIS_INTER,
-                "num_hidden_layers": 1,
-                "num_attention_heads": VIS_HEADS,
-                "num_key_value_heads": VIS_HEADS,
-                "head_dim": VIS_HEAD_DIM,
-                "patch_size": VIS_PATCH,
-                "pooling_kernel_size": VIS_POOL,
-                "position_embedding_size": VIS_POS_LEN,
-                "default_output_length": 16,
-                "rms_norm_eps": 1e-6,
-                "use_clipped_linears": false,
-                "standardize": false
-            });
-        }
-        std::fs::write(dir.join("config.json"), cfg.to_string()).expect("write config.json");
-        std::fs::write(dir.join("tokenizer.json"), build_synthetic_tokenizer_json())
-            .expect("write tokenizer.json");
-
-        let pfx = if spec.unprefixed_text {
-            "language_model"
-        } else {
-            "model.language_model"
-        };
-        let ple_alloc = spec.ple_dim.max(1);
-        let mut storage: BTreeMap<String, (Vec<usize>, Vec<u8>)> = BTreeMap::new();
-        let mut add = |name: String, shape: Vec<usize>, data: Vec<u8>| {
-            storage.insert(name, (shape, data));
-        };
-
-        add(
-            format!("{pfx}.embed_tokens.weight"),
-            vec![VOCAB_SIZE, HIDDEN_SIZE],
-            det_bf16_tensor(101, VOCAB_SIZE * HIDDEN_SIZE, 0.15),
-        );
-        add(
-            format!("{pfx}.ple.per_layer_model_projection.weight"),
-            vec![2 * ple_alloc, HIDDEN_SIZE],
-            det_bf16_tensor(102, 2 * ple_alloc * HIDDEN_SIZE, 0.08),
-        );
-        add(
-            format!("{pfx}.ple.per_layer_projection_norm.weight"),
-            vec![ple_alloc],
-            const_bf16_tensor(1.0, ple_alloc),
-        );
-        add(
-            format!("{pfx}.norm.weight"),
-            vec![HIDDEN_SIZE],
-            const_bf16_tensor(1.0, HIDDEN_SIZE),
-        );
-        add(
-            format!("{pfx}.embedding_projection.weight"),
-            vec![EMBED_DIM, HIDDEN_SIZE],
-            det_bf16_tensor(103, EMBED_DIM * HIDDEN_SIZE, 0.08),
-        );
-
-        for l in 0..2 {
-            let lp = format!("{pfx}.layers.{l}");
-            let (hd, kvh) = if l == 0 {
-                (SL_HEAD_DIM, SL_KV_HEADS)
-            } else {
-                (FL_HEAD_DIM, FL_KV_HEADS)
-            };
-            let q_dim = N_HEADS * hd;
-            let kv_dim = kvh * hd;
-            let base_seed = 200 + (l as u64) * 50;
-
-            add(
-                format!("{lp}.input_layernorm.weight"),
-                vec![HIDDEN_SIZE],
-                const_bf16_tensor(1.0, HIDDEN_SIZE),
-            );
-            add(
-                format!("{lp}.self_attn.q_proj.weight"),
-                vec![q_dim, HIDDEN_SIZE],
-                det_bf16_tensor(base_seed + 1, q_dim * HIDDEN_SIZE, 0.05),
-            );
-            add(
-                format!("{lp}.self_attn.k_proj.weight"),
-                vec![kv_dim, HIDDEN_SIZE],
-                det_bf16_tensor(base_seed + 2, kv_dim * HIDDEN_SIZE, 0.05),
-            );
-            add(
-                format!("{lp}.self_attn.v_proj.weight"),
-                vec![kv_dim, HIDDEN_SIZE],
-                det_bf16_tensor(base_seed + 3, kv_dim * HIDDEN_SIZE, 0.05),
-            );
-            add(
-                format!("{lp}.self_attn.o_proj.weight"),
-                vec![HIDDEN_SIZE, q_dim],
-                det_bf16_tensor(base_seed + 4, HIDDEN_SIZE * q_dim, 0.05),
-            );
-            add(
-                format!("{lp}.self_attn.q_norm.weight"),
-                vec![hd],
-                const_bf16_tensor(1.0, hd),
-            );
-            add(
-                format!("{lp}.self_attn.k_norm.weight"),
-                vec![hd],
-                const_bf16_tensor(1.0, hd),
-            );
-            add(
-                format!("{lp}.post_attention_layernorm.weight"),
-                vec![HIDDEN_SIZE],
-                const_bf16_tensor(1.0, HIDDEN_SIZE),
-            );
-            add(
-                format!("{lp}.pre_feedforward_layernorm.weight"),
-                vec![HIDDEN_SIZE],
-                const_bf16_tensor(1.0, HIDDEN_SIZE),
-            );
-            add(
-                format!("{lp}.mlp.gate_proj.weight"),
-                vec![INTER_SIZE, HIDDEN_SIZE],
-                det_bf16_tensor(base_seed + 5, INTER_SIZE * HIDDEN_SIZE, 0.05),
-            );
-            add(
-                format!("{lp}.mlp.up_proj.weight"),
-                vec![INTER_SIZE, HIDDEN_SIZE],
-                det_bf16_tensor(base_seed + 6, INTER_SIZE * HIDDEN_SIZE, 0.05),
-            );
-            add(
-                format!("{lp}.mlp.down_proj.weight"),
-                vec![HIDDEN_SIZE, INTER_SIZE],
-                det_bf16_tensor(base_seed + 7, HIDDEN_SIZE * INTER_SIZE, 0.05),
-            );
-            add(
-                format!("{lp}.post_feedforward_layernorm.weight"),
-                vec![HIDDEN_SIZE],
-                const_bf16_tensor(1.0, HIDDEN_SIZE),
-            );
-            add(
-                format!("{lp}.ple_block.per_layer_input_gate.weight"),
-                vec![ple_alloc, HIDDEN_SIZE],
-                det_bf16_tensor(base_seed + 8, ple_alloc * HIDDEN_SIZE, 0.05),
-            );
-            add(
-                format!("{lp}.ple_block.per_layer_projection.weight"),
-                vec![HIDDEN_SIZE, ple_alloc],
-                det_bf16_tensor(base_seed + 9, HIDDEN_SIZE * ple_alloc, 0.05),
-            );
-            add(
-                format!("{lp}.ple_block.post_per_layer_input_norm.weight"),
-                vec![HIDDEN_SIZE],
-                const_bf16_tensor(1.0, HIDDEN_SIZE),
-            );
-            if let Some(sc) = spec.layer_scalar {
-                add(
-                    format!("{lp}.layer_scalar"),
-                    vec![1],
-                    const_bf16_tensor(sc, 1),
-                );
-            }
-        }
-
-        if spec.with_vision {
-            let vpfx = "model.vision_tower";
-            let patch_dim = VIS_PATCH * VIS_PATCH * 3;
-            let vq_dim = VIS_HEADS * VIS_HEAD_DIM;
-            add(
-                format!("{vpfx}.patch_embedder.input_proj.weight"),
-                vec![VIS_HIDDEN, patch_dim],
-                det_bf16_tensor(501, VIS_HIDDEN * patch_dim, 0.05),
-            );
-            add(
-                format!("{vpfx}.patch_embedder.position_embedding_table"),
-                vec![2, VIS_POS_LEN, VIS_HIDDEN],
-                det_bf16_tensor(502, 2 * VIS_POS_LEN * VIS_HIDDEN, 0.02),
-            );
-            add(
-                "model.embed_vision.embedding_projection.weight".to_owned(),
-                vec![HIDDEN_SIZE, VIS_HIDDEN],
-                det_bf16_tensor(503, HIDDEN_SIZE * VIS_HIDDEN, 0.08),
-            );
-            let lp = format!("{vpfx}.encoder.layers.0");
-            add(
-                format!("{lp}.input_layernorm.weight"),
-                vec![VIS_HIDDEN],
-                const_bf16_tensor(1.0, VIS_HIDDEN),
-            );
-            add(
-                format!("{lp}.self_attn.q_proj.weight"),
-                vec![vq_dim, VIS_HIDDEN],
-                det_bf16_tensor(511, vq_dim * VIS_HIDDEN, 0.05),
-            );
-            add(
-                format!("{lp}.self_attn.k_proj.weight"),
-                vec![vq_dim, VIS_HIDDEN],
-                det_bf16_tensor(512, vq_dim * VIS_HIDDEN, 0.05),
-            );
-            add(
-                format!("{lp}.self_attn.v_proj.weight"),
-                vec![vq_dim, VIS_HIDDEN],
-                det_bf16_tensor(513, vq_dim * VIS_HIDDEN, 0.05),
-            );
-            add(
-                format!("{lp}.self_attn.o_proj.weight"),
-                vec![VIS_HIDDEN, vq_dim],
-                det_bf16_tensor(514, VIS_HIDDEN * vq_dim, 0.05),
-            );
-            add(
-                format!("{lp}.self_attn.q_norm.weight"),
-                vec![VIS_HEAD_DIM],
-                const_bf16_tensor(1.0, VIS_HEAD_DIM),
-            );
-            add(
-                format!("{lp}.self_attn.k_norm.weight"),
-                vec![VIS_HEAD_DIM],
-                const_bf16_tensor(1.0, VIS_HEAD_DIM),
-            );
-            add(
-                format!("{lp}.post_attention_layernorm.weight"),
-                vec![VIS_HIDDEN],
-                const_bf16_tensor(1.0, VIS_HIDDEN),
-            );
-            add(
-                format!("{lp}.pre_feedforward_layernorm.weight"),
-                vec![VIS_HIDDEN],
-                const_bf16_tensor(1.0, VIS_HIDDEN),
-            );
-            add(
-                format!("{lp}.mlp.gate_proj.weight"),
-                vec![VIS_INTER, VIS_HIDDEN],
-                det_bf16_tensor(515, VIS_INTER * VIS_HIDDEN, 0.05),
-            );
-            add(
-                format!("{lp}.mlp.up_proj.weight"),
-                vec![VIS_INTER, VIS_HIDDEN],
-                det_bf16_tensor(516, VIS_INTER * VIS_HIDDEN, 0.05),
-            );
-            add(
-                format!("{lp}.mlp.down_proj.weight"),
-                vec![VIS_HIDDEN, VIS_INTER],
-                det_bf16_tensor(517, VIS_HIDDEN * VIS_INTER, 0.05),
-            );
-            add(
-                format!("{lp}.post_feedforward_layernorm.weight"),
-                vec![VIS_HIDDEN],
-                const_bf16_tensor(1.0, VIS_HIDDEN),
-            );
-        }
-
-        let views: Vec<(String, TensorView<'_>)> = storage
-            .iter()
-            .map(|(k, (shape, data))| {
-                let tv = TensorView::new(Dtype::BF16, shape.clone(), data.as_slice())
-                    .expect("tensor view");
-                (k.clone(), tv)
-            })
-            .collect();
-        let bytes = safetensors::serialize(views, None).expect("serialize safetensors");
-        std::fs::write(dir.join("model.safetensors"), bytes).expect("write model.safetensors");
-    }
-
-    fn load_synthetic_model(
-        spec: SyntheticSpec,
-        load_vision: bool,
-    ) -> (EmbeddingGemma2Model<MetalContext>, tempfile::TempDir) {
-        let dir = tempfile::tempdir().expect("tempdir");
-        write_synthetic_checkpoint(dir.path(), spec);
-        let dev = Arc::new(MetalContext::new().expect("metal context"));
-        let mut opts = EmbedLoadOptions::default();
-        opts.load_vision = load_vision;
-        let model = EmbeddingGemma2Model::load(dev, dir.path(), opts).expect("load model");
-        (model, dir)
-    }
-
-    fn assert_unit_finite(v: &[f32]) {
-        assert!(v.iter().all(|x| x.is_finite()), "non-finite embedding");
-        let norm: f32 = v.iter().map(|x| x * x).sum::<f32>().sqrt();
-        assert!((norm - 1.0).abs() < 1e-4, "expected unit norm, got {norm}");
-    }
+    use super::common::{
+        assert_unit_finite,
+        ckpt::{EMBED_DIM, SyntheticSpec, VOCAB_SIZE, write_synthetic_checkpoint},
+        image::{encode_solid_rgb_image, encode_solid_rgba_png},
+        img_part, max_abs_diff,
+        metal::{assert_batch_matches_singles, load_synthetic_model, shared_metal},
+        mm, mm_img, opts_dim, opts_task, txt, txt_part,
+    };
 
     #[test]
     fn test_gpu_load_synthetic_text_only_checkpoint_and_inspect_metadata() {
@@ -1522,7 +913,7 @@ mod metal_e2e {
 
     #[test]
     fn test_gpu_load_rejects_missing_tokenizer_corrupt_safetensors_and_missing_tensor() {
-        let dev = Arc::new(MetalContext::new().expect("metal"));
+        let dev = shared_metal();
 
         // 1. Missing tokenizer.json
         let d1 = tempfile::tempdir().expect("tempdir");
@@ -1565,10 +956,7 @@ mod metal_e2e {
     fn test_gpu_embed_single_text_unit_norm_and_finite() {
         let (model, _dir) = load_synthetic_model(SyntheticSpec::default(), false);
         let out = model
-            .embed_batch(
-                &[EmbedInput::Text("hello world apple".to_owned())],
-                &EmbedOptions::default(),
-            )
+            .embed_batch(&[txt("hello world apple")], &EmbedOptions::default())
             .expect("embed");
         assert_eq!(out.dimensions, EMBED_DIM);
         assert_eq!(out.embeddings.len(), 1);
@@ -1580,19 +968,15 @@ mod metal_e2e {
     #[test]
     fn test_gpu_embed_deterministic_across_repeated_calls() {
         let (model, _dir) = load_synthetic_model(SyntheticSpec::default(), false);
-        let inp = [EmbedInput::Text("costco receipt milk".to_owned())];
+        let inp = [txt("costco receipt milk")];
         let a = model
             .embed_batch(&inp, &EmbedOptions::default())
             .expect("a");
         let b = model
             .embed_batch(&inp, &EmbedOptions::default())
             .expect("b");
-        let max_diff = a.embeddings[0]
-            .iter()
-            .zip(b.embeddings[0].iter())
-            .map(|(x, y)| (x - y).abs())
-            .fold(0.0_f32, f32::max);
-        assert!(max_diff < 1e-5, "non-deterministic diff={max_diff}");
+        let diff = max_abs_diff(&a.embeddings[0], &b.embeddings[0]);
+        assert!(diff < 1e-5, "non-deterministic diff={diff}");
         assert!((cosine_similarity(&a.embeddings[0], &b.embeddings[0]) - 1.0).abs() < 1e-5);
     }
 
@@ -1602,9 +986,9 @@ mod metal_e2e {
         let out = model
             .embed_batch(
                 &[
-                    EmbedInput::Text("rust metal gpu kernel".to_owned()),
-                    EmbedInput::Text("rust metal gpu kernel".to_owned()),
-                    EmbedInput::Text("apple milk costco receipt".to_owned()),
+                    txt("rust metal gpu kernel"),
+                    txt("rust metal gpu kernel"),
+                    txt("apple milk costco receipt"),
                 ],
                 &EmbedOptions::default(),
             )
@@ -1622,78 +1006,39 @@ mod metal_e2e {
     fn test_gpu_embed_single_vs_batch_parity_and_token_accounting() {
         let (model, _dir) = load_synthetic_model(SyntheticSpec::default(), false);
         let items = [
-            EmbedInput::Text("alpha beta".to_owned()),
-            EmbedInput::Text("gamma delta matrix vector".to_owned()),
-            EmbedInput::Text("one".to_owned()),
+            txt("alpha beta"),
+            txt("gamma delta matrix vector"),
+            txt("one"),
         ];
-        let batch = model
-            .embed_batch(&items, &EmbedOptions::default())
-            .expect("batch");
-        assert_eq!(batch.embeddings.len(), 3);
-
-        let mut sum_tokens = 0_usize;
-        for (idx, item) in items.iter().enumerate() {
-            let single = model
-                .embed_batch(std::slice::from_ref(item), &EmbedOptions::default())
-                .expect("single");
-            sum_tokens += single.prompt_tokens;
-            let max_diff = batch.embeddings[idx]
-                .iter()
-                .zip(single.embeddings[0].iter())
-                .map(|(a, b)| (a - b).abs())
-                .fold(0.0_f32, f32::max);
-            assert!(max_diff < 1e-5, "item {idx} max_diff={max_diff}");
-        }
-        assert_eq!(batch.prompt_tokens, sum_tokens);
+        assert_batch_matches_singles(&model, &items, &EmbedOptions::default(), None, 1e-5, None)
+            .expect("single vs batch parity");
     }
 
     #[test]
     fn test_gpu_embed_mrl_truncation_dimensions_and_unnormalized_prefix_exactness() {
         let (model, _dir) = load_synthetic_model(SyntheticSpec::default(), false);
-        let inp = [EmbedInput::Text("matrix vector gpu".to_owned())];
+        let inp = [txt("matrix vector gpu")];
         let full_raw = model
             .embed_batch(
                 &inp,
                 &EmbedOptions {
-                    dimensions: None,
                     normalize: false,
-                    task: None,
-                    title: None,
+                    ..EmbedOptions::default()
                 },
             )
             .expect("full raw");
 
         for dim in [256_usize, 128, 64, 32, 1] {
             let trunc_raw = model
-                .embed_batch(
-                    &inp,
-                    &EmbedOptions {
-                        dimensions: Some(dim),
-                        normalize: false,
-                        task: None,
-                        title: None,
-                    },
-                )
+                .embed_batch(&inp, &opts_dim(dim, false))
                 .expect("trunc raw");
             assert_eq!(trunc_raw.dimensions, dim);
             assert_eq!(trunc_raw.embeddings[0].len(), dim);
-            let max_diff = trunc_raw.embeddings[0]
-                .iter()
-                .zip(full_raw.embeddings[0].iter().take(dim))
-                .map(|(a, b)| (a - b).abs())
-                .fold(0.0_f32, f32::max);
-            assert!(max_diff < 1e-5, "dim={dim} prefix diff={max_diff}");
+            let diff = max_abs_diff(&trunc_raw.embeddings[0], &full_raw.embeddings[0][..dim]);
+            assert!(diff < 1e-5, "dim={dim} prefix diff={diff}");
 
             let trunc_norm = model
-                .embed_batch(
-                    &inp,
-                    &EmbedOptions {
-                        dimensions: Some(dim),
-                        normalize: true,
-                        task: None,
-                        title: None,
-                    },
-                )
+                .embed_batch(&inp, &opts_dim(dim, true))
                 .expect("trunc norm");
             assert_unit_finite(&trunc_norm.embeddings[0]);
         }
@@ -1706,53 +1051,26 @@ mod metal_e2e {
             model.embed_batch(&[], &EmbedOptions::default()),
             Err(EmbeddingGemma2Error::InvalidInput(_))
         ));
-        assert!(matches!(
-            model.embed_batch(
-                &[EmbedInput::Text("hello".to_owned())],
-                &EmbedOptions {
-                    dimensions: Some(0),
-                    ..EmbedOptions::default()
-                }
-            ),
-            Err(EmbeddingGemma2Error::InvalidInput(_))
-        ));
-        assert!(matches!(
-            model.embed_batch(
-                &[EmbedInput::Text("hello".to_owned())],
-                &EmbedOptions {
-                    dimensions: Some(EMBED_DIM + 1),
-                    ..EmbedOptions::default()
-                }
-            ),
-            Err(EmbeddingGemma2Error::InvalidInput(_))
-        ));
+        for bad_dim in [0, EMBED_DIM + 1] {
+            assert!(matches!(
+                model.embed_batch(&[txt("hello")], &opts_dim(bad_dim, true)),
+                Err(EmbeddingGemma2Error::InvalidInput(_))
+            ));
+        }
     }
 
     #[test]
     fn test_gpu_embed_task_prompt_and_title_affect_embedding_and_unknown_task_errors() {
         let (model, _dir) = load_synthetic_model(SyntheticSpec::default(), false);
-        let inp = [EmbedInput::Text("apple milk".to_owned())];
+        let inp = [txt("apple milk")];
         let plain = model
             .embed_batch(&inp, &EmbedOptions::default())
             .expect("plain");
         let query = model
-            .embed_batch(
-                &inp,
-                &EmbedOptions {
-                    task: Some("query".to_owned()),
-                    ..EmbedOptions::default()
-                },
-            )
+            .embed_batch(&inp, &opts_task(Some("query"), None))
             .expect("query");
         let doc = model
-            .embed_batch(
-                &inp,
-                &EmbedOptions {
-                    task: Some("document".to_owned()),
-                    title: Some("invoice".to_owned()),
-                    ..EmbedOptions::default()
-                },
-            )
+            .embed_batch(&inp, &opts_task(Some("document"), Some("invoice")))
             .expect("doc");
 
         assert!(query.prompt_tokens > plain.prompt_tokens);
@@ -1761,13 +1079,7 @@ mod metal_e2e {
         assert!(cosine_similarity(&query.embeddings[0], &doc.embeddings[0]) < 0.9999);
 
         let err = model
-            .embed_batch(
-                &inp,
-                &EmbedOptions {
-                    task: Some("nonexistent_task".to_owned()),
-                    ..EmbedOptions::default()
-                },
-            )
+            .embed_batch(&inp, &opts_task(Some("nonexistent_task"), None))
             .expect_err("unknown task");
         assert!(matches!(err, EmbeddingGemma2Error::InvalidInput(_)));
     }
@@ -1775,36 +1087,19 @@ mod metal_e2e {
     #[test]
     fn test_gpu_embed_pretokenized_input_validation_and_execution() {
         let (model, _dir) = load_synthetic_model(SyntheticSpec::default(), false);
+        let opts = EmbedOptions::default();
         let out = model
-            .embed_batch(
-                &[EmbedInput::Tokens(vec![2, 4, 5, 6, 1])],
-                &EmbedOptions::default(),
-            )
+            .embed_batch(&[EmbedInput::Tokens(vec![2, 4, 5, 6, 1])], &opts)
             .expect("valid tokens");
         assert_eq!(out.prompt_tokens, 5);
         assert_unit_finite(&out.embeddings[0]);
 
-        // Empty tokens rejected
-        assert!(matches!(
-            model.embed_batch(&[EmbedInput::Tokens(vec![])], &EmbedOptions::default()),
-            Err(EmbeddingGemma2Error::InvalidInput(_))
-        ));
-        // Out-of-vocab token rejected
-        assert!(matches!(
-            model.embed_batch(
-                &[EmbedInput::Tokens(vec![2, VOCAB_SIZE as u32])],
-                &EmbedOptions::default()
-            ),
-            Err(EmbeddingGemma2Error::InvalidInput(_))
-        ));
-        // Exceeding MAX_SEQ_LEN rejected
-        assert!(matches!(
-            model.embed_batch(
-                &[EmbedInput::Tokens(vec![2; MAX_SEQ_LEN + 1])],
-                &EmbedOptions::default()
-            ),
-            Err(EmbeddingGemma2Error::InvalidInput(_))
-        ));
+        for bad in [vec![], vec![2, VOCAB_SIZE as u32], vec![2; MAX_SEQ_LEN + 1]] {
+            assert!(matches!(
+                model.embed_batch(&[EmbedInput::Tokens(bad)], &opts),
+                Err(EmbeddingGemma2Error::InvalidInput(_))
+            ));
+        }
     }
 
     #[test]
@@ -1812,11 +1107,7 @@ mod metal_e2e {
         let (model, _dir) = load_synthetic_model(SyntheticSpec::default(), false);
         let out = model
             .embed_batch(
-                &[
-                    EmbedInput::Text(String::new()),
-                    EmbedInput::Text("   ".to_owned()),
-                    EmbedInput::Text("你好 世界 小票 牛奶".to_owned()),
-                ],
+                &[txt(""), txt("   "), txt("你好 世界 小票 牛奶")],
                 &EmbedOptions::default(),
             )
             .expect("empty and cjk");
@@ -1830,16 +1121,12 @@ mod metal_e2e {
     fn test_gpu_embed_zero_ple_dim_and_custom_layer_scalar_checkpoint() {
         let spec = SyntheticSpec {
             ple_dim: 0,
-            with_vision: false,
-            unprefixed_text: false,
             layer_scalar: Some(0.5),
+            ..SyntheticSpec::default()
         };
         let (model, _dir) = load_synthetic_model(spec, false);
         let out = model
-            .embed_batch(
-                &[EmbedInput::Text("rust kernel".to_owned())],
-                &EmbedOptions::default(),
-            )
+            .embed_batch(&[txt("rust kernel")], &EmbedOptions::default())
             .expect("zero ple + layer scalar");
         assert_unit_finite(&out.embeddings[0]);
     }
@@ -1858,30 +1145,18 @@ mod metal_e2e {
     #[test]
     fn test_gpu_embed_zero_ghost_state_short_long_short_sequence() {
         let (model, _dir) = load_synthetic_model(SyntheticSpec::default(), false);
-        let short = [EmbedInput::Text("cat dog".to_owned())];
+        let short = [txt("cat dog")];
         let long = [EmbedInput::Tokens(
             (0..290).map(|i| 4 + (i % 15) as u32).collect(),
         )];
+        let opts = EmbedOptions::default();
 
-        let first = model
-            .embed_batch(&short, &EmbedOptions::default())
-            .expect("first");
-        let _ = model
-            .embed_batch(&long, &EmbedOptions::default())
-            .expect("long");
-        let second = model
-            .embed_batch(&short, &EmbedOptions::default())
-            .expect("second");
+        let first = model.embed_batch(&short, &opts).expect("first");
+        let _ = model.embed_batch(&long, &opts).expect("long");
+        let second = model.embed_batch(&short, &opts).expect("second");
 
-        let max_diff = first.embeddings[0]
-            .iter()
-            .zip(second.embeddings[0].iter())
-            .map(|(a, b)| (a - b).abs())
-            .fold(0.0_f32, f32::max);
-        assert!(
-            max_diff < 1e-5,
-            "ghost state leaked across calls: diff={max_diff}"
-        );
+        let diff = max_abs_diff(&first.embeddings[0], &second.embeddings[0]);
+        assert!(diff < 1e-5, "ghost state leaked across calls: diff={diff}");
     }
 
     #[test]
@@ -1889,12 +1164,7 @@ mod metal_e2e {
         let (model, _dir) = load_synthetic_model(SyntheticSpec::default(), true);
         let img_b64 = encode_solid_rgb_image(32, 32, [255, 0, 0], ImageFormat::Png);
         let err = model
-            .embed_batch(
-                &[EmbedInput::Multimodal(vec![EmbedPart::ImageBase64(
-                    img_b64,
-                )])],
-                &EmbedOptions::default(),
-            )
+            .embed_batch(&[mm_img(img_b64)], &EmbedOptions::default())
             .expect_err("text-only model must reject image");
         assert!(
             matches!(err, EmbeddingGemma2Error::VisionDisabled),
@@ -1915,24 +1185,22 @@ mod metal_e2e {
         assert!(!without_v.has_vision());
         assert!(with_v.memory_bytes() > without_v.memory_bytes());
 
-        // `without_v` still serves text but rejects images with VisionDisabled
         let img = encode_solid_rgb_image(32, 32, [0, 255, 0], ImageFormat::Png);
         assert!(matches!(
-            without_v.embed_batch(
-                &[EmbedInput::Multimodal(vec![EmbedPart::ImageBase64(img)])],
-                &EmbedOptions::default(),
-            ),
+            without_v.embed_batch(&[mm_img(img)], &EmbedOptions::default()),
             Err(EmbeddingGemma2Error::VisionDisabled)
         ));
     }
 
     #[test]
     fn test_gpu_embed_multimodal_image_only_and_text_plus_image_sensitivity() {
-        let spec = SyntheticSpec {
-            with_vision: true,
-            ..SyntheticSpec::default()
-        };
-        let (model, _dir) = load_synthetic_model(spec, true);
+        let (model, _dir) = load_synthetic_model(
+            SyntheticSpec {
+                with_vision: true,
+                ..SyntheticSpec::default()
+            },
+            true,
+        );
         let red_png = encode_solid_rgb_image(32, 32, [255, 0, 0], ImageFormat::Png);
         let blue_png = encode_solid_rgb_image(32, 32, [0, 0, 255], ImageFormat::Png);
         let transp_png = encode_solid_rgba_png(32, 32, [0, 0, 0, 0]);
@@ -1940,15 +1208,15 @@ mod metal_e2e {
         let out = model
             .embed_batch(
                 &[
-                    EmbedInput::Multimodal(vec![EmbedPart::ImageBase64(red_png.clone())]),
-                    EmbedInput::Multimodal(vec![EmbedPart::ImageBase64(blue_png.clone())]),
-                    EmbedInput::Multimodal(vec![
-                        EmbedPart::Text("photo".to_owned()),
-                        EmbedPart::ImageBase64(format!("data:image/png;base64,{red_png}")),
+                    mm_img(red_png.clone()),
+                    mm_img(blue_png),
+                    mm(vec![
+                        txt_part("photo"),
+                        img_part(format!("data:image/png;base64,{red_png}")),
                     ]),
-                    EmbedInput::Multimodal(vec![
-                        EmbedPart::Text("photo".to_owned()),
-                        EmbedPart::ImageBase64(format!("data:image/png;base64,{transp_png}")),
+                    mm(vec![
+                        txt_part("photo"),
+                        img_part(format!("data:image/png;base64,{transp_png}")),
                     ]),
                 ],
                 &EmbedOptions::default(),
@@ -1958,7 +1226,6 @@ mod metal_e2e {
         for v in &out.embeddings {
             assert_unit_finite(v);
         }
-        // Distinct image pixels must produce distinct embeddings
         let sim_rb = cosine_similarity(&out.embeddings[0], &out.embeddings[1]);
         assert!(sim_rb < 0.9999, "red vs blue image too similar: {sim_rb}");
         let sim_text_img = cosine_similarity(&out.embeddings[2], &out.embeddings[3]);
@@ -1970,63 +1237,50 @@ mod metal_e2e {
 
     #[test]
     fn test_gpu_embed_multimodal_empty_parts_and_corrupt_image_rejected_without_poisoning() {
-        let spec = SyntheticSpec {
-            with_vision: true,
-            ..SyntheticSpec::default()
-        };
-        let (model, _dir) = load_synthetic_model(spec, true);
+        let (model, _dir) = load_synthetic_model(
+            SyntheticSpec {
+                with_vision: true,
+                ..SyntheticSpec::default()
+            },
+            true,
+        );
+        let opts = EmbedOptions::default();
 
         assert!(matches!(
-            model.embed_batch(&[EmbedInput::Multimodal(vec![])], &EmbedOptions::default()),
+            model.embed_batch(&[mm(vec![])], &opts),
             Err(EmbeddingGemma2Error::InvalidInput(_))
         ));
         assert!(matches!(
-            model.embed_batch(
-                &[EmbedInput::Multimodal(vec![EmbedPart::ImageBase64(
-                    "not-valid-b64!!!".to_owned()
-                )])],
-                &EmbedOptions::default(),
-            ),
+            model.embed_batch(&[mm_img("not-valid-b64!!!".to_owned())], &opts),
             Err(EmbeddingGemma2Error::Backbone(_))
         ));
 
-        // Subsequent valid call must succeed cleanly (no poisoned mutex/scratch)
         let ok = model
-            .embed_batch(
-                &[EmbedInput::Text("hello world".to_owned())],
-                &EmbedOptions::default(),
-            )
+            .embed_batch(&[txt("hello world")], &opts)
             .expect("recovery after error");
         assert_unit_finite(&ok.embeddings[0]);
     }
 
     #[test]
     fn test_gpu_embed_multimodal_multiple_images_in_single_item() {
-        let spec = SyntheticSpec {
-            with_vision: true,
-            ..SyntheticSpec::default()
-        };
-        let (model, _dir) = load_synthetic_model(spec, true);
+        let (model, _dir) = load_synthetic_model(
+            SyntheticSpec {
+                with_vision: true,
+                ..SyntheticSpec::default()
+            },
+            true,
+        );
         let red = encode_solid_rgb_image(32, 32, [255, 0, 0], ImageFormat::Png);
         let blue = encode_solid_rgb_image(32, 32, [0, 0, 255], ImageFormat::Png);
+        let opts = EmbedOptions::default();
 
         let one_img = model
-            .embed_batch(
-                &[EmbedInput::Multimodal(vec![
-                    EmbedPart::Text("image".to_owned()),
-                    EmbedPart::ImageBase64(red.clone()),
-                ])],
-                &EmbedOptions::default(),
-            )
+            .embed_batch(&[mm(vec![txt_part("image"), img_part(red.clone())])], &opts)
             .expect("one image");
         let two_imgs = model
             .embed_batch(
-                &[EmbedInput::Multimodal(vec![
-                    EmbedPart::Text("image".to_owned()),
-                    EmbedPart::ImageBase64(red),
-                    EmbedPart::ImageBase64(blue),
-                ])],
-                &EmbedOptions::default(),
+                &[mm(vec![txt_part("image"), img_part(red), img_part(blue)])],
+                &opts,
             )
             .expect("two images");
 
@@ -2036,13 +1290,7 @@ mod metal_e2e {
 
     #[test]
     fn test_gpu_embed_unprefixed_language_model_weight_layout_matches_prefixed() {
-        let (prefixed, _d1) = load_synthetic_model(
-            SyntheticSpec {
-                unprefixed_text: false,
-                ..SyntheticSpec::default()
-            },
-            false,
-        );
+        let (prefixed, _d1) = load_synthetic_model(SyntheticSpec::default(), false);
         let (unprefixed, _d2) = load_synthetic_model(
             SyntheticSpec {
                 unprefixed_text: true,
@@ -2050,18 +1298,14 @@ mod metal_e2e {
             },
             false,
         );
-        let inp = [EmbedInput::Text("rust metal gpu".to_owned())];
+        let inp = [txt("rust metal gpu")];
         let a = prefixed
             .embed_batch(&inp, &EmbedOptions::default())
             .expect("prefixed");
         let b = unprefixed
             .embed_batch(&inp, &EmbedOptions::default())
             .expect("unprefixed");
-        let max_diff = a.embeddings[0]
-            .iter()
-            .zip(b.embeddings[0].iter())
-            .map(|(x, y)| (x - y).abs())
-            .fold(0.0_f32, f32::max);
-        assert!(max_diff < 1e-5, "prefixed vs unprefixed diff={max_diff}");
+        let diff = max_abs_diff(&a.embeddings[0], &b.embeddings[0]);
+        assert!(diff < 1e-5, "prefixed vs unprefixed diff={diff}");
     }
 }

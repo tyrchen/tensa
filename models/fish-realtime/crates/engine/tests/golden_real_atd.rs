@@ -13,17 +13,19 @@
 #![forbid(unsafe_code)]
 #![allow(clippy::disallowed_methods, clippy::print_stdout)]
 
-use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
+mod common;
 
+use std::{collections::BTreeMap, sync::Arc};
+
+use common::{
+    audio::load_wav_16k_mono,
+    gpu::{init_active_backend, resolve_hf_model_dir},
+};
 use serde::Deserialize;
-#[cfg(all(feature = "cuda", not(target_os = "macos")))]
-use tensa_cuda::CudaContext as ActiveBackend;
 use tensa_fish_realtime::{
     atd::{ALL_TURN_TOKENS, AtdSessionOptions, AtdStreamingSession, FishAtdModel},
     audio_encoder::{CHUNK_OVERHANG_SAMPLES, CHUNK_SAMPLES},
 };
-#[cfg(target_os = "macos")]
-use tensa_metal::MetalContext as ActiveBackend;
 
 #[derive(Debug, Deserialize)]
 struct RefChunk {
@@ -36,49 +38,13 @@ struct RefChunk {
     step_ms: f64,
 }
 
-fn resolve_atd_dir() -> PathBuf {
-    if let Some(p) = std::env::var_os("TENSA_FISH_ATD_DIR") {
-        return PathBuf::from(p);
-    }
-    let home = std::env::var_os("HOME").unwrap_or_else(|| panic!("HOME not set"));
-    let snaps = PathBuf::from(home)
-        .join(".cache/huggingface/hub/models--fishaudio--realtime1-mini-atd/snapshots");
-    std::fs::read_dir(&snaps)
-        .unwrap_or_else(|e| panic!("failed to read {}: {e}", snaps.display()))
-        .flatten()
-        .map(|e| e.path())
-        .find(|p| p.join("config.json").is_file())
-        .unwrap_or_else(|| panic!("no cached fishaudio/realtime1-mini-atd snapshot found"))
-}
-
-fn load_wav_16k_f32(path: &std::path::Path) -> Vec<f32> {
-    let mut reader = hound::WavReader::open(path)
-        .unwrap_or_else(|e| panic!("failed to open {}: {e}", path.display()));
-    let spec = reader.spec();
-    assert_eq!(spec.sample_rate, 16_000, "expected 16 kHz WAV");
-    assert_eq!(spec.channels, 1, "expected mono WAV");
-    match spec.sample_format {
-        hound::SampleFormat::Int => reader
-            .samples::<i16>()
-            .map(|s| f32::from(s.unwrap_or_else(|e| panic!("{e}"))) / 32_768.0)
-            .collect(),
-        hound::SampleFormat::Float => reader
-            .samples::<f32>()
-            .map(|s| s.unwrap_or_else(|e| panic!("{e}")))
-            .collect(),
-    }
-}
-
 #[test]
 #[ignore = "loads real ~9.7 GB fishaudio/realtime1-mini-atd weights; run with --test-threads=1"]
 fn test_should_match_official_atd_reference_chunks_on_gpu() {
-    let model_dir = resolve_atd_dir();
+    let model_dir = resolve_hf_model_dir("TENSA_FISH_ATD_DIR", "fishaudio--realtime1-mini-atd");
     println!("Loading ATD from {}", model_dir.display());
     let t_load = std::time::Instant::now();
-    #[cfg(target_os = "macos")]
-    let dev = Arc::new(ActiveBackend::new().unwrap_or_else(|e| panic!("metal init: {e}")));
-    #[cfg(all(feature = "cuda", not(target_os = "macos")))]
-    let dev = Arc::new(ActiveBackend::with_ordinal(0).unwrap_or_else(|e| panic!("cuda init: {e}")));
+    let dev = init_active_backend();
     let model = Arc::new(
         FishAtdModel::load(dev, &model_dir).unwrap_or_else(|e| panic!("FishAtdModel::load: {e}")),
     );
@@ -88,7 +54,7 @@ fn test_should_match_official_atd_reference_chunks_on_gpu() {
         t_load.elapsed().as_secs_f64()
     );
 
-    let wav = load_wav_16k_f32(&model_dir.join("examples/sample_speech.wav"));
+    let wav = load_wav_16k_mono(&model_dir.join("examples/sample_speech.wav"));
     let ref_text =
         std::fs::read_to_string(model_dir.join("examples/reference_chunks_preroll4.jsonl"))
             .unwrap_or_else(|e| panic!("read ref jsonl: {e}"));

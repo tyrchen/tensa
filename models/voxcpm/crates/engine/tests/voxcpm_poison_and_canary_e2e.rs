@@ -23,382 +23,28 @@
     clippy::too_many_lines
 )]
 
-use std::sync::{Arc, OnceLock};
+mod common;
 
-use half::bf16;
-use tensa_voxcpm::metal_runtime::{
-    AudioVaeOps, BufferSlice, EmbeddingWeight, LinearWeight, LoraWeights, MetalBuffer,
-    MetalContext, MetalOps, ScratchArena,
+use common::{
+    TestResult, bf16_bytes,
+    cpu_ref::{
+        assert_bf16_close, assert_f32_close, cpu_add_rmsnorm_f64, cpu_cfm_cfg_euler_f64,
+        cpu_gemm_bf16_f64, cpu_rmsnorm_f64, cpu_rope_f64, cpu_sdpa_full_f64,
+    },
+    det_f32 as det_f32_std, f32_bytes,
+    metal::{
+        CANARY_BYTES, CanaryBuf, DEFAULT_PRE_GUARD, NanGuardedInput, harness,
+        run_canary_linear_affine, run_canary_linear_bf16, run_canary_vae_conv_transpose1d,
+        run_canary_vae_conv1d, run_poison_cfm_cfg_batch1, run_poison_sdpa_causal_future_kv,
+        run_poison_sdpa_full_batch,
+    },
+    pack_mlx_affine_u32 as pack_mlx_affine, to_bf16,
 };
+use half::bf16;
+use tensa_voxcpm::metal_runtime::{EmbeddingWeight, LinearWeight, LoraWeights, ScratchArena};
 
-type TestResult = Result<(), Box<dyn std::error::Error>>;
-
-const CANARY_U32: u32 = 0xDEAD_BEEF;
-const CANARY_BYTES: [u8; 4] = CANARY_U32.to_le_bytes();
-const DEFAULT_PRE_GUARD: usize = 264; // non-zero, 8-byte aligned, non-256-aligned
-const DEFAULT_POST_GUARD: usize = 256;
-
-struct SharedHarness {
-    ctx: Arc<MetalContext>,
-    ops: MetalOps,
-    vae: AudioVaeOps,
-}
-
-fn harness() -> &'static SharedHarness {
-    static HARNESS: OnceLock<SharedHarness> = OnceLock::new();
-    HARNESS.get_or_init(|| {
-        let ctx = Arc::new(MetalContext::new().expect("MetalContext::new"));
-        let ops = MetalOps::new(Arc::clone(&ctx)).expect("MetalOps::new");
-        let vae = AudioVaeOps::new(Arc::clone(&ctx)).expect("AudioVaeOps::new");
-        SharedHarness { ctx, ops, vae }
-    })
-}
-
-/// Deterministic splitmix64 PRNG in `[-scale, +scale]`.
 fn det_f32(seed: u64, len: usize, scale: f32) -> Vec<f32> {
-    let mut s = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
-    (0..len)
-        .map(|_| {
-            s = s.wrapping_add(0x9E37_79B9_7F4A_7C15);
-            let mut z = s;
-            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-            z ^= z >> 31;
-            let u = ((z >> 11) as f64) / ((1u64 << 53) as f64);
-            ((u * 2.0 - 1.0) as f32) * scale
-        })
-        .collect()
-}
-
-fn to_bf16(vals: &[f32]) -> Vec<bf16> {
-    vals.iter().map(|&v| bf16::from_f32(v)).collect()
-}
-
-fn bf16_to_bytes(vals: &[bf16]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(vals.len() * 2);
-    for &v in vals {
-        out.extend_from_slice(&v.to_le_bytes());
-    }
-    out
-}
-
-fn f32_to_bytes(vals: &[f32]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(vals.len() * 4);
-    for &v in vals {
-        out.extend_from_slice(&v.to_le_bytes());
-    }
-    out
-}
-
-fn u32_to_bytes(vals: &[u32]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(vals.len() * 4);
-    for &v in vals {
-        out.extend_from_slice(&v.to_le_bytes());
-    }
-    out
-}
-
-/// Output buffer wrapped in byte-exact `0xDEADBEEF` pre/post canaries at a non-zero offset.
-struct CanaryBuf {
-    buf: MetalBuffer,
-    pre: usize,
-    payload: usize,
-    post: usize,
-}
-
-impl CanaryBuf {
-    fn new_output(ctx: &MetalContext, payload_bytes: usize, pre: usize) -> Result<Self, String> {
-        let post = DEFAULT_POST_GUARD;
-        let total = pre + payload_bytes + post;
-        let mut raw = vec![0u8; total];
-        for (i, b) in raw[..pre].iter_mut().enumerate() {
-            *b = CANARY_BYTES[i % 4];
-        }
-        for (i, b) in raw[pre..pre + payload_bytes].iter_mut().enumerate() {
-            *b = CANARY_BYTES[i % 4];
-        }
-        for (i, b) in raw[pre + payload_bytes..].iter_mut().enumerate() {
-            *b = CANARY_BYTES[i % 4];
-        }
-        let buf = ctx
-            .buffer_from_bytes(&raw)
-            .map_err(|e| format!("canary alloc failed: {e}"))?;
-        Ok(Self {
-            buf,
-            pre,
-            payload: payload_bytes,
-            post,
-        })
-    }
-
-    fn new_with_init(ctx: &MetalContext, init_bytes: &[u8], pre: usize) -> Result<Self, String> {
-        let post = DEFAULT_POST_GUARD;
-        let payload = init_bytes.len();
-        let total = pre + payload + post;
-        let mut raw = vec![0u8; total];
-        for (i, b) in raw[..pre].iter_mut().enumerate() {
-            *b = CANARY_BYTES[i % 4];
-        }
-        raw[pre..pre + payload].copy_from_slice(init_bytes);
-        for (i, b) in raw[pre + payload..].iter_mut().enumerate() {
-            *b = CANARY_BYTES[i % 4];
-        }
-        let buf = ctx
-            .buffer_from_bytes(&raw)
-            .map_err(|e| format!("canary init alloc failed: {e}"))?;
-        Ok(Self {
-            buf,
-            pre,
-            payload,
-            post,
-        })
-    }
-
-    fn slice(&self) -> BufferSlice<'_> {
-        self.buf
-            .subslice(self.pre, self.payload)
-            .expect("canary subslice")
-    }
-
-    fn read_bf16(&self) -> Vec<bf16> {
-        assert_eq!(self.payload % 2, 0);
-        self.buf
-            .read_vec::<bf16>(self.pre, self.payload / 2)
-            .expect("read bf16")
-    }
-
-    fn read_f32(&self) -> Vec<f32> {
-        assert_eq!(self.payload % 4, 0);
-        self.buf
-            .read_vec::<f32>(self.pre, self.payload / 4)
-            .expect("read f32")
-    }
-
-    fn assert_canaries_intact(&self, label: &str) {
-        let total = self.pre + self.payload + self.post;
-        let bytes = self.buf.read_vec::<u8>(0, total).expect("read all canary");
-        for (i, &b) in bytes[..self.pre].iter().enumerate() {
-            let expected = CANARY_BYTES[i % 4];
-            assert_eq!(
-                b, expected,
-                "{label}: PRE-GUARD CORRUPTED at byte {i} (pre={}): got 0x{b:02X}, expected \
-                 0x{expected:02X}",
-                self.pre
-            );
-        }
-        for (i, &b) in bytes[self.pre + self.payload..].iter().enumerate() {
-            let expected = CANARY_BYTES[i % 4];
-            assert_eq!(
-                b, expected,
-                "{label}: POST-GUARD CORRUPTED at post byte {i} (payload={}, pre={}): got \
-                 0x{b:02X}, expected 0x{expected:02X}",
-                self.payload, self.pre
-            );
-        }
-    }
-}
-
-/// Read-only input buffer surrounded by NaN sentinels on both sides at a non-zero offset.
-struct NanGuardedInput {
-    buf: MetalBuffer,
-    pre: usize,
-    payload: usize,
-}
-
-impl NanGuardedInput {
-    fn from_bf16(ctx: &MetalContext, data: &[bf16], pre: usize) -> Self {
-        assert_eq!(pre % 2, 0);
-        let post = DEFAULT_POST_GUARD;
-        let payload = data.len() * 2;
-        let nan_bytes = bf16::NAN.to_le_bytes();
-        let mut raw = vec![0u8; pre + payload + post];
-        for chunk in raw[..pre].as_chunks_mut::<2>().0 {
-            *chunk = nan_bytes;
-        }
-        raw[pre..pre + payload].copy_from_slice(&bf16_to_bytes(data));
-        for chunk in raw[pre + payload..].as_chunks_mut::<2>().0 {
-            *chunk = nan_bytes;
-        }
-        let buf = ctx.buffer_from_bytes(&raw).expect("nan guarded bf16");
-        Self { buf, pre, payload }
-    }
-
-    fn from_f32(ctx: &MetalContext, data: &[f32], pre: usize) -> Self {
-        assert_eq!(pre % 4, 0);
-        let post = DEFAULT_POST_GUARD;
-        let payload = data.len() * 4;
-        let nan_bytes = f32::NAN.to_le_bytes();
-        let mut raw = vec![0u8; pre + payload + post];
-        for chunk in raw[..pre].as_chunks_mut::<4>().0 {
-            *chunk = nan_bytes;
-        }
-        raw[pre..pre + payload].copy_from_slice(&f32_to_bytes(data));
-        for chunk in raw[pre + payload..].as_chunks_mut::<4>().0 {
-            *chunk = nan_bytes;
-        }
-        let buf = ctx.buffer_from_bytes(&raw).expect("nan guarded f32");
-        Self { buf, pre, payload }
-    }
-
-    fn from_u32(ctx: &MetalContext, data: &[u32], pre: usize) -> Self {
-        assert_eq!(pre % 4, 0);
-        let post = DEFAULT_POST_GUARD;
-        let payload = data.len() * 4;
-        let mut raw = vec![0xFFu8; pre + payload + post];
-        raw[pre..pre + payload].copy_from_slice(&u32_to_bytes(data));
-        let buf = ctx.buffer_from_bytes(&raw).expect("guarded u32");
-        Self { buf, pre, payload }
-    }
-
-    fn slice(&self) -> BufferSlice<'_> {
-        self.buf
-            .subslice(self.pre, self.payload)
-            .expect("input subslice")
-    }
-}
-
-fn pack_mlx_affine(rows: usize, cols: usize, bits: usize, seed: usize) -> (Vec<u8>, Vec<u8>) {
-    let packed_row = (cols * bits) / 8;
-    let mut packed = vec![0u8; rows * packed_row];
-    let mut raw_q = vec![0u8; rows * cols];
-    let mask = if bits == 8 { 0xFFu8 } else { 0x0Fu8 };
-    for r in 0..rows {
-        for c in 0..cols {
-            let q = ((r.wrapping_mul(29) + c.wrapping_mul(43) + seed) as u8) & mask;
-            raw_q[r * cols + c] = q;
-            if bits == 8 {
-                packed[r * packed_row + c] = q;
-            } else if c % 2 == 0 {
-                packed[r * packed_row + c / 2] |= q;
-            } else {
-                packed[r * packed_row + c / 2] |= q << 4;
-            }
-        }
-    }
-    (packed, raw_q)
-}
-
-fn cpu_gemm_bf16_f64(
-    x: &[bf16],
-    w: &[bf16],
-    bias: Option<&[bf16]>,
-    m: usize,
-    k: usize,
-    n: usize,
-) -> Vec<f64> {
-    let mut out = vec![0.0_f64; m * n];
-    for r in 0..m {
-        for c in 0..n {
-            let mut acc = bias.map_or(0.0_f64, |b| f64::from(b[c].to_f32()));
-            for kk in 0..k {
-                acc += f64::from(x[r * k + kk].to_f32()) * f64::from(w[c * k + kk].to_f32());
-            }
-            out[r * n + c] = acc;
-        }
-    }
-    out
-}
-
-fn cpu_conv1d_f64(
-    x: &[f32],
-    w: &[f32],
-    bias: Option<&[f32]>,
-    t_in: usize,
-    c_in: usize,
-    c_out: usize,
-    k: usize,
-    stride: usize,
-    dilation: usize,
-    groups: usize,
-) -> Vec<f64> {
-    let eff_k = (k - 1) * dilation + 1;
-    let t_out = (t_in - eff_k) / stride + 1;
-    let c_in_g = c_in / groups;
-    let c_out_g = c_out / groups;
-    let mut y = vec![0.0_f64; t_out * c_out];
-    for to in 0..t_out {
-        for co in 0..c_out {
-            let g = co / c_out_g;
-            let mut acc = bias.map_or(0.0_f64, |b| f64::from(b[co]));
-            for kk in 0..k {
-                let ti = to * stride + kk * dilation;
-                for ci_l in 0..c_in_g {
-                    let ci = g * c_in_g + ci_l;
-                    let xv = f64::from(x[ti * c_in + ci]);
-                    let wv = f64::from(w[(co * k + kk) * c_in_g + ci_l]);
-                    acc += xv * wv;
-                }
-            }
-            y[to * c_out + co] = acc;
-        }
-    }
-    y
-}
-
-fn cpu_conv_transpose1d_f64(
-    x: &[f32],
-    w: &[f32],
-    bias: Option<&[f32]>,
-    t_in: usize,
-    t_out_len: usize,
-    left_skip: usize,
-    c_in: usize,
-    c_out: usize,
-    k: usize,
-    stride: usize,
-) -> Vec<f64> {
-    let raw_len = (t_in - 1) * stride + k;
-    let mut raw = vec![0.0_f64; raw_len * c_out];
-    if let Some(b) = bias {
-        for t in 0..raw_len {
-            for co in 0..c_out {
-                raw[t * c_out + co] = f64::from(b[co]);
-            }
-        }
-    }
-    for ti in 0..t_in {
-        for kk in 0..k {
-            let to = ti * stride + kk;
-            for co in 0..c_out {
-                let mut sum = 0.0_f64;
-                for ci in 0..c_in {
-                    sum += f64::from(x[ti * c_in + ci]) * f64::from(w[(co * k + kk) * c_in + ci]);
-                }
-                raw[to * c_out + co] += sum;
-            }
-        }
-    }
-    raw[left_skip * c_out..(left_skip + t_out_len) * c_out].to_vec()
-}
-
-fn assert_bf16_close(got: &[bf16], expected: &[f64], tol: f64, label: &str) {
-    assert_eq!(got.len(), expected.len(), "{label}: len mismatch");
-    let mut max_err = 0.0_f64;
-    for (i, (g, &e)) in got.iter().zip(expected.iter()).enumerate() {
-        let gv = f64::from(g.to_f32());
-        assert!(gv.is_finite(), "{label}: non-finite output at {i}: {gv}");
-        let err = (gv - e).abs();
-        max_err = max_err.max(err);
-    }
-    assert!(
-        max_err <= tol,
-        "{label}: max_err={max_err:.6} exceeds tol={tol:.6}"
-    );
-}
-
-fn assert_f32_close(got: &[f32], expected: &[f64], tol: f64, label: &str) {
-    assert_eq!(got.len(), expected.len(), "{label}: len mismatch");
-    let mut max_err = 0.0_f64;
-    for (i, (&g, &e)) in got.iter().zip(expected.iter()).enumerate() {
-        let gv = f64::from(g);
-        assert!(gv.is_finite(), "{label}: non-finite output at {i}: {gv}");
-        let err = (gv - e).abs();
-        max_err = max_err.max(err);
-    }
-    assert!(
-        max_err <= tol,
-        "{label}: max_err={max_err:.6} exceeds tol={tol:.6}"
-    );
+    det_f32_std(len, scale, seed)
 }
 
 // ============================================================================
@@ -407,138 +53,91 @@ fn assert_f32_close(got: &[f32], expected: &[f64], tol: f64, label: &str) {
 
 #[test]
 fn canary_linear_bf16_gemv_m1_prime_dims_nonzero_offset() -> TestResult {
-    let h = harness();
     for (k, n, with_bias, pre) in [
         (37, 29, true, 16),
         (131, 67, false, 264),
         (257, 137, true, 520),
     ] {
-        let x = to_bf16(&det_f32(101 + k as u64, k, 0.4));
-        let w = to_bf16(&det_f32(202 + n as u64, n * k, 0.3));
-        let bias = to_bf16(&det_f32(303, n, 0.2));
-        let x_in = NanGuardedInput::from_bf16(&h.ctx, &x, pre);
-        let y_out = CanaryBuf::new_output(&h.ctx, n * 2, pre)?;
-        let lw = LinearWeight::Bf16 {
-            weight: h.ctx.buffer_from_slice(&w)?,
-            bias: with_bias
-                .then(|| h.ctx.buffer_from_slice(&bias))
-                .transpose()?,
-            in_features: k,
-            out_features: n,
-        };
-        let batch = h.ctx.begin_batch()?;
-        h.ops.linear(&batch, x_in.slice(), &lw, y_out.slice(), 1)?;
-        batch.commit_and_wait()?;
-        y_out.assert_canaries_intact(&format!("bf16_gemv_k{k}_n{n}"));
-        let exp = cpu_gemm_bf16_f64(&x, &w, with_bias.then_some(&bias), 1, k, n);
-        assert_bf16_close(&y_out.read_bf16(), &exp, 0.08, &format!("gemv_{k}x{n}"));
+        run_canary_linear_bf16(
+            1,
+            k,
+            n,
+            with_bias,
+            pre,
+            pre,
+            0.4,
+            0.3,
+            101 + k as u64,
+            202 + n as u64,
+            303,
+            0.08,
+            &format!("bf16_gemv_k{k}_n{n}"),
+        )?;
     }
     Ok(())
 }
 
 #[test]
 fn canary_linear_bf16_gemm_small_m3_prime_dims_nonzero_offset() -> TestResult {
-    let h = harness();
-    let (m, k, n) = (3, 73, 59);
-    let x = to_bf16(&det_f32(401, m * k, 0.35));
-    let w = to_bf16(&det_f32(402, n * k, 0.35));
-    let b = to_bf16(&det_f32(403, n, 0.2));
-    let x_in = NanGuardedInput::from_bf16(&h.ctx, &x, 136);
-    let y_out = CanaryBuf::new_output(&h.ctx, m * n * 2, 264)?;
-    let lw = LinearWeight::Bf16 {
-        weight: h.ctx.buffer_from_slice(&w)?,
-        bias: Some(h.ctx.buffer_from_slice(&b)?),
-        in_features: k,
-        out_features: n,
-    };
-    let batch = h.ctx.begin_batch()?;
-    h.ops.linear(&batch, x_in.slice(), &lw, y_out.slice(), m)?;
-    batch.commit_and_wait()?;
-    y_out.assert_canaries_intact("bf16_gemm_m3");
-    let exp = cpu_gemm_bf16_f64(&x, &w, Some(&b), m, k, n);
-    assert_bf16_close(&y_out.read_bf16(), &exp, 0.08, "bf16_gemm_m3");
-    Ok(())
+    run_canary_linear_bf16(
+        3,
+        73,
+        59,
+        true,
+        136,
+        264,
+        0.35,
+        0.35,
+        401,
+        402,
+        403,
+        0.08,
+        "bf16_gemm_m3",
+    )
 }
 
 #[test]
 fn canary_linear_bf16_gemm_tiled_m19_and_m37_prime_k_n_nonzero_offset() -> TestResult {
-    let h = harness();
     for (m, k, n, pre) in [(19, 43, 37, 72), (37, 97, 71, 264)] {
-        let x = to_bf16(&det_f32(500 + m as u64, m * k, 0.3));
-        let w = to_bf16(&det_f32(600 + n as u64, n * k, 0.3));
-        let b = to_bf16(&det_f32(700 + k as u64, n, 0.15));
-        let x_in = NanGuardedInput::from_bf16(&h.ctx, &x, pre);
-        let y_out = CanaryBuf::new_output(&h.ctx, m * n * 2, pre)?;
-        let lw = LinearWeight::Bf16 {
-            weight: h.ctx.buffer_from_slice(&w)?,
-            bias: Some(h.ctx.buffer_from_slice(&b)?),
-            in_features: k,
-            out_features: n,
-        };
-        let batch = h.ctx.begin_batch()?;
-        h.ops.linear(&batch, x_in.slice(), &lw, y_out.slice(), m)?;
-        batch.commit_and_wait()?;
-        y_out.assert_canaries_intact(&format!("bf16_gemm_{m}x{k}x{n}"));
-        let exp = cpu_gemm_bf16_f64(&x, &w, Some(&b), m, k, n);
-        assert_bf16_close(
-            &y_out.read_bf16(),
-            &exp,
+        run_canary_linear_bf16(
+            m,
+            k,
+            n,
+            true,
+            pre,
+            pre,
+            0.3,
+            0.3,
+            500 + m as u64,
+            600 + n as u64,
+            700 + k as u64,
             0.12,
             &format!("bf16_gemm_{m}x{k}x{n}"),
-        );
+        )?;
     }
     Ok(())
 }
 
 #[test]
 fn canary_linear_affine_q4_g32_g64_m1_m5_m35_nonzero_offset() -> TestResult {
-    let h = harness();
     for group_size in [32usize, 64] {
         for m in [1usize, 5, 35] {
-            let k = 128;
-            let n = 37;
-            let ng = k / group_size;
-            let x = to_bf16(&det_f32(800 + m as u64, m * k, 0.3));
-            let scales = to_bf16(&det_f32(810 + group_size as u64, n * ng, 0.04));
-            let biases = to_bf16(&det_f32(820 + group_size as u64, n * ng, 0.15));
-            let bias = to_bf16(&det_f32(830, n, 0.1));
-            let (wq, raw_q) = pack_mlx_affine(n, k, 4, m + group_size);
-            let lw = LinearWeight::AffineQuantized {
-                weight: h.ctx.buffer_from_bytes(&wq)?,
-                scales: h.ctx.buffer_from_slice(&scales)?,
-                biases: h.ctx.buffer_from_slice(&biases)?,
-                bias: Some(h.ctx.buffer_from_slice(&bias)?),
-                in_features: k,
-                out_features: n,
+            run_canary_linear_affine(
+                m,
+                128,
+                37,
+                4,
                 group_size,
-                bits: 4,
-            };
-            let x_in = NanGuardedInput::from_bf16(&h.ctx, &x, DEFAULT_PRE_GUARD);
-            let y_out = CanaryBuf::new_output(&h.ctx, m * n * 2, DEFAULT_PRE_GUARD)?;
-            let batch = h.ctx.begin_batch()?;
-            h.ops.linear(&batch, x_in.slice(), &lw, y_out.slice(), m)?;
-            batch.commit_and_wait()?;
-            y_out.assert_canaries_intact(&format!("q4_g{group_size}_m{m}"));
-            let mut exp = vec![0.0_f64; m * n];
-            for r in 0..m {
-                for c in 0..n {
-                    let mut acc = f64::from(bias[c].to_f32());
-                    for kk in 0..k {
-                        let g = kk / group_size;
-                        let wv = f64::from(raw_q[c * k + kk])
-                            * f64::from(scales[c * ng + g].to_f32())
-                            + f64::from(biases[c * ng + g].to_f32());
-                        acc += f64::from(x[r * k + kk].to_f32()) * wv;
-                    }
-                    exp[r * n + c] = acc;
-                }
-            }
-            assert_bf16_close(
-                &y_out.read_bf16(),
-                &exp,
+                true,
+                DEFAULT_PRE_GUARD,
+                DEFAULT_PRE_GUARD,
+                0.3,
+                0.04,
+                800 + (m + group_size) as u64,
+                m + group_size,
                 0.15,
                 &format!("q4_g{group_size}_m{m}"),
-            );
+            )?;
         }
     }
     Ok(())
@@ -546,52 +145,24 @@ fn canary_linear_affine_q4_g32_g64_m1_m5_m35_nonzero_offset() -> TestResult {
 
 #[test]
 fn canary_linear_affine_q8_g32_g64_m1_m5_m35_nonzero_offset() -> TestResult {
-    let h = harness();
     for group_size in [32usize, 64] {
         for m in [1usize, 5, 35] {
-            let k = 128;
-            let n = 41;
-            let ng = k / group_size;
-            let x = to_bf16(&det_f32(900 + m as u64, m * k, 0.2));
-            let scales = to_bf16(&det_f32(910 + group_size as u64, n * ng, 0.005));
-            let biases = to_bf16(&det_f32(920 + group_size as u64, n * ng, 0.1));
-            let (wq, raw_q) = pack_mlx_affine(n, k, 8, m + group_size);
-            let lw = LinearWeight::AffineQuantized {
-                weight: h.ctx.buffer_from_bytes(&wq)?,
-                scales: h.ctx.buffer_from_slice(&scales)?,
-                biases: h.ctx.buffer_from_slice(&biases)?,
-                bias: None,
-                in_features: k,
-                out_features: n,
+            run_canary_linear_affine(
+                m,
+                128,
+                41,
+                8,
                 group_size,
-                bits: 8,
-            };
-            let x_in = NanGuardedInput::from_bf16(&h.ctx, &x, 128);
-            let y_out = CanaryBuf::new_output(&h.ctx, m * n * 2, 136)?;
-            let batch = h.ctx.begin_batch()?;
-            h.ops.linear(&batch, x_in.slice(), &lw, y_out.slice(), m)?;
-            batch.commit_and_wait()?;
-            y_out.assert_canaries_intact(&format!("q8_g{group_size}_m{m}"));
-            let mut exp = vec![0.0_f64; m * n];
-            for r in 0..m {
-                for c in 0..n {
-                    let mut acc = 0.0_f64;
-                    for kk in 0..k {
-                        let g = kk / group_size;
-                        let wv = f64::from(raw_q[c * k + kk])
-                            * f64::from(scales[c * ng + g].to_f32())
-                            + f64::from(biases[c * ng + g].to_f32());
-                        acc += f64::from(x[r * k + kk].to_f32()) * wv;
-                    }
-                    exp[r * n + c] = acc;
-                }
-            }
-            assert_bf16_close(
-                &y_out.read_bf16(),
-                &exp,
+                false,
+                128,
+                136,
+                0.2,
+                0.005,
+                900 + (m + group_size) as u64,
+                m + group_size,
                 0.2,
                 &format!("q8_g{group_size}_m{m}"),
-            );
+            )?;
         }
     }
     Ok(())
@@ -599,53 +170,25 @@ fn canary_linear_affine_q8_g32_g64_m1_m5_m35_nonzero_offset() -> TestResult {
 
 #[test]
 fn canary_linear_affine_q4_q8_g128_tile_edge_prime_n_nonzero_offset() -> TestResult {
-    let h = harness();
     for bits in [4usize, 8] {
+        let sc_scale = if bits == 8 { 0.004 } else { 0.04 };
         for (m, n) in [(1usize, 31usize), (17, 33), (33, 65)] {
-            let k = 256;
-            let group_size = 128;
-            let ng = k / group_size;
-            let x = to_bf16(&det_f32(1000 + (bits * 100 + m) as u64, m * k, 0.2));
-            let sc_scale = if bits == 8 { 0.004 } else { 0.04 };
-            let scales = to_bf16(&det_f32(1010 + n as u64, n * ng, sc_scale));
-            let biases = to_bf16(&det_f32(1020 + n as u64, n * ng, 0.1));
-            let (wq, raw_q) = pack_mlx_affine(n, k, bits, m + n);
-            let lw = LinearWeight::AffineQuantized {
-                weight: h.ctx.buffer_from_bytes(&wq)?,
-                scales: h.ctx.buffer_from_slice(&scales)?,
-                biases: h.ctx.buffer_from_slice(&biases)?,
-                bias: None,
-                in_features: k,
-                out_features: n,
-                group_size,
+            run_canary_linear_affine(
+                m,
+                256,
+                n,
                 bits,
-            };
-            let x_in = NanGuardedInput::from_bf16(&h.ctx, &x, DEFAULT_PRE_GUARD);
-            let y_out = CanaryBuf::new_output(&h.ctx, m * n * 2, DEFAULT_PRE_GUARD)?;
-            let batch = h.ctx.begin_batch()?;
-            h.ops.linear(&batch, x_in.slice(), &lw, y_out.slice(), m)?;
-            batch.commit_and_wait()?;
-            y_out.assert_canaries_intact(&format!("q{bits}_g128_m{m}_n{n}"));
-            let mut exp = vec![0.0_f64; m * n];
-            for r in 0..m {
-                for c in 0..n {
-                    let mut acc = 0.0_f64;
-                    for kk in 0..k {
-                        let g = kk / group_size;
-                        let wv = f64::from(raw_q[c * k + kk])
-                            * f64::from(scales[c * ng + g].to_f32())
-                            + f64::from(biases[c * ng + g].to_f32());
-                        acc += f64::from(x[r * k + kk].to_f32()) * wv;
-                    }
-                    exp[r * n + c] = acc;
-                }
-            }
-            assert_bf16_close(
-                &y_out.read_bf16(),
-                &exp,
+                128,
+                false,
+                DEFAULT_PRE_GUARD,
+                DEFAULT_PRE_GUARD,
+                0.2,
+                sc_scale,
+                1000 + (bits * 100 + m + n) as u64,
+                m + n,
                 0.25,
                 &format!("q{bits}_g128_m{m}_n{n}"),
-            );
+            )?;
         }
     }
     Ok(())
@@ -662,7 +205,7 @@ fn canary_add_lora_prime_dims_and_arena_offset() -> TestResult {
     let y0 = to_bf16(&det_f32(1104, m * out_f, 0.3));
 
     let x_in = NanGuardedInput::from_bf16(&h.ctx, &x, DEFAULT_PRE_GUARD);
-    let y_out = CanaryBuf::new_with_init(&h.ctx, &bf16_to_bytes(&y0), DEFAULT_PRE_GUARD)?;
+    let y_out = CanaryBuf::new_with_init(&h.ctx, &bf16_bytes(&y0), DEFAULT_PRE_GUARD)?;
     let lora = LoraWeights {
         lora_a: h.ctx.buffer_from_slice(&la)?,
         lora_b: h.ctx.buffer_from_slice(&lb)?,
@@ -784,17 +327,7 @@ fn canary_rmsnorm_bf16_prime_rows_and_dims_nonzero_offset() -> TestResult {
         batch.commit_and_wait()?;
         y_out.assert_canaries_intact(&format!("rmsnorm_{rows}x{dim}"));
 
-        let mut exp = vec![0.0_f64; rows * dim];
-        for r in 0..rows {
-            let sum_sq: f64 = (0..dim)
-                .map(|c| f64::from(x[r * dim + c].to_f32()).powi(2))
-                .sum();
-            let inv = 1.0 / (sum_sq / (dim as f64) + f64::from(eps)).sqrt();
-            for c in 0..dim {
-                exp[r * dim + c] =
-                    f64::from(x[r * dim + c].to_f32()) * inv * f64::from(w[c].to_f32());
-            }
-        }
+        let exp = cpu_rmsnorm_f64(&x, &w, rows, dim, eps);
         assert_bf16_close(
             &y_out.read_bf16(),
             &exp,
@@ -838,21 +371,7 @@ fn canary_add_rmsnorm_bf16_dual_output_canaries_nonzero_offset() -> TestResult {
     res_out.assert_canaries_intact("add_rmsnorm.res_out");
     norm_out.assert_canaries_intact("add_rmsnorm.norm_out");
 
-    let mut exp_res = vec![0.0_f64; rows * dim];
-    let mut exp_norm = vec![0.0_f64; rows * dim];
-    for r in 0..rows {
-        let mut sum_sq = 0.0_f64;
-        for c in 0..dim {
-            let rv = f64::from(a[r * dim + c].to_f32())
-                + f64::from(scale) * f64::from(b[r * dim + c].to_f32());
-            exp_res[r * dim + c] = rv;
-            sum_sq += rv * rv;
-        }
-        let inv = 1.0 / (sum_sq / (dim as f64) + f64::from(eps)).sqrt();
-        for c in 0..dim {
-            exp_norm[r * dim + c] = exp_res[r * dim + c] * inv * f64::from(w[c].to_f32());
-        }
-    }
+    let (exp_res, exp_norm) = cpu_add_rmsnorm_f64(&a, &b, &w, scale, rows, dim, eps);
     assert_bf16_close(&res_out.read_bf16(), &exp_res, 0.03, "add_rmsnorm.res");
     assert_bf16_close(&norm_out.read_bf16(), &exp_norm, 0.04, "add_rmsnorm.norm");
     Ok(())
@@ -961,7 +480,7 @@ fn canary_add_scaled_f32_bf16_cast_and_euler_step_nonzero_offset() -> TestResult
 
     let x0_f32 = det_f32(1703, n, 1.5);
     let v_f32 = det_f32(1704, n, 0.7);
-    let euler_x = CanaryBuf::new_with_init(&h.ctx, &f32_to_bytes(&x0_f32), 264)?;
+    let euler_x = CanaryBuf::new_with_init(&h.ctx, &f32_bytes(&x0_f32), 264)?;
     let v_in = NanGuardedInput::from_f32(&h.ctx, &v_f32, 128);
     let dt = 0.125_f32;
     let sc = -0.35_f32;
@@ -1175,7 +694,7 @@ fn canary_apply_rope_bf16_inplace_nonzero_offset() -> TestResult {
     let x0 = to_bf16(&det_f32(2101, batch_n * seq_len * heads * hd, 0.9));
     let cos_f = det_f32(2102, (pos_off + seq_len + 2) * hd, 1.0);
     let sin_f = det_f32(2103, (pos_off + seq_len + 2) * hd, 1.0);
-    let x_buf = CanaryBuf::new_with_init(&h.ctx, &bf16_to_bytes(&x0), DEFAULT_PRE_GUARD)?;
+    let x_buf = CanaryBuf::new_with_init(&h.ctx, &bf16_bytes(&x0), DEFAULT_PRE_GUARD)?;
     let cos_buf = h.ctx.buffer_from_slice(&cos_f)?;
     let sin_buf = h.ctx.buffer_from_slice(&sin_f)?;
 
@@ -1194,24 +713,7 @@ fn canary_apply_rope_bf16_inplace_nonzero_offset() -> TestResult {
     batch.commit_and_wait()?;
     x_buf.assert_canaries_intact("apply_rope_inplace");
 
-    let half_d = hd / 2;
-    let mut exp = vec![0.0_f64; x0.len()];
-    for b in 0..batch_n {
-        for l in 0..seq_len {
-            let pos = pos_off + l;
-            for hh in 0..heads {
-                let base = ((b * seq_len + l) * heads + hh) * hd;
-                for d in 0..half_d {
-                    let a = f64::from(x0[base + d].to_f32());
-                    let c = f64::from(x0[base + d + half_d].to_f32());
-                    exp[base + d] =
-                        a * f64::from(cos_f[pos * hd + d]) - c * f64::from(sin_f[pos * hd + d]);
-                    exp[base + d + half_d] = c * f64::from(cos_f[pos * hd + d + half_d])
-                        + a * f64::from(sin_f[pos * hd + d + half_d]);
-                }
-            }
-        }
-    }
+    let exp = cpu_rope_f64(&x0, &cos_f, &sin_f, batch_n, seq_len, heads, hd, pos_off);
     assert_bf16_close(&x_buf.read_bf16(), &exp, 0.03, "apply_rope_inplace");
     Ok(())
 }
@@ -1385,38 +887,7 @@ fn canary_sdpa_full_bf16_multibatch_gqa_nonzero_offset() -> TestResult {
     batch.commit_and_wait()?;
     out.assert_canaries_intact("sdpa_full_bf16");
 
-    let mut exp = vec![0.0_f64; batch_n * seq_len * h_q * hd];
-    let ratio = h_q / h_kv;
-    for b in 0..batch_n {
-        for qp in 0..seq_len {
-            for hh in 0..h_q {
-                let kvh = hh / ratio;
-                let mut scores = Vec::with_capacity(seq_len);
-                let mut mx = f64::NEG_INFINITY;
-                for kp in 0..seq_len {
-                    let mut dot = 0.0_f64;
-                    for d in 0..hd {
-                        let qv = f64::from(q[((b * seq_len + qp) * h_q + hh) * hd + d].to_f32());
-                        let kv = f64::from(k[((b * seq_len + kp) * h_kv + kvh) * hd + d].to_f32());
-                        dot += qv * kv;
-                    }
-                    let sc = dot * f64::from(scale);
-                    mx = mx.max(sc);
-                    scores.push(sc);
-                }
-                let exps: Vec<f64> = scores.iter().map(|s| (s - mx).exp()).collect();
-                let sum: f64 = exps.iter().sum();
-                for d in 0..hd {
-                    let mut acc = 0.0_f64;
-                    for kp in 0..seq_len {
-                        let vv = f64::from(v[((b * seq_len + kp) * h_kv + kvh) * hd + d].to_f32());
-                        acc += (exps[kp] / sum) * vv;
-                    }
-                    exp[((b * seq_len + qp) * h_q + hh) * hd + d] = acc;
-                }
-            }
-        }
-    }
+    let exp = cpu_sdpa_full_f64(&q, &k, &v, batch_n, seq_len, h_q, h_kv, hd, scale);
     assert_bf16_close(&out.read_bf16(), &exp, 0.02, "sdpa_full_bf16");
     Ok(())
 }
@@ -1432,7 +903,7 @@ fn canary_cfm_cfg_euler_step_standard_and_zero_star_nonzero_offset() -> TestResu
     let dt = 0.1_f32;
 
     for zero_star in [false, true] {
-        let x_buf = CanaryBuf::new_with_init(&h.ctx, &f32_to_bytes(&x0), DEFAULT_PRE_GUARD)?;
+        let x_buf = CanaryBuf::new_with_init(&h.ctx, &f32_bytes(&x0), DEFAULT_PRE_GUARD)?;
         let pos_in = NanGuardedInput::from_bf16(&h.ctx, &pos, 136);
         let neg_in = NanGuardedInput::from_bf16(&h.ctx, &neg, 200);
         let batch = h.ctx.begin_batch()?;
@@ -1450,26 +921,7 @@ fn canary_cfm_cfg_euler_step_standard_and_zero_star_nonzero_offset() -> TestResu
         batch.commit_and_wait()?;
         x_buf.assert_canaries_intact(&format!("cfm_cfg_zs_{zero_star}"));
 
-        let mut exp = vec![0.0_f64; batch_n * count];
-        for b in 0..batch_n {
-            let off = b * count;
-            let st_star = if zero_star {
-                let dot: f64 = (0..count)
-                    .map(|i| f64::from(pos[off + i].to_f32()) * f64::from(neg[off + i].to_f32()))
-                    .sum();
-                let sq: f64 = (0..count)
-                    .map(|i| f64::from(neg[off + i].to_f32()).powi(2))
-                    .sum();
-                dot / (sq + 1e-8)
-            } else {
-                1.0
-            };
-            for i in 0..count {
-                let ns = f64::from(neg[off + i].to_f32()) * st_star;
-                let guided = ns + f64::from(cfg) * (f64::from(pos[off + i].to_f32()) - ns);
-                exp[off + i] = f64::from(x0[off + i]) - f64::from(dt) * guided;
-            }
-        }
+        let exp = cpu_cfm_cfg_euler_f64(&x0, &pos, &neg, batch_n, count, cfg, dt, zero_star);
         assert_f32_close(
             &x_buf.read_f32(),
             &exp,
@@ -1486,404 +938,44 @@ fn canary_cfm_cfg_euler_step_standard_and_zero_star_nonzero_offset() -> TestResu
 
 #[test]
 fn poison_sdpa_causal_gqa_future_kv_nan_prefill_bit_exact() -> TestResult {
-    let h = harness();
-    let (h_q, h_kv, hd) = (8, 2, 64);
-    let l_q = 13;
-    let total_kv = 29; // extra future slots [13..29) + per-query future slots (k > qp)
-    let scale = 1.0 / (hd as f32).sqrt();
-
-    let q = to_bf16(&det_f32(3001, l_q * h_q * hd, 0.5));
-    let k_clean = to_bf16(&det_f32(3002, total_kv * h_kv * hd, 0.5));
-    let v_clean = to_bf16(&det_f32(3003, total_kv * h_kv * hd, 0.5));
-
     // Poison ALL future slots beyond query position `cut = 7` and verify queries 0..=7 are
-    // BIT-EXACT
-    let cut = 7;
-    let mut k_poison = k_clean.clone();
-    let mut v_poison = v_clean.clone();
-    for t in (cut + 1)..total_kv {
-        for i in 0..(h_kv * hd) {
-            k_poison[t * h_kv * hd + i] = bf16::NAN;
-            v_poison[t * h_kv * hd + i] = bf16::NAN;
-        }
-    }
-
-    let q_buf = h.ctx.buffer_from_slice(&q)?;
-    let kc_clean = h.ctx.buffer_from_slice(&k_clean)?;
-    let vc_clean = h.ctx.buffer_from_slice(&v_clean)?;
-    let kc_poison = h.ctx.buffer_from_slice(&k_poison)?;
-    let vc_poison = h.ctx.buffer_from_slice(&v_poison)?;
-    let out_clean = CanaryBuf::new_output(&h.ctx, l_q * h_q * hd * 2, DEFAULT_PRE_GUARD)?;
-    let out_poison = CanaryBuf::new_output(&h.ctx, l_q * h_q * hd * 2, DEFAULT_PRE_GUARD)?;
-
-    let batch = h.ctx.begin_batch()?;
-    h.ops.sdpa_causal_gqa_bf16(
-        &batch,
-        q_buf.as_slice(),
-        &kc_clean,
-        &vc_clean,
-        out_clean.slice(),
-        l_q,
-        total_kv,
-        0,
-        h_q,
-        h_kv,
-        hd,
-        scale,
-    )?;
-    h.ops.sdpa_causal_gqa_bf16(
-        &batch,
-        q_buf.as_slice(),
-        &kc_poison,
-        &vc_poison,
-        out_poison.slice(),
-        l_q,
-        total_kv,
-        0,
-        h_q,
-        h_kv,
-        hd,
-        scale,
-    )?;
-    batch.commit_and_wait()?;
-    out_clean.assert_canaries_intact("sdpa_causal_clean");
-    out_poison.assert_canaries_intact("sdpa_causal_poison");
-
-    let c_vals = out_clean.read_bf16();
-    let p_vals = out_poison.read_bf16();
-    let prefix_elems = (cut + 1) * h_q * hd;
-    for i in 0..prefix_elems {
-        assert_eq!(
-            p_vals[i].to_bits(),
-            c_vals[i].to_bits(),
-            "causal future KV NaN leaked into prefix element {i}"
-        );
-    }
-    Ok(())
+    // BIT-EXACT.
+    run_poison_sdpa_causal_future_kv(8, 2, 64, 13, 0, 7, 29, 3001, "sdpa_causal_prefill")
 }
 
 #[test]
 fn poison_sdpa_causal_gqa_future_kv_nan_decode_nonzero_q_offset_bit_exact() -> TestResult {
-    let h = harness();
-    let (h_q, h_kv, hd) = (8, 2, 64);
-    let q_offset = 11;
-    let total_kv = 23;
-    let scale = 1.0 / (hd as f32).sqrt();
-
-    let q = to_bf16(&det_f32(3101, h_q * hd, 0.5));
-    let k_clean = to_bf16(&det_f32(3102, total_kv * h_kv * hd, 0.5));
-    let v_clean = to_bf16(&det_f32(3103, total_kv * h_kv * hd, 0.5));
-    let mut k_poison = k_clean.clone();
-    let mut v_poison = v_clean.clone();
-    for t in (q_offset + 1)..total_kv {
-        for i in 0..(h_kv * hd) {
-            k_poison[t * h_kv * hd + i] = bf16::NAN;
-            v_poison[t * h_kv * hd + i] = bf16::NAN;
-        }
-    }
-
-    let q_in = NanGuardedInput::from_bf16(&h.ctx, &q, DEFAULT_PRE_GUARD);
-    let kc_clean = h.ctx.buffer_from_slice(&k_clean)?;
-    let vc_clean = h.ctx.buffer_from_slice(&v_clean)?;
-    let kc_poison = h.ctx.buffer_from_slice(&k_poison)?;
-    let vc_poison = h.ctx.buffer_from_slice(&v_poison)?;
-    let out_clean = CanaryBuf::new_output(&h.ctx, h_q * hd * 2, DEFAULT_PRE_GUARD)?;
-    let out_poison = CanaryBuf::new_output(&h.ctx, h_q * hd * 2, DEFAULT_PRE_GUARD)?;
-
-    let batch = h.ctx.begin_batch()?;
-    h.ops.sdpa_causal_gqa_bf16(
-        &batch,
-        q_in.slice(),
-        &kc_clean,
-        &vc_clean,
-        out_clean.slice(),
-        1,
-        total_kv,
-        q_offset,
-        h_q,
-        h_kv,
-        hd,
-        scale,
-    )?;
-    h.ops.sdpa_causal_gqa_bf16(
-        &batch,
-        q_in.slice(),
-        &kc_poison,
-        &vc_poison,
-        out_poison.slice(),
-        1,
-        total_kv,
-        q_offset,
-        h_q,
-        h_kv,
-        hd,
-        scale,
-    )?;
-    batch.commit_and_wait()?;
-    out_poison.assert_canaries_intact("sdpa_decode_poison");
-
-    let c_bits: Vec<u16> = out_clean.read_bf16().iter().map(|v| v.to_bits()).collect();
-    let p_bits: Vec<u16> = out_poison.read_bf16().iter().map(|v| v.to_bits()).collect();
-    assert_eq!(p_bits, c_bits, "decode future KV NaN leaked past q_offset");
-    Ok(())
+    run_poison_sdpa_causal_future_kv(8, 2, 64, 1, 11, 11, 23, 3101, "sdpa_causal_decode")
 }
 
 #[test]
 fn poison_sdpa_full_bf16_batch1_nan_isolation_batch0_bit_exact() -> TestResult {
-    let h = harness();
-    let (batch_n, seq_len, h_q, h_kv, hd) = (2, 13, 6, 2, 64);
-    let scale = 1.0 / (hd as f32).sqrt();
-    let q_clean = to_bf16(&det_f32(3201, batch_n * seq_len * h_q * hd, 0.5));
-    let k_clean = to_bf16(&det_f32(3202, batch_n * seq_len * h_kv * hd, 0.5));
-    let v_clean = to_bf16(&det_f32(3203, batch_n * seq_len * h_kv * hd, 0.5));
-
-    let mut q_poison = q_clean.clone();
-    let mut k_poison = k_clean.clone();
-    let mut v_poison = v_clean.clone();
-    let q_b = seq_len * h_q * hd;
-    let kv_b = seq_len * h_kv * hd;
-    q_poison[q_b..].fill(bf16::NAN);
-    k_poison[kv_b..].fill(bf16::NAN);
-    v_poison[kv_b..].fill(bf16::NAN);
-
-    let out_clean = CanaryBuf::new_output(&h.ctx, batch_n * q_b * 2, DEFAULT_PRE_GUARD)?;
-    let out_poison = CanaryBuf::new_output(&h.ctx, batch_n * q_b * 2, DEFAULT_PRE_GUARD)?;
-
-    let batch = h.ctx.begin_batch()?;
-    let qc = h.ctx.buffer_from_slice(&q_clean)?;
-    let kc = h.ctx.buffer_from_slice(&k_clean)?;
-    let vc = h.ctx.buffer_from_slice(&v_clean)?;
-    let qp = h.ctx.buffer_from_slice(&q_poison)?;
-    let kp = h.ctx.buffer_from_slice(&k_poison)?;
-    let vp = h.ctx.buffer_from_slice(&v_poison)?;
-    h.ops.sdpa_full_bf16(
-        &batch,
-        qc.as_slice(),
-        kc.as_slice(),
-        vc.as_slice(),
-        out_clean.slice(),
-        batch_n,
-        seq_len,
-        h_q,
-        h_kv,
-        hd,
-        scale,
-    )?;
-    h.ops.sdpa_full_bf16(
-        &batch,
-        qp.as_slice(),
-        kp.as_slice(),
-        vp.as_slice(),
-        out_poison.slice(),
-        batch_n,
-        seq_len,
-        h_q,
-        h_kv,
-        hd,
-        scale,
-    )?;
-    batch.commit_and_wait()?;
-    out_poison.assert_canaries_intact("sdpa_full_batch1_poison");
-
-    let c_vals = out_clean.read_bf16();
-    let p_vals = out_poison.read_bf16();
-    for i in 0..q_b {
-        assert_eq!(
-            p_vals[i].to_bits(),
-            c_vals[i].to_bits(),
-            "batch-1 NaN leaked into batch-0 at element {i}"
-        );
-    }
-    Ok(())
+    run_poison_sdpa_full_batch(
+        2,
+        13,
+        6,
+        2,
+        64,
+        1,
+        DEFAULT_PRE_GUARD,
+        3201,
+        "sdpa_full_batch1_poison",
+    )
 }
 
 #[test]
 fn poison_sdpa_full_bf16_batch0_nan_isolation_batch1_bit_exact() -> TestResult {
-    let h = harness();
-    let (batch_n, seq_len, h_q, h_kv, hd) = (2, 11, 4, 2, 48);
-    let scale = 1.0 / (hd as f32).sqrt();
-    let q_clean = to_bf16(&det_f32(3301, batch_n * seq_len * h_q * hd, 0.5));
-    let k_clean = to_bf16(&det_f32(3302, batch_n * seq_len * h_kv * hd, 0.5));
-    let v_clean = to_bf16(&det_f32(3303, batch_n * seq_len * h_kv * hd, 0.5));
-
-    let q_b = seq_len * h_q * hd;
-    let kv_b = seq_len * h_kv * hd;
-    let mut q_poison = q_clean.clone();
-    let mut k_poison = k_clean.clone();
-    let mut v_poison = v_clean.clone();
-    q_poison[..q_b].fill(bf16::NAN);
-    k_poison[..kv_b].fill(bf16::NAN);
-    v_poison[..kv_b].fill(bf16::NAN);
-
-    let out_clean = CanaryBuf::new_output(&h.ctx, batch_n * q_b * 2, 136)?;
-    let out_poison = CanaryBuf::new_output(&h.ctx, batch_n * q_b * 2, 136)?;
-    let qc = h.ctx.buffer_from_slice(&q_clean)?;
-    let kc = h.ctx.buffer_from_slice(&k_clean)?;
-    let vc = h.ctx.buffer_from_slice(&v_clean)?;
-    let qp = h.ctx.buffer_from_slice(&q_poison)?;
-    let kp = h.ctx.buffer_from_slice(&k_poison)?;
-    let vp = h.ctx.buffer_from_slice(&v_poison)?;
-
-    let batch = h.ctx.begin_batch()?;
-    h.ops.sdpa_full_bf16(
-        &batch,
-        qc.as_slice(),
-        kc.as_slice(),
-        vc.as_slice(),
-        out_clean.slice(),
-        batch_n,
-        seq_len,
-        h_q,
-        h_kv,
-        hd,
-        scale,
-    )?;
-    h.ops.sdpa_full_bf16(
-        &batch,
-        qp.as_slice(),
-        kp.as_slice(),
-        vp.as_slice(),
-        out_poison.slice(),
-        batch_n,
-        seq_len,
-        h_q,
-        h_kv,
-        hd,
-        scale,
-    )?;
-    batch.commit_and_wait()?;
-    out_poison.assert_canaries_intact("sdpa_full_batch0_poison");
-
-    let c_vals = out_clean.read_bf16();
-    let p_vals = out_poison.read_bf16();
-    for i in q_b..(2 * q_b) {
-        assert_eq!(
-            p_vals[i].to_bits(),
-            c_vals[i].to_bits(),
-            "batch-0 NaN leaked into batch-1 at element {i}"
-        );
-    }
-    Ok(())
+    run_poison_sdpa_full_batch(2, 11, 4, 2, 48, 0, 136, 3301, "sdpa_full_batch0_poison")
 }
 
 #[test]
 fn poison_cfm_cfg_euler_step_standard_batch1_nan_isolation_bit_exact() -> TestResult {
-    let h = harness();
-    let (batch_n, count) = (2, 317);
-    let x_clean = det_f32(3401, batch_n * count, 1.0);
-    let pos_clean = to_bf16(&det_f32(3402, batch_n * count, 0.7));
-    let neg_clean = to_bf16(&det_f32(3403, batch_n * count, 0.6));
-
-    let mut x_poison = x_clean.clone();
-    let mut pos_poison = pos_clean.clone();
-    let mut neg_poison = neg_clean.clone();
-    x_poison[count..].fill(f32::NAN);
-    pos_poison[count..].fill(bf16::NAN);
-    neg_poison[count..].fill(bf16::NAN);
-
-    let xc = CanaryBuf::new_with_init(&h.ctx, &f32_to_bytes(&x_clean), DEFAULT_PRE_GUARD)?;
-    let xp = CanaryBuf::new_with_init(&h.ctx, &f32_to_bytes(&x_poison), DEFAULT_PRE_GUARD)?;
-    let pc = h.ctx.buffer_from_slice(&pos_clean)?;
-    let nc = h.ctx.buffer_from_slice(&neg_clean)?;
-    let pp = h.ctx.buffer_from_slice(&pos_poison)?;
-    let np = h.ctx.buffer_from_slice(&neg_poison)?;
-
-    let batch = h.ctx.begin_batch()?;
-    h.ops.cfm_cfg_euler_step(
-        &batch,
-        xc.slice(),
-        pc.as_slice(),
-        nc.as_slice(),
-        batch_n,
-        count,
-        2.0,
-        0.1,
-        false,
-    )?;
-    h.ops.cfm_cfg_euler_step(
-        &batch,
-        xp.slice(),
-        pp.as_slice(),
-        np.as_slice(),
-        batch_n,
-        count,
-        2.0,
-        0.1,
-        false,
-    )?;
-    batch.commit_and_wait()?;
-    xp.assert_canaries_intact("cfm_std_batch1_poison");
-
-    let c_vals = xc.read_f32();
-    let p_vals = xp.read_f32();
-    for i in 0..count {
-        assert_eq!(
-            p_vals[i].to_bits(),
-            c_vals[i].to_bits(),
-            "cfm standard batch-1 NaN leaked into batch-0 at {i}"
-        );
-    }
-    Ok(())
+    run_poison_cfm_cfg_batch1(317, 2.0, 0.1, false, 3401, "cfm_std_batch1_poison")
 }
 
 #[test]
 fn poison_cfm_cfg_euler_step_zero_star_batch1_nan_isolation_bit_exact() -> TestResult {
-    let h = harness();
-    let (batch_n, count) = (2, 521);
-    let x_clean = det_f32(3501, batch_n * count, 1.0);
-    let pos_clean = to_bf16(&det_f32(3502, batch_n * count, 0.7));
-    let neg_clean = to_bf16(&det_f32(3503, batch_n * count, 0.6));
-
-    let mut x_poison = x_clean.clone();
-    let mut pos_poison = pos_clean.clone();
-    let mut neg_poison = neg_clean.clone();
-    x_poison[count..].fill(f32::NAN);
-    pos_poison[count..].fill(bf16::NAN);
-    neg_poison[count..].fill(bf16::NAN);
-
-    let xc = CanaryBuf::new_with_init(&h.ctx, &f32_to_bytes(&x_clean), DEFAULT_PRE_GUARD)?;
-    let xp = CanaryBuf::new_with_init(&h.ctx, &f32_to_bytes(&x_poison), DEFAULT_PRE_GUARD)?;
-    let pc = h.ctx.buffer_from_slice(&pos_clean)?;
-    let nc = h.ctx.buffer_from_slice(&neg_clean)?;
-    let pp = h.ctx.buffer_from_slice(&pos_poison)?;
-    let np = h.ctx.buffer_from_slice(&neg_poison)?;
-
-    let batch = h.ctx.begin_batch()?;
-    h.ops.cfm_cfg_euler_step(
-        &batch,
-        xc.slice(),
-        pc.as_slice(),
-        nc.as_slice(),
-        batch_n,
-        count,
-        2.5,
-        0.08,
-        true,
-    )?;
-    h.ops.cfm_cfg_euler_step(
-        &batch,
-        xp.slice(),
-        pp.as_slice(),
-        np.as_slice(),
-        batch_n,
-        count,
-        2.5,
-        0.08,
-        true,
-    )?;
-    batch.commit_and_wait()?;
-    xp.assert_canaries_intact("cfm_zs_batch1_poison");
-
-    let c_vals = xc.read_f32();
-    let p_vals = xp.read_f32();
-    for i in 0..count {
-        assert_eq!(
-            p_vals[i].to_bits(),
-            c_vals[i].to_bits(),
-            "cfm zero-star batch-1 NaN leaked into batch-0 reduction at {i}"
-        );
-    }
-    Ok(())
+    run_poison_cfm_cfg_batch1(521, 2.5, 0.08, true, 3501, "cfm_zs_batch1_poison")
 }
 
 #[test]
@@ -1948,30 +1040,12 @@ fn poison_gather_seq_pos_and_slice_seq_tail_unselected_positions_nan_isolation()
 
 #[test]
 fn canary_vae_conv1d_depthwise_prime_dilated_nonzero_offset_fp64_oracle() -> TestResult {
-    let h = harness();
     for (t_in, ch, k, dil, with_bias) in [
         (37, 29, 7, 1, true),
         (43, 37, 5, 3, false),
         (29, 65, 3, 2, true),
     ] {
-        let x = det_f32(4001 + ch as u64, t_in * ch, 0.8);
-        let w = det_f32(4002 + k as u64, ch * k, 0.5);
-        let bias = det_f32(4003, ch, 0.25);
-        let eff_k = (k - 1) * dil + 1;
-        let t_out = t_in - eff_k + 1;
-
-        let x_in = NanGuardedInput::from_f32(&h.ctx, &x, DEFAULT_PRE_GUARD);
-        let w_buf = h.ctx.buffer_from_slice(&w)?;
-        let b_buf = h.ctx.buffer_from_slice(&bias)?;
-        let y_out = CanaryBuf::new_output(&h.ctx, t_out * ch * 4, DEFAULT_PRE_GUARD)?;
-
-        let batch = h.ctx.begin_batch()?;
-        let got_t = h.vae.conv1d_f32(
-            &batch,
-            x_in.slice(),
-            &w_buf,
-            with_bias.then_some(&b_buf),
-            y_out.slice(),
+        run_canary_vae_conv1d(
             t_in,
             ch,
             ch,
@@ -1979,36 +1053,21 @@ fn canary_vae_conv1d_depthwise_prime_dilated_nonzero_offset_fp64_oracle() -> Tes
             1,
             dil,
             ch,
-        )?;
-        assert_eq!(got_t, t_out);
-        batch.commit_and_wait()?;
-        y_out.assert_canaries_intact(&format!("dw_conv1d_c{ch}_k{k}_d{dil}"));
-
-        let exp = cpu_conv1d_f64(
-            &x,
-            &w,
-            with_bias.then_some(&bias),
-            t_in,
-            ch,
-            ch,
-            k,
-            1,
-            dil,
-            ch,
-        );
-        assert_f32_close(
-            &y_out.read_f32(),
-            &exp,
+            with_bias,
+            0.8,
+            0.5,
+            4001 + ch as u64,
+            4002 + k as u64,
+            4003,
             1e-4,
             &format!("dw_conv1d_c{ch}_k{k}_d{dil}"),
-        );
+        )?;
     }
     Ok(())
 }
 
 #[test]
 fn canary_vae_conv1d_pointwise_small_and_tiled_sg_prime_dims_fp64_oracle() -> TestResult {
-    let h = harness();
     // Small (<16 -> conv1d_k1_f32) and Tiled (>=16 -> conv1d_k1_sg_f32)
     for (t_in, c_in, c_out, with_bias) in [
         (11, 7, 13, true),
@@ -2016,22 +1075,7 @@ fn canary_vae_conv1d_pointwise_small_and_tiled_sg_prime_dims_fp64_oracle() -> Te
         (37, 41, 53, true),
         (65, 33, 67, false),
     ] {
-        let x = det_f32(4101 + c_in as u64, t_in * c_in, 0.7);
-        let w = det_f32(4102 + c_out as u64, c_out * c_in, 0.4);
-        let bias = det_f32(4103, c_out, 0.2);
-
-        let x_in = NanGuardedInput::from_f32(&h.ctx, &x, DEFAULT_PRE_GUARD);
-        let w_buf = h.ctx.buffer_from_slice(&w)?;
-        let b_buf = h.ctx.buffer_from_slice(&bias)?;
-        let y_out = CanaryBuf::new_output(&h.ctx, t_in * c_out * 4, DEFAULT_PRE_GUARD)?;
-
-        let batch = h.ctx.begin_batch()?;
-        let got_t = h.vae.conv1d_f32(
-            &batch,
-            x_in.slice(),
-            &w_buf,
-            with_bias.then_some(&b_buf),
-            y_out.slice(),
+        run_canary_vae_conv1d(
             t_in,
             c_in,
             c_out,
@@ -2039,59 +1083,27 @@ fn canary_vae_conv1d_pointwise_small_and_tiled_sg_prime_dims_fp64_oracle() -> Te
             1,
             1,
             1,
-        )?;
-        assert_eq!(got_t, t_in);
-        batch.commit_and_wait()?;
-        y_out.assert_canaries_intact(&format!("pw_conv1d_{t_in}x{c_in}x{c_out}"));
-
-        let exp = cpu_conv1d_f64(
-            &x,
-            &w,
-            with_bias.then_some(&bias),
-            t_in,
-            c_in,
-            c_out,
-            1,
-            1,
-            1,
-            1,
-        );
-        assert_f32_close(
-            &y_out.read_f32(),
-            &exp,
+            with_bias,
+            0.7,
+            0.4,
+            4101 + c_in as u64,
+            4102 + c_out as u64,
+            4103,
             2e-4,
             &format!("pw_conv1d_{t_in}x{c_in}x{c_out}"),
-        );
+        )?;
     }
     Ok(())
 }
 
 #[test]
 fn canary_vae_conv1d_general_grouped_strided_dilated_prime_dims_fp64_oracle() -> TestResult {
-    let h = harness();
     for (t_in, c_in, c_out, k, s, d, g, with_bias) in [
         (41, 14, 21, 5, 2, 1, 7, true),
         (47, 15, 18, 3, 3, 2, 3, false),
         (31, 19, 23, 4, 2, 2, 1, true),
     ] {
-        let eff_k = (k - 1) * d + 1;
-        let t_out = (t_in - eff_k) / s + 1;
-        let x = det_f32(4201 + t_in as u64, t_in * c_in, 0.7);
-        let w = det_f32(4202 + c_out as u64, c_out * k * (c_in / g), 0.4);
-        let bias = det_f32(4203, c_out, 0.2);
-
-        let x_in = NanGuardedInput::from_f32(&h.ctx, &x, DEFAULT_PRE_GUARD);
-        let w_buf = h.ctx.buffer_from_slice(&w)?;
-        let b_buf = h.ctx.buffer_from_slice(&bias)?;
-        let y_out = CanaryBuf::new_output(&h.ctx, t_out * c_out * 4, DEFAULT_PRE_GUARD)?;
-
-        let batch = h.ctx.begin_batch()?;
-        let got_t = h.vae.conv1d_f32(
-            &batch,
-            x_in.slice(),
-            &w_buf,
-            with_bias.then_some(&b_buf),
-            y_out.slice(),
+        run_canary_vae_conv1d(
             t_in,
             c_in,
             c_out,
@@ -2099,94 +1111,50 @@ fn canary_vae_conv1d_general_grouped_strided_dilated_prime_dims_fp64_oracle() ->
             s,
             d,
             g,
-        )?;
-        assert_eq!(got_t, t_out);
-        batch.commit_and_wait()?;
-        y_out.assert_canaries_intact(&format!("gen_conv1d_{c_in}_{c_out}_g{g}"));
-
-        let exp = cpu_conv1d_f64(
-            &x,
-            &w,
-            with_bias.then_some(&bias),
-            t_in,
-            c_in,
-            c_out,
-            k,
-            s,
-            d,
-            g,
-        );
-        assert_f32_close(
-            &y_out.read_f32(),
-            &exp,
+            with_bias,
+            0.7,
+            0.4,
+            4201 + t_in as u64,
+            4202 + c_out as u64,
+            4203,
             2e-4,
             &format!("gen_conv1d_{c_in}_{c_out}_g{g}"),
-        );
+        )?;
     }
     Ok(())
 }
 
 #[test]
 fn canary_vae_conv_transpose1d_general_small_channels_left_skip_fp64_oracle() -> TestResult {
-    let h = harness();
     // Triggers general `conv_transpose1d_f32` because c_in < 16 or c_out < 16
     for (t_in, c_in, c_out, k, s, left_skip, take_len, with_bias) in [
         (11, 7, 13, 5, 2, 1, 21, true),
         (9, 15, 11, 7, 3, 4, 23, false),
         (7, 13, 15, 6, 4, 3, 25, true),
     ] {
-        let x = det_f32(4301 + c_in as u64, t_in * c_in, 0.7);
-        let w = det_f32(4302 + c_out as u64, c_out * k * c_in, 0.4);
-        let bias = det_f32(4303, c_out, 0.25);
-
-        let x_in = NanGuardedInput::from_f32(&h.ctx, &x, DEFAULT_PRE_GUARD);
-        let w_buf = h.ctx.buffer_from_slice(&w)?;
-        let b_buf = h.ctx.buffer_from_slice(&bias)?;
-        let y_out = CanaryBuf::new_output(&h.ctx, take_len * c_out * 4, DEFAULT_PRE_GUARD)?;
-
-        let batch = h.ctx.begin_batch()?;
-        h.vae.conv_transpose1d_f32(
-            &batch,
-            x_in.slice(),
-            &w_buf,
-            with_bias.then_some(&b_buf),
-            y_out.slice(),
+        run_canary_vae_conv_transpose1d(
             t_in,
-            take_len,
-            left_skip,
             c_in,
             c_out,
             k,
             s,
-        )?;
-        batch.commit_and_wait()?;
-        y_out.assert_canaries_intact(&format!("conv_t1d_gen_{c_in}x{c_out}"));
-
-        let exp = cpu_conv_transpose1d_f64(
-            &x,
-            &w,
-            with_bias.then_some(&bias),
-            t_in,
-            take_len,
             left_skip,
-            c_in,
-            c_out,
-            k,
-            s,
-        );
-        assert_f32_close(
-            &y_out.read_f32(),
-            &exp,
+            take_len,
+            with_bias,
+            0.7,
+            0.4,
+            4301 + c_in as u64,
+            4302 + c_out as u64,
+            4303,
             2e-4,
             &format!("conv_t1d_gen_{c_in}x{c_out}"),
-        );
+        )?;
     }
     Ok(())
 }
 
 #[test]
 fn canary_vae_conv_transpose1d_tiled_prime_dims_tile_edge_left_skip_fp64_oracle() -> TestResult {
-    let h = harness();
     // Triggers tiled `conv_transpose1d_tiled_f32` (c_in >= 16 && c_out >= 16 && t_out_len >=
     // stride)
     for (t_in, c_in, c_out, k, s, left_skip, take_len, with_bias) in [
@@ -2194,51 +1162,23 @@ fn canary_vae_conv_transpose1d_tiled_prime_dims_tile_edge_left_skip_fp64_oracle(
         (35, 33, 65, 4, 2, 3, 67, false),
         (13, 17, 31, 8, 5, 5, 59, true),
     ] {
-        let x = det_f32(4401 + c_in as u64, t_in * c_in, 0.5);
-        let w = det_f32(4402 + c_out as u64, c_out * k * c_in, 0.3);
-        let bias = det_f32(4403, c_out, 0.2);
-
-        let x_in = NanGuardedInput::from_f32(&h.ctx, &x, DEFAULT_PRE_GUARD);
-        let w_buf = h.ctx.buffer_from_slice(&w)?;
-        let b_buf = h.ctx.buffer_from_slice(&bias)?;
-        let y_out = CanaryBuf::new_output(&h.ctx, take_len * c_out * 4, DEFAULT_PRE_GUARD)?;
-
-        let batch = h.ctx.begin_batch()?;
-        h.vae.conv_transpose1d_f32(
-            &batch,
-            x_in.slice(),
-            &w_buf,
-            with_bias.then_some(&b_buf),
-            y_out.slice(),
+        run_canary_vae_conv_transpose1d(
             t_in,
-            take_len,
-            left_skip,
             c_in,
             c_out,
             k,
             s,
-        )?;
-        batch.commit_and_wait()?;
-        y_out.assert_canaries_intact(&format!("conv_t1d_tiled_{c_in}x{c_out}_s{s}"));
-
-        let exp = cpu_conv_transpose1d_f64(
-            &x,
-            &w,
-            with_bias.then_some(&bias),
-            t_in,
-            take_len,
             left_skip,
-            c_in,
-            c_out,
-            k,
-            s,
-        );
-        assert_f32_close(
-            &y_out.read_f32(),
-            &exp,
+            take_len,
+            with_bias,
+            0.5,
+            0.3,
+            4401 + c_in as u64,
+            4402 + c_out as u64,
+            4403,
             5e-4,
             &format!("conv_t1d_tiled_{c_in}x{c_out}_s{s}"),
-        );
+        )?;
     }
     Ok(())
 }
@@ -2467,8 +1407,7 @@ fn canary_vae_pad_or_concat_left_and_slice_time_nan_outside_slice_isolation() ->
 
 #[test]
 fn tile_edge_conv1d_k1_sg_boundary_15_16_17_31_32_33_63_64_65_fp64_oracle() -> TestResult {
-    let h = harness();
-    let cases = [
+    for (idx, &(t_in, c_in, c_out)) in [
         (15, 15, 15),
         (16, 16, 16),
         (17, 17, 17),
@@ -2478,24 +1417,11 @@ fn tile_edge_conv1d_k1_sg_boundary_15_16_17_31_32_33_63_64_65_fp64_oracle() -> T
         (63, 33, 65),
         (64, 64, 64),
         (65, 31, 63),
-    ];
-    for (idx, &(t_in, c_in, c_out)) in cases.iter().enumerate() {
-        let x = det_f32(5000 + idx as u64, t_in * c_in, 0.5);
-        let w = det_f32(5100 + idx as u64, c_out * c_in, 0.4);
-        let bias = det_f32(5200 + idx as u64, c_out, 0.2);
-
-        let x_in = NanGuardedInput::from_f32(&h.ctx, &x, DEFAULT_PRE_GUARD);
-        let w_buf = h.ctx.buffer_from_slice(&w)?;
-        let b_buf = h.ctx.buffer_from_slice(&bias)?;
-        let y_out = CanaryBuf::new_output(&h.ctx, t_in * c_out * 4, DEFAULT_PRE_GUARD)?;
-
-        let batch = h.ctx.begin_batch()?;
-        h.vae.conv1d_f32(
-            &batch,
-            x_in.slice(),
-            &w_buf,
-            Some(&b_buf),
-            y_out.slice(),
+    ]
+    .iter()
+    .enumerate()
+    {
+        run_canary_vae_conv1d(
             t_in,
             c_in,
             c_out,
@@ -2503,67 +1429,48 @@ fn tile_edge_conv1d_k1_sg_boundary_15_16_17_31_32_33_63_64_65_fp64_oracle() -> T
             1,
             1,
             1,
+            true,
+            0.5,
+            0.4,
+            5000 + idx as u64,
+            5100 + idx as u64,
+            5200 + idx as u64,
+            3e-4,
+            &format!("k1_edge_{t_in}x{c_in}x{c_out}"),
         )?;
-        batch.commit_and_wait()?;
-        let tag = format!("k1_edge_{t_in}x{c_in}x{c_out}");
-        y_out.assert_canaries_intact(&tag);
-        let exp = cpu_conv1d_f64(&x, &w, Some(&bias), t_in, c_in, c_out, 1, 1, 1, 1);
-        assert_f32_close(&y_out.read_f32(), &exp, 3e-4, &tag);
     }
     Ok(())
 }
 
 #[test]
 fn tile_edge_conv_transpose1d_boundary_c15_16_17_31_32_33_stride_2_3_5_fp64_oracle() -> TestResult {
-    let h = harness();
-    let cases = [
+    for (idx, &(t_in, c_in, c_out, k, s, left_skip, take_len)) in [
         (8, 15, 15, 4, 2, 1, 15),
         (9, 16, 16, 4, 2, 1, 17),
         (17, 17, 31, 5, 2, 2, 33),
         (16, 32, 32, 6, 3, 2, 47),
         (17, 33, 33, 7, 5, 3, 79),
-    ];
-    for (idx, &(t_in, c_in, c_out, k, s, left_skip, take_len)) in cases.iter().enumerate() {
-        let x = det_f32(5300 + idx as u64, t_in * c_in, 0.5);
-        let w = det_f32(5400 + idx as u64, c_out * k * c_in, 0.3);
-        let bias = det_f32(5500 + idx as u64, c_out, 0.2);
-
-        let x_in = NanGuardedInput::from_f32(&h.ctx, &x, DEFAULT_PRE_GUARD);
-        let w_buf = h.ctx.buffer_from_slice(&w)?;
-        let b_buf = h.ctx.buffer_from_slice(&bias)?;
-        let y_out = CanaryBuf::new_output(&h.ctx, take_len * c_out * 4, DEFAULT_PRE_GUARD)?;
-
-        let batch = h.ctx.begin_batch()?;
-        h.vae.conv_transpose1d_f32(
-            &batch,
-            x_in.slice(),
-            &w_buf,
-            Some(&b_buf),
-            y_out.slice(),
+    ]
+    .iter()
+    .enumerate()
+    {
+        run_canary_vae_conv_transpose1d(
             t_in,
-            take_len,
-            left_skip,
             c_in,
             c_out,
             k,
             s,
+            left_skip,
+            take_len,
+            true,
+            0.5,
+            0.3,
+            5300 + idx as u64,
+            5400 + idx as u64,
+            5500 + idx as u64,
+            5e-4,
+            &format!("ct1d_edge_{c_in}x{c_out}_s{s}"),
         )?;
-        batch.commit_and_wait()?;
-        let tag = format!("ct1d_edge_{c_in}x{c_out}_s{s}");
-        y_out.assert_canaries_intact(&tag);
-        let exp = cpu_conv_transpose1d_f64(
-            &x,
-            &w,
-            Some(&bias),
-            t_in,
-            take_len,
-            left_skip,
-            c_in,
-            c_out,
-            k,
-            s,
-        );
-        assert_f32_close(&y_out.read_f32(), &exp, 5e-4, &tag);
     }
     Ok(())
 }
