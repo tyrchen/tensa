@@ -2,6 +2,32 @@
 
 All notable changes to `tensa` are documented in this file.
 
+## [2027.1.0] - 2027-01-01
+
+First Cargo-compatible **CalVer (`vYYYY.M.PATCH`)** CLI release (`clade:RFC-171`), decoupling product CLI releases from independent per-crate SemVer across **55 public `tensa-*` crates**, adding **2 new native model families** (**Z-Image-Turbo** 6B S3-DiT image generation & **MLA-LM** absorbed MLA + DeepSeekMoE — bringing `tensa` to **24 model families**), extracting **zero-dependency `tensa-cpu-kernels`** (CPU `pulp` + `wasm32` SIMD128/Relaxed-SIMD microkernels), introducing the **declarative `ModelFamilyPlugin` registry & Blueprint LM/Encoder/VisionTower/UnifiedKvCache architecture**, wiring **native delayed-scaling FP8 Tensor Core training**, and consolidating duplicated model shaders & server harnesses repo-wide.
+
+### Added — CalVer CLI Versioning, Z-Image-Turbo, MLA-LM & Zero-Dependency `tensa-cpu-kernels` (`tensa-z-image`, `tensa-mla-lm`, `tensa-cpu-kernels`, `tensa-server`, `tensa-studio`, `tensa-cli`, `#329`, `#331`, `#333`, `#338`, `#339`, `#346`, `#347`)
+- **Decoupled CalVer CLI & Unified Runtime Product Version (`clade:RFC-171`, `#338`)**: Switched `tensa-cli` and GitHub Releases to Cargo-compatible CalVer (`v2027.1.0`), injecting the unified product version into `TensaHost` (`/health`, `/v1/train/openapi.json`) and HuggingFace Hub client metadata while keeping all 55 library crates on independent per-crate SemVer.
+- **Z-Image-Turbo (`tensa-z-image`, `tensa-server-builtins`, `apps/studio`, `#329`, `#339`)**: Added native 6B S3-DiT image generation engine wired into `POST /v1/images/generations` alongside dedicated **Image** and **Embed/Rerank** Studio workbenches.
+- **MLA-LM (`tensa-mla-lm`, `tensa-server-builtins`, `#331`, `#343`)**: Added native absorbed Multi-Head Latent Attention (MLA) + DeepSeekMoE engine (DeepSeek-V2 / DeepSeek-V3 / Moonlight) wired into unified serving.
+- **Zero-Dependency `tensa-cpu-kernels` (`#346`, `#347`)**: Extracted pure-Rust `no_std`-compatible P0/P1/P2 CPU (`pulp`) and `wasm32` (`+simd128` & `+relaxed-simd`) microkernels with DRY reuse across `tensa`.
+- **Consumer GGUF & Embed/Rerank Closure (`#333`)**: Completed Qwen4 GGUF tokenizer/mmproj/MTP loading and Qwen3 embed/rerank CLI workflows (`clade:RFC-176`, `clade:DES-604`).
+
+### Added — Declarative `tensa-model-kit` Blueprints, `ModelFamilyPlugin` & Universal Vision/KV Primitives (`tensa-ops`, `tensa-model-kit`, `tensa-server-builtins`, `tensa-cli`, `#343`–`#345`, `#348`–`#350`, `#356`, `#360`, `#361`)
+- **Declarative `ModelFamilyPlugin` & Unified `--model` CLI (`#343`, `#361`)**: Replaced per-family server/CLI boilerplate with a declarative plugin registry, table-driven CLI plugin wiring, and a unified `--model` flag.
+- **Declarative Bidirectional Encoder & CausalLM Decoder Blueprints (`#344`, `#345`, `#349`)**: Unified 6-format `SharedLinearWeight` quantization, runtime LoRA overlay, 16-channel `AutoencoderKL` VAE, and native serving for declarative Blueprint LMs and bidirectional encoders.
+- **Universal 2D/3D mRoPE, Shared `VisionTower` & Quantized `UnifiedKvCache` (`#348`, `#350`)**: Added reusable 2D/3D mRoPE kernels, shared `VisionTower`, and quantized `UnifiedKvCache` across model families.
+
+### Performance — Delayed-Scaling FP8 Training, Vectorized FP8 Paged KV & MovieRoll CUDA/Metal 4 NAX (`tensa-ops`, `tensa-lm-train`, `tensa-movieroll`, `#300`, `#328`, `#334`, `#340`, `#351`)
+- **Native Delayed-Scaling FP8 Tensor Core Training (`tensa-lm-train`, `#340`)**: Wired delayed-scaling FP8 Tensor Core training end-to-end.
+- **FP8 Paged KV & Fine-Grained Decode Buckets (`tensa-ops`, `tensa-lm-train`, `#351`)**: Routed FP8 KV cold prefill to FA2, vectorized CUDA FP8 paged KV kernels, and added fine-grained decode buckets.
+- **MovieRoll CUDA & Apple Silicon Metal 4 NAX (`tensa-movieroll`, `#300`, `#334`)**: Shipped Round 3 CUDA FP8 W8A8 DiT GEMMs, Sage2 KV encode, and async multi-stream VAE overlap alongside Metal 4 NAX SpargeAttn, direct Conv3D, NAX VAE attention, and large-M INT8 speedups.
+- **Metal Kernel Correctness (`tensa-ops`, `#328`)**: Fixed Metal grouped NVFP/MXFP8 MoE tile bounds, NAX SDPA NaN isolation, and implicit-conv validation.
+
+### Changed & Fixed — Shader Ratchet, Repo-Wide DRY Consolidation & Boundary Gates (`#332`, `#335`, `#337`, `#350`, `#352`–`#364`)
+- **Permanent Model-Private Shader Ratchet (`#350`, `#352`, `#355`, `#359`, `#362`, `#363`)**: Added `make check-model-shader-ratchet` and deleted duplicated generic shaders across Qwen4, MovieRoll, Wan, Groova, Fish-Realtime, Index-TTS, ACE-Music, Unlimited-SVG, Cohere-ASR, VoxCPM, and LTX in favor of `tensa-ops`.
+- **Model, Server & Test Consolidation (`#332`, `#335`, `#337`, `#353`, `#354`, `#356`, `#357`, `#360`, `#364`)**: Migrated legacy Qwen3 and FLUX.1-schnell onto `tensa-model-kit`, unified `chat_runtime` and multimodal server glue, deduplicated `cpu_ref` math and E2E test harnesses, fixed a MovieRoll live-stream race condition (`#364`), and modularized all remaining `>1,100` LOC workspace files under the CI boundary gate.
+
 ## [0.21.0] - 2026-12-31
 
 Major multimodal, serving, and CUDA/Metal performance release adding **3 new native model families** (**MovieRoll** streaming long-form video, **GroovaMusic** music generation + Studio workbench, and **LLaDA3.0-Live** full-duplex speech-to-speech — bringing `tensa` to **22 model families** and **52 public `tensa-*` crates**), **PagedAttention + Continuous Batching (`max_num_seqs=1024`) + Radix Prefix Cache + `tensa batch-infer` (`clade:RFC-172`)**, **native GGUF v3 reader & Qwen4 GGUF loader**, **Qwen3-Embedding/Reranker + `POST /v1/rerank`**, **`tensa-model-kit` shared DiT/hybrid-cache/WeightSource toolkit**, **Studio Phases 1–4 closed-loop flywheel & multi-model eval arena**, and **end-to-end CUDA/Metal training & inference breakthroughs**.
