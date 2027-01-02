@@ -798,8 +798,8 @@ pub(crate) fn linear_q4_group_vec_pulp(
     });
 }
 
-/// Baseline WASM32 SIMD128 2-row unrolled 16-nibble vectorized single-vector Q4 MatVec (`t_len = 1`)
-/// with bounds-check-free zipped slices and single-instruction `v128.load64_zero` unpacks.
+/// Baseline WASM32 SIMD128 2-row unrolled 16-nibble vectorized single-vector Q4 MatVec (`t_len =
+/// 1`) with bounds-check-free zipped slices and single-instruction `v128.load64_zero` unpacks.
 #[cfg(all(
     target_arch = "wasm32",
     target_feature = "simd128",

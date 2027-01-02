@@ -108,7 +108,8 @@ pub fn conv_transpose_1d_f32_with_scratch(
         let (w_pack, rest) = scratch.split_at_mut(w_pack_len);
         let (x_t_all, y_t_all) = rest.split_at_mut(x_t_len);
 
-        // Pack weight [C_in, C_out * K] directly into [ceil(out_m / 8), C_in, 8] (zero transpose buf)
+        // Pack weight [C_in, C_out * K] directly into [ceil(out_m / 8), C_in, 8] (zero transpose
+        // buf)
         pack_rhs_transposed_f32(weight, c_in, out_m, w_pack);
 
         let pad = p.padding as isize;

@@ -6,18 +6,20 @@
 //! - Zero-im2col 1×1 pointwise Conv2d fast path lowered directly into 4×4 SIMD [`linear_batch`]
 //! - Spatial-tiled im2col lowering into [`linear_batch`] for both `conv1d_f32` and `conv2d_f32`
 
-pub use crate::conv_prepacked::{
-    conv_transpose_1d_packed_weight_len, conv_transpose_1d_prepacked, conv1d_packed_weight_len,
-    conv1d_prepacked_fused, conv2d_1x1_prepacked_fused, prepack_conv_transpose_1d_weight,
-    prepack_conv1d_weight, prepack_conv2d_1x1_weight, transpose_chw_tile_f32,
-};
-pub use crate::conv_transpose::{
-    ConvTranspose1dParams, ConvTranspose2dParams, conv_transpose_1d_f32,
-    conv_transpose_1d_f32_with_scratch, conv_transpose_2d_f32,
-};
-pub use crate::conv_winograd::{
-    conv2d_winograd_3x3_prepacked, conv2d_winograd_3x3_prepacked_tile_range,
-    prepack_winograd_3x3_filter, winograd_3x3_packed_filter_len,
+pub use crate::{
+    conv_prepacked::{
+        conv_transpose_1d_packed_weight_len, conv_transpose_1d_prepacked, conv1d_packed_weight_len,
+        conv1d_prepacked_fused, conv2d_1x1_prepacked_fused, prepack_conv_transpose_1d_weight,
+        prepack_conv1d_weight, prepack_conv2d_1x1_weight, transpose_chw_tile_f32,
+    },
+    conv_transpose::{
+        ConvTranspose1dParams, ConvTranspose2dParams, conv_transpose_1d_f32,
+        conv_transpose_1d_f32_with_scratch, conv_transpose_2d_f32,
+    },
+    conv_winograd::{
+        conv2d_winograd_3x3_prepacked, conv2d_winograd_3x3_prepacked_tile_range,
+        prepack_winograd_3x3_filter, winograd_3x3_packed_filter_len,
+    },
 };
 use crate::{
     conv_winograd::conv2d_winograd_3x3_s1_p1,
@@ -513,8 +515,9 @@ pub fn depthwise_conv2d_f32(
                 let mut x = 1usize;
                 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
                 {
-                    use crate::simd::{fma_x4, store_v4};
                     use core::arch::wasm32::{f32x4, f32x4_splat, i32x4_shuffle};
+
+                    use crate::simd::{fma_x4, store_v4};
                     let (vb, vw0, vw1, vw2) = (
                         f32x4_splat(b),
                         f32x4_splat(w0),

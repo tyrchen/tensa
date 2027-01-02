@@ -9,7 +9,8 @@
 //!   `RUSTFLAGS="-C target-feature=+simd128,+relaxed-simd" cargo build --release \`
 //!     `--target wasm32-unknown-unknown --no-default-features -p tensa-cpu-kernels \`
 //!     `--example wasm_selftest`
-//!   `wasmtime --wasm relaxed-simd --invoke main target/wasm32-unknown-unknown/release/examples/wasm_selftest.wasm`
+//!   `wasmtime --wasm relaxed-simd --invoke main
+//! target/wasm32-unknown-unknown/release/examples/wasm_selftest.wasm`
 
 #![forbid(unsafe_code)]
 

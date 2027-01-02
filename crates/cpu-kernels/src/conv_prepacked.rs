@@ -318,7 +318,8 @@ pub fn prepack_conv_transpose_1d_weight(
 }
 
 /// Ungrouped `ConvTranspose1d` using a pre-packed weight from [`prepack_conv_transpose_1d_weight`]
-/// (zero per-inference weight packing; SIMD128 `4×4` input transpose + `add_slice_f32` overlap-add).
+/// (zero per-inference weight packing; SIMD128 `4×4` input transpose + `add_slice_f32`
+/// overlap-add).
 #[cfg_attr(target_arch = "wasm32", inline(never))]
 pub fn conv_transpose_1d_prepacked(
     input: &[f32],

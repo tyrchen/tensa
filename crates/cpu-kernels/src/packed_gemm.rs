@@ -208,7 +208,8 @@ pub fn linear_batch_packed_panel_range(
             let b_hi = f32x4(b_arr[4], b_arr[5], b_arr[6], b_arr[7]);
             let (w_chunks, _) = w_panel.as_chunks::<8>();
 
-            // Cache-block K in KC=256 chunks (256*8*4B = 8 KiB panel stays L1-resident across all tokens)
+            // Cache-block K in KC=256 chunks (256*8*4B = 8 KiB panel stays L1-resident across all
+            // tokens)
             let mut k0 = 0usize;
             while k0 < in_dim {
                 let k1 = (k0 + KC).min(in_dim);
