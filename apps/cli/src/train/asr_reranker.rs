@@ -74,15 +74,18 @@ fn run_train_aut_asr(args: TrainAsrArgs) -> Result<()> {
     };
 
     let num_examples = count_jsonl_examples(&args.data).unwrap_or(1).max(1);
+    let grad_accum = args.grad_accum.max(1);
     if args.plan || args.plan_json || args.dry_run {
-        let plan = estimate_aut_asr_plan(&spec, &wrapper_cfg, num_examples, args.epochs, 1)
-            .with_kd_plan(
-                args.teacher_model.as_ref().map(|p| p.display().to_string()),
-                args.teacher_lora.as_ref().map(|p| p.display().to_string()),
-                args.kd_kl_coef,
-                args.kd_topk,
-                args.kd_temp,
-            );
+        let plan =
+            estimate_aut_asr_plan(&spec, &wrapper_cfg, num_examples, args.epochs, grad_accum)
+                .with_max_steps(args.max_steps)
+                .with_kd_plan(
+                    args.teacher_model.as_ref().map(|p| p.display().to_string()),
+                    args.teacher_lora.as_ref().map(|p| p.display().to_string()),
+                    args.kd_kl_coef,
+                    args.kd_topk,
+                    args.kd_temp,
+                );
         let mut out = io::stdout().lock();
         if args.plan_json {
             writeln!(out, "{}", serde_json::to_string_pretty(&plan)?)?;
@@ -120,6 +123,10 @@ fn run_train_aut_asr(args: TrainAsrArgs) -> Result<()> {
                     "kdTemp": args.kd_temp,
                     "klCoef": args.kl_coef,
                     "epochs": args.epochs,
+                    "gradAccum": grad_accum,
+                    "maxSteps": args.max_steps,
+                    "warmupSteps": args.warmup_steps,
+                    "logEvery": args.log_every,
                 }),
             )
         },
@@ -144,6 +151,10 @@ fn run_train_aut_asr(args: TrainAsrArgs) -> Result<()> {
         weight_decay: args.weight_decay,
         kl_coef: args.kl_coef,
         epochs: args.epochs,
+        grad_accum,
+        max_steps: args.max_steps,
+        warmup_steps: args.warmup_steps,
+        log_every: args.log_every.max(1),
         max_grad_norm: args.grad_clip,
         init_adapter: args.init_adapter.clone(),
         teacher_model: args.teacher_model.clone(),
@@ -154,28 +165,32 @@ fn run_train_aut_asr(args: TrainAsrArgs) -> Result<()> {
         export_dtype,
     };
     let trainer = AutAsrTrainer::new(&dev, spec, train_cfg)?;
-    if model_dir.is_dir() {
-        let _ = trainer.load_safetensors_dir(&model_dir, false)?;
+    if model_dir.is_dir() && dir_has_safetensors(&model_dir) {
+        let _ = trainer.load_safetensors_dir(&model_dir, true)?;
     }
 
     let t_fit = Instant::now();
-    let history = trainer.fit(&samples, |m| {
-        let mut out = io::stdout().lock();
-        let _ = writeln!(
-            out,
-            "{}",
-            format_asr_colt_metric_line(
-                "asr_train",
-                m.step,
-                m.total_steps,
-                m.total_loss,
-                m.ce_loss,
-                m.kl_loss,
-                m.lr,
-            )
-        );
-        let _ = out.flush();
-    })?;
+    let history = trainer.fit_with_callbacks(
+        &samples,
+        |s| {
+            let mut out = io::stdout().lock();
+            let _ = writeln!(
+                out,
+                "{}",
+                format_asr_colt_metric_line(
+                    "asr_train",
+                    s.step,
+                    s.total_steps,
+                    s.total_loss,
+                    s.ce_loss,
+                    s.kl_loss,
+                    s.lr,
+                )
+            );
+            let _ = out.flush();
+        },
+        |_| {},
+    )?;
     let fit_ms = t_fit.elapsed().as_secs_f64() * 1000.0;
     let export = trainer.export_safetensors(&args.out)?;
 
@@ -225,6 +240,19 @@ fn run_train_aut_asr(args: TrainAsrArgs) -> Result<()> {
         args.out.display(),
     )?;
     Ok(())
+}
+
+#[allow(clippy::disallowed_methods)]
+fn dir_has_safetensors(dir: &Path) -> bool {
+    std::fs::read_dir(dir).ok().is_some_and(|entries| {
+        entries.flatten().any(|e| {
+            let p = e.path();
+            p.is_file()
+                && p.extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("safetensors"))
+        })
+    })
 }
 
 #[cfg(feature = "asr")]
@@ -776,6 +804,10 @@ mod tests {
             kl_coef: 0.1,
             export_dtype: "f16".to_owned(),
             epochs: 2,
+            grad_accum: 1,
+            max_steps: None,
+            warmup_steps: 0,
+            log_every: 10,
             lr: 1e-3,
             weight_decay: 0.01,
             grad_clip: 1.0,

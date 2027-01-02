@@ -82,6 +82,16 @@ pub struct AutAsrTrainPlan {
 }
 
 impl AutAsrTrainPlan {
+    /// Optional cap on total optimizer steps (`--max-steps`).
+    pub fn with_max_steps(mut self, max_steps: Option<usize>) -> Self {
+        if let Some(m) = max_steps
+            && m > 0
+        {
+            self.total_steps = self.total_steps.min(m);
+        }
+        self
+    }
+
     /// Attaches optional cross-model teacher distillation metadata to this plan.
     #[must_use]
     pub fn with_kd_plan(
@@ -294,6 +304,18 @@ pub struct AutAsrTrainConfig {
     pub kl_coef: f32,
     /// Training epochs.
     pub epochs: usize,
+    /// Gradient accumulation micro-steps per optimizer step (default `1`).
+    #[serde(default = "default_grad_accum")]
+    pub grad_accum: usize,
+    /// Optional hard cap on total optimizer steps across all epochs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_steps: Option<usize>,
+    /// Linear LR warmup optimizer steps before cosine decay (default `0`).
+    #[serde(default)]
+    pub warmup_steps: usize,
+    /// Step-level `@@colt-metric` callback cadence in optimizer steps (default `10`).
+    #[serde(default = "default_log_every")]
+    pub log_every: usize,
     /// Global gradient clip norm (`<= 0.0` disables).
     pub max_grad_norm: f32,
     /// Optional warm-start adapter directory.
@@ -320,6 +342,14 @@ pub struct AutAsrTrainConfig {
     pub export_dtype: AutAsrExportDtype,
 }
 
+const fn default_grad_accum() -> usize {
+    1
+}
+
+const fn default_log_every() -> usize {
+    10
+}
+
 const fn default_kd_topk() -> usize {
     64
 }
@@ -336,6 +366,10 @@ impl Default for AutAsrTrainConfig {
             weight_decay: 0.01,
             kl_coef: 0.1,
             epochs: 5,
+            grad_accum: default_grad_accum(),
+            max_steps: None,
+            warmup_steps: 0,
+            log_every: default_log_every(),
             max_grad_norm: 1.0,
             init_adapter: None,
             teacher_model: None,
@@ -346,6 +380,32 @@ impl Default for AutAsrTrainConfig {
             export_dtype: AutAsrExportDtype::F16,
         }
     }
+}
+
+/// Per-optimizer-step metrics reported by [`super::AutAsrTrainer::fit_with_callbacks`].
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutAsrStepMetrics {
+    /// 1-based epoch index.
+    pub epoch: usize,
+    /// Total planned epochs.
+    pub total_epochs: usize,
+    /// 1-based completed optimizer step within this training run.
+    pub step: usize,
+    /// Total planned optimizer steps for this training run.
+    pub total_steps: usize,
+    /// Mean total loss across the gradient accumulation window.
+    pub total_loss: f32,
+    /// Mean cross-entropy loss over supervised response tokens in this window.
+    pub ce_loss: f32,
+    /// Mean KL divergence loss (teacher Top-K KL or anchor self-KL) in this window.
+    pub kl_loss: f32,
+    /// Token argmax accuracy (`0.0..=1.0`) over supervised response tokens in this window.
+    pub token_accuracy: f32,
+    /// Learning rate applied at this optimizer step.
+    pub lr: f32,
+    /// Whether delayed STE QAT was active on this optimizer step.
+    pub qat_active: bool,
 }
 
 /// Per-epoch metrics reported by [`super::AutAsrTrainer::fit`].

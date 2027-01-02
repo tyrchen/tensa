@@ -7,6 +7,8 @@
 //! multimodal model with zero domain-specific hardcoding.
 #![forbid(unsafe_code)]
 
+mod audio_tower;
+
 use std::{
     collections::BTreeMap,
     fmt,
@@ -16,8 +18,12 @@ use std::{
     },
 };
 
+pub use audio_tower::{
+    AuTAudioTower, AuTAudioTowerConfig, aut_conv3_out_len, aut_feat_out_len_chunked,
+    build_sinusoidal_pos_emb_f32,
+};
 use serde::{Deserialize, Serialize};
-use tensa_autograd::{Conv2dConfig, FusedGroupQatSteFn, Variable, conv2d, dora_linear, layer_norm};
+use tensa_autograd::{FusedGroupQatSteFn, Variable, dora_linear};
 use tensa_core::DType;
 use tensa_nn::Parameter;
 use tensa_ops::{QatScheme, SharedQatOps, TrainBackend};
@@ -28,11 +34,11 @@ use crate::{
     recipe_v2::SubmodulePolicy,
 };
 
-fn map_ag(e: tensa_autograd::AutogradError) -> LmTrainError {
+pub(super) fn map_ag(e: tensa_autograd::AutogradError) -> LmTrainError {
     LmTrainError::Config(e.to_string())
 }
 
-fn map_t(e: tensa_tensor::TensorError) -> LmTrainError {
+pub(super) fn map_t(e: tensa_tensor::TensorError) -> LmTrainError {
     LmTrainError::Config(e.to_string())
 }
 
@@ -114,6 +120,7 @@ impl MultimodalWrapperConfig {
     pub fn effective_llm_qat_bits(&self) -> u32 {
         self.llm_qat_bits.unwrap_or(self.qat_bits)
     }
+
     /// Builds a [`MultimodalWrapperConfig`] from a `train.yaml v2` `model.submodules` map.
     #[must_use]
     pub fn from_submodules_map(
@@ -475,397 +482,6 @@ pub trait ModalityEncoder<B: PrimBackend>: Send + Sync + fmt::Debug {
 
     /// Toggles delayed STE QAT activation across encoder linear layers.
     fn set_qat_active(&self, _active: bool) {}
-}
-
-/// Architecture parameters for a trainable `AuT` `AudioTower` (3-layer strided Conv2d stem +
-/// windowed full-bidirectional Transformer stack, matching `Qwen3-ASR 0.6B/1.7B`).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AuTAudioTowerConfig {
-    /// Input mel frequency bins (e.g. `128`).
-    pub num_mel_bins: usize,
-    /// Intermediate 2D CNN channels (`downsample_hidden_size`, e.g. `480`).
-    pub cnn_channels: usize,
-    /// Audio Transformer hidden size (`d_model`, e.g. `896` or `1024`).
-    pub d_model: usize,
-    /// Attention heads in Audio Transformer.
-    pub num_heads: usize,
-    /// FFN intermediate dimension.
-    pub ffn_dim: usize,
-    /// Number of windowed Transformer layers.
-    pub num_layers: usize,
-    /// Window length in post-CNN frames (`win_cnn`, e.g. `104`).
-    pub window_size: usize,
-}
-
-#[derive(Debug, Clone)]
-struct AudioTransformerBlock<B: PrimBackend> {
-    ln1_w: Parameter<B>,
-    ln1_b: Parameter<B>,
-    q_proj: PolicyLinear<B>,
-    k_proj: PolicyLinear<B>,
-    v_proj: PolicyLinear<B>,
-    o_proj: PolicyLinear<B>,
-    ln2_w: Parameter<B>,
-    ln2_b: Parameter<B>,
-    fc1: PolicyLinear<B>,
-    fc2: PolicyLinear<B>,
-    num_heads: usize,
-}
-
-/// Trainable `AuT` 3-layer Conv2d + Windowed `AudioTower` Transformer encoder (`clade:DES-545`
-/// §4.4, `clade:PLAN-125` PR-4.2).
-#[derive(Debug, Clone)]
-pub struct AuTAudioTower<B: PrimBackend> {
-    cfg: AuTAudioTowerConfig,
-    conv1_w: Parameter<B>,
-    conv1_b: Parameter<B>,
-    conv2_w: Parameter<B>,
-    conv2_b: Parameter<B>,
-    conv3_w: Parameter<B>,
-    conv3_b: Parameter<B>,
-    conv_out: PolicyLinear<B>,
-    layers: Vec<AudioTransformerBlock<B>>,
-    ln_post_w: Parameter<B>,
-    ln_post_b: Parameter<B>,
-}
-
-impl<B: PrimBackend + TrainBackend> AuTAudioTower<B> {
-    /// Returns the tower architecture configuration.
-    #[must_use]
-    pub const fn config(&self) -> &AuTAudioTowerConfig {
-        &self.cfg
-    }
-
-    /// Builds a trainable `AuT` `AudioTower` governed by `policy` (`Freeze | Lora | Dora | Qat |
-    /// Full`).
-    ///
-    /// # Errors
-    /// Propagates allocation or validation errors.
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        dev: &Device<B>,
-        cfg: AuTAudioTowerConfig,
-        wrapper_cfg: &MultimodalWrapperConfig,
-    ) -> Result<Self> {
-        if cfg.num_mel_bins == 0
-            || cfg.cnn_channels == 0
-            || cfg.d_model == 0
-            || cfg.num_heads == 0
-            || !cfg.d_model.is_multiple_of(cfg.num_heads)
-            || cfg.ffn_dim == 0
-        {
-            return Err(LmTrainError::Config(format!(
-                "invalid AuTAudioTowerConfig: mel={}, cnn={}, d_model={}, heads={}, ffn={}",
-                cfg.num_mel_bins, cfg.cnn_channels, cfg.d_model, cfg.num_heads, cfg.ffn_dim
-            )));
-        }
-        let policy = wrapper_cfg.encoder_policy;
-        let train_cnn = matches!(policy, SubmodulePolicy::Full | SubmodulePolicy::Qat);
-        let c = cfg.cnn_channels;
-        let d = cfg.d_model;
-        let f_out = cfg.num_mel_bins.div_ceil(2).div_ceil(2).div_ceil(2);
-
-        let mk_conv = |c_out: usize, c_in: usize| -> Result<(Parameter<B>, Parameter<B>)> {
-            let s = (1.0 / ((c_in * 9).max(1) as f32)).sqrt() * 0.5;
-            let w = Tensor::randn(dev, [c_out, c_in, 3, 3])
-                .map_err(map_t)?
-                .mul_scalar(s)
-                .map_err(map_t)?;
-            let b = Tensor::zeros(dev, [c_out], DType::F32).map_err(map_t)?;
-            Ok((
-                Parameter::with_requires_grad(w, train_cnn),
-                Parameter::with_requires_grad(b, train_cnn),
-            ))
-        };
-        let (conv1_w, conv1_b) = mk_conv(c, 1)?;
-        let (conv2_w, conv2_b) = mk_conv(c, c)?;
-        let (conv3_w, conv3_b) = mk_conv(c, c)?;
-        let enc_qat_bits = wrapper_cfg.effective_encoder_qat_bits();
-        let mk_lin = |name: String, in_d: usize, out_d: usize, has_bias: bool| {
-            PolicyLinear::new(
-                dev,
-                name,
-                in_d,
-                out_d,
-                has_bias,
-                policy,
-                wrapper_cfg.adapter_rank,
-                wrapper_cfg.adapter_alpha,
-                enc_qat_bits,
-                wrapper_cfg.qat_group_size,
-            )
-        };
-        let conv_out = mk_lin("audio_tower.conv_out".to_owned(), c * f_out, d, false)?;
-
-        let mut layers = Vec::with_capacity(cfg.num_layers);
-        for l in 0..cfg.num_layers {
-            let pfx = format!("audio_tower.layers.{l}");
-            layers.push(AudioTransformerBlock {
-                ln1_w: Parameter::with_requires_grad(
-                    Tensor::ones(dev, [d], DType::F32).map_err(map_t)?,
-                    train_cnn,
-                ),
-                ln1_b: Parameter::with_requires_grad(
-                    Tensor::zeros(dev, [d], DType::F32).map_err(map_t)?,
-                    train_cnn,
-                ),
-                q_proj: mk_lin(format!("{pfx}.self_attn.q_proj"), d, d, true)?,
-                k_proj: mk_lin(format!("{pfx}.self_attn.k_proj"), d, d, true)?,
-                v_proj: mk_lin(format!("{pfx}.self_attn.v_proj"), d, d, true)?,
-                o_proj: mk_lin(format!("{pfx}.self_attn.out_proj"), d, d, true)?,
-                ln2_w: Parameter::with_requires_grad(
-                    Tensor::ones(dev, [d], DType::F32).map_err(map_t)?,
-                    train_cnn,
-                ),
-                ln2_b: Parameter::with_requires_grad(
-                    Tensor::zeros(dev, [d], DType::F32).map_err(map_t)?,
-                    train_cnn,
-                ),
-                fc1: mk_lin(format!("{pfx}.fc1"), d, cfg.ffn_dim, true)?,
-                fc2: mk_lin(format!("{pfx}.fc2"), cfg.ffn_dim, d, true)?,
-                num_heads: cfg.num_heads,
-            });
-        }
-
-        let ln_post_w = Parameter::with_requires_grad(
-            Tensor::ones(dev, [d], DType::F32).map_err(map_t)?,
-            train_cnn,
-        );
-        let ln_post_b = Parameter::with_requires_grad(
-            Tensor::zeros(dev, [d], DType::F32).map_err(map_t)?,
-            train_cnn,
-        );
-
-        Ok(Self {
-            cfg,
-            conv1_w,
-            conv1_b,
-            conv2_w,
-            conv2_b,
-            conv3_w,
-            conv3_b,
-            conv_out,
-            layers,
-            ln_post_w,
-            ln_post_b,
-        })
-    }
-}
-
-impl<B: PrimBackend + TrainBackend> ModalityEncoder<B> for AuTAudioTower<B> {
-    fn encode(&self, mel: &Variable<B>) -> Result<Variable<B>> {
-        // Expect `[B, 1, F_mel, T_mel]` -> 3x Conv2d(k=3, s=2, p=1) + GELU
-        let c2_cfg = Conv2dConfig {
-            stride: (2, 2),
-            padding: (1, 1),
-            dilation: (1, 1),
-            groups: 1,
-        };
-        let h1 = conv2d(mel, &self.conv1_w.var(), Some(&self.conv1_b.var()), c2_cfg)
-            .map_err(map_ag)?
-            .gelu()
-            .map_err(map_ag)?;
-        let h2 = conv2d(&h1, &self.conv2_w.var(), Some(&self.conv2_b.var()), c2_cfg)
-            .map_err(map_ag)?
-            .gelu()
-            .map_err(map_ag)?;
-        let h3 = conv2d(&h2, &self.conv3_w.var(), Some(&self.conv3_b.var()), c2_cfg)
-            .map_err(map_ag)?
-            .gelu()
-            .map_err(map_ag)?;
-
-        // Reorder `[B, C, F_out, T_out]` -> `[B, T_out, C * F_out]` (exact `conv_reorder` layout)
-        let dims = h3.dims();
-        let (batch, c_out, f_out, t_out) = (dims[0], dims[1], dims[2], dims[3]);
-        let flat = h3
-            .permute(&[0, 3, 1, 2])
-            .map_err(map_ag)?
-            .reshape([batch, t_out, c_out * f_out])
-            .map_err(map_ag)?;
-        let mut hidden = self.conv_out.forward(&flat)?;
-
-        // Windowed Full-Bidirectional Transformer layers (`win_cnn`) — unified path guarantees
-        // `Freeze | Lora | Dora | Qat | Full` policies on q/k/v/o/fc1/fc2 for all sequence lengths.
-        let win = self.cfg.window_size.max(1);
-        let hd = self.cfg.d_model / self.cfg.num_heads.max(1);
-        for blk in &self.layers {
-            let norm1 = layer_norm(
-                &hidden,
-                Some(&blk.ln1_w.var()),
-                Some(&blk.ln1_b.var()),
-                1e-5,
-            )
-            .map_err(map_ag)?;
-            let mut chunks = Vec::new();
-            let mut t0 = 0_usize;
-            while t0 < t_out {
-                let wlen = (t_out - t0).min(win);
-                let slice = if t0 == 0 && wlen == t_out {
-                    norm1.clone()
-                } else {
-                    norm1.narrow(1, t0, wlen).map_err(map_ag)?
-                };
-                let q = blk.q_proj.forward(&slice)?;
-                let k = blk.k_proj.forward(&slice)?;
-                let v = blk.v_proj.forward(&slice)?;
-                let q4 = q
-                    .reshape([batch, wlen, blk.num_heads, hd])
-                    .map_err(map_ag)?
-                    .permute(&[0, 2, 1, 3])
-                    .map_err(map_ag)?;
-                let k4 = k
-                    .reshape([batch, wlen, blk.num_heads, hd])
-                    .map_err(map_ag)?
-                    .permute(&[0, 2, 1, 3])
-                    .map_err(map_ag)?;
-                let v4 = v
-                    .reshape([batch, wlen, blk.num_heads, hd])
-                    .map_err(map_ag)?
-                    .permute(&[0, 2, 1, 3])
-                    .map_err(map_ag)?;
-                let ctx = tensa_autograd::sdpa_general(&q4, &k4, &v4, None, false, None)
-                    .map_err(map_ag)?
-                    .permute(&[0, 2, 1, 3])
-                    .map_err(map_ag)?
-                    .reshape([batch, wlen, self.cfg.d_model])
-                    .map_err(map_ag)?;
-                chunks.push(ctx);
-                t0 += wlen;
-            }
-            let attn_out = if chunks.len() == 1 {
-                chunks.remove(0)
-            } else {
-                let refs: Vec<&Variable<B>> = chunks.iter().collect();
-                Variable::cat(&refs, 1).map_err(map_ag)?
-            };
-            let proj_attn = blk.o_proj.forward(&attn_out)?;
-            hidden = hidden.add(&proj_attn).map_err(map_ag)?;
-
-            let norm2 = layer_norm(
-                &hidden,
-                Some(&blk.ln2_w.var()),
-                Some(&blk.ln2_b.var()),
-                1e-5,
-            )
-            .map_err(map_ag)?;
-            let ffn = blk
-                .fc2
-                .forward(&blk.fc1.forward(&norm2)?.gelu().map_err(map_ag)?)?;
-            hidden = hidden.add(&ffn).map_err(map_ag)?;
-        }
-
-        layer_norm(
-            &hidden,
-            Some(&self.ln_post_w.var()),
-            Some(&self.ln_post_b.var()),
-            1e-5,
-        )
-        .map_err(map_ag)
-    }
-
-    fn collect_trainable_params(&self, lr_scale: f32, out: &mut Vec<NamedTrainableParam<B>>) {
-        let mut optim_params = Vec::new();
-        self.collect_optim_params(lr_scale, &mut optim_params);
-        for p in optim_params {
-            out.push(NamedTrainableParam {
-                name: p.name,
-                var: p.param.var(),
-                lr_scale: p.lr_scale,
-                apply_weight_decay: p.apply_weight_decay,
-            });
-        }
-    }
-
-    fn collect_optim_params(&self, lr_scale: f32, out: &mut Vec<NamedOptimParam<B>>) {
-        for (name, param, wd) in [
-            ("audio_tower.conv1.weight", &self.conv1_w, true),
-            ("audio_tower.conv1.bias", &self.conv1_b, false),
-            ("audio_tower.conv2.weight", &self.conv2_w, true),
-            ("audio_tower.conv2.bias", &self.conv2_b, false),
-            ("audio_tower.conv3.weight", &self.conv3_w, true),
-            ("audio_tower.conv3.bias", &self.conv3_b, false),
-            ("audio_tower.ln_post.weight", &self.ln_post_w, false),
-            ("audio_tower.ln_post.bias", &self.ln_post_b, false),
-        ] {
-            if param.requires_grad() {
-                out.push(NamedOptimParam {
-                    name: name.to_owned(),
-                    param: param.clone(),
-                    lr_scale,
-                    apply_weight_decay: wd,
-                });
-            }
-        }
-        self.conv_out.collect_optim_params(lr_scale, out);
-        for (l, blk) in self.layers.iter().enumerate() {
-            for (sfx, param) in [
-                ("ln1.weight", &blk.ln1_w),
-                ("ln1.bias", &blk.ln1_b),
-                ("ln2.weight", &blk.ln2_w),
-                ("ln2.bias", &blk.ln2_b),
-            ] {
-                if param.requires_grad() {
-                    out.push(NamedOptimParam {
-                        name: format!("audio_tower.layers.{l}.{sfx}"),
-                        param: param.clone(),
-                        lr_scale,
-                        apply_weight_decay: false,
-                    });
-                }
-            }
-            blk.q_proj.collect_optim_params(lr_scale, out);
-            blk.k_proj.collect_optim_params(lr_scale, out);
-            blk.v_proj.collect_optim_params(lr_scale, out);
-            blk.o_proj.collect_optim_params(lr_scale, out);
-            blk.fc1.collect_optim_params(lr_scale, out);
-            blk.fc2.collect_optim_params(lr_scale, out);
-        }
-    }
-
-    fn collect_all_parameters(&self, out: &mut BTreeMap<String, Parameter<B>>) {
-        for (name, param) in [
-            ("audio_tower.conv1.weight", &self.conv1_w),
-            ("audio_tower.conv1.bias", &self.conv1_b),
-            ("audio_tower.conv2.weight", &self.conv2_w),
-            ("audio_tower.conv2.bias", &self.conv2_b),
-            ("audio_tower.conv3.weight", &self.conv3_w),
-            ("audio_tower.conv3.bias", &self.conv3_b),
-            ("audio_tower.ln_post.weight", &self.ln_post_w),
-            ("audio_tower.ln_post.bias", &self.ln_post_b),
-        ] {
-            out.insert(name.to_owned(), param.clone());
-        }
-        self.conv_out.collect_all_parameters(out);
-        for (l, blk) in self.layers.iter().enumerate() {
-            for (sfx, param) in [
-                ("ln1.weight", &blk.ln1_w),
-                ("ln1.bias", &blk.ln1_b),
-                ("ln2.weight", &blk.ln2_w),
-                ("ln2.bias", &blk.ln2_b),
-            ] {
-                out.insert(format!("audio_tower.layers.{l}.{sfx}"), param.clone());
-            }
-            blk.q_proj.collect_all_parameters(out);
-            blk.k_proj.collect_all_parameters(out);
-            blk.v_proj.collect_all_parameters(out);
-            blk.o_proj.collect_all_parameters(out);
-            blk.fc1.collect_all_parameters(out);
-            blk.fc2.collect_all_parameters(out);
-        }
-    }
-
-    fn set_qat_active(&self, active: bool) {
-        self.conv_out.set_qat_active(active);
-        for blk in &self.layers {
-            blk.q_proj.set_qat_active(active);
-            blk.k_proj.set_qat_active(active);
-            blk.v_proj.set_qat_active(active);
-            blk.o_proj.set_qat_active(active);
-            blk.fc1.set_qat_active(active);
-            blk.fc2.set_qat_active(active);
-        }
-    }
 }
 
 /// 2-layer GELU MLP multimodal projector (`encoder_dim -> llm_hidden_dim`) matching Qwen3-ASR /
