@@ -38,9 +38,16 @@ pub(crate) struct BlueprintScratch<B: Backend> {
     pub(crate) gate: B::Buffer,
     pub(crate) up: B::Buffer,
     pub(crate) last_h: B::Buffer,
+    pub(crate) hidden_f32: B::Buffer,
     pub(crate) logits_bf16: B::Buffer,
     pub(crate) logits_f32: B::Buffer,
     pub(crate) ones: B::Buffer,
+    // Lazy batch-argmax scratch (allocated only on `AllArgmax` readout)
+    pub(crate) argmax_logits_bf16: Option<B::Buffer>,
+    pub(crate) argmax_partial_vals: Option<B::Buffer>,
+    pub(crate) argmax_partial_idxs: Option<B::Buffer>,
+    pub(crate) argmax_out_ids: Option<B::Buffer>,
+    pub(crate) argmax_cap_m: usize,
     // MoE scratch buffers (allocated only when blueprint has SparseMoe layers)
     pub(crate) moe_router_bf16: Option<B::Buffer>,
     pub(crate) moe_router_f32: Option<B::Buffer>,
@@ -242,9 +249,15 @@ impl<B: Backend> BlueprintScratch<B> {
             gate: dev.alloc_buffer(cap_m * max_dense_inter * 2 + 64, Placement::Device)?,
             up: dev.alloc_buffer(cap_m * max_dense_inter * 2 + 64, Placement::Device)?,
             last_h: dev.alloc_buffer(d * 2 + 64, Placement::Device)?,
+            hidden_f32: dev.alloc_buffer(cap_m * d * 4 + 64, Placement::Host)?,
             logits_bf16: dev.alloc_buffer(v * 2 + 64, Placement::Device)?,
             logits_f32: dev.alloc_buffer(v * 4 + 64, Placement::Host)?,
             ones: dev.device_buffer_from_slice(&ones_bits)?,
+            argmax_logits_bf16: None,
+            argmax_partial_vals: None,
+            argmax_partial_idxs: None,
+            argmax_out_ids: None,
+            argmax_cap_m: 0,
             moe_router_bf16,
             moe_router_f32,
             moe_softmax_f32,
@@ -289,5 +302,24 @@ impl<B: Backend> BlueprintScratch<B> {
         self.lora_scratch = Some(dev.alloc_buffer(alloc_bytes, Placement::Device)?);
         self.lora_cap_bytes = alloc_bytes;
         Ok(true)
+    }
+
+    pub(crate) fn ensure_argmax_scratch(
+        &mut self,
+        dev: &B,
+        vocab_size: usize,
+        m: usize,
+    ) -> Result<()> {
+        if m <= self.argmax_cap_m {
+            return Ok(());
+        }
+        let cap = m.max(1);
+        self.argmax_logits_bf16 =
+            Some(dev.alloc_buffer(cap * vocab_size * 2 + 64, Placement::Device)?);
+        self.argmax_partial_vals = Some(dev.alloc_buffer(cap * 256 * 4 + 64, Placement::Device)?);
+        self.argmax_partial_idxs = Some(dev.alloc_buffer(cap * 256 * 4 + 64, Placement::Device)?);
+        self.argmax_out_ids = Some(dev.alloc_buffer(cap * 4 + 64, Placement::Host)?);
+        self.argmax_cap_m = cap;
+        Ok(())
     }
 }

@@ -10,8 +10,9 @@ use std::{
 };
 
 use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
+use tensa::ops::LoadTimeQuantBits;
 use tensa_core::Backend;
-use tensa_qwen3::CausalQwen3;
+use tensa_model_kit::BlueprintDecoderModel;
 use tensa_runtime::{
     LoadedModel, ModelCapability, ModelDescriptor, ModelLoader, Result as RuntimeResult,
     RuntimeError,
@@ -32,9 +33,6 @@ pub const Z_IMAGE_DEFAULT_STEPS: usize = 8;
 
 /// Default prompt sequence length limit for the in-process Qwen3 text conditioner.
 const DEFAULT_Z_IMAGE_MAX_PROMPT_TOKENS: usize = 512;
-
-/// Default KV slot capacity for the in-process Qwen3 text conditioner.
-const DEFAULT_Z_IMAGE_CONDITIONER_KV_SLOTS: usize = 1024;
 
 /// Default prompt token length when using the deterministic offline conditioner fallback.
 const DEFAULT_PRECOMPUTED_SEQ_LEN: usize = 16;
@@ -326,25 +324,17 @@ fn load_pipeline_for_backend(
     }
 
     if let (Some(te_dir), Some(tok_path)) = (text_encoder_dir, tokenizer_path) {
-        #[cfg(all(target_os = "macos", not(feature = "cuda")))]
-        let causal = CausalQwen3::load_with_metal_context(
-            Arc::clone(&backend),
-            &te_dir,
-            DEFAULT_Z_IMAGE_CONDITIONER_KV_SLOTS,
-        )
-        .map_err(|e| load_err(format!("failed to load Z-Image Qwen3 text encoder: {e}")))?;
-
-        #[cfg(feature = "cuda")]
-        let causal = CausalQwen3::load_with_cuda_context(
-            Arc::clone(&backend),
-            &te_dir,
-            DEFAULT_Z_IMAGE_CONDITIONER_KV_SLOTS,
-        )
-        .map_err(|e| load_err(format!("failed to load Z-Image Qwen3 text encoder: {e}")))?;
-
+        let text_encoder = Arc::new(
+            BlueprintDecoderModel::load_from_dir(
+                Arc::clone(&backend),
+                &te_dir,
+                LoadTimeQuantBits::None,
+            )
+            .map_err(|e| load_err(format!("failed to load Z-Image Qwen3 text encoder: {e}")))?,
+        );
         let cond = Qwen3TextConditioner::from_tokenizer_file(
             Arc::clone(&backend),
-            causal,
+            text_encoder,
             &tok_path,
             DEFAULT_Z_IMAGE_MAX_PROMPT_TOKENS,
             config.cap_feat_dim,
