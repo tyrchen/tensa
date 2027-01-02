@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 
 use half::bf16;
-use tensa_core::{Backend, CommandList, DeviceBuffer, Placement};
+use tensa_core::{Backend, CommandList, DeviceBuffer, DeviceKind, PinnedHostBuffer, Placement};
 use tensa_ops::{
     ArgmaxRowsParams, GumbelMaxRowsParams, PAGED_KV_BLOCK_SIZE, PAGED_SPLITKV_MAX_SPLITS,
     SharedPagedInferOps, recommended_argmax_blocks,
@@ -66,14 +66,18 @@ pub(super) struct BatchWorkspace<B: Backend> {
     pub(super) logits_dev: B::Buffer,
     pub(super) partial_vals: B::Buffer,
     pub(super) partial_idxs: B::Buffer,
-    // Fixed-address host-mirrored slot tables for bucketed CUDA Graph decode
-    pub(super) decode_token_ids: B::Buffer,
-    pub(super) decode_pos_ids: B::Buffer,
-    pub(super) decode_slot_mapping: B::Buffer,
-    pub(super) decode_block_tables: B::Buffer,
-    pub(super) decode_seq_lens: B::Buffer,
+    // Double-buffered fixed-address slot tables for 1-step async CUDA Graph decode overlap.
+    pub(super) decode_token_ids: [B::Buffer; 2],
+    pub(super) decode_pos_ids: [B::Buffer; 2],
+    pub(super) decode_slot_mapping: [B::Buffer; 2],
+    pub(super) decode_block_tables: [B::Buffer; 2],
+    pub(super) decode_seq_lens: [B::Buffer; 2],
     pub(super) decode_query_seq_idx: B::Buffer,
-    pub(super) decode_out_ids: B::Buffer,
+    /// Double-buffered sampled decode token IDs (`Placement::Device` on CUDA for non-blocking
+    /// `transfer_stream` pinned D2H readback; `Placement::Host` on CPU/Metal).
+    pub(super) decode_out_ids: [B::Buffer; 2],
+    /// Page-locked host staging buffer for zero-compute-stall CUDA `transfer_stream` D2H readback.
+    pub(super) decode_out_pinned: Option<PinnedHostBuffer>,
     // Host-mirrored metadata buffers for chunked prefill (sized to `scratch_cap` / `max_seqs`)
     pub(super) prefill_token_ids: B::Buffer,
     pub(super) prefill_pos_ids: B::Buffer,
@@ -122,6 +126,16 @@ impl<B: Backend> BatchWorkspace<B> {
             } else {
                 None
             };
+
+        let is_cuda = dev.caps().kind == DeviceKind::Cuda;
+        let decode_out_placement = if is_cuda {
+            Placement::Device
+        } else {
+            Placement::Host
+        };
+        let decode_out_pinned = is_cuda
+            .then(|| dev.alloc_pinned_host(max_seqs * 4))
+            .transpose()?;
 
         let mut decode_query_seq_idx = dev.alloc_buffer(max_seqs * 4, Placement::Host)?;
         {
@@ -179,14 +193,32 @@ impl<B: Backend> BatchWorkspace<B> {
                 .alloc_buffer(max_seqs * (argmax_blocks as usize) * 4, Placement::Device)?,
             partial_idxs: dev
                 .alloc_buffer(max_seqs * (argmax_blocks as usize) * 4, Placement::Device)?,
-            decode_token_ids: dev.alloc_buffer(max_seqs * 4, Placement::Host)?,
-            decode_pos_ids: dev.alloc_buffer(max_seqs * 4, Placement::Host)?,
-            decode_slot_mapping: dev.alloc_buffer(max_seqs * 4, Placement::Host)?,
-            decode_block_tables: dev
-                .alloc_buffer(max_seqs * max_blocks_per_seq * 4, Placement::Host)?,
-            decode_seq_lens: dev.alloc_buffer(max_seqs * 4, Placement::Host)?,
+            decode_token_ids: [
+                dev.alloc_buffer(max_seqs * 4, Placement::Host)?,
+                dev.alloc_buffer(max_seqs * 4, Placement::Host)?,
+            ],
+            decode_pos_ids: [
+                dev.alloc_buffer(max_seqs * 4, Placement::Host)?,
+                dev.alloc_buffer(max_seqs * 4, Placement::Host)?,
+            ],
+            decode_slot_mapping: [
+                dev.alloc_buffer(max_seqs * 4, Placement::Host)?,
+                dev.alloc_buffer(max_seqs * 4, Placement::Host)?,
+            ],
+            decode_block_tables: [
+                dev.alloc_buffer(max_seqs * max_blocks_per_seq * 4, Placement::Host)?,
+                dev.alloc_buffer(max_seqs * max_blocks_per_seq * 4, Placement::Host)?,
+            ],
+            decode_seq_lens: [
+                dev.alloc_buffer(max_seqs * 4, Placement::Host)?,
+                dev.alloc_buffer(max_seqs * 4, Placement::Host)?,
+            ],
             decode_query_seq_idx,
-            decode_out_ids: dev.alloc_buffer(max_seqs * 4, Placement::Host)?,
+            decode_out_ids: [
+                dev.alloc_buffer(max_seqs * 4, decode_out_placement)?,
+                dev.alloc_buffer(max_seqs * 4, decode_out_placement)?,
+            ],
+            decode_out_pinned,
             prefill_token_ids: dev.alloc_buffer(scratch_cap * 4, Placement::Host)?,
             prefill_pos_ids: dev.alloc_buffer(scratch_cap * 4, Placement::Host)?,
             prefill_slot_mapping: dev.alloc_buffer(scratch_cap * 4, Placement::Host)?,
@@ -513,6 +545,11 @@ impl<B: Backend> super::ContinuousBatchEngine<B> {
     ///
     /// Propagates validation or GPU execution errors.
     pub fn eval_next_token_logits(&mut self, prompt_ids: &[u32]) -> Result<Vec<f32>> {
+        if self.in_flight.is_some() {
+            return Err(LmTrainError::Config(
+                "cannot evaluate next-token logits while a decode step is in flight".to_owned(),
+            ));
+        }
         eval_prompt_last_logits(
             &self.model,
             &self.paged_ops,

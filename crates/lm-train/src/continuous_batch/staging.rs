@@ -165,6 +165,7 @@ impl LayerAttentionMode<'_> {
 /// `decode_block_tables` H2D copies (`clade:RES-312` Wave 3A).
 #[derive(Debug)]
 pub(super) struct HostStaging {
+    max_seqs: usize,
     // Prefill staging
     pub(super) prefill_token_ids: Vec<i32>,
     pub(super) prefill_pos_ids: Vec<u32>,
@@ -176,21 +177,23 @@ pub(super) struct HostStaging {
     pub(super) prefill_spans: Vec<PrefillSeqSpan>,
     pub(super) prefill_done_active_indices: Vec<usize>,
     pub(super) prefill_gather_indices: Vec<u32>,
-    // Decode staging + dirty tracking
+    // Decode staging + per-slot dirty tracking (full-buffer overwrites avoid partial Tier-2 D2H
+    // coherence stalls on CUDA!)
     pub(super) decode_token_ids: Vec<i32>,
     pub(super) decode_pos_ids: Vec<u32>,
     pub(super) decode_slot_mapping: Vec<u32>,
     pub(super) decode_seq_lens: Vec<u32>,
     pub(super) decode_block_tables: Vec<u32>,
     pub(super) decode_active_indices: Vec<usize>,
-    pub(super) decode_block_tables_dirty: bool,
-    pub(super) last_decode_bucket: usize,
+    pub(super) decode_block_tables_dirty: [bool; 2],
+    pub(super) last_decode_bucket: [usize; 2],
 }
 
 impl HostStaging {
     pub(super) fn new(max_seqs: usize, scratch_cap: usize, max_blocks_per_seq: usize) -> Self {
         let prefill_init = scratch_cap.min(512);
         Self {
+            max_seqs,
             prefill_token_ids: Vec::with_capacity(prefill_init),
             prefill_pos_ids: Vec::with_capacity(prefill_init),
             prefill_slot_mapping: Vec::with_capacity(prefill_init),
@@ -205,17 +208,17 @@ impl HostStaging {
             decode_pos_ids: Vec::with_capacity(max_seqs),
             decode_slot_mapping: Vec::with_capacity(max_seqs),
             decode_seq_lens: Vec::with_capacity(max_seqs),
-            decode_block_tables: Vec::with_capacity(max_seqs.min(32) * max_blocks_per_seq),
+            decode_block_tables: Vec::with_capacity(max_seqs * max_blocks_per_seq),
             decode_active_indices: Vec::with_capacity(max_seqs),
-            decode_block_tables_dirty: true,
-            last_decode_bucket: 0,
+            decode_block_tables_dirty: [true; 2],
+            last_decode_bucket: [0; 2],
         }
     }
 
-    /// Marks `decode_block_tables` dirty so the next decode step refreshes and uploads the
-    /// fixed-address device block table.
+    /// Marks `decode_block_tables` dirty for both double-buffer slots so each slot refreshes and
+    /// uploads its fixed-address device block table on next use.
     pub(super) const fn mark_decode_block_tables_dirty(&mut self) {
-        self.decode_block_tables_dirty = true;
+        self.decode_block_tables_dirty = [true; 2];
     }
 
     /// Clears all prefill staging vectors while retaining their heap capacity.
@@ -232,29 +235,32 @@ impl HostStaging {
         self.prefill_gather_indices.clear();
     }
 
-    /// Resets per-step decode staging vectors to `b_bucket` entries with CUDA-Graph-safe padding
-    /// defaults and returns `true` if `decode_block_tables` must be rebuilt and uploaded.
+    /// Resets per-step decode staging vectors to full `max_seqs` capacity with CUDA-Graph-safe
+    /// padding defaults (guaranteeing `full_overwrite == true` on CUDA Tier-2 `Placement::Host`
+    /// mirrors so `write_slice` never triggers a hidden synchronous D2H copy) and returns `true`
+    /// if `decode_block_tables[slot]` must be rebuilt and uploaded.
     pub(super) fn prepare_decode_step(
         &mut self,
+        slot: usize,
         b_bucket: usize,
         max_blocks_per_seq: usize,
     ) -> bool {
+        let cap = self.max_seqs;
         self.decode_token_ids.clear();
-        self.decode_token_ids.resize(b_bucket, 0);
+        self.decode_token_ids.resize(cap, 0);
         self.decode_pos_ids.clear();
-        self.decode_pos_ids.resize(b_bucket, 0);
+        self.decode_pos_ids.resize(cap, 0);
         self.decode_slot_mapping.clear();
         self.decode_slot_mapping
-            .resize(b_bucket, PAGED_SCATTER_SKIP_SLOT);
+            .resize(cap, PAGED_SCATTER_SKIP_SLOT);
         self.decode_seq_lens.clear();
-        self.decode_seq_lens.resize(b_bucket, 0);
+        self.decode_seq_lens.resize(cap, 0);
 
         let needs_btab_upload =
-            self.decode_block_tables_dirty || self.last_decode_bucket != b_bucket;
+            self.decode_block_tables_dirty[slot] || self.last_decode_bucket[slot] != b_bucket;
         if needs_btab_upload {
             self.decode_block_tables.clear();
-            self.decode_block_tables
-                .resize(b_bucket * max_blocks_per_seq, 0);
+            self.decode_block_tables.resize(cap * max_blocks_per_seq, 0);
         }
         needs_btab_upload
     }
@@ -327,21 +333,27 @@ impl HostStaging {
         Ok(())
     }
 
-    /// Uploads per-step decode metadata and (only when dirty or bucket changed) `block_tables`.
+    /// Uploads per-step decode metadata into double-buffer `slot` (`0` or `1`) and (only when
+    /// dirty or bucket changed) `decode_block_tables[slot]`. Skips uploading `decode_token_ids`
+    /// when tokens are chained directly on GPU from the previous step's `decode_out_ids`.
     pub(super) fn upload_decode<B: Backend>(
         &mut self,
         ws: &mut BatchWorkspace<B>,
+        slot: usize,
+        upload_token_ids: bool,
         needs_btab_upload: bool,
         b_bucket: usize,
     ) -> Result<()> {
-        write_i32_slice::<B>(&mut ws.decode_token_ids, &self.decode_token_ids)?;
-        write_u32_slice::<B>(&mut ws.decode_pos_ids, &self.decode_pos_ids)?;
-        write_u32_slice::<B>(&mut ws.decode_slot_mapping, &self.decode_slot_mapping)?;
-        write_u32_slice::<B>(&mut ws.decode_seq_lens, &self.decode_seq_lens)?;
+        if upload_token_ids {
+            write_i32_slice::<B>(&mut ws.decode_token_ids[slot], &self.decode_token_ids)?;
+        }
+        write_u32_slice::<B>(&mut ws.decode_pos_ids[slot], &self.decode_pos_ids)?;
+        write_u32_slice::<B>(&mut ws.decode_slot_mapping[slot], &self.decode_slot_mapping)?;
+        write_u32_slice::<B>(&mut ws.decode_seq_lens[slot], &self.decode_seq_lens)?;
         if needs_btab_upload {
-            write_u32_slice::<B>(&mut ws.decode_block_tables, &self.decode_block_tables)?;
-            self.decode_block_tables_dirty = false;
-            self.last_decode_bucket = b_bucket;
+            write_u32_slice::<B>(&mut ws.decode_block_tables[slot], &self.decode_block_tables)?;
+            self.decode_block_tables_dirty[slot] = false;
+            self.last_decode_bucket[slot] = b_bucket;
         }
         Ok(())
     }

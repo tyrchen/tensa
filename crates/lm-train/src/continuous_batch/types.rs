@@ -11,10 +11,12 @@ use crate::{
 
 /// Tensor-Core-aligned decode batch buckets for `tensa-cuda` `GraphCache` capture/replay.
 ///
-/// Every bucket `>= 32` is a multiple of 32 (and `>= 256` a multiple of 64) to match
-/// Ampere/Hopper/Blackwell Tensor Core tiles while capping dummy-pad GEMM overhead below 12.5%.
+/// Fine-grained buckets below `32` (`6, 12, 24`) cut tail dummy-pad waste when concurrent requests
+/// finish staggered, while every bucket `>= 32` is a multiple of 32 (and `>= 256` a multiple of
+/// 64) to match Ampere/Hopper/Blackwell Tensor Core tiles with `< 12.5%` pad waste.
 pub const DECODE_BATCH_BUCKETS: &[usize] = &[
-    1, 2, 4, 8, 16, 32, 64, 96, 128, 160, 192, 224, 256, 320, 384, 448, 512, 640, 768, 896, 1024,
+    1, 2, 4, 6, 8, 12, 16, 24, 32, 64, 96, 128, 160, 192, 224, 256, 320, 384, 448, 512, 640, 768,
+    896, 1024,
 ];
 
 /// Maximum concurrent sequences supported by [`super::ContinuousBatchEngine`].
@@ -41,9 +43,18 @@ pub struct ContinuousBatchConfig {
     pub enable_prefix_cache: bool,
     /// Pad decode batch sizes to [`DECODE_BATCH_BUCKETS`] for CUDA Graph capture/replay.
     pub enable_cuda_graph_buckets: bool,
+    /// Enable 1-step asynchronous double-buffered GPU/CPU decode overlap with on-device token
+    /// chaining (`decode_out_ids[t] -> embed_lookup[t+1]`) so CPU readback, callback dispatch, and
+    /// slot preparation overlap with GPU execution (default `true`).
+    #[serde(default = "default_true")]
+    pub enable_async_overlap: bool,
     /// Optional explicit physical KV block count override (useful for tests or bounded servers).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub explicit_num_blocks: Option<usize>,
+}
+
+const fn default_true() -> bool {
+    true
 }
 
 impl Default for ContinuousBatchConfig {
@@ -56,6 +67,7 @@ impl Default for ContinuousBatchConfig {
             kv_dtype: KvCacheDType::Bf16,
             enable_prefix_cache: true,
             enable_cuda_graph_buckets: true,
+            enable_async_overlap: true,
             explicit_num_blocks: None,
         }
     }
@@ -128,6 +140,8 @@ pub struct ContinuousBatchStats {
     pub total_generated_tokens: u64,
     /// Total decode steps executed.
     pub decode_steps: u64,
+    /// Decode steps launched asynchronously while the preceding GPU step was still in flight.
+    pub async_overlap_steps: u64,
     /// Total prefill steps executed.
     pub prefill_steps: u64,
     /// Number of sequences preempted under extreme KV pressure.

@@ -93,10 +93,12 @@ pub(super) fn encode_paged_decoder_layer<B: Backend>(
     };
 
     let use_fused_qkv = lora.is_none()
-        && kv_cache.kv_dtype() == KvCacheDType::Bf16
-        && paged_ops.has_fused_qkv_packed_norm_rope_scatter_bf16()
         && fused_layer.and_then(|f| f.qkv_w.as_ref()).is_some()
-        && ws.qkv_raw.is_some();
+        && ws.qkv_raw.is_some()
+        && match kv_cache.kv_dtype() {
+            KvCacheDType::Bf16 => paged_ops.has_fused_qkv_packed_norm_rope_scatter_bf16(),
+            KvCacheDType::Fp8E4M3 => paged_ops.has_fused_qkv_packed_norm_rope_scatter_fp8(),
+        };
 
     if use_fused_qkv
         && let (Some(qkv_w), Some(qkv_raw)) = (
@@ -129,49 +131,98 @@ pub(super) fn encode_paged_decoder_layer<B: Backend>(
             .k_norm
             .as_ref()
             .map_or_else(|| B::reborrow(dummy), DeviceBuffer::view);
-        paged_ops.paged_qkv_packed_norm_rope_scatter_bf16(
-            batch,
-            qkv_raw.view(),
-            qn_w,
-            kn_w,
-            pos_ids,
-            rope.cos.view(),
-            rope.sin.view(),
-            slot_mapping,
-            ws.q_rot.view(),
-            ws.k_rot.view(),
-            ws.v_tmp.view(),
-            kv_cache.k_pool(layer_idx).view(),
-            kv_cache.v_pool(layer_idx).view(),
-            PagedQkvNormRopeScatterParams {
-                num_tokens: s as u32,
-                n_heads: cfg.num_attention_heads as u32,
-                n_kv_heads: cfg.num_key_value_heads as u32,
-                head_dim: cfg.head_dim as u32,
-                block_size: PAGED_KV_BLOCK_SIZE as u32,
-                has_q_norm: u32::from(layer.q_norm.is_some()),
-                has_k_norm: u32::from(layer.k_norm.is_some()),
-                write_k_rot: u32::from(attn_mode.needs_contiguous_k_rot()),
-                eps: cfg.rms_norm_eps,
-                _pad: 0,
-            },
-        )?;
-        batch.barrier()?;
-        encode_bf16_attention(
-            ops,
-            paged_ops,
-            kv_cache,
-            ws,
-            cfg,
-            layer_idx,
-            batch,
-            block_tables,
-            query_seq_idx,
-            query_kv_len,
-            s,
-            attn_p,
-            attn_mode,
-        )?;
+        let fused_qkv_params = PagedQkvNormRopeScatterParams {
+            num_tokens: s as u32,
+            n_heads: cfg.num_attention_heads as u32,
+            n_kv_heads: cfg.num_key_value_heads as u32,
+            head_dim: cfg.head_dim as u32,
+            block_size: PAGED_KV_BLOCK_SIZE as u32,
+            has_q_norm: u32::from(layer.q_norm.is_some()),
+            has_k_norm: u32::from(layer.k_norm.is_some()),
+            write_k_rot: u32::from(attn_mode.needs_contiguous_k_rot()),
+            eps: cfg.rms_norm_eps,
+            _pad: 0,
+        };
+        match kv_cache.kv_dtype() {
+            KvCacheDType::Bf16 => {
+                paged_ops.paged_qkv_packed_norm_rope_scatter_bf16(
+                    batch,
+                    qkv_raw.view(),
+                    qn_w,
+                    kn_w,
+                    pos_ids,
+                    rope.cos.view(),
+                    rope.sin.view(),
+                    slot_mapping,
+                    ws.q_rot.view(),
+                    ws.k_rot.view(),
+                    ws.v_tmp.view(),
+                    kv_cache.k_pool(layer_idx).view(),
+                    kv_cache.v_pool(layer_idx).view(),
+                    fused_qkv_params,
+                )?;
+                batch.barrier()?;
+                encode_bf16_attention(
+                    ops,
+                    paged_ops,
+                    kv_cache,
+                    ws,
+                    cfg,
+                    layer_idx,
+                    batch,
+                    block_tables,
+                    query_seq_idx,
+                    query_kv_len,
+                    s,
+                    attn_p,
+                    attn_mode,
+                )?;
+            }
+            KvCacheDType::Fp8E4M3 => {
+                let ks = kv_cache
+                    .k_scales(layer_idx)
+                    .ok_or_else(|| LmTrainError::Config("missing FP8 k_scales".to_owned()))?;
+                let vs = kv_cache
+                    .v_scales(layer_idx)
+                    .ok_or_else(|| LmTrainError::Config("missing FP8 v_scales".to_owned()))?;
+                paged_ops.paged_qkv_packed_norm_rope_scatter_fp8(
+                    batch,
+                    qkv_raw.view(),
+                    qn_w,
+                    kn_w,
+                    pos_ids,
+                    rope.cos.view(),
+                    rope.sin.view(),
+                    slot_mapping,
+                    ws.q_rot.view(),
+                    ws.k_rot.view(),
+                    ws.v_tmp.view(),
+                    kv_cache.k_pool(layer_idx).view(),
+                    kv_cache.v_pool(layer_idx).view(),
+                    ks.view(),
+                    vs.view(),
+                    fused_qkv_params,
+                )?;
+                batch.barrier()?;
+                encode_fp8_attention(
+                    ops,
+                    paged_ops,
+                    kv_cache,
+                    ws,
+                    cfg,
+                    layer_idx,
+                    ks,
+                    vs,
+                    batch,
+                    block_tables,
+                    query_seq_idx,
+                    query_kv_len,
+                    s,
+                    attn_p,
+                    attn_mode,
+                )?;
+            }
+        }
         batch.barrier()?;
     } else {
         layer.q_proj.forward_with_scratch(
@@ -317,23 +368,23 @@ pub(super) fn encode_paged_decoder_layer<B: Backend>(
                     scatter_p,
                 )?;
                 batch.barrier()?;
-                if let Some(res) = encode_cold_fa2_attention(ops, ws, cfg, batch, attn_mode) {
-                    res?;
-                } else {
-                    paged_ops.paged_gqa_decode_fp8(
-                        batch,
-                        ws.q_rot.view(),
-                        kv_cache.k_pool(layer_idx).view(),
-                        kv_cache.v_pool(layer_idx).view(),
-                        ks.view(),
-                        vs.view(),
-                        block_tables,
-                        query_seq_idx,
-                        query_kv_len,
-                        ws.attn_out.view(),
-                        attn_p,
-                    )?;
-                }
+                encode_fp8_attention(
+                    ops,
+                    paged_ops,
+                    kv_cache,
+                    ws,
+                    cfg,
+                    layer_idx,
+                    ks,
+                    vs,
+                    batch,
+                    block_tables,
+                    query_seq_idx,
+                    query_kv_len,
+                    s,
+                    attn_p,
+                    attn_mode,
+                )?;
                 batch.barrier()?;
             }
         }
@@ -668,6 +719,70 @@ fn encode_bf16_attention<B: Backend>(
                 )
             }
         }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_fp8_attention<B: Backend>(
+    ops: &SharedTrainOps<B>,
+    paged_ops: &SharedPagedInferOps<B>,
+    kv_cache: &PagedKvCache<B>,
+    ws: &BatchWorkspace<B>,
+    cfg: &CausalLmConfig,
+    layer_idx: usize,
+    k_scales: &B::Buffer,
+    v_scales: &B::Buffer,
+    batch: &mut B::Batch,
+    block_tables: B::View<'_>,
+    query_seq_idx: B::View<'_>,
+    query_kv_len: B::View<'_>,
+    s: usize,
+    attn_p: PagedGqaDecodeParams,
+    attn_mode: LayerAttentionMode<'_>,
+) -> tensa_core::Result<()> {
+    if let Some(res) = encode_cold_fa2_attention(ops, ws, cfg, batch, attn_mode) {
+        return res;
+    }
+    let num_splits = if matches!(attn_mode, LayerAttentionMode::PagedDecode)
+        && s <= ws.splitkv_max_queries
+        && paged_ops.has_splitkv_fp8()
+    {
+        recommended_splitkv_splits(s, cfg.num_attention_heads)
+    } else {
+        1
+    };
+    if num_splits > 1 {
+        paged_ops.paged_gqa_decode_splitkv_fp8(
+            batch,
+            ws.q_rot.view(),
+            kv_cache.k_pool(layer_idx).view(),
+            kv_cache.v_pool(layer_idx).view(),
+            k_scales.view(),
+            v_scales.view(),
+            block_tables,
+            query_seq_idx,
+            query_kv_len,
+            ws.splitkv_m.view(),
+            ws.splitkv_l.view(),
+            ws.splitkv_o.view(),
+            ws.attn_out.view(),
+            attn_p,
+            num_splits,
+        )
+    } else {
+        paged_ops.paged_gqa_decode_fp8(
+            batch,
+            ws.q_rot.view(),
+            kv_cache.k_pool(layer_idx).view(),
+            kv_cache.v_pool(layer_idx).view(),
+            k_scales.view(),
+            v_scales.view(),
+            block_tables,
+            query_seq_idx,
+            query_kv_len,
+            ws.attn_out.view(),
+            attn_p,
+        )
     }
 }
 
