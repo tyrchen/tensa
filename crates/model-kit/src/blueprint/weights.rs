@@ -274,6 +274,8 @@ impl<B: Backend> BlueprintWeights<B> {
 
         let embed_prefix = if loader.contains("language_model.model.embed_tokens.weight") {
             "language_model.model."
+        } else if loader.contains("model.language_model.embed_tokens.weight") {
+            "model.language_model."
         } else if loader.contains("model.embed_tokens.weight") {
             "model."
         } else {
@@ -314,6 +316,8 @@ impl<B: Backend> BlueprintWeights<B> {
 
         let lm_head_candidates = [
             format!("{embed_prefix}lm_head"),
+            "language_model.lm_head".to_owned(),
+            "model.language_model.lm_head".to_owned(),
             "lm_head".to_owned(),
             "output".to_owned(),
         ];

@@ -13,8 +13,58 @@ use tensa_server::host::{CheckpointDetector, Family, HostBuilder, HostError, Mod
 use crate::detectors::{
     EncoderCheckpointKind, Qwen3SpecializedKind, detect_encoder_checkpoint_with_hint,
     detect_family, detect_qwen3_specialized, family_complete, family_spec,
-    is_blueprint_lm_checkpoint_with_hint, is_mla_lm_checkpoint,
+    is_blueprint_lm_checkpoint_with_hint, is_blueprint_vlm_checkpoint_with_hint,
+    is_mla_lm_checkpoint,
 };
+
+/// Feature-independent runtime KV-cache quantization mode for `tensa serve --kv-cache`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum KvCacheMode {
+    /// Lossless BF16 KV cache (default).
+    #[default]
+    Bf16,
+    /// OCP FP8 E4M3 quantized KV cache (~2x VRAM reduction).
+    Fp8E4m3,
+    /// Symmetric signed 8-bit integer quantized KV cache (~2x VRAM reduction).
+    Int8,
+    /// 4-bit Walsh-Hadamard rotated quantized KV cache (~3.2x-4x VRAM reduction).
+    RotQ4,
+}
+
+impl KvCacheMode {
+    /// Canonical lowercase wire / CLI identifier (`"bf16"`, `"fp8"`, `"int8"`, `"rotq4"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Bf16 => "bf16",
+            Self::Fp8E4m3 => "fp8",
+            Self::Int8 => "int8",
+            Self::RotQ4 => "rotq4",
+        }
+    }
+}
+
+impl fmt::Display for KvCacheMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for KvCacheMode {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "bf16" | "16" => Ok(Self::Bf16),
+            "fp8" | "fp8_e4m3" | "fp8e4m3" | "e4m3" => Ok(Self::Fp8E4m3),
+            "int8" | "i8" | "q8" => Ok(Self::Int8),
+            "rotq4" | "q4" | "4" => Ok(Self::RotQ4),
+            other => Err(format!(
+                "invalid --kv-cache `{other}`: expected `bf16`, `fp8`, `int8`, or `rotq4`"
+            )),
+        }
+    }
+}
 
 /// Cold-path registration context passed to [`ModelFamilyPlugin::register`].
 #[derive(Debug)]
@@ -289,11 +339,95 @@ impl ModelFamilyPlugin for BuiltinFamilyPlugin {
     }
 }
 
+/// Built-in plugin for declarative Blueprint VLM checkpoints (`qwen2_5_vl`, `qwen2_vl`,
+/// `qwen3_vl`, `pixtral`, `mistral3`, `llava_next`, `gemma3` vision, and `SigLIP2` +
+/// `DecoderBlueprint` multimodal models).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct BlueprintVlmPlugin {
+    kv_mode: Option<KvCacheMode>,
+}
+
+impl BlueprintVlmPlugin {
+    /// Creates a [`BlueprintVlmPlugin`] using the configured default KV cache mode.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { kv_mode: None }
+    }
+
+    /// Configures an explicit [`KvCacheMode`] (`bf16`, `fp8`, `int8`, `rotq4`).
+    #[must_use]
+    pub const fn with_kv_mode(mut self, kv_mode: KvCacheMode) -> Self {
+        self.kv_mode = Some(kv_mode);
+        self
+    }
+}
+
+impl ModelFamilyPlugin for BlueprintVlmPlugin {
+    fn family_id(&self) -> &'static str {
+        "blueprint-vlm"
+    }
+
+    fn capabilities(&self) -> &'static [ModelCapability] {
+        &[ModelCapability::Chat]
+    }
+
+    fn detect(&self, canonical_id: &str, dir: &Path) -> Option<ModelSpec> {
+        self.detect_with_hint(canonical_id, canonical_id, dir)
+    }
+
+    fn detect_with_hint(
+        &self,
+        canonical_id: &str,
+        hint_name: &str,
+        dir: &Path,
+    ) -> Option<ModelSpec> {
+        if !is_blueprint_vlm_checkpoint_with_hint(hint_name, dir)
+            && !is_blueprint_vlm_checkpoint_with_hint(canonical_id, dir)
+        {
+            return None;
+        }
+        let _ = (canonical_id, dir, self.kv_mode);
+        #[cfg(feature = "blueprint")]
+        {
+            let kv = self
+                .kv_mode
+                .map(crate::blueprint_lm::to_kv_quant_mode)
+                .unwrap_or_else(crate::blueprint_lm::default_kv_quant_mode);
+            Some(
+                crate::blueprint_lm::BlueprintVlm::new(canonical_id, dir)
+                    .kv_mode(kv)
+                    .into(),
+            )
+        }
+        #[cfg(not(feature = "blueprint"))]
+        {
+            None
+        }
+    }
+}
+
 /// Built-in plugin for declarative Blueprint LM checkpoints (`llama`, `mistral`, `qwen2`,
 /// `qwen3`, `qwen3_moe`, `mixtral`, `glm4`, `chatglm`, `gemma2`, `gemma3`, and supported GGUF
 /// architectures).
 #[derive(Debug, Clone, Copy, Default)]
-pub struct BlueprintLmPlugin;
+pub struct BlueprintLmPlugin {
+    kv_mode: Option<KvCacheMode>,
+}
+
+impl BlueprintLmPlugin {
+    /// Creates a [`BlueprintLmPlugin`] using the configured default KV cache mode.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { kv_mode: None }
+    }
+
+    /// Configures an explicit [`KvCacheMode`] (`bf16`, `fp8`, `int8`, `rotq4`).
+    #[must_use]
+    pub const fn with_kv_mode(mut self, kv_mode: KvCacheMode) -> Self {
+        self.kv_mode = Some(kv_mode);
+        self
+    }
+}
 
 impl ModelFamilyPlugin for BlueprintLmPlugin {
     fn family_id(&self) -> &'static str {
@@ -319,10 +453,14 @@ impl ModelFamilyPlugin for BlueprintLmPlugin {
         {
             return None;
         }
-        let _ = canonical_id;
+        let _ = (canonical_id, dir, self.kv_mode);
         #[cfg(feature = "blueprint")]
         {
-            Some(crate::BlueprintLm::new(canonical_id, dir).into())
+            let kv = self
+                .kv_mode
+                .map(crate::blueprint_lm::to_kv_quant_mode)
+                .unwrap_or_else(crate::blueprint_lm::default_kv_quant_mode);
+            Some(crate::blueprint_lm::kv_mode::BlueprintLmWithKv::new(canonical_id, dir, kv).into())
         }
         #[cfg(not(feature = "blueprint"))]
         {
@@ -561,6 +699,17 @@ const CAP_EMBED: &[ModelCapability] = &[ModelCapability::Embed];
 /// Returns the priority-ordered [`PluginRegistry`] containing every built-in model family plugin.
 #[must_use]
 pub fn builtin_registry() -> PluginRegistry {
+    builtin_registry_inner(None)
+}
+
+/// Returns the priority-ordered [`PluginRegistry`] with an explicit runtime [`KvCacheMode`]
+/// forwarded into [`BlueprintLmPlugin`] and [`BlueprintVlmPlugin`].
+#[must_use]
+pub fn builtin_registry_with_kv_mode(kv_mode: KvCacheMode) -> PluginRegistry {
+    builtin_registry_inner(Some(kv_mode))
+}
+
+fn builtin_registry_inner(kv_mode: Option<KvCacheMode>) -> PluginRegistry {
     let mut registry = PluginRegistry::new();
 
     for (family, capabilities) in [
@@ -626,10 +775,23 @@ pub fn builtin_registry() -> PluginRegistry {
     registry.register_plugin(Arc::new(CrossEncoderRerankPlugin));
     registry.register_plugin(Arc::new(BiEncoderEmbedPlugin));
 
+    // Declarative Blueprint VLM (`qwen2_5_vl`, `qwen2_vl`, `qwen3_vl`, `pixtral`, `mistral3`,
+    // `llava_next`, `gemma3` vision, `SigLIP2` + `DecoderBlueprint`) evaluated ahead of text-only
+    // Blueprint LM and generic CausalLm fallback, while preserving specialized flagship precedence.
+    let vlm_plugin = match kv_mode {
+        Some(m) => BlueprintVlmPlugin::new().with_kv_mode(m),
+        None => BlueprintVlmPlugin::new(),
+    };
+    registry.register_plugin(Arc::new(vlm_plugin));
+
     // Declarative Blueprint LM (`llama`, `mistral`, `qwen2`, `qwen3`, `qwen3_moe`, `mixtral`,
     // `glm4`, `chatglm`, `gemma2`, `gemma3`, and matching GGUF architectures) ahead of generic
     // CausalLm fallback.
-    registry.register_plugin(Arc::new(BlueprintLmPlugin));
+    let lm_plugin = match kv_mode {
+        Some(m) => BlueprintLmPlugin::new().with_kv_mode(m),
+        None => BlueprintLmPlugin::new(),
+    };
+    registry.register_plugin(Arc::new(lm_plugin));
 
     registry.register_plugin(Arc::new(BuiltinFamilyPlugin {
         family: Family::CausalLm,

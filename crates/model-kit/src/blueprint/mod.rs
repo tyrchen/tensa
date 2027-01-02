@@ -9,6 +9,7 @@ mod cpu_exec;
 mod exec;
 mod gguf_spec;
 mod gpu_ops;
+mod kv_exec;
 mod lora;
 mod scratch;
 mod spec;
@@ -16,21 +17,28 @@ mod weights;
 
 use std::{fmt, path::Path, sync::Arc};
 
+pub use gpu_ops::BlueprintOpsBackend;
+use half::bf16;
 pub use lora::{BlueprintLoraOverlay, BlueprintLoraTarget};
 pub use spec::{
     ChannelMixerSpec, DecoderBlueprint, DecoderFamily, LayerBlueprint, MoeRouterSpec, NormSpec,
     PosEncodingSpec, TokenMixerSpec,
 };
 use tensa_core::{Backend, DeviceKind};
-use tensa_ops::{DecodeStepGraph, DecodeStepGraphStats, LoadTimeQuantBits};
+use tensa_ops::{
+    DecodeStepGraph, DecodeStepGraphStats, LoadTimeQuantBits, MRoPePositions, MRoPeSectionSpec,
+};
 
 use self::{
-    cpu_exec::forward_cpu, exec::forward_gpu, gpu_ops::BlueprintGpuOps, scratch::BlueprintScratch,
+    cpu_exec::{forward_cpu, read_embed_table_f32},
+    exec::forward_gpu,
+    gpu_ops::BlueprintGpuOps,
+    scratch::BlueprintScratch,
     weights::BlueprintWeights,
 };
 use crate::{
     error::{ModelKitError, Result},
-    kv_cache::UnifiedKvCache,
+    kv_cache::{KvQuantMode, UnifiedKvCache},
     sampler::{SamplerConfig, SamplingRng, sample_next_token},
     weight_loader::ModelWeightLoader,
 };
@@ -87,6 +95,7 @@ pub struct BlueprintDecoderModel<B: Backend> {
     weights: BlueprintWeights<B>,
     exec: BlueprintExecMode<B>,
     lora: Option<Arc<BlueprintLoraOverlay<B>>>,
+    default_kv_mode: KvQuantMode,
 }
 
 impl<B: Backend> fmt::Debug for BlueprintDecoderModel<B> {
@@ -161,6 +170,7 @@ impl<B: Backend> BlueprintDecoderModel<B> {
             weights,
             exec,
             lora: None,
+            default_kv_mode: KvQuantMode::Bf16,
         })
     }
 
@@ -213,6 +223,41 @@ impl<B: Backend> BlueprintDecoderModel<B> {
         self.weights.memory_bytes
     }
 
+    /// Configured default runtime [`KvQuantMode`] used by [`Self::new_session`].
+    #[must_use]
+    pub const fn kv_mode(&self) -> KvQuantMode {
+        self.default_kv_mode
+    }
+
+    /// Sets the default runtime [`KvQuantMode`] for newly created sessions.
+    #[must_use]
+    pub const fn with_kv_mode(mut self, kv_mode: KvQuantMode) -> Self {
+        self.default_kv_mode = kv_mode;
+        self
+    }
+
+    /// Looks up scaled token embeddings `[tokens.len(), hidden_size]` as host `bf16` values.
+    ///
+    /// # Errors
+    ///
+    /// Propagates device read or dequantization errors.
+    pub fn embed_tokens_bf16(&self, tokens: &[u32]) -> Result<Vec<bf16>> {
+        let (d, v_size, scale) = (
+            self.blueprint.hidden_size,
+            self.blueprint.vocab_size,
+            self.blueprint.embed_scale,
+        );
+        let tbl = read_embed_table_f32(self.dev.as_ref(), &self.weights.embed_tokens, v_size, d)?;
+        let mut out = Vec::with_capacity(tokens.len().saturating_mul(d));
+        for &tok in tokens {
+            let tid = (tok as usize).min(v_size.saturating_sub(1));
+            for &val in &tbl[tid * d..(tid + 1) * d] {
+                out.push(bf16::from_f32(val * scale));
+            }
+        }
+        Ok(out)
+    }
+
     /// Mounts or clears an optional [`BlueprintLoraOverlay<B>`] on this model (zero cost when
     /// `None`).
     ///
@@ -261,17 +306,30 @@ impl<B: Backend> BlueprintDecoderModel<B> {
         max_seq_len: usize,
         sampler_config: SamplerConfig,
     ) -> Result<BlueprintSession<B>> {
-        BlueprintSession::new(Arc::clone(self), max_seq_len, sampler_config)
+        self.new_session_with_kv_mode(max_seq_len, sampler_config, self.default_kv_mode)
+    }
+
+    /// Creates an isolated stateful [`BlueprintSession<B>`] with an explicit [`KvQuantMode`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModelKitError`] on invalid sampler/cache config or GPU allocation failure.
+    pub fn new_session_with_kv_mode(
+        self: &Arc<Self>,
+        max_seq_len: usize,
+        sampler_config: SamplerConfig,
+        kv_mode: KvQuantMode,
+    ) -> Result<BlueprintSession<B>> {
+        BlueprintSession::new_with_kv_mode(Arc::clone(self), max_seq_len, sampler_config, kv_mode)
     }
 }
 
 /// Stateful autoregressive prefill & decode session for [`BlueprintDecoderModel<B>`].
-///
-/// Combines [`UnifiedKvCache<B>`], [`DecodeStepGraph<B>`], pre-allocated [`BlueprintScratch<B>`],
-/// and deterministic [`SamplerConfig`] / [`SamplingRng`] with zero hot-path allocations.
 pub struct BlueprintSession<B: Backend> {
     model: Arc<BlueprintDecoderModel<B>>,
     kv_cache: UnifiedKvCache<B>,
+    kv_mode: KvQuantMode,
+    rope_pos_offset: i32,
     step_graph: DecodeStepGraph<B>,
     scratch: Option<BlueprintScratch<B>>,
     lora_overlay: Option<Arc<BlueprintLoraOverlay<B>>>,
@@ -303,8 +361,25 @@ impl<B: Backend> BlueprintSession<B> {
         max_seq_len: usize,
         sampler_config: SamplerConfig,
     ) -> Result<Self> {
+        let kv_mode = model.kv_mode();
+        Self::new_with_kv_mode(model, max_seq_len, sampler_config, kv_mode)
+    }
+
+    /// Allocates a new [`BlueprintSession<B>`] with an explicit runtime [`KvQuantMode`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModelKitError`] if configuration or device allocation fails.
+    pub fn new_with_kv_mode(
+        model: Arc<BlueprintDecoderModel<B>>,
+        max_seq_len: usize,
+        sampler_config: SamplerConfig,
+        kv_mode: KvQuantMode,
+    ) -> Result<Self> {
         sampler_config.validate()?;
-        let kv_cfg = model.blueprint.kv_cache_config(max_seq_len);
+        let kv_cfg = model
+            .blueprint
+            .kv_cache_config_with_mode(max_seq_len, kv_mode);
         let kv_cache = UnifiedKvCache::new(model.dev.as_ref(), kv_cfg)?;
         let step_graph = DecodeStepGraph::new(Arc::clone(&model.dev));
         let scratch = match &model.exec {
@@ -330,6 +405,8 @@ impl<B: Backend> BlueprintSession<B> {
         Ok(Self {
             model,
             kv_cache,
+            kv_mode,
+            rope_pos_offset: 0,
             step_graph,
             scratch,
             lora_overlay: None,
@@ -338,6 +415,12 @@ impl<B: Backend> BlueprintSession<B> {
             history: Vec::new(),
             generated: Vec::new(),
         })
+    }
+
+    /// Active runtime [`KvQuantMode`] backing this session's [`UnifiedKvCache<B>`].
+    #[must_use]
+    pub const fn kv_quant_mode(&self) -> KvQuantMode {
+        self.kv_mode
     }
 
     /// Mounts or clears a per-session [`BlueprintLoraOverlay<B>`] override (zero cost when
@@ -411,11 +494,91 @@ impl<B: Backend> BlueprintSession<B> {
     /// Propagates KV cache clear errors.
     pub fn reset(&mut self) -> Result<()> {
         self.kv_cache.clear(self.model.dev.as_ref())?;
+        self.rope_pos_offset = 0;
         self.step_graph.invalidate();
         self.sampler_rng = SamplingRng::new(self.sampler_config.seed);
         self.history.clear();
         self.generated.clear();
         Ok(())
+    }
+
+    /// Runs multimodal prefill over pre-merged BF16 embeddings with optional 3D mRoPE positions.
+    ///
+    /// # Errors
+    ///
+    /// Propagates validation, capacity, or forward errors.
+    pub fn prefill_embeds_bf16_with_mrope_logits(
+        &mut self,
+        embeds_bf16: &[bf16],
+        prompt_tokens: &[u32],
+        mrope_positions: Option<&MRoPePositions>,
+        mrope_spec: Option<MRoPeSectionSpec>,
+    ) -> Result<Vec<f32>> {
+        let seq_len = prompt_tokens.len();
+        self.validate_span_len(seq_len, 0)?;
+        let d = self.model.blueprint.hidden_size;
+        if seq_len.checked_mul(d) != Some(embeds_bf16.len()) {
+            return Err(ModelKitError::InvalidInput(format!(
+                "embeds_bf16 len {} does not match [{seq_len}, {d}]",
+                embeds_bf16.len()
+            )));
+        }
+        self.reset()?;
+        let mrope_arg = match (mrope_positions, mrope_spec) {
+            (Some(pos), Some(spec)) => Some((pos.pos_ids.as_slice(), spec)),
+            _ => None,
+        };
+        let has_sliding = self
+            .model
+            .blueprint
+            .layers
+            .iter()
+            .any(|l| l.token_mixer.window_size().is_some());
+        let logits = if has_sliding && seq_len > 1 {
+            let mut last = Vec::new();
+            for pos in 0..seq_len {
+                let row = &embeds_bf16[pos * d..(pos + 1) * d];
+                let step_mrope = mrope_arg.map(|(ids, spec)| (&ids[pos * 3..(pos + 1) * 3], spec));
+                let mode = if pos + 1 == seq_len {
+                    BlueprintReadout::LastLogits
+                } else {
+                    BlueprintReadout::KvOnly
+                };
+                if let BlueprintOutput::Floats(v) = self.run_forward_ext(
+                    BlueprintInput::EmbedsBf16(row, 1),
+                    pos,
+                    step_mrope,
+                    mode,
+                    false,
+                )? {
+                    last = v;
+                }
+                self.kv_cache
+                    .advance(self.model.dev.as_ref(), &[prompt_tokens[pos]])?;
+            }
+            last
+        } else {
+            let out = match self.run_forward_ext(
+                BlueprintInput::EmbedsBf16(embeds_bf16, seq_len),
+                0,
+                mrope_arg,
+                BlueprintReadout::LastLogits,
+                false,
+            )? {
+                BlueprintOutput::Floats(v) => v,
+                _ => {
+                    return Err(ModelKitError::InvalidConfig(
+                        "unexpected logits readout".to_owned(),
+                    ));
+                }
+            };
+            self.kv_cache
+                .advance(self.model.dev.as_ref(), prompt_tokens)?;
+            out
+        };
+        self.rope_pos_offset = mrope_positions.map_or(0, |p| p.rope_delta);
+        self.history.extend_from_slice(prompt_tokens);
+        Ok(logits)
     }
 
     /// Runs prompt prefill over `prompt_tokens`, populates [`UnifiedKvCache<B>`], and returns the
@@ -821,7 +984,23 @@ impl<B: Backend> BlueprintSession<B> {
         readout: BlueprintReadout,
         bidirectional: bool,
     ) -> Result<BlueprintOutput> {
+        self.run_forward_ext(input, start_pos, None, readout, bidirectional)
+    }
+
+    fn run_forward_ext(
+        &mut self,
+        input: BlueprintInput<'_>,
+        start_pos: usize,
+        mrope: Option<(&[i32], MRoPeSectionSpec)>,
+        readout: BlueprintReadout,
+        bidirectional: bool,
+    ) -> Result<BlueprintOutput> {
         let active_lora = self.lora_overlay.as_deref().or(self.model.lora.as_deref());
+        let rope_offset = if mrope.is_some() {
+            0
+        } else {
+            self.rope_pos_offset
+        };
         match &self.model.exec {
             BlueprintExecMode::Gpu(ops) => {
                 let scratch = self.scratch.as_mut().ok_or_else(|| {
@@ -838,6 +1017,8 @@ impl<B: Backend> BlueprintSession<B> {
                     scratch,
                     input,
                     start_pos,
+                    rope_offset,
+                    mrope,
                     readout,
                     bidirectional,
                 )
@@ -850,103 +1031,11 @@ impl<B: Backend> BlueprintSession<B> {
                 &mut self.kv_cache,
                 input,
                 start_pos,
+                rope_offset,
+                mrope,
                 readout,
                 bidirectional,
             ),
         }
-    }
-}
-
-/// Backend extension resolving the shared `tensa-ops` kernel library for
-/// [`BlueprintDecoderModel::load_from_dir`] and [`BlueprintDecoderModel::load_with_spec`].
-pub trait BlueprintOpsBackend: Backend {
-    /// Loads a [`BlueprintDecoderModel<Self>`] from `dir`.
-    ///
-    /// # Errors
-    ///
-    /// Propagates library loading, config parsing, or weight loading errors.
-    fn load_blueprint_decoder(
-        dev: Arc<Self>,
-        dir: &Path,
-        default_quant: LoadTimeQuantBits,
-    ) -> Result<BlueprintDecoderModel<Self>>;
-
-    /// Loads a [`BlueprintDecoderModel<Self>`] from an explicit [`DecoderBlueprint`] and
-    /// [`ModelWeightLoader<Self>`].
-    ///
-    /// # Errors
-    ///
-    /// Propagates library loading, blueprint validation, or weight loading errors.
-    fn load_blueprint_decoder_with_spec(
-        dev: Arc<Self>,
-        blueprint: DecoderBlueprint,
-        loader: ModelWeightLoader<Self>,
-        default_quant: LoadTimeQuantBits,
-    ) -> Result<BlueprintDecoderModel<Self>>;
-}
-
-#[cfg(any(target_os = "macos", target_os = "ios"))]
-impl BlueprintOpsBackend for tensa_metal::MetalContext {
-    fn load_blueprint_decoder(
-        dev: Arc<Self>,
-        dir: &Path,
-        default_quant: LoadTimeQuantBits,
-    ) -> Result<BlueprintDecoderModel<Self>> {
-        let lib = tensa_ops::metal::SharedOpsLibrary::load(Arc::clone(&dev))?;
-        BlueprintDecoderModel::load_from_dir_with_library(
-            dev,
-            Some(lib.library()),
-            dir,
-            default_quant,
-        )
-    }
-
-    fn load_blueprint_decoder_with_spec(
-        dev: Arc<Self>,
-        blueprint: DecoderBlueprint,
-        loader: ModelWeightLoader<Self>,
-        default_quant: LoadTimeQuantBits,
-    ) -> Result<BlueprintDecoderModel<Self>> {
-        let lib = tensa_ops::metal::SharedOpsLibrary::load(Arc::clone(&dev))?;
-        BlueprintDecoderModel::from_blueprint_and_loader(
-            dev,
-            Some(lib.library()),
-            blueprint,
-            loader,
-            default_quant,
-        )
-    }
-}
-
-#[cfg(feature = "cuda")]
-impl BlueprintOpsBackend for tensa_cuda::CudaContext {
-    fn load_blueprint_decoder(
-        dev: Arc<Self>,
-        dir: &Path,
-        default_quant: LoadTimeQuantBits,
-    ) -> Result<BlueprintDecoderModel<Self>> {
-        let lib = tensa_ops::cuda::SharedOpsLibrary::load(Arc::clone(&dev))?;
-        BlueprintDecoderModel::load_from_dir_with_library(
-            dev,
-            Some(lib.library()),
-            dir,
-            default_quant,
-        )
-    }
-
-    fn load_blueprint_decoder_with_spec(
-        dev: Arc<Self>,
-        blueprint: DecoderBlueprint,
-        loader: ModelWeightLoader<Self>,
-        default_quant: LoadTimeQuantBits,
-    ) -> Result<BlueprintDecoderModel<Self>> {
-        let lib = tensa_ops::cuda::SharedOpsLibrary::load(Arc::clone(&dev))?;
-        BlueprintDecoderModel::from_blueprint_and_loader(
-            dev,
-            Some(lib.library()),
-            blueprint,
-            loader,
-            default_quant,
-        )
     }
 }

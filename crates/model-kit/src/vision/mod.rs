@@ -23,4 +23,8 @@ pub use tower::{
     PixtralVitTower, QwenNaViTTower, Siglip2Tower, VisionEmbeddings, VisionOpsBackend,
     VisionProjector, VisionTower,
 };
-pub use vlm::{BlueprintVlmModel, PreparedVlmInputs};
+pub use vlm::{
+    BlueprintVlmModel, DEFAULT_VLM_MAX_IMAGE_BYTES, DEFAULT_VLM_MAX_IMAGES,
+    DEFAULT_VLM_MAX_PIXELS_PER_IMAGE, DEFAULT_VLM_MAX_TOTAL_IMAGE_BYTES, PreparedVlmInputs,
+    VlmInputLimits, VlmOpsBackend,
+};

@@ -4,7 +4,9 @@
 
 use half::bf16;
 use tensa_core::{Backend, DeviceBuffer, dequantize_mlx_affine_f32};
-use tensa_ops::{RuntimeLoraOverlay, SharedLinearWeight};
+use tensa_ops::{
+    MRoPeParams, MRoPeSectionSpec, RuntimeLoraOverlay, SharedLinearWeight, mrope_bf16_cpu,
+};
 
 use super::{
     BlueprintInput, BlueprintOutput, BlueprintReadout,
@@ -21,7 +23,7 @@ use crate::{
         rmsnorm_device_bf16, round_bf16, sdpa_head_bf16,
     },
     error::{ModelKitError, Result},
-    kv_cache::UnifiedKvCache,
+    kv_cache::{KvDType, UnifiedKvCache},
     transformer::NormPlacement,
 };
 
@@ -81,7 +83,7 @@ fn dense_ffn_cpu<B: Backend>(
     )
 }
 
-fn read_embed_table_f32<B: Backend>(
+pub(crate) fn read_embed_table_f32<B: Backend>(
     dev: &B,
     embed: &BlueprintEmbedWeights<B>,
     vocab_size: usize,
@@ -156,6 +158,38 @@ pub(crate) fn host_softmax_topk(
     (idxs, ws)
 }
 
+fn apply_mrope_f32_cpu(
+    x: &mut [f32],
+    pos_ids: &[i32],
+    m: usize,
+    n_heads: usize,
+    head_dim: usize,
+    spec: MRoPeSectionSpec,
+) -> Result<()> {
+    let x_bf16: Vec<bf16> = x.iter().map(|&v| bf16::from_f32(v)).collect();
+    let mut y_bf16 = vec![bf16::ZERO; x_bf16.len()];
+    let params = MRoPeParams {
+        num_tokens: u32::try_from(m)
+            .map_err(|_| ModelKitError::InvalidInput("mrope m exceeds u32".into()))?,
+        num_heads: u32::try_from(n_heads)
+            .map_err(|_| ModelKitError::InvalidInput("mrope n_heads exceeds u32".into()))?,
+        head_dim: u32::try_from(head_dim)
+            .map_err(|_| ModelKitError::InvalidInput("mrope head_dim exceeds u32".into()))?,
+        section: [
+            u32::try_from(spec.mrope_section[0]).unwrap_or(0),
+            u32::try_from(spec.mrope_section[1]).unwrap_or(0),
+            u32::try_from(spec.mrope_section[2]).unwrap_or(0),
+        ],
+        mode: spec.mode as u32,
+        theta: spec.theta,
+    };
+    mrope_bf16_cpu(&x_bf16, pos_ids, &mut y_bf16, &params)?;
+    for (dst, src) in x.iter_mut().zip(&y_bf16) {
+        *dst = src.to_f32();
+    }
+    Ok(())
+}
+
 /// Runs prefill or single-token decode on a CPU backend, mutating `kv_cache` in-place and
 /// returning the requested [`BlueprintOutput`].
 #[allow(clippy::too_many_arguments)]
@@ -167,6 +201,8 @@ pub(crate) fn forward_cpu<B: Backend>(
     kv_cache: &mut UnifiedKvCache<B>,
     input: BlueprintInput<'_>,
     start_pos: usize,
+    rope_pos_offset: i32,
+    mrope: Option<(&[i32], MRoPeSectionSpec)>,
     readout: BlueprintReadout,
     bidirectional: bool,
 ) -> Result<BlueprintOutput> {
@@ -229,40 +265,78 @@ pub(crate) fn forward_cpu<B: Backend>(
             k = rmsnorm_device_bf16(dev, &k, kn_buf, m * n_kv, hd, eps)?;
         }
 
-        let PosEncodingSpec::Rope {
-            theta, interleaved, ..
-        } = layer_bp.pos_encoding;
-        let rot_pairs = layer_bp.pos_encoding.rotary_pairs(hd);
-        apply_rope_1d_bf16(
-            &mut q,
-            m,
-            start_pos,
-            n_heads,
-            hd,
-            rot_pairs,
-            theta,
-            interleaved,
-        );
-        apply_rope_1d_bf16(
-            &mut k,
-            m,
-            start_pos,
-            n_kv,
-            hd,
-            rot_pairs,
-            theta,
-            interleaved,
-        );
+        if let Some((pos_ids, spec)) = mrope {
+            apply_mrope_f32_cpu(&mut q, pos_ids, m, n_heads, hd, spec)?;
+            apply_mrope_f32_cpu(&mut k, pos_ids, m, n_kv, hd, spec)?;
+        } else {
+            let PosEncodingSpec::Rope {
+                theta, interleaved, ..
+            } = layer_bp.pos_encoding;
+            let rot_pairs = layer_bp.pos_encoding.rotary_pairs(hd);
+            let rope_start =
+                usize::try_from((start_pos as i64 + i64::from(rope_pos_offset)).max(0))
+                    .unwrap_or(0);
+            apply_rope_1d_bf16(
+                &mut q,
+                m,
+                rope_start,
+                n_heads,
+                hd,
+                rot_pairs,
+                theta,
+                interleaved,
+            );
+            apply_rope_1d_bf16(
+                &mut k,
+                m,
+                rope_start,
+                n_kv,
+                hd,
+                rot_pairs,
+                theta,
+                interleaved,
+            );
+        }
 
-        for t in 0..m {
-            let k_bytes = f32_to_bf16_bytes(&k[t * kv_dim..(t + 1) * kv_dim]);
-            let v_bytes = f32_to_bf16_bytes(&v[t * kv_dim..(t + 1) * kv_dim]);
-            kv_cache.write_row_bytes(dev, l_idx, start_pos + t, &k_bytes, &v_bytes)?;
+        if kv_cache.config().dtype == KvDType::Bf16 {
+            for t in 0..m {
+                let k_bytes = f32_to_bf16_bytes(&k[t * kv_dim..(t + 1) * kv_dim]);
+                let v_bytes = f32_to_bf16_bytes(&v[t * kv_dim..(t + 1) * kv_dim]);
+                kv_cache.write_row_bytes(dev, l_idx, start_pos + t, &k_bytes, &v_bytes)?;
+            }
+        } else {
+            for t in 0..m {
+                let k_bf16: Vec<bf16> = k[t * kv_dim..(t + 1) * kv_dim]
+                    .iter()
+                    .map(|&v| bf16::from_f32(v))
+                    .collect();
+                let v_bf16: Vec<bf16> = v[t * kv_dim..(t + 1) * kv_dim]
+                    .iter()
+                    .map(|&v| bf16::from_f32(v))
+                    .collect();
+                kv_cache.write_quantized_row_bf16(dev, l_idx, start_pos + t, &k_bf16, &v_bf16)?;
+            }
         }
 
         let cap = kv_cache.layer_capacity(l_idx)?;
-        let k_all = read_bf16(dev, kv_cache.layer_k(l_idx)?, cap * kv_dim)?;
-        let v_all = read_bf16(dev, kv_cache.layer_v(l_idx)?, cap * kv_dim)?;
+        let (k_all, v_all) = if kv_cache.config().dtype == KvDType::Bf16 {
+            (
+                read_bf16(dev, kv_cache.layer_k(l_idx)?, cap * kv_dim)?,
+                read_bf16(dev, kv_cache.layer_v(l_idx)?, cap * kv_dim)?,
+            )
+        } else {
+            let mut k_buf = vec![0.0_f32; cap * kv_dim];
+            let mut v_buf = vec![0.0_f32; cap * kv_dim];
+            let end_pos = start_pos + m;
+            let lo_pos = end_pos.saturating_sub(cap);
+            for s_pos in lo_pos..end_pos {
+                let slot = kv_cache.slot_for_pos(l_idx, s_pos)?;
+                let (kr, vr) = kv_cache.read_dequantized_row_f32(dev, l_idx, s_pos)?;
+                k_buf[slot * kv_dim..(slot + 1) * kv_dim].copy_from_slice(&kr);
+                v_buf[slot * kv_dim..(slot + 1) * kv_dim].copy_from_slice(&vr);
+            }
+            (k_buf, v_buf)
+        };
         let scale = layer_bp.token_mixer.attn_scale();
 
         let mut attn_out = vec![0.0_f32; m * n_heads * hd];

@@ -4,18 +4,41 @@
 #![forbid(unsafe_code)]
 
 pub mod engine;
+pub mod kv_mode;
+pub mod vlm_adapter;
+pub mod vlm_engine;
+pub mod vlm_service;
 
 use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::Duration};
 
 use tensa::ops::LoadTimeQuantBits;
 use tensa_core::Backend;
+use tensa_model_kit::KvQuantMode;
 use tensa_runtime::{
     LoadedModel, ModelDescriptor, ModelLoader, Result as RuntimeResult, RuntimeError,
 };
 
-pub use self::engine::{
-    BlueprintLmDelta, BlueprintLmEngine, BlueprintLmGenerationOptions, BlueprintLmGenerationResult,
-    BlueprintLmMessage, BlueprintLmRole, BlueprintPromptEncoder,
+pub use self::{
+    engine::{
+        BlueprintLmDelta, BlueprintLmEngine, BlueprintLmGenerationOptions,
+        BlueprintLmGenerationResult, BlueprintLmMessage, BlueprintLmRole, BlueprintPromptEncoder,
+    },
+    kv_mode::{
+        BlueprintKvHealthContributor, default_kv_quant_mode, from_kv_quant_mode,
+        set_default_kv_quant_mode, to_kv_quant_mode,
+    },
+    vlm_adapter::{BLUEPRINT_VLM_CAPABILITY_GROUP, BlueprintVlm, BlueprintVlmChatBackend},
+    vlm_engine::{
+        BlueprintVlmEngine, BlueprintVlmMessage, BlueprintVlmPart,
+        DEFAULT_BLUEPRINT_VLM_MAX_BODY_BYTES, MAX_VLM_IMAGE_BASE64_CHARS,
+        MAX_VLM_IMAGE_DECODED_BYTES, MAX_VLM_IMAGE_EDGE, MAX_VLM_IMAGE_PIXELS,
+        MAX_VLM_IMAGES_PER_REQUEST, OwnedRgbImage, decode_inline_image_uri,
+        validate_vlm_inline_image,
+    },
+    vlm_service::{
+        BlueprintVlmAppState, BlueprintVlmChatInput, BlueprintVlmExecutor, BlueprintVlmMetrics,
+        BlueprintVlmModelLoader, DirectBlueprintVlmExecutor, LoadedBlueprintVlmModel,
+    },
 };
 pub use crate::chat_runtime::token_lm::TokenLmExecutor as BlueprintLmExecutor;
 use crate::chat_runtime::{
@@ -80,6 +103,7 @@ pub struct BlueprintLmModelLoader {
     model_dir: PathBuf,
     max_context: usize,
     default_quant: LoadTimeQuantBits,
+    kv_mode: KvQuantMode,
     metrics: Arc<BlueprintLmMetrics>,
 }
 
@@ -98,8 +122,16 @@ impl BlueprintLmModelLoader {
             model_dir,
             max_context,
             default_quant,
+            kv_mode: default_kv_quant_mode(),
             metrics,
         }
+    }
+
+    /// Overrides the runtime [`KvQuantMode`] used when allocating the KV cache.
+    #[must_use]
+    pub const fn with_kv_mode(mut self, kv_mode: KvQuantMode) -> Self {
+        self.kv_mode = kv_mode;
+        self
     }
 }
 
@@ -113,11 +145,12 @@ impl ModelLoader for BlueprintLmModelLoader {
         let engine = self
             .backend
             .with_autoreleasepool(|| {
-                BlueprintLmEngine::load_gpu(
+                BlueprintLmEngine::load_gpu_with_kv_mode(
                     Arc::clone(&self.backend),
                     &model_dir,
                     self.max_context,
                     self.default_quant,
+                    self.kv_mode,
                 )
             })
             .map_err(|reason| RuntimeError::LoadFailed {
@@ -132,6 +165,14 @@ impl ModelLoader for BlueprintLmModelLoader {
         runtime_metadata.insert("family".to_owned(), format!("{:?}", bp.family));
         runtime_metadata.insert("layers".to_owned(), bp.num_layers().to_string());
         runtime_metadata.insert("max_ctx".to_owned(), engine.max_context().to_string());
+        runtime_metadata.insert(
+            "kvCacheMode".to_owned(),
+            engine.kv_mode().as_str().to_owned(),
+        );
+        runtime_metadata.insert(
+            "kvCompressionRatio".to_owned(),
+            format!("{:.2}x", engine.kv_compression_ratio()),
+        );
         Ok(Box::new(LoadedBlueprintLmModel::new(
             engine,
             Arc::clone(&self.backend),
