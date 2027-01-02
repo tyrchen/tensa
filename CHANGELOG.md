@@ -2,6 +2,25 @@
 
 All notable changes to `tensa` are documented in this file.
 
+## [2027.1.1] - 2027-01-01
+
+Feature & performance release adding **declarative `BlueprintVlmPlugin` multimodal serving & `--kv-cache` quantization**, **full-depth AuT Qwen3 ASR training (delayed mixed-precision QAT, cross-model KD, response-only `lm_head`, frozen BF16 teacher, gradient checkpointing & batched multimodal ASR)**, **end-to-end FP8 training + closed-loop flywheel Studio UI**, **high-concurrency dense serving (async overlap, batched admission & FP8 KV)**, **expanded `tensa-cpu-kernels` SIMD microkernels** (4×4 register-tiled packed Q4 batch GEMM, pre-quantized INT8, split-16 `Q4_G64`, row-subset GEMV, `axpy4`, in-place SwiGLU, gated lerp RNN), and **full model/shader/test consolidation** across **55 public `tensa-*` crates**.
+
+### Added — Multimodal Blueprint VLM Serving, AuT ASR Training & Closed-Loop FP8 Studio (`tensa-model-kit`, `tensa-lm-train`, `tensa-server-builtins`, `tensa-cli`, `apps/studio`, `#372`, `#373`, `#374`, `#376`)
+- **`BlueprintVlmPlugin` & `--kv-cache` Quantization (`#376`)**: Added declarative multimodal VLM serving plugin and `--kv-cache` quantization flag across `tensa-model-kit`, `tensa-server-builtins`, and `tensa-cli`.
+- **End-to-End FP8 Training & Closed-Loop Flywheel UI (`#374`)**: Wired end-to-end FP8 training controls and closed-loop feedback flywheel UI across `tensa-lm-train`, `tensa-server-builtins`, and Tensa Studio.
+- **Full-Depth AuT ASR Training, Delayed QAT & Cross-Model KD (`#372`, `#373`)**: Added full-depth AuT Qwen3 decoder training, delayed mixed-precision QAT, cross-model knowledge distillation, and closed AuT ASR train-inference parity and large-dataset ergonomics gaps.
+
+### Added — `tensa-cpu-kernels` Packed Q4 Batch GEMM & INT8/RNN Microkernels (`tensa-cpu-kernels`, `#377`, `#379`)
+- Added 4×4 register-tiled packed Q4 batch GEMM and `dequant_row_q4_packed` (`#379`), plus pre-quantized INT8, split-16 `Q4_G64`, row-subset GEMV, `axpy4`, in-place SwiGLU, and gated lerp RNN microkernels (`#377`) with `wasm32` selftest coverage.
+
+### Performance — High-Concurrency Dense Serving & Batched Multimodal AuT ASR (`tensa-lm-train`, `tensa-server-builtins`, `#375`, `#378`)
+- **High-Concurrency Dense Serving (`#375`)**: Added async overlap, batched admission, and FP8 KV cache acceleration for high-concurrency dense serving.
+- **Batched Multimodal AuT ASR (`#378`)**: Added response-only `lm_head`, frozen BF16 teacher, gradient checkpointing, and batched multimodal AuT ASR training.
+
+### Changed & Fixed — Monolith Decomposition, Shader/Test Consolidation & CI Reliability (`#368`–`#371`)
+- Slimmed `causal_lm` and decomposed 7 remaining model monoliths under `1,100` LOC (`#368`), deduplicated the remaining 7 model E2E test suites into `tests/common` (`#369`), consolidated Gemma4 and Inkling2 generic shaders onto `tensa-ops` (`#370`), and raised sandbox unit test timeouts to eliminate nextest CI contention flakes (`#371`).
+
 ## [2027.1.0] - 2027-01-01
 
 First Cargo-compatible **CalVer (`vYYYY.M.PATCH`)** CLI release (`clade:RFC-171`), decoupling product CLI releases from independent per-crate SemVer across **55 public `tensa-*` crates**, adding **2 new native model families** (**Z-Image-Turbo** 6B S3-DiT image generation & **MLA-LM** absorbed MLA + DeepSeekMoE — bringing `tensa` to **24 model families**), extracting **zero-dependency `tensa-cpu-kernels`** (CPU `pulp` + `wasm32` SIMD128/Relaxed-SIMD microkernels), introducing the **declarative `ModelFamilyPlugin` registry & Blueprint LM/Encoder/VisionTower/UnifiedKvCache architecture**, wiring **native delayed-scaling FP8 Tensor Core training**, and consolidating duplicated model shaders & server harnesses repo-wide.
