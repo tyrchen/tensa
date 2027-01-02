@@ -518,6 +518,18 @@ impl<B: Backend> BlueprintVlmEngine<B> {
         self.encoder.clone()
     }
 
+    /// Borrows the resident [`BlueprintVlmModel<B>`].
+    #[must_use]
+    pub const fn model(&self) -> &Arc<BlueprintVlmModel<B>> {
+        &self.model
+    }
+
+    /// Optional vision boundary token IDs `(vision_start, vision_end)`.
+    #[must_use]
+    pub const fn vision_boundary_tokens(&self) -> (Option<u32>, Option<u32>) {
+        (self.vision_start_token, self.vision_end_token)
+    }
+
     /// Vision architecture backing this VLM.
     #[must_use]
     pub fn vision_architecture(&self) -> VisionArchitecture {
@@ -543,114 +555,14 @@ impl<B: Backend> BlueprintVlmEngine<B> {
         messages: &[BlueprintVlmMessage],
         enable_thinking: bool,
     ) -> Result<(Vec<u32>, Vec<OwnedRgbImage>), ChatApiError> {
-        let mut decoded_images = Vec::new();
-        for msg in messages {
-            for part in &msg.parts {
-                if let BlueprintVlmPart::ImageUri(uri) = part {
-                    if decoded_images.len() >= MAX_VLM_IMAGES_PER_REQUEST {
-                        return Err(ChatApiError::bad_request(format!(
-                            "at most {MAX_VLM_IMAGES_PER_REQUEST} images are accepted per request"
-                        )));
-                    }
-                    decoded_images.push(decode_inline_image_uri(uri)?);
-                }
-            }
-        }
-
-        if decoded_images.is_empty() {
-            let plain: Vec<super::BlueprintLmMessage> = messages
-                .iter()
-                .map(|m| {
-                    let text: String = m
-                        .parts
-                        .iter()
-                        .filter_map(|p| match p {
-                            BlueprintVlmPart::Text(t) => Some(t.as_str()),
-                            BlueprintVlmPart::ImageUri(_) => None,
-                        })
-                        .collect();
-                    super::BlueprintLmMessage::text(m.role, text)
-                })
-                .collect();
-            let toks = self.encoder.encode_chat(&plain, enable_thinking)?;
-            return Ok((toks, Vec::new()));
-        }
-
-        let raw_refs: Vec<RawImage<'_>> =
-            decoded_images.iter().map(OwnedRgbImage::as_raw).collect();
-        let token_counts = self
-            .model
-            .expected_image_token_counts(&raw_refs)
-            .map_err(|e| ChatApiError::bad_request(format!("image preprocessing rejected: {e}")))?;
-
-        // Build prompt string with unique ASCII sentinels at each image site, format via the
-        // checkpoint's detected chat dialect, then split and splice exact `image_token_id` runs.
-        const SENTINEL_PREFIX: &str = "\u{E000}TENSA_VLM_IMG_";
-        const SENTINEL_SUFFIX: &str = "\u{E001}";
-
-        let mut img_idx = 0_usize;
-        let mut formatted_msgs = Vec::with_capacity(messages.len());
-        for msg in messages {
-            let mut content = String::new();
-            for part in &msg.parts {
-                match part {
-                    BlueprintVlmPart::Text(t) => content.push_str(t),
-                    BlueprintVlmPart::ImageUri(_) => {
-                        content.push_str(SENTINEL_PREFIX);
-                        content.push_str(&img_idx.to_string());
-                        content.push_str(SENTINEL_SUFFIX);
-                        img_idx += 1;
-                    }
-                }
-            }
-            formatted_msgs.push(super::BlueprintLmMessage::text(msg.role, content));
-        }
-        let formatted = self.encoder.format_chat(&formatted_msgs, enable_thinking);
-
-        let image_tok = self.model.image_token_id();
-        let mut prompt_tokens = Vec::new();
-        let mut cursor = 0_usize;
-        for (i, &vis_count) in token_counts.iter().enumerate() {
-            let marker = format!("{SENTINEL_PREFIX}{i}{SENTINEL_SUFFIX}");
-            let Some(rel_pos) = formatted[cursor..].find(&marker) else {
-                return Err(ChatApiError::internal(
-                    "multimodal image sentinel lost during chat formatting",
-                ));
-            };
-            let abs_pos = cursor + rel_pos;
-            let text_seg = &formatted[cursor..abs_pos];
-            if !text_seg.is_empty() {
-                let ids = self
-                    .encoder
-                    .tokenizer()
-                    .encode(text_seg, false)
-                    .map_err(|e| ChatApiError::bad_request(format!("tokenization failed: {e}")))?;
-                prompt_tokens.extend_from_slice(ids.get_ids());
-            }
-            if let Some(vs) = self.vision_start_token {
-                prompt_tokens.push(vs);
-            }
-            prompt_tokens.extend(std::iter::repeat_n(image_tok, vis_count));
-            if let Some(ve) = self.vision_end_token {
-                prompt_tokens.push(ve);
-            }
-            cursor = abs_pos + marker.len();
-        }
-        let tail = &formatted[cursor..];
-        if !tail.is_empty() {
-            let ids = self
-                .encoder
-                .tokenizer()
-                .encode(tail, false)
-                .map_err(|e| ChatApiError::bad_request(format!("tokenization failed: {e}")))?;
-            prompt_tokens.extend_from_slice(ids.get_ids());
-        }
-        if prompt_tokens.is_empty() {
-            return Err(ChatApiError::bad_request(
-                "tokenized multimodal prompt must not be empty",
-            ));
-        }
-        Ok((prompt_tokens, decoded_images))
+        encode_vlm_chat_with_model(
+            &self.model,
+            &self.encoder,
+            self.vision_start_token,
+            self.vision_end_token,
+            messages,
+            enable_thinking,
+        )
     }
 
     /// Runs multimodal chat prefill + autoregressive decode, invoking `on_delta` for each
@@ -723,4 +635,118 @@ impl<B: Backend + 'static> TokenLmStepper for BlueprintVlmEngine<B> {
             .decode_step_logits(token)
             .map_err(|e| ChatApiError::internal(format!("blueprint VLM decode failed: {e}")))
     }
+}
+
+/// Shared multimodal chat encoder used by both [`BlueprintVlmEngine<B>`] and
+/// [`super::batch_service::BlueprintVlmBatchRunner<B>`].
+pub(crate) fn encode_vlm_chat_with_model<B: Backend>(
+    model: &BlueprintVlmModel<B>,
+    encoder: &BlueprintPromptEncoder,
+    vision_start_token: Option<u32>,
+    vision_end_token: Option<u32>,
+    messages: &[BlueprintVlmMessage],
+    enable_thinking: bool,
+) -> Result<(Vec<u32>, Vec<OwnedRgbImage>), ChatApiError> {
+    let mut decoded_images = Vec::new();
+    for msg in messages {
+        for part in &msg.parts {
+            if let BlueprintVlmPart::ImageUri(uri) = part {
+                if decoded_images.len() >= MAX_VLM_IMAGES_PER_REQUEST {
+                    return Err(ChatApiError::bad_request(format!(
+                        "at most {MAX_VLM_IMAGES_PER_REQUEST} images are accepted per request"
+                    )));
+                }
+                decoded_images.push(decode_inline_image_uri(uri)?);
+            }
+        }
+    }
+
+    if decoded_images.is_empty() {
+        let plain: Vec<super::BlueprintLmMessage> = messages
+            .iter()
+            .map(|m| {
+                let text: String = m
+                    .parts
+                    .iter()
+                    .filter_map(|p| match p {
+                        BlueprintVlmPart::Text(t) => Some(t.as_str()),
+                        BlueprintVlmPart::ImageUri(_) => None,
+                    })
+                    .collect();
+                super::BlueprintLmMessage::text(m.role, text)
+            })
+            .collect();
+        let toks = encoder.encode_chat(&plain, enable_thinking)?;
+        return Ok((toks, Vec::new()));
+    }
+
+    let raw_refs: Vec<RawImage<'_>> = decoded_images.iter().map(OwnedRgbImage::as_raw).collect();
+    let token_counts = model
+        .expected_image_token_counts(&raw_refs)
+        .map_err(|e| ChatApiError::bad_request(format!("image preprocessing rejected: {e}")))?;
+
+    const SENTINEL_PREFIX: &str = "\u{E000}TENSA_VLM_IMG_";
+    const SENTINEL_SUFFIX: &str = "\u{E001}";
+
+    let mut img_idx = 0_usize;
+    let mut formatted_msgs = Vec::with_capacity(messages.len());
+    for msg in messages {
+        let mut content = String::new();
+        for part in &msg.parts {
+            match part {
+                BlueprintVlmPart::Text(t) => content.push_str(t),
+                BlueprintVlmPart::ImageUri(_) => {
+                    content.push_str(SENTINEL_PREFIX);
+                    content.push_str(&img_idx.to_string());
+                    content.push_str(SENTINEL_SUFFIX);
+                    img_idx += 1;
+                }
+            }
+        }
+        formatted_msgs.push(super::BlueprintLmMessage::text(msg.role, content));
+    }
+    let formatted = encoder.format_chat(&formatted_msgs, enable_thinking);
+
+    let image_tok = model.image_token_id();
+    let mut prompt_tokens = Vec::new();
+    let mut cursor = 0_usize;
+    for (i, &vis_count) in token_counts.iter().enumerate() {
+        let marker = format!("{SENTINEL_PREFIX}{i}{SENTINEL_SUFFIX}");
+        let Some(rel_pos) = formatted[cursor..].find(&marker) else {
+            return Err(ChatApiError::internal(
+                "multimodal image sentinel lost during chat formatting",
+            ));
+        };
+        let abs_pos = cursor + rel_pos;
+        let text_seg = &formatted[cursor..abs_pos];
+        if !text_seg.is_empty() {
+            let ids = encoder
+                .tokenizer()
+                .encode(text_seg, false)
+                .map_err(|e| ChatApiError::bad_request(format!("tokenization failed: {e}")))?;
+            prompt_tokens.extend_from_slice(ids.get_ids());
+        }
+        if let Some(vs) = vision_start_token {
+            prompt_tokens.push(vs);
+        }
+        prompt_tokens.extend(std::iter::repeat_n(image_tok, vis_count));
+        if let Some(ve) = vision_end_token {
+            prompt_tokens.push(ve);
+        }
+        cursor = abs_pos + marker.len();
+    }
+    let tail = &formatted[cursor..];
+    if !tail.is_empty() {
+        let ids = encoder
+            .tokenizer()
+            .encode(tail, false)
+            .map_err(|e| ChatApiError::bad_request(format!("tokenization failed: {e}")))?;
+        prompt_tokens.extend_from_slice(ids.get_ids());
+    }
+    if prompt_tokens.is_empty() {
+        return Err(ChatApiError::bad_request(
+            "tokenized multimodal prompt must not be empty",
+        ));
+    }
+    Ok((prompt_tokens, decoded_images))
 }

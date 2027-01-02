@@ -46,9 +46,11 @@ pub mod vision;
 pub mod weight_loader;
 
 pub use blueprint::{
+    BlueprintBatchConfig, BlueprintBatchFinishReason, BlueprintBatchFinished, BlueprintBatchPrompt,
+    BlueprintBatchRequest, BlueprintBatchStats, BlueprintContinuousBatchEngine,
     BlueprintDecoderModel, BlueprintLoraOverlay, BlueprintLoraTarget, BlueprintOpsBackend,
     BlueprintSession, ChannelMixerSpec, DecoderBlueprint, DecoderFamily, LayerBlueprint,
-    MoeRouterSpec, NormSpec, PosEncodingSpec, TokenMixerSpec,
+    MAX_BLUEPRINT_BATCH_SEQS, MoeRouterSpec, NormSpec, PosEncodingSpec, TokenMixerSpec,
 };
 pub use diffusion::{
     ConditioningEmbeddings, DiTConfig, DiffusionGuidanceConfig, FlowMatchConfig,

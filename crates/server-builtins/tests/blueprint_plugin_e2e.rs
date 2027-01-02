@@ -573,3 +573,163 @@ async fn full_host_gpu_e2e_serves_blueprint_chat_bge_m3_embed_and_bge_reranker()
     host.shutdown().await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn blueprint_lm_continuous_batch_b8_sse_prefix_cache_cancel_and_parity() -> Result<()> {
+    use std::sync::atomic::AtomicBool;
+
+    use tensa_model_kit::{BlueprintBatchConfig, SamplerConfig};
+    use tensa_server_builtins::blueprint_lm::{
+        BlueprintLmChatInput, BlueprintLmDelta, BlueprintLmGenerationOptions, BlueprintLmMessage,
+        BlueprintLmRole, BlueprintLmStreamEvent,
+    };
+
+    let tmp = tempfile::tempdir()?;
+    let ckpt = tmp.path().join("qwen3_moe_batch");
+    fs::create_dir_all(&ckpt)?;
+    write_synthetic_qwen3_moe_checkpoint(&ckpt)?;
+
+    let cpu = Arc::new(tensa::cpu::CpuContext::new());
+    let mut ref_eng = BlueprintLmEngine::load_cpu(Arc::clone(&cpu), &ckpt, 128)
+        .map_err(|e| anyhow::anyhow!(e))?;
+
+    let shared_sys = "System: tensa rust gpu search engine";
+    let prompts: Vec<(Vec<BlueprintLmMessage>, usize)> = (0..8_usize)
+        .map(|i| {
+            let user_text = match i % 4 {
+                0 => "hello world rust",
+                1 => "tensa gpu search",
+                2 => "query document engine",
+                _ => "hello tensa rust gpu",
+            };
+            (
+                vec![
+                    BlueprintLmMessage::text(BlueprintLmRole::System, shared_sys),
+                    BlueprintLmMessage::text(BlueprintLmRole::User, format!("{user_text} {i}")),
+                ],
+                3 + (i % 4),
+            )
+        })
+        .collect();
+
+    // Exact B=1 greedy reference per prompt.
+    let mut expected = Vec::with_capacity(prompts.len());
+    let no_cancel = AtomicBool::new(false);
+    for (msgs, max_tok) in &prompts {
+        let toks = ref_eng.prompt_encoder().encode_chat(msgs, false)?;
+        let opts = BlueprintLmGenerationOptions {
+            max_tokens: *max_tok,
+            sampler: SamplerConfig::default(),
+            stop_sequences: Vec::new(),
+            enable_thinking: false,
+        };
+        let res = ref_eng.generate_tokens(&toks, &opts, &no_cancel, |_| {})?;
+        expected.push(res.text);
+    }
+
+    // B=8 concurrent streaming SSE through DirectBlueprintLmExecutor.
+    let batch_eng = BlueprintLmEngine::load_cpu(Arc::clone(&cpu), &ckpt, 128)
+        .map_err(|e| anyhow::anyhow!(e))?;
+    let metrics = Arc::new(BlueprintLmMetrics::new());
+    let exec = Arc::new(
+        DirectBlueprintLmExecutor::try_new_with_batch_config(
+            batch_eng,
+            Arc::clone(&metrics),
+            BlueprintBatchConfig::default()
+                .with_max_num_seqs(8)
+                .with_max_seq_len(128)
+                .with_prefix_cache_capacity(16),
+        )
+        .map_err(|e| anyhow::anyhow!(e))?,
+    );
+
+    let mut handles = Vec::with_capacity(prompts.len());
+    for (i, (msgs, max_tok)) in prompts.iter().cloned().enumerate() {
+        let ex = Arc::clone(&exec);
+        handles.push(tokio::spawn(async move {
+            let mut rx = ex
+                .generate_chat_stream(
+                    BlueprintLmChatInput {
+                        messages: msgs,
+                        options: BlueprintLmGenerationOptions {
+                            max_tokens: max_tok,
+                            sampler: SamplerConfig::default(),
+                            stop_sequences: Vec::new(),
+                            enable_thinking: false,
+                        },
+                        keep_alive: None,
+                    },
+                    Arc::new(AtomicBool::new(false)),
+                )
+                .await?;
+            let mut acc = String::new();
+            let mut done = None;
+            while let Some(ev) = rx.recv().await {
+                match ev {
+                    BlueprintLmStreamEvent::Delta(BlueprintLmDelta::Text(t)) => acc.push_str(&t),
+                    BlueprintLmStreamEvent::Done(r) => done = Some(r),
+                    BlueprintLmStreamEvent::Error(e) => {
+                        return Err(anyhow::anyhow!("stream {i} error: {e}"));
+                    }
+                }
+            }
+            let r = done.context("missing Done event")?;
+            assert_eq!(acc, r.text, "streamed delta concat mismatch on req {i}");
+            Ok::<_, anyhow::Error>((i, r))
+        }));
+    }
+
+    let mut any_cached = false;
+    for h in handles {
+        let (i, r) = h.await??;
+        assert_eq!(
+            r.text, expected[i],
+            "B=8 greedy SSE parity mismatch on req {i}"
+        );
+        if r.cached_prompt_tokens > 0 {
+            any_cached = true;
+        }
+    }
+    assert!(
+        any_cached,
+        "expected prefix cache hits across shared-system B=8 requests"
+    );
+
+    // Early client disconnect cancellation: drop SSE receiver after first delta and verify
+    // zero-leak KV slot reclamation (`active_slots() == 0`).
+    let mut rx_drop = exec
+        .generate_chat_stream(
+            BlueprintLmChatInput {
+                messages: prompts[0].0.clone(),
+                options: BlueprintLmGenerationOptions {
+                    max_tokens: 32,
+                    sampler: SamplerConfig::default(),
+                    stop_sequences: Vec::new(),
+                    enable_thinking: false,
+                },
+                keep_alive: None,
+            },
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await?;
+    let _ = rx_drop.recv().await;
+    drop(rx_drop);
+
+    // Wait briefly for the actor thread to observe disconnect and reclaim the slot.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    while exec.active_slots() != 0 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        exec.active_slots(),
+        0,
+        "KV slots leaked after early client disconnect: {:?}",
+        exec.batch_stats()
+    );
+    assert!(
+        exec.batch_stats().prefix_cache_hits > 0,
+        "expected prefix_cache_hits > 0: {:?}",
+        exec.batch_stats()
+    );
+    Ok(())
+}

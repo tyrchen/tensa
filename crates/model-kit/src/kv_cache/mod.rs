@@ -426,16 +426,18 @@ impl KvCacheConfig {
 /// isolated prefix caching via `snapshot`/`restore`.
 pub struct UnifiedKvCache<B: Backend> {
     config: KvCacheConfig,
+    layer_dtypes: Vec<KvDType>,
     k: Vec<B::Buffer>,
     v: Vec<B::Buffer>,
-    k_scales: Option<Vec<B::Buffer>>,
-    v_scales: Option<Vec<B::Buffer>>,
+    k_scales: Vec<Option<B::Buffer>>,
+    v_scales: Vec<Option<B::Buffer>>,
     layer_capacities: Vec<usize>,
     pos_table: DevicePosTable<B>,
     seq_len: usize,
     tokens: Vec<u32>,
     kv_storage_bytes: usize,
     memory_bytes: usize,
+    revision: u64,
 }
 
 impl<B: Backend> fmt::Debug for UnifiedKvCache<B> {
@@ -462,20 +464,56 @@ impl<B: Backend> UnifiedKvCache<B> {
     /// Returns [`ModelKitError::InvalidConfig`] on invalid geometry or [`ModelKitError::Backend`]
     /// on allocation failure.
     pub fn new(dev: &B, config: KvCacheConfig) -> Result<Self> {
+        let layer_dtypes = vec![config.dtype; config.num_layers()];
+        Self::new_with_layer_dtypes(dev, config, layer_dtypes)
+    }
+
+    /// Allocates a [`UnifiedKvCache<B>`] with explicit per-layer [`KvDType`] precision (enabling
+    /// mixed-precision outlier-layer protection such as lossless `Bf16` boundary layers paired
+    /// with `Fp8E4m3` / `RotQ4` / `Int8` interior layers).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModelKitError::InvalidConfig`] on invalid geometry or dtype length mismatch, or
+    /// [`ModelKitError::Backend`] on allocation failure.
+    pub fn new_with_layer_dtypes(
+        dev: &B,
+        config: KvCacheConfig,
+        layer_dtypes: Vec<KvDType>,
+    ) -> Result<Self> {
         config.validate()?;
         let num_layers = config.num_layers();
-        let row_bytes = config.row_bytes();
-        let scale_row_bytes = config.scale_row_bytes();
-        let quantized = config.dtype.is_quantized();
+        if layer_dtypes.len() != num_layers {
+            return Err(ModelKitError::InvalidConfig(format!(
+                "layer_dtypes length ({}) must equal num_layers ({num_layers})",
+                layer_dtypes.len()
+            )));
+        }
 
         let mut k = Vec::with_capacity(num_layers);
         let mut v = Vec::with_capacity(num_layers);
-        let mut k_scales = quantized.then(|| Vec::with_capacity(num_layers));
-        let mut v_scales = quantized.then(|| Vec::with_capacity(num_layers));
+        let mut k_scales = Vec::with_capacity(num_layers);
+        let mut v_scales = Vec::with_capacity(num_layers);
         let mut layer_capacities = Vec::with_capacity(num_layers);
         let mut kv_storage_bytes = 0_usize;
 
-        for l in 0..num_layers {
+        for (l, &ldtype) in layer_dtypes.iter().enumerate() {
+            if ldtype == KvDType::RotQ4 && !is_valid_kv_rot_head_dim(config.head_dim) {
+                return Err(ModelKitError::InvalidConfig(format!(
+                    "layer {l} KvDType::RotQ4 requires power-of-two head_dim in 16..=256, got {}",
+                    config.head_dim
+                )));
+            }
+            let row_bytes = ldtype
+                .packed_row_bytes(config.num_kv_heads, config.head_dim)
+                .ok_or_else(|| {
+                    ModelKitError::InvalidConfig("KV cache row byte size overflow".to_owned())
+                })?;
+            let scale_row_bytes = ldtype
+                .scale_row_bytes(config.num_kv_heads, config.head_dim)
+                .ok_or_else(|| {
+                    ModelKitError::InvalidConfig("KV cache scale row byte size overflow".to_owned())
+                })?;
             let cap = config.layer_rows_capacity(l)?;
             let bytes = cap
                 .checked_mul(row_bytes)
@@ -489,7 +527,7 @@ impl<B: Backend> UnifiedKvCache<B> {
             k.push(kb);
             v.push(vb);
 
-            if let (Some(ks_vec), Some(vs_vec)) = (k_scales.as_mut(), v_scales.as_mut()) {
+            if ldtype.is_quantized() {
                 let s_bytes = cap
                     .checked_mul(scale_row_bytes)
                     .ok_or_else(|| {
@@ -501,8 +539,11 @@ impl<B: Backend> UnifiedKvCache<B> {
                 kv_storage_bytes = kv_storage_bytes
                     .saturating_add(ksb.len_bytes())
                     .saturating_add(vsb.len_bytes());
-                ks_vec.push(ksb);
-                vs_vec.push(vsb);
+                k_scales.push(Some(ksb));
+                v_scales.push(Some(vsb));
+            } else {
+                k_scales.push(None);
+                v_scales.push(None);
             }
             layer_capacities.push(cap);
         }
@@ -512,6 +553,7 @@ impl<B: Backend> UnifiedKvCache<B> {
 
         Ok(Self {
             config,
+            layer_dtypes,
             k,
             v,
             k_scales,
@@ -522,7 +564,64 @@ impl<B: Backend> UnifiedKvCache<B> {
             tokens: Vec::new(),
             kv_storage_bytes,
             memory_bytes,
+            revision: 0,
         })
+    }
+
+    /// Per-layer storage precision slice (`len == num_layers()`).
+    #[must_use]
+    pub fn layer_dtypes(&self) -> &[KvDType] {
+        &self.layer_dtypes
+    }
+
+    /// Storage precision of `layer`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModelKitError::InvalidInput`] if `layer` is out of bounds.
+    pub fn layer_dtype(&self, layer: usize) -> Result<KvDType> {
+        self.layer_dtypes.get(layer).copied().ok_or_else(|| {
+            ModelKitError::InvalidInput(format!(
+                "layer index {layer} out of bounds (layers={})",
+                self.k.len()
+            ))
+        })
+    }
+
+    /// Returns `true` if any layer uses `dtype`.
+    #[must_use]
+    pub fn has_dtype(&self, dtype: KvDType) -> bool {
+        self.layer_dtypes.contains(&dtype)
+    }
+
+    /// Returns `true` if any layer uses a quantized storage precision.
+    #[must_use]
+    pub fn has_quantized_layers(&self) -> bool {
+        self.layer_dtypes.iter().any(|d| d.is_quantized())
+    }
+
+    /// Monotonic revision bumped on every mutation (`clear`, `truncate`, `restore`, host writes).
+    #[must_use]
+    pub const fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub(crate) fn layer_row_bytes(&self, layer: usize) -> Result<usize> {
+        let dt = self.layer_dtype(layer)?;
+        dt.packed_row_bytes(self.config.num_kv_heads, self.config.head_dim)
+            .ok_or_else(|| ModelKitError::InvalidConfig("KV row byte size overflow".to_owned()))
+    }
+
+    pub(crate) fn layer_scale_row_bytes(&self, layer: usize) -> Result<usize> {
+        let dt = self.layer_dtype(layer)?;
+        dt.scale_row_bytes(self.config.num_kv_heads, self.config.head_dim)
+            .ok_or_else(|| {
+                ModelKitError::InvalidConfig("KV scale row byte size overflow".to_owned())
+            })
+    }
+
+    pub(crate) fn bump_revision(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
     }
 
     /// Cache structural configuration.
@@ -711,13 +810,12 @@ impl<B: Backend> UnifiedKvCache<B> {
     ///
     /// Returns [`ModelKitError::InvalidInput`] if `layer` is out of bounds.
     pub fn layer_k_scales(&self, layer: usize) -> Result<Option<&B::Buffer>> {
-        if layer >= self.k.len() {
-            return Err(ModelKitError::InvalidInput(format!(
+        self.k_scales.get(layer).map(Option::as_ref).ok_or_else(|| {
+            ModelKitError::InvalidInput(format!(
                 "layer index {layer} out of bounds (layers={})",
                 self.k.len()
-            )));
-        }
-        Ok(self.k_scales.as_ref().and_then(|v| v.get(layer)))
+            ))
+        })
     }
 
     /// Borrows the companion value scale/metadata buffer for `layer` (`None` for unquantized
@@ -727,13 +825,12 @@ impl<B: Backend> UnifiedKvCache<B> {
     ///
     /// Returns [`ModelKitError::InvalidInput`] if `layer` is out of bounds.
     pub fn layer_v_scales(&self, layer: usize) -> Result<Option<&B::Buffer>> {
-        if layer >= self.v.len() {
-            return Err(ModelKitError::InvalidInput(format!(
+        self.v_scales.get(layer).map(Option::as_ref).ok_or_else(|| {
+            ModelKitError::InvalidInput(format!(
                 "layer index {layer} out of bounds (layers={})",
                 self.v.len()
-            )));
-        }
-        Ok(self.v_scales.as_ref().and_then(|v| v.get(layer)))
+            ))
+        })
     }
 
     /// Mutably borrows the companion key scale/metadata buffer for `layer`.
@@ -743,12 +840,14 @@ impl<B: Backend> UnifiedKvCache<B> {
     /// Returns [`ModelKitError::InvalidInput`] if `layer` is out of bounds.
     pub fn layer_k_scales_mut(&mut self, layer: usize) -> Result<Option<&mut B::Buffer>> {
         let len = self.k.len();
-        if layer >= len {
-            return Err(ModelKitError::InvalidInput(format!(
-                "layer index {layer} out of bounds (layers={len})"
-            )));
-        }
-        Ok(self.k_scales.as_mut().and_then(|v| v.get_mut(layer)))
+        self.k_scales
+            .get_mut(layer)
+            .map(Option::as_mut)
+            .ok_or_else(|| {
+                ModelKitError::InvalidInput(format!(
+                    "layer index {layer} out of bounds (layers={len})"
+                ))
+            })
     }
 
     /// Mutably borrows the companion value scale/metadata buffer for `layer`.
@@ -758,12 +857,14 @@ impl<B: Backend> UnifiedKvCache<B> {
     /// Returns [`ModelKitError::InvalidInput`] if `layer` is out of bounds.
     pub fn layer_v_scales_mut(&mut self, layer: usize) -> Result<Option<&mut B::Buffer>> {
         let len = self.v.len();
-        if layer >= len {
-            return Err(ModelKitError::InvalidInput(format!(
-                "layer index {layer} out of bounds (layers={len})"
-            )));
-        }
-        Ok(self.v_scales.as_mut().and_then(|v| v.get_mut(layer)))
+        self.v_scales
+            .get_mut(layer)
+            .map(Option::as_mut)
+            .ok_or_else(|| {
+                ModelKitError::InvalidInput(format!(
+                    "layer index {layer} out of bounds (layers={len})"
+                ))
+            })
     }
 
     /// Borrows the fixed-address [`DevicePosTable<B>`] for graph-invariant decode kernels.
@@ -859,6 +960,7 @@ impl<B: Backend> UnifiedKvCache<B> {
         }
         self.seq_len = new_len;
         self.tokens.truncate(new_len);
+        self.bump_revision();
         let pos_u32 = u32::try_from(new_len.saturating_sub(1)).unwrap_or(0);
         let len_u32 = u32::try_from(new_len).map_err(|_| {
             ModelKitError::InvalidInput(format!("new_len {new_len} exceeds u32::MAX"))
@@ -875,6 +977,7 @@ impl<B: Backend> UnifiedKvCache<B> {
     pub fn clear(&mut self, dev: &B) -> Result<()> {
         self.seq_len = 0;
         self.tokens.clear();
+        self.bump_revision();
         self.pos_table.set_solo_pos_and_len(dev, 0, 0)?;
         Ok(())
     }
@@ -894,7 +997,7 @@ impl<B: Backend> UnifiedKvCache<B> {
         k_bytes: &[u8],
         v_bytes: &[u8],
     ) -> Result<()> {
-        let row_bytes = self.config.row_bytes();
+        let row_bytes = self.layer_row_bytes(layer)?;
         if k_bytes.len() != row_bytes || v_bytes.len() != row_bytes {
             return Err(ModelKitError::InvalidInput(format!(
                 "KV row bytes mismatch: expected {row_bytes}, got k={} v={}",
@@ -908,6 +1011,7 @@ impl<B: Backend> UnifiedKvCache<B> {
             .ok_or_else(|| ModelKitError::InvalidInput("KV row byte offset overflow".to_owned()))?;
         dev.write_device_bytes_at(&mut self.k[layer], offset, k_bytes)?;
         dev.write_device_bytes_at(&mut self.v[layer], offset, v_bytes)?;
+        self.bump_revision();
         Ok(())
     }
 
@@ -925,7 +1029,7 @@ impl<B: Backend> UnifiedKvCache<B> {
         k_out: &mut [u8],
         v_out: &mut [u8],
     ) -> Result<()> {
-        let row_bytes = self.config.row_bytes();
+        let row_bytes = self.layer_row_bytes(layer)?;
         if k_out.len() != row_bytes || v_out.len() != row_bytes {
             return Err(ModelKitError::InvalidInput(format!(
                 "KV row output mismatch: expected {row_bytes}, got k={} v={}",

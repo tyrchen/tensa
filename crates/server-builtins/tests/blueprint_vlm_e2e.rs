@@ -790,3 +790,165 @@ async fn full_host_gpu_e2e_serves_blueprint_vlm_and_exposes_kv_cache_mode() -> R
     host.shutdown().await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn blueprint_vlm_continuous_batch_b8_multimodal_and_text_sse_prefix_cancel_parity()
+-> Result<()> {
+    use std::sync::atomic::AtomicBool;
+
+    use tensa_model_kit::{BlueprintBatchConfig, SamplerConfig};
+    use tensa_server_builtins::blueprint_lm::{
+        BlueprintLmDelta, BlueprintLmGenerationOptions, BlueprintLmRole, BlueprintLmStreamEvent,
+        BlueprintVlmChatInput, BlueprintVlmMessage, BlueprintVlmPart,
+    };
+
+    let tmp = tempfile::tempdir()?;
+    let ckpt = tmp.path().join("qwen2_5_vl_batch");
+    fs::create_dir_all(&ckpt)?;
+    write_synthetic_qwen2_5_vl_checkpoint(&ckpt)?;
+
+    let cpu = Arc::new(tensa::cpu::CpuContext::new());
+    let mut ref_eng = BlueprintVlmEngine::load_cpu(Arc::clone(&cpu), &ckpt, 128, KvQuantMode::Bf16)
+        .map_err(|e| anyhow::anyhow!(e))?;
+
+    let img_a = make_png_data_uri(32, 32, 40, 120, 200)?;
+    let img_b = make_png_data_uri(32, 32, 180, 70, 50)?;
+    let shared_sys = "hello describe image world";
+
+    // Mix 4 multimodal image requests and 4 shared-system text requests in one B=8 batch.
+    let requests: Vec<(Vec<BlueprintVlmMessage>, usize)> = (0..8_usize)
+        .map(|i| {
+            let msgs = if i % 2 == 0 {
+                let uri = if i % 4 == 0 { &img_a } else { &img_b };
+                vec![BlueprintVlmMessage {
+                    role: BlueprintLmRole::User,
+                    parts: vec![
+                        BlueprintVlmPart::Text(format!("describe image {i}")),
+                        BlueprintVlmPart::ImageUri(uri.clone()),
+                    ],
+                }]
+            } else {
+                vec![
+                    BlueprintVlmMessage::text(BlueprintLmRole::System, shared_sys),
+                    BlueprintVlmMessage::text(
+                        BlueprintLmRole::User,
+                        format!("hello world two images {i}"),
+                    ),
+                ]
+            };
+            (msgs, 3 + (i % 4))
+        })
+        .collect();
+
+    // B=1 exact greedy reference.
+    let mut expected = Vec::with_capacity(requests.len());
+    let no_cancel = AtomicBool::new(false);
+    for (msgs, max_tok) in &requests {
+        let opts = BlueprintLmGenerationOptions {
+            max_tokens: *max_tok,
+            sampler: SamplerConfig::default(),
+            stop_sequences: Vec::new(),
+            enable_thinking: false,
+        };
+        let res = ref_eng.generate_multimodal(msgs, &opts, &no_cancel, |_| {})?;
+        expected.push(res.text);
+    }
+
+    let batch_eng = BlueprintVlmEngine::load_cpu(Arc::clone(&cpu), &ckpt, 128, KvQuantMode::Bf16)
+        .map_err(|e| anyhow::anyhow!(e))?;
+    let metrics = Arc::new(BlueprintVlmMetrics::new());
+    let exec = Arc::new(
+        DirectBlueprintVlmExecutor::try_new_with_batch_config(
+            batch_eng,
+            Arc::clone(&metrics),
+            BlueprintBatchConfig::default()
+                .with_max_num_seqs(8)
+                .with_max_seq_len(128)
+                .with_prefix_cache_capacity(16),
+        )
+        .map_err(|e| anyhow::anyhow!(e))?,
+    );
+
+    let mut handles = Vec::with_capacity(requests.len());
+    for (i, (msgs, max_tok)) in requests.iter().cloned().enumerate() {
+        let ex = Arc::clone(&exec);
+        handles.push(tokio::spawn(async move {
+            let mut rx = ex
+                .generate_chat_stream(
+                    BlueprintVlmChatInput {
+                        messages: msgs,
+                        options: BlueprintLmGenerationOptions {
+                            max_tokens: max_tok,
+                            sampler: SamplerConfig::default(),
+                            stop_sequences: Vec::new(),
+                            enable_thinking: false,
+                        },
+                        keep_alive: None,
+                    },
+                    Arc::new(AtomicBool::new(false)),
+                )
+                .await?;
+            let mut acc = String::new();
+            let mut done = None;
+            while let Some(ev) = rx.recv().await {
+                match ev {
+                    BlueprintLmStreamEvent::Delta(BlueprintLmDelta::Text(t)) => acc.push_str(&t),
+                    BlueprintLmStreamEvent::Done(r) => done = Some(r),
+                    BlueprintLmStreamEvent::Error(e) => {
+                        return Err(anyhow::anyhow!("VLM stream {i} error: {e}"));
+                    }
+                }
+            }
+            let r = done.context("missing VLM Done event")?;
+            assert_eq!(acc, r.text, "VLM streamed delta concat mismatch on req {i}");
+            Ok::<_, anyhow::Error>((i, r))
+        }));
+    }
+
+    let mut text_prefix_hit = false;
+    for h in handles {
+        let (i, r) = h.await??;
+        assert_eq!(
+            r.text, expected[i],
+            "VLM B=8 greedy parity mismatch on req {i}"
+        );
+        if i % 2 == 1 && r.cached_prompt_tokens > 0 {
+            text_prefix_hit = true;
+        }
+    }
+    assert!(
+        text_prefix_hit,
+        "expected prefix cache hits on shared-system VLM text turns"
+    );
+
+    // Early client disconnect cancellation + zero-leak slot reclamation.
+    let mut rx_drop = exec
+        .generate_chat_stream(
+            BlueprintVlmChatInput {
+                messages: requests[0].0.clone(),
+                options: BlueprintLmGenerationOptions {
+                    max_tokens: 24,
+                    sampler: SamplerConfig::default(),
+                    stop_sequences: Vec::new(),
+                    enable_thinking: false,
+                },
+                keep_alive: None,
+            },
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await?;
+    let _ = rx_drop.recv().await;
+    drop(rx_drop);
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    while exec.active_slots() != 0 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        exec.active_slots(),
+        0,
+        "VLM KV slots leaked after early client disconnect: {:?}",
+        exec.batch_stats()
+    );
+    Ok(())
+}

@@ -4,8 +4,10 @@
 
 use std::{fmt, path::Path, sync::Arc};
 
+use half::bf16;
 use tensa_core::{
-    Backend, DeviceBuffer, DeviceKind, DeviceView, KernelEncoder, KernelLibrary, Placement,
+    Backend, BatchOptions, CommandList, DeviceBuffer, DeviceKind, DeviceView, KernelEncoder,
+    KernelLibrary, Placement,
 };
 use tensa_ops::{
     ActivationDType, InferArgmaxParams, InferEmbedParams, LoadTimeQuantBits, RuntimeLoraOverlay,
@@ -295,6 +297,38 @@ impl<B: Backend> BlueprintGpuOps<B> {
         Ok(())
     }
 
+    pub(crate) fn encode_visual_splices(
+        &self,
+        batch: &mut B::Batch,
+        bp: &DecoderBlueprint,
+        scratch: &BlueprintScratch<B>,
+        visual_buf: &B::Buffer,
+        spans: &[(usize, usize, usize)],
+    ) -> Result<()> {
+        let d = bp.hidden_size;
+        for &(dst_tok, src_vis, n_tok) in spans {
+            if n_tok == 0 {
+                continue;
+            }
+            let elems = n_tok.saturating_mul(d);
+            let bytes = elems.saturating_mul(2);
+            let src_off = src_vis.saturating_mul(d).saturating_mul(2);
+            let dst_off = dst_tok.saturating_mul(d).saturating_mul(2);
+            let count = u32::try_from(elems)
+                .map_err(|_| ModelKitError::InvalidInput("visual splice exceeds u32".into()))?;
+            self.infer.copy(
+                batch,
+                visual_buf.slice(src_off, bytes)?,
+                scratch.h.slice(dst_off, bytes)?,
+                count,
+            )?;
+        }
+        if !spans.is_empty() {
+            batch.barrier()?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn encode_embed(
         &self,
         batch: &mut B::Batch,
@@ -481,6 +515,119 @@ impl<B: Backend> BlueprintGpuOps<B> {
                 )?;
                 Ok(())
             }
+        }
+    }
+}
+
+/// Looks up scaled BF16 token embeddings `[tokens.len(), hidden_size]` without transferring the
+/// full `[vocab_size, hidden_size]` embedding table to the host.
+pub(crate) fn embed_tokens_bf16_fast<B: Backend>(
+    dev: &B,
+    ops: Option<&BlueprintGpuOps<B>>,
+    bp: &DecoderBlueprint,
+    weights: &BlueprintWeights<B>,
+    tokens: &[u32],
+) -> Result<Vec<bf16>> {
+    if tokens.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (d, v_size, scale) = (bp.hidden_size, bp.vocab_size, bp.embed_scale);
+    let m = tokens.len();
+    let out_bytes = m
+        .checked_mul(d)
+        .and_then(|n| n.checked_mul(2))
+        .ok_or_else(|| ModelKitError::InvalidInput("embed_tokens output overflow".into()))?;
+
+    if let Some(gpu_ops) = ops {
+        let tok_buf = dev.device_buffer_from_slice(tokens)?;
+        let out_buf = dev.alloc_buffer(out_bytes.max(64), Placement::Device)?;
+        let mut batch = dev.begin(BatchOptions::default())?;
+        match &weights.embed_tokens {
+            BlueprintEmbedWeights::Bf16(buf) => gpu_ops.dense.embed_lookup_bf16(
+                &mut batch,
+                tok_buf.slice(0, m * 4)?,
+                buf.view(),
+                out_buf.slice(0, out_bytes)?,
+                m,
+                d,
+                v_size,
+                scale,
+            )?,
+            BlueprintEmbedWeights::MlxQuant(SharedLinearWeight::Quant(qw)) => {
+                gpu_ops.infer.embed_lookup_quant(
+                    &mut batch,
+                    tok_buf.slice(0, m * 4)?,
+                    qw.w_q.view(),
+                    qw.scales.view(),
+                    qw.biases.view(),
+                    out_buf.slice(0, out_bytes)?,
+                    qw.bits,
+                    InferEmbedParams {
+                        m: u32::try_from(m).unwrap_or(1),
+                        hidden: u32::try_from(d).unwrap_or(1),
+                        g: qw.group_size,
+                        vocab_size: u32::try_from(v_size).unwrap_or(1),
+                    },
+                )?;
+            }
+            BlueprintEmbedWeights::MlxQuant(_) => {
+                return Err(ModelKitError::InvalidConfig(
+                    "quantized embed must be Quant".into(),
+                ));
+            }
+        }
+        batch.commit_and_wait()?;
+        let mut raw = vec![0_u8; out_bytes];
+        dev.read_device_bytes_at(&out_buf, 0, &mut raw)?;
+        let scale_needed = matches!(weights.embed_tokens, BlueprintEmbedWeights::MlxQuant(_))
+            && (scale - 1.0).abs() > 1e-6;
+        return Ok(raw
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| {
+                let v = bf16::from_le_bytes(c);
+                if scale_needed {
+                    bf16::from_f32(v.to_f32() * scale)
+                } else {
+                    v
+                }
+            })
+            .collect());
+    }
+
+    // CPU path: read ONLY the requested rows for BF16 tables instead of copying the whole vocab.
+    match &weights.embed_tokens {
+        BlueprintEmbedWeights::Bf16(buf) => {
+            let row_bytes = d.saturating_mul(2);
+            let mut row_raw = vec![0_u8; row_bytes];
+            let mut out = Vec::with_capacity(m.saturating_mul(d));
+            let need_scale = (scale - 1.0).abs() > 1e-6;
+            for &tok in tokens {
+                let tid = (tok as usize).min(v_size.saturating_sub(1));
+                dev.read_device_bytes_at(buf, tid.saturating_mul(row_bytes), &mut row_raw)?;
+                if need_scale {
+                    for &c in row_raw.as_chunks::<2>().0 {
+                        out.push(bf16::from_f32(bf16::from_le_bytes(c).to_f32() * scale));
+                    }
+                } else {
+                    for &c in row_raw.as_chunks::<2>().0 {
+                        out.push(bf16::from_le_bytes(c));
+                    }
+                }
+            }
+            Ok(out)
+        }
+        BlueprintEmbedWeights::MlxQuant(_) => {
+            let tbl = super::cpu_exec::read_embed_table_f32(dev, &weights.embed_tokens, v_size, d)?;
+            let mut out = Vec::with_capacity(m.saturating_mul(d));
+            for &tok in tokens {
+                let tid = (tok as usize).min(v_size.saturating_sub(1));
+                for &val in &tbl[tid * d..(tid + 1) * d] {
+                    out.push(bf16::from_f32(val * scale));
+                }
+            }
+            Ok(out)
         }
     }
 }

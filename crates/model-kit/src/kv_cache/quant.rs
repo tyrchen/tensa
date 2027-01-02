@@ -282,13 +282,13 @@ impl<B: Backend> UnifiedKvCache<B> {
         k_scale_bytes: &[u8],
         v_scale_bytes: &[u8],
     ) -> Result<()> {
-        if !self.config.dtype.is_quantized() {
+        let ldtype = self.layer_dtype(layer)?;
+        if !ldtype.is_quantized() {
             return Err(ModelKitError::InvalidConfig(format!(
-                "KV cache dtype {:?} has no companion scale buffers",
-                self.config.dtype
+                "KV cache layer {layer} dtype {ldtype:?} has no companion scale buffers"
             )));
         }
-        let scale_row_bytes = self.config.scale_row_bytes();
+        let scale_row_bytes = self.layer_scale_row_bytes(layer)?;
         if k_scale_bytes.len() != scale_row_bytes || v_scale_bytes.len() != scale_row_bytes {
             return Err(ModelKitError::InvalidInput(format!(
                 "KV scale row bytes mismatch: expected {scale_row_bytes}, got k={} v={}",
@@ -300,13 +300,15 @@ impl<B: Backend> UnifiedKvCache<B> {
         let offset = slot.checked_mul(scale_row_bytes).ok_or_else(|| {
             ModelKitError::InvalidInput("KV scale row byte offset overflow".to_owned())
         })?;
-        let (Some(ks), Some(vs)) = (self.k_scales.as_mut(), self.v_scales.as_mut()) else {
+        let (Some(ks), Some(vs)) = (self.k_scales[layer].as_mut(), self.v_scales[layer].as_mut())
+        else {
             return Err(ModelKitError::InvalidConfig(
                 "missing companion KV scale buffers".to_owned(),
             ));
         };
-        dev.write_device_bytes_at(&mut ks[layer], offset, k_scale_bytes)?;
-        dev.write_device_bytes_at(&mut vs[layer], offset, v_scale_bytes)?;
+        dev.write_device_bytes_at(ks, offset, k_scale_bytes)?;
+        dev.write_device_bytes_at(vs, offset, v_scale_bytes)?;
+        self.bump_revision();
         Ok(())
     }
 
@@ -324,13 +326,13 @@ impl<B: Backend> UnifiedKvCache<B> {
         k_scale_out: &mut [u8],
         v_scale_out: &mut [u8],
     ) -> Result<()> {
-        if !self.config.dtype.is_quantized() {
+        let ldtype = self.layer_dtype(layer)?;
+        if !ldtype.is_quantized() {
             return Err(ModelKitError::InvalidConfig(format!(
-                "KV cache dtype {:?} has no companion scale buffers",
-                self.config.dtype
+                "KV cache layer {layer} dtype {ldtype:?} has no companion scale buffers"
             )));
         }
-        let scale_row_bytes = self.config.scale_row_bytes();
+        let scale_row_bytes = self.layer_scale_row_bytes(layer)?;
         if k_scale_out.len() != scale_row_bytes || v_scale_out.len() != scale_row_bytes {
             return Err(ModelKitError::InvalidInput(format!(
                 "KV scale row output mismatch: expected {scale_row_bytes}, got k={} v={}",
@@ -342,13 +344,14 @@ impl<B: Backend> UnifiedKvCache<B> {
         let offset = slot.checked_mul(scale_row_bytes).ok_or_else(|| {
             ModelKitError::InvalidInput("KV scale row byte offset overflow".to_owned())
         })?;
-        let (Some(ks), Some(vs)) = (self.k_scales.as_ref(), self.v_scales.as_ref()) else {
+        let (Some(ks), Some(vs)) = (self.k_scales[layer].as_ref(), self.v_scales[layer].as_ref())
+        else {
             return Err(ModelKitError::InvalidConfig(
                 "missing companion KV scale buffers".to_owned(),
             ));
         };
-        dev.read_device_bytes_at(&ks[layer], offset, k_scale_out)?;
-        dev.read_device_bytes_at(&vs[layer], offset, v_scale_out)?;
+        dev.read_device_bytes_at(ks, offset, k_scale_out)?;
+        dev.read_device_bytes_at(vs, offset, v_scale_out)?;
         Ok(())
     }
 
@@ -381,7 +384,8 @@ impl<B: Backend> UnifiedKvCache<B> {
         }
         let nkv = self.config.num_kv_heads;
         let hd = self.config.head_dim;
-        match self.config.dtype {
+        let ldtype = self.layer_dtype(layer)?;
+        match ldtype {
             KvDType::Bf16 => {
                 let kb: Vec<u8> = k_bf16.iter().flat_map(|v| v.to_le_bytes()).collect();
                 let vb: Vec<u8> = v_bf16.iter().flat_map(|v| v.to_le_bytes()).collect();
@@ -448,19 +452,20 @@ impl<B: Backend> UnifiedKvCache<B> {
         layer: usize,
         logical_pos: usize,
     ) -> Result<(Vec<f32>, Vec<f32>)> {
-        let row_bytes = self.config.row_bytes();
+        let ldtype = self.layer_dtype(layer)?;
+        let row_bytes = self.layer_row_bytes(layer)?;
         let mut kb = vec![0_u8; row_bytes];
         let mut vb = vec![0_u8; row_bytes];
         self.read_row_bytes(dev, layer, logical_pos, &mut kb, &mut vb)?;
         let nkv = self.config.num_kv_heads;
         let hd = self.config.head_dim;
 
-        match self.config.dtype {
+        match ldtype {
             KvDType::Bf16 => Ok((bytes_to_bf16_f32(&kb), bytes_to_bf16_f32(&vb))),
             KvDType::F16 => Ok((bytes_to_f16_f32(&kb), bytes_to_f16_f32(&vb))),
             KvDType::F32 => Ok((bytes_to_f32(&kb), bytes_to_f32(&vb))),
             KvDType::Fp8E4m3 => {
-                let s_bytes = self.config.scale_row_bytes();
+                let s_bytes = self.layer_scale_row_bytes(layer)?;
                 let mut ksb = vec![0_u8; s_bytes];
                 let mut vsb = vec![0_u8; s_bytes];
                 self.read_scale_row_bytes(dev, layer, logical_pos, &mut ksb, &mut vsb)?;
@@ -472,7 +477,7 @@ impl<B: Backend> UnifiedKvCache<B> {
                 ))
             }
             KvDType::Int8 => {
-                let s_bytes = self.config.scale_row_bytes();
+                let s_bytes = self.layer_scale_row_bytes(layer)?;
                 let mut ksb = vec![0_u8; s_bytes];
                 let mut vsb = vec![0_u8; s_bytes];
                 self.read_scale_row_bytes(dev, layer, logical_pos, &mut ksb, &mut vsb)?;
@@ -484,7 +489,7 @@ impl<B: Backend> UnifiedKvCache<B> {
                 ))
             }
             KvDType::RotQ4 => {
-                let s_bytes = self.config.scale_row_bytes();
+                let s_bytes = self.layer_scale_row_bytes(layer)?;
                 let mut kmb = vec![0_u8; s_bytes];
                 let mut vmb = vec![0_u8; s_bytes];
                 self.read_scale_row_bytes(dev, layer, logical_pos, &mut kmb, &mut vmb)?;
@@ -496,6 +501,90 @@ impl<B: Backend> UnifiedKvCache<B> {
                 ))
             }
         }
+    }
+
+    /// Bulk-reads the first `num_slots` physical payload + companion scale rows for `layer` in at
+    /// most 4 device-to-host transfers (eliminating $O(\text{seq\_len})$ per-row D2H syncs).
+    ///
+    /// # Errors
+    ///
+    /// Propagates bounds or backend transfer errors.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn read_layer_bulk_raw(
+        &self,
+        dev: &B,
+        layer: usize,
+        num_slots: usize,
+        k_out: &mut Vec<u8>,
+        v_out: &mut Vec<u8>,
+        ks_out: &mut Vec<u8>,
+        vs_out: &mut Vec<u8>,
+    ) -> Result<()> {
+        let cap = self.layer_capacity(layer)?;
+        let slots = num_slots.min(cap);
+        let row_bytes = self.layer_row_bytes(layer)?;
+        let scale_row_bytes = self.layer_scale_row_bytes(layer)?;
+        let payload_bytes = slots.saturating_mul(row_bytes);
+        let scale_bytes = slots.saturating_mul(scale_row_bytes);
+        k_out.resize(payload_bytes, 0);
+        v_out.resize(payload_bytes, 0);
+        ks_out.resize(scale_bytes, 0);
+        vs_out.resize(scale_bytes, 0);
+        if payload_bytes > 0 {
+            dev.read_device_bytes_at(&self.k[layer], 0, k_out)?;
+            dev.read_device_bytes_at(&self.v[layer], 0, v_out)?;
+        }
+        if scale_bytes > 0
+            && let (Some(ks), Some(vs)) =
+                (self.k_scales[layer].as_ref(), self.v_scales[layer].as_ref())
+        {
+            dev.read_device_bytes_at(ks, 0, ks_out)?;
+            dev.read_device_bytes_at(vs, 0, vs_out)?;
+        }
+        Ok(())
+    }
+
+    /// Bulk-writes a contiguous slice of physical payload + companion scale rows starting at
+    /// `start_slot` for `layer` in at most 4 host-to-device transfers.
+    ///
+    /// Does not bump `self.revision` because callers use it as the internal append backing an
+    /// already-synchronized host mirror; external mutations (`clear`, `truncate`, `restore`,
+    /// `write_row_bytes`, `write_quantized_row_bf16`) bump `revision`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates bounds or backend transfer errors.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn write_layer_bulk_raw(
+        &mut self,
+        dev: &B,
+        layer: usize,
+        start_slot: usize,
+        k_bytes: &[u8],
+        v_bytes: &[u8],
+        ks_bytes: &[u8],
+        vs_bytes: &[u8],
+    ) -> Result<()> {
+        let row_bytes = self.layer_row_bytes(layer)?;
+        let scale_row_bytes = self.layer_scale_row_bytes(layer)?;
+        if !k_bytes.is_empty() {
+            let p_off = start_slot.checked_mul(row_bytes).ok_or_else(|| {
+                ModelKitError::InvalidInput("KV bulk write offset overflow".to_owned())
+            })?;
+            dev.write_device_bytes_at(&mut self.k[layer], p_off, k_bytes)?;
+            dev.write_device_bytes_at(&mut self.v[layer], p_off, v_bytes)?;
+        }
+        if !ks_bytes.is_empty()
+            && let (Some(ks), Some(vs)) =
+                (self.k_scales[layer].as_mut(), self.v_scales[layer].as_mut())
+        {
+            let s_off = start_slot.checked_mul(scale_row_bytes).ok_or_else(|| {
+                ModelKitError::InvalidInput("KV bulk scale offset overflow".to_owned())
+            })?;
+            dev.write_device_bytes_at(ks, s_off, ks_bytes)?;
+            dev.write_device_bytes_at(vs, s_off, vs_bytes)?;
+        }
+        Ok(())
     }
 
     /// Encodes GPU-direct FP8 E4M3 quantization + scatter into `layer`'s pre-allocated
@@ -521,10 +610,11 @@ impl<B: Backend> UnifiedKvCache<B> {
         slot_mapping: B::View<'_>,
         num_tokens: u32,
     ) -> Result<()> {
-        if self.config.dtype != KvDType::Fp8E4m3 {
+        let ldtype = self.layer_dtype(layer)?;
+        if ldtype != KvDType::Fp8E4m3 {
             return Err(ModelKitError::InvalidConfig(format!(
-                "encode_append_quant_kv (paged FP8) requires KvDType::Fp8E4m3, got {:?}",
-                self.config.dtype
+                "encode_append_quant_kv (paged FP8) requires KvDType::Fp8E4m3 on layer {layer}, \
+                 got {ldtype:?}"
             )));
         }
         let k_pool = self.layer_k(layer)?;
@@ -583,10 +673,11 @@ impl<B: Backend> UnifiedKvCache<B> {
         max_blocks_per_seq: u32,
         scale: f32,
     ) -> Result<()> {
-        if self.config.dtype != KvDType::Fp8E4m3 {
+        let ldtype = self.layer_dtype(layer)?;
+        if ldtype != KvDType::Fp8E4m3 {
             return Err(ModelKitError::InvalidConfig(format!(
-                "encode_attend_fp8_paged requires KvDType::Fp8E4m3, got {:?}",
-                self.config.dtype
+                "encode_attend_fp8_paged requires KvDType::Fp8E4m3 on layer {layer}, got \
+                 {ldtype:?}"
             )));
         }
         let k_pool = self.layer_k(layer)?;
@@ -649,10 +740,11 @@ impl<B: Backend> UnifiedKvCache<B> {
         start_pos: usize,
         num_tokens: usize,
     ) -> Result<()> {
-        if self.config.dtype != KvDType::Fp8E4m3 {
+        let ldtype = self.layer_dtype(layer)?;
+        if ldtype != KvDType::Fp8E4m3 {
             return Err(ModelKitError::InvalidConfig(format!(
-                "encode_quant_fp8_tensor_slice requires KvDType::Fp8E4m3, got {:?}",
-                self.config.dtype
+                "encode_quant_fp8_tensor_slice requires KvDType::Fp8E4m3 on layer {layer}, got \
+                 {ldtype:?}"
             )));
         }
         let cap = self.layer_capacity(layer)?;
@@ -662,7 +754,7 @@ impl<B: Backend> UnifiedKvCache<B> {
                 capacity: cap,
             });
         }
-        let row_bytes = self.config.row_bytes();
+        let row_bytes = self.layer_row_bytes(layer)?;
         let offset = start_pos.checked_mul(row_bytes).ok_or_else(|| {
             ModelKitError::InvalidInput("FP8 KV slice offset overflow".to_owned())
         })?;

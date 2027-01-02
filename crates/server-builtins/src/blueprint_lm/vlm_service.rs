@@ -17,7 +17,7 @@ use std::{
 use axum::http::HeaderMap;
 use tensa::ops::LoadTimeQuantBits;
 use tensa_core::Backend;
-use tensa_model_kit::{KvQuantMode, SamplerConfig};
+use tensa_model_kit::{BlueprintBatchConfig, BlueprintBatchStats, KvQuantMode, SamplerConfig};
 use tensa_runtime::{
     LoadedModel, ModelCapability, ModelDescriptor, ModelLoader, ModelManager,
     Result as RuntimeResult, RuntimeError,
@@ -28,6 +28,7 @@ use tokio::sync::{Semaphore, mpsc};
 use super::{
     BlueprintLmCompletionInput, BlueprintLmDelta, BlueprintLmGenerationOptions,
     BlueprintLmGenerationResult, BlueprintLmRole, BlueprintLmStreamEvent,
+    batch_runner::{BlueprintVlmBatchRunner, DEFAULT_BLUEPRINT_MAX_BATCH_SEQS},
     vlm_engine::{
         BlueprintVlmEngine, BlueprintVlmMessage, BlueprintVlmPart, validate_vlm_inline_image,
     },
@@ -106,7 +107,7 @@ pub trait BlueprintVlmExecutor: fmt::Debug + Send + Sync + 'static {
 
 /// GPU-resident Blueprint VLM model managed by [`ModelManager`].
 pub struct LoadedBlueprintVlmModel {
-    engine: Option<Arc<Mutex<BlueprintVlmEngine<tensa::DefaultBackend>>>>,
+    runner: Option<Arc<BlueprintVlmBatchRunner<tensa::DefaultBackend>>>,
     backend: Arc<tensa::DefaultBackend>,
     metrics: Arc<BlueprintVlmMetrics>,
     model_id: String,
@@ -120,39 +121,57 @@ impl fmt::Debug for LoadedBlueprintVlmModel {
         f.debug_struct("LoadedBlueprintVlmModel")
             .field("model_id", &self.model_id)
             .field("memory_bytes", &self.memory_bytes)
-            .field("loaded", &self.engine.is_some())
+            .field("loaded", &self.runner.is_some())
             .finish()
     }
 }
 
 impl LoadedBlueprintVlmModel {
-    /// Wraps a loaded GPU VLM engine for registration in [`ModelManager`].
-    #[must_use]
-    pub fn new(
+    /// Wraps a loaded GPU VLM engine in a continuous-batching runner for registration in
+    /// [`ModelManager`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a descriptive error string if continuous-batch KV slot allocation fails.
+    pub fn try_new(
         engine: BlueprintVlmEngine<tensa::DefaultBackend>,
         backend: Arc<tensa::DefaultBackend>,
         metrics: Arc<BlueprintVlmMetrics>,
         model_id: String,
-        memory_bytes: u64,
-        runtime_metadata: BTreeMap<String, String>,
-    ) -> Self {
+        mut runtime_metadata: BTreeMap<String, String>,
+    ) -> Result<Self, String> {
+        let cfg = BlueprintBatchConfig::default()
+            .with_max_num_seqs(DEFAULT_BLUEPRINT_MAX_BATCH_SEQS)
+            .with_max_seq_len(engine.max_context())
+            .with_kv_mode(engine.kv_mode());
+        let m = Arc::clone(&metrics);
+        let runner = Arc::new(BlueprintVlmBatchRunner::from_engine(
+            engine,
+            cfg,
+            Arc::new(move |res, elapsed| m.record_generation(res, elapsed)),
+        )?);
+        let memory_bytes = runner.resident_bytes();
+        runtime_metadata.insert(
+            "max_batch_seqs".to_owned(),
+            DEFAULT_BLUEPRINT_MAX_BATCH_SEQS.to_string(),
+        );
         metrics.set_active_gpu_bytes(memory_bytes);
-        Self {
-            engine: Some(Arc::new(Mutex::new(engine))),
+        Ok(Self {
+            runner: Some(runner),
             backend,
             metrics,
             model_id,
             memory_bytes,
             capabilities: vec![ModelCapability::Chat],
             runtime_metadata,
-        }
+        })
     }
 }
 
 impl Drop for LoadedBlueprintVlmModel {
     fn drop(&mut self) {
         self.backend.with_autoreleasepool(|| {
-            let _ = self.engine.take();
+            let _ = self.runner.take();
         });
         self.metrics.set_active_gpu_bytes(0);
     }
@@ -229,7 +248,6 @@ impl ModelLoader for BlueprintVlmModelLoader {
                 id: model_id.clone(),
                 reason,
             })?;
-        let memory_bytes = engine.resident_bytes();
         let bp = engine.blueprint();
         let mut runtime_metadata = BTreeMap::new();
         runtime_metadata.insert(
@@ -253,14 +271,18 @@ impl ModelLoader for BlueprintVlmModelLoader {
             "kvCompressionRatio".to_owned(),
             format!("{:.2}x", engine.kv_compression_ratio()),
         );
-        Ok(Box::new(LoadedBlueprintVlmModel::new(
+        let loaded = LoadedBlueprintVlmModel::try_new(
             engine,
             Arc::clone(&self.backend),
             Arc::clone(&self.metrics),
-            model_id,
-            memory_bytes,
+            model_id.clone(),
             runtime_metadata,
-        )))
+        )
+        .map_err(|reason| RuntimeError::LoadFailed {
+            id: model_id,
+            reason,
+        })?;
+        Ok(Box::new(loaded))
     }
 }
 
@@ -299,54 +321,41 @@ fn run_vlm_completion_blocking<B: Backend + 'static>(
     Ok(res)
 }
 
-async fn spawn_chat_blocking<B: Backend + 'static>(
-    engine: Arc<Mutex<BlueprintVlmEngine<B>>>,
+async fn run_vlm_batch_chat<B: Backend + 'static>(
+    vlm_runner: Arc<BlueprintVlmBatchRunner<B>>,
     input: BlueprintVlmChatInput,
     cancel: Arc<AtomicBool>,
-    metrics: Arc<BlueprintVlmMetrics>,
-    hold: impl Send + 'static,
+    hold: Option<Box<dyn Send>>,
 ) -> Result<BlueprintLmGenerationResult, ChatApiError> {
-    tokio::task::spawn_blocking(move || {
-        let _hold = hold;
-        run_vlm_chat_blocking(
-            &engine,
-            &input.messages,
-            &input.options,
-            &cancel,
-            &metrics,
-            |_| {},
-        )
+    let vr = Arc::clone(&vlm_runner);
+    let enable_thinking = input.options.enable_thinking;
+    let prompt = tokio::task::spawn_blocking(move || {
+        vr.prepare_chat_prompt(&input.messages, enable_thinking)
     })
     .await
-    .map_err(|e| ChatApiError::internal(format!("Blueprint VLM worker panicked: {e}")))?
+    .map_err(|e| ChatApiError::internal(format!("Blueprint VLM vision encode panicked: {e}")))??;
+    vlm_runner
+        .runner()
+        .submit_oneshot(prompt, input.options, cancel, hold)
+        .await
 }
 
-fn spawn_chat_stream<B: Backend + 'static>(
-    engine: Arc<Mutex<BlueprintVlmEngine<B>>>,
+async fn run_vlm_batch_chat_stream<B: Backend + 'static>(
+    vlm_runner: Arc<BlueprintVlmBatchRunner<B>>,
     input: BlueprintVlmChatInput,
     cancel: Arc<AtomicBool>,
-    metrics: Arc<BlueprintVlmMetrics>,
-    hold: impl Send + 'static,
-) -> mpsc::Receiver<BlueprintLmStreamEvent> {
-    let (tx, rx) = mpsc::channel(STREAM_CHANNEL_CAP);
-    tokio::task::spawn_blocking(move || {
-        let _hold = hold;
-        let res = run_vlm_chat_blocking(
-            &engine,
-            &input.messages,
-            &input.options,
-            &cancel,
-            &metrics,
-            |d| {
-                let _ = tx.blocking_send(BlueprintLmStreamEvent::Delta(d));
-            },
-        );
-        let _ = tx.blocking_send(match res {
-            Ok(done) => BlueprintLmStreamEvent::Done(done),
-            Err(err) => BlueprintLmStreamEvent::Error(err),
-        });
-    });
-    rx
+    hold: Option<Box<dyn Send>>,
+) -> Result<mpsc::Receiver<BlueprintLmStreamEvent>, ChatApiError> {
+    let vr = Arc::clone(&vlm_runner);
+    let enable_thinking = input.options.enable_thinking;
+    let prompt = tokio::task::spawn_blocking(move || {
+        vr.prepare_chat_prompt(&input.messages, enable_thinking)
+    })
+    .await
+    .map_err(|e| ChatApiError::internal(format!("Blueprint VLM vision encode panicked: {e}")))??;
+    vlm_runner
+        .runner()
+        .submit_stream(prompt, input.options, cancel, hold)
 }
 
 #[derive(Debug)]
@@ -365,7 +374,7 @@ impl OnDemandBlueprintVlmExecutor {
     ) -> Result<
         (
             tensa_runtime::ModelLease,
-            Arc<Mutex<BlueprintVlmEngine<tensa::DefaultBackend>>>,
+            Arc<BlueprintVlmBatchRunner<tensa::DefaultBackend>>,
         ),
         ChatApiError,
     > {
@@ -376,7 +385,7 @@ impl OnDemandBlueprintVlmExecutor {
             || "unexpected loaded VLM model type".to_owned(),
             |loaded| {
                 loaded
-                    .engine
+                    .runner
                     .as_ref()
                     .map(Arc::clone)
                     .ok_or_else(|| ChatApiError::internal("Blueprint VLM model already unloaded"))
@@ -393,13 +402,14 @@ impl BlueprintVlmExecutor for OnDemandBlueprintVlmExecutor {
         cancel: Arc<AtomicBool>,
     ) -> ChatBoxFuture<'_, Result<BlueprintLmGenerationResult, ChatApiError>> {
         Box::pin(async move {
+            let _ = &self.metrics;
             let q = QueueGuard::try_acquire(
                 &self.queued,
                 MAX_QUEUED_REQUESTS,
                 "Blueprint VLM request queue full; retry shortly",
             )?;
-            let (lease, engine) = self.acquire(input.keep_alive).await?;
-            spawn_chat_blocking(engine, input, cancel, Arc::clone(&self.metrics), (q, lease)).await
+            let (lease, runner) = self.acquire(input.keep_alive).await?;
+            run_vlm_batch_chat(runner, input, cancel, Some(Box::new((q, lease)))).await
         })
     }
 
@@ -414,14 +424,8 @@ impl BlueprintVlmExecutor for OnDemandBlueprintVlmExecutor {
                 MAX_QUEUED_REQUESTS,
                 "Blueprint VLM request queue full; retry shortly",
             )?;
-            let (lease, engine) = self.acquire(input.keep_alive).await?;
-            Ok(spawn_chat_stream(
-                engine,
-                input,
-                cancel,
-                Arc::clone(&self.metrics),
-                (q, lease),
-            ))
+            let (lease, runner) = self.acquire(input.keep_alive).await?;
+            run_vlm_batch_chat_stream(runner, input, cancel, Some(Box::new((q, lease)))).await
         })
     }
 
@@ -436,21 +440,12 @@ impl BlueprintVlmExecutor for OnDemandBlueprintVlmExecutor {
                 MAX_QUEUED_REQUESTS,
                 "Blueprint VLM request queue full; retry shortly",
             )?;
-            let (lease, engine) = self.acquire(input.keep_alive).await?;
-            let metrics = Arc::clone(&self.metrics);
-            tokio::task::spawn_blocking(move || {
-                let _hold = (q, lease);
-                run_vlm_completion_blocking(
-                    &engine,
-                    &input.prompt,
-                    &input.options,
-                    &cancel,
-                    &metrics,
-                    |_| {},
-                )
-            })
-            .await
-            .map_err(|e| ChatApiError::internal(format!("Blueprint VLM worker panicked: {e}")))?
+            let (lease, runner) = self.acquire(input.keep_alive).await?;
+            let prompt = runner.prepare_text_prompt(&input.prompt)?;
+            runner
+                .runner()
+                .submit_oneshot(prompt, input.options, cancel, Some(Box::new((q, lease))))
+                .await
         })
     }
 
@@ -465,27 +460,11 @@ impl BlueprintVlmExecutor for OnDemandBlueprintVlmExecutor {
                 MAX_QUEUED_REQUESTS,
                 "Blueprint VLM request queue full; retry shortly",
             )?;
-            let (lease, engine) = self.acquire(input.keep_alive).await?;
-            let metrics = Arc::clone(&self.metrics);
-            let (tx, rx) = mpsc::channel(STREAM_CHANNEL_CAP);
-            tokio::task::spawn_blocking(move || {
-                let _hold = (q, lease);
-                let res = run_vlm_completion_blocking(
-                    &engine,
-                    &input.prompt,
-                    &input.options,
-                    &cancel,
-                    &metrics,
-                    |d| {
-                        let _ = tx.blocking_send(BlueprintLmStreamEvent::Delta(d));
-                    },
-                );
-                let _ = tx.blocking_send(match res {
-                    Ok(done) => BlueprintLmStreamEvent::Done(done),
-                    Err(err) => BlueprintLmStreamEvent::Error(err),
-                });
-            });
-            Ok(rx)
+            let (lease, runner) = self.acquire(input.keep_alive).await?;
+            let prompt = runner.prepare_text_prompt(&input.prompt)?;
+            runner
+                .runner()
+                .submit_stream(prompt, input.options, cancel, Some(Box::new((q, lease))))
         })
     }
 
@@ -502,13 +481,10 @@ impl BlueprintVlmExecutor for OnDemandBlueprintVlmExecutor {
                 .acquire_owned()
                 .await
                 .map_err(|_| ChatApiError::internal("token counter closed"))?;
-            let (_lease, engine) = self.acquire(keep_alive).await?;
+            let (_lease, runner) = self.acquire(keep_alive).await?;
             tokio::task::spawn_blocking(move || {
-                let guard = engine
-                    .lock()
-                    .map_err(|_| ChatApiError::internal("Blueprint VLM engine mutex poisoned"))?;
-                guard
-                    .encode_multimodal_chat(&messages, enable_thinking)
+                runner
+                    .encode_chat(&messages, enable_thinking)
                     .map(|(ids, _)| ids.len())
             })
             .await
@@ -517,27 +493,105 @@ impl BlueprintVlmExecutor for OnDemandBlueprintVlmExecutor {
     }
 }
 
-/// Direct backend-generic [`BlueprintVlmExecutor`] wrapping a resident [`BlueprintVlmEngine<B>`].
+enum DirectVlmBackend<B: Backend + 'static> {
+    Batch(Arc<BlueprintVlmBatchRunner<B>>),
+    Serial {
+        engine: Arc<Mutex<BlueprintVlmEngine<B>>>,
+        metrics: Arc<BlueprintVlmMetrics>,
+    },
+}
+
+/// Direct backend-generic continuous-batching [`BlueprintVlmExecutor`] wrapping a resident
+/// [`BlueprintVlmEngine<B>`].
 pub struct DirectBlueprintVlmExecutor<B: Backend + 'static> {
-    engine: Arc<Mutex<BlueprintVlmEngine<B>>>,
-    metrics: Arc<BlueprintVlmMetrics>,
+    backend: DirectVlmBackend<B>,
 }
 
 impl<B: Backend + 'static> fmt::Debug for DirectBlueprintVlmExecutor<B> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("DirectBlueprintVlmExecutor")
+            .field("active_slots", &self.active_slots())
             .finish_non_exhaustive()
     }
 }
 
 impl<B: Backend + 'static> DirectBlueprintVlmExecutor<B> {
-    /// Wraps an initialized VLM engine for direct HTTP/SSE execution.
+    /// Wraps an initialized VLM engine in continuous-batching mode (`max_num_seqs = 8`,
+    /// `prefix_cache_capacity = 16`), falling back to serial mode if extra slots cannot allocate.
     #[must_use]
     pub fn new(engine: BlueprintVlmEngine<B>, metrics: Arc<BlueprintVlmMetrics>) -> Self {
-        Self {
-            engine: Arc::new(Mutex::new(engine)),
-            metrics,
+        let cfg = BlueprintBatchConfig::default()
+            .with_max_num_seqs(DEFAULT_BLUEPRINT_MAX_BATCH_SEQS)
+            .with_max_seq_len(engine.max_context())
+            .with_kv_mode(engine.kv_mode());
+        let model = Arc::clone(engine.model());
+        let encoder = engine.prompt_encoder();
+        let (vs, ve) = engine.vision_boundary_tokens();
+        let m = Arc::clone(&metrics);
+        let dummy =
+            BlueprintVlmEngine::from_model(model, encoder, engine.max_context(), engine.kv_mode());
+        let _ = (vs, ve);
+        match dummy.and_then(|eng| {
+            BlueprintVlmBatchRunner::from_engine(
+                eng,
+                cfg,
+                Arc::new(move |res, elapsed| m.record_generation(res, elapsed)),
+            )
+        }) {
+            Ok(runner) => {
+                drop(engine);
+                Self {
+                    backend: DirectVlmBackend::Batch(Arc::new(runner)),
+                }
+            }
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "BlueprintVlm continuous batch allocation fell back to serial engine"
+                );
+                Self {
+                    backend: DirectVlmBackend::Serial {
+                        engine: Arc::new(Mutex::new(engine)),
+                        metrics,
+                    },
+                }
+            }
         }
+    }
+
+    /// Wraps an initialized VLM engine with an explicit [`BlueprintBatchConfig`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a descriptive error string if KV slot allocation or worker spawn fails.
+    pub fn try_new_with_batch_config(
+        engine: BlueprintVlmEngine<B>,
+        metrics: Arc<BlueprintVlmMetrics>,
+        config: BlueprintBatchConfig,
+    ) -> Result<Self, String> {
+        let runner = Arc::new(BlueprintVlmBatchRunner::from_engine(
+            engine,
+            config,
+            Arc::new(move |res, elapsed| metrics.record_generation(res, elapsed)),
+        )?);
+        Ok(Self {
+            backend: DirectVlmBackend::Batch(runner),
+        })
+    }
+
+    /// Snapshot of current continuous-batching scheduler statistics.
+    #[must_use]
+    pub fn batch_stats(&self) -> BlueprintBatchStats {
+        match &self.backend {
+            DirectVlmBackend::Batch(r) => r.runner().stats(),
+            DirectVlmBackend::Serial { .. } => BlueprintBatchStats::default(),
+        }
+    }
+
+    /// Number of currently occupied active KV slots (`0` when idle).
+    #[must_use]
+    pub fn active_slots(&self) -> usize {
+        self.batch_stats().active_slots
     }
 }
 
@@ -548,14 +602,29 @@ impl<B: Backend + 'static> BlueprintVlmExecutor for DirectBlueprintVlmExecutor<B
         cancel: Arc<AtomicBool>,
     ) -> ChatBoxFuture<'_, Result<BlueprintLmGenerationResult, ChatApiError>> {
         Box::pin(async move {
-            spawn_chat_blocking(
-                Arc::clone(&self.engine),
-                input,
-                cancel,
-                Arc::clone(&self.metrics),
-                (),
-            )
-            .await
+            match &self.backend {
+                DirectVlmBackend::Batch(runner) => {
+                    run_vlm_batch_chat(Arc::clone(runner), input, cancel, None).await
+                }
+                DirectVlmBackend::Serial { engine, metrics } => {
+                    let eng = Arc::clone(engine);
+                    let m = Arc::clone(metrics);
+                    tokio::task::spawn_blocking(move || {
+                        run_vlm_chat_blocking(
+                            &eng,
+                            &input.messages,
+                            &input.options,
+                            &cancel,
+                            &m,
+                            |_| {},
+                        )
+                    })
+                    .await
+                    .map_err(|e| {
+                        ChatApiError::internal(format!("Blueprint VLM worker panicked: {e}"))
+                    })?
+                }
+            }
         })
     }
 
@@ -565,13 +634,33 @@ impl<B: Backend + 'static> BlueprintVlmExecutor for DirectBlueprintVlmExecutor<B
         cancel: Arc<AtomicBool>,
     ) -> ChatBoxFuture<'_, Result<mpsc::Receiver<BlueprintLmStreamEvent>, ChatApiError>> {
         Box::pin(async move {
-            Ok(spawn_chat_stream(
-                Arc::clone(&self.engine),
-                input,
-                cancel,
-                Arc::clone(&self.metrics),
-                (),
-            ))
+            match &self.backend {
+                DirectVlmBackend::Batch(runner) => {
+                    run_vlm_batch_chat_stream(Arc::clone(runner), input, cancel, None).await
+                }
+                DirectVlmBackend::Serial { engine, metrics } => {
+                    let (tx, rx) = mpsc::channel(STREAM_CHANNEL_CAP);
+                    let eng = Arc::clone(engine);
+                    let m = Arc::clone(metrics);
+                    tokio::task::spawn_blocking(move || {
+                        let res = run_vlm_chat_blocking(
+                            &eng,
+                            &input.messages,
+                            &input.options,
+                            &cancel,
+                            &m,
+                            |d| {
+                                let _ = tx.blocking_send(BlueprintLmStreamEvent::Delta(d));
+                            },
+                        );
+                        let _ = tx.blocking_send(match res {
+                            Ok(done) => BlueprintLmStreamEvent::Done(done),
+                            Err(err) => BlueprintLmStreamEvent::Error(err),
+                        });
+                    });
+                    Ok(rx)
+                }
+            }
         })
     }
 
@@ -581,20 +670,33 @@ impl<B: Backend + 'static> BlueprintVlmExecutor for DirectBlueprintVlmExecutor<B
         cancel: Arc<AtomicBool>,
     ) -> ChatBoxFuture<'_, Result<BlueprintLmGenerationResult, ChatApiError>> {
         Box::pin(async move {
-            let engine = Arc::clone(&self.engine);
-            let metrics = Arc::clone(&self.metrics);
-            tokio::task::spawn_blocking(move || {
-                run_vlm_completion_blocking(
-                    &engine,
-                    &input.prompt,
-                    &input.options,
-                    &cancel,
-                    &metrics,
-                    |_| {},
-                )
-            })
-            .await
-            .map_err(|e| ChatApiError::internal(format!("Blueprint VLM worker panicked: {e}")))?
+            match &self.backend {
+                DirectVlmBackend::Batch(runner) => {
+                    let prompt = runner.prepare_text_prompt(&input.prompt)?;
+                    runner
+                        .runner()
+                        .submit_oneshot(prompt, input.options, cancel, None)
+                        .await
+                }
+                DirectVlmBackend::Serial { engine, metrics } => {
+                    let eng = Arc::clone(engine);
+                    let m = Arc::clone(metrics);
+                    tokio::task::spawn_blocking(move || {
+                        run_vlm_completion_blocking(
+                            &eng,
+                            &input.prompt,
+                            &input.options,
+                            &cancel,
+                            &m,
+                            |_| {},
+                        )
+                    })
+                    .await
+                    .map_err(|e| {
+                        ChatApiError::internal(format!("Blueprint VLM worker panicked: {e}"))
+                    })?
+                }
+            }
         })
     }
 
@@ -604,26 +706,36 @@ impl<B: Backend + 'static> BlueprintVlmExecutor for DirectBlueprintVlmExecutor<B
         cancel: Arc<AtomicBool>,
     ) -> ChatBoxFuture<'_, Result<mpsc::Receiver<BlueprintLmStreamEvent>, ChatApiError>> {
         Box::pin(async move {
-            let engine = Arc::clone(&self.engine);
-            let metrics = Arc::clone(&self.metrics);
-            let (tx, rx) = mpsc::channel(STREAM_CHANNEL_CAP);
-            tokio::task::spawn_blocking(move || {
-                let res = run_vlm_completion_blocking(
-                    &engine,
-                    &input.prompt,
-                    &input.options,
-                    &cancel,
-                    &metrics,
-                    |d| {
-                        let _ = tx.blocking_send(BlueprintLmStreamEvent::Delta(d));
-                    },
-                );
-                let _ = tx.blocking_send(match res {
-                    Ok(done) => BlueprintLmStreamEvent::Done(done),
-                    Err(err) => BlueprintLmStreamEvent::Error(err),
-                });
-            });
-            Ok(rx)
+            match &self.backend {
+                DirectVlmBackend::Batch(runner) => {
+                    let prompt = runner.prepare_text_prompt(&input.prompt)?;
+                    runner
+                        .runner()
+                        .submit_stream(prompt, input.options, cancel, None)
+                }
+                DirectVlmBackend::Serial { engine, metrics } => {
+                    let (tx, rx) = mpsc::channel(STREAM_CHANNEL_CAP);
+                    let eng = Arc::clone(engine);
+                    let m = Arc::clone(metrics);
+                    tokio::task::spawn_blocking(move || {
+                        let res = run_vlm_completion_blocking(
+                            &eng,
+                            &input.prompt,
+                            &input.options,
+                            &cancel,
+                            &m,
+                            |d| {
+                                let _ = tx.blocking_send(BlueprintLmStreamEvent::Delta(d));
+                            },
+                        );
+                        let _ = tx.blocking_send(match res {
+                            Ok(done) => BlueprintLmStreamEvent::Done(done),
+                            Err(err) => BlueprintLmStreamEvent::Error(err),
+                        });
+                    });
+                    Ok(rx)
+                }
+            }
         })
     }
 
@@ -634,17 +746,34 @@ impl<B: Backend + 'static> BlueprintVlmExecutor for DirectBlueprintVlmExecutor<B
         _keep_alive: Option<Duration>,
     ) -> ChatBoxFuture<'_, Result<usize, ChatApiError>> {
         Box::pin(async move {
-            let engine = Arc::clone(&self.engine);
-            tokio::task::spawn_blocking(move || {
-                let guard = engine
-                    .lock()
-                    .map_err(|_| ChatApiError::internal("Blueprint VLM engine mutex poisoned"))?;
-                guard
-                    .encode_multimodal_chat(&messages, enable_thinking)
-                    .map(|(ids, _)| ids.len())
-            })
-            .await
-            .map_err(|e| ChatApiError::internal(format!("token count task panicked: {e}")))?
+            match &self.backend {
+                DirectVlmBackend::Batch(runner) => {
+                    let r = Arc::clone(runner);
+                    tokio::task::spawn_blocking(move || {
+                        r.encode_chat(&messages, enable_thinking)
+                            .map(|(ids, _)| ids.len())
+                    })
+                    .await
+                    .map_err(|e| {
+                        ChatApiError::internal(format!("token count task panicked: {e}"))
+                    })?
+                }
+                DirectVlmBackend::Serial { engine, .. } => {
+                    let eng = Arc::clone(engine);
+                    tokio::task::spawn_blocking(move || {
+                        let guard = eng.lock().map_err(|_| {
+                            ChatApiError::internal("Blueprint VLM engine mutex poisoned")
+                        })?;
+                        guard
+                            .encode_multimodal_chat(&messages, enable_thinking)
+                            .map(|(ids, _)| ids.len())
+                    })
+                    .await
+                    .map_err(|e| {
+                        ChatApiError::internal(format!("token count task panicked: {e}"))
+                    })?
+                }
+            }
         })
     }
 }

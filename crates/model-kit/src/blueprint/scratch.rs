@@ -12,10 +12,54 @@ use tensa_core::{Backend, Placement};
 use super::spec::{ChannelMixerSpec, DecoderBlueprint};
 use crate::error::Result;
 
+/// Compact per-layer compressed host shadow for fast host-assisted quantized KV (`Int8` /
+/// non-paged fallback) eliminating $O(\text{layers} \times \text{seq\_len})$ per-row D2H syncs.
+#[derive(Default)]
+pub(crate) struct LayerHostQuantMirror {
+    pub(crate) valid_slots: usize,
+    pub(crate) k_payload: Vec<u8>,
+    pub(crate) v_payload: Vec<u8>,
+    pub(crate) k_scales: Vec<u8>,
+    pub(crate) v_scales: Vec<u8>,
+}
+
+/// Reusable host-side staging and compressed KV mirror attached to [`BlueprintScratch<B>`].
+#[derive(Default)]
+pub(crate) struct HostQuantKvMirror {
+    pub(crate) synced_revision: u64,
+    pub(crate) layers: Vec<LayerHostQuantMirror>,
+    pub(crate) k_in_raw: Vec<u8>,
+    pub(crate) v_in_raw: Vec<u8>,
+    pub(crate) k_in_bf16: Vec<bf16>,
+    pub(crate) v_in_bf16: Vec<bf16>,
+    pub(crate) deq_k_bytes: Vec<u8>,
+    pub(crate) deq_v_bytes: Vec<u8>,
+}
+
+impl HostQuantKvMirror {
+    pub(crate) fn new(num_layers: usize) -> Self {
+        Self {
+            synced_revision: u64::MAX,
+            layers: (0..num_layers)
+                .map(|_| LayerHostQuantMirror::default())
+                .collect(),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn invalidate(&mut self) {
+        self.synced_revision = u64::MAX;
+        for l in &mut self.layers {
+            l.valid_slots = 0;
+        }
+    }
+}
+
 /// Pre-allocated fixed-address GPU scratch buffers for [`super::BlueprintSession`].
 pub(crate) struct BlueprintScratch<B: Backend> {
     pub(crate) cap_m: usize,
     pub(crate) max_seq_len: usize,
+    pub(crate) reallocations: usize,
     // Fixed-address host-writable control buffers
     pub(crate) token_ids: B::Buffer,
     pub(crate) pos_u32: B::Buffer,
@@ -73,6 +117,7 @@ pub(crate) struct BlueprintScratch<B: Backend> {
     pub(crate) kv_deq_v: Option<B::Buffer>,
     pub(crate) quant_kv_cap_m: usize,
     pub(crate) quant_kv_cap_seq: usize,
+    pub(crate) host_quant_mirror: Option<HostQuantKvMirror>,
 }
 
 impl<B: Backend> fmt::Debug for BlueprintScratch<B> {
@@ -231,6 +276,7 @@ impl<B: Backend> BlueprintScratch<B> {
         Ok(Self {
             cap_m,
             max_seq_len: max_seq,
+            reallocations: 0,
             token_ids: dev.alloc_buffer(cap_m.saturating_mul(4).max(64), Placement::Host)?,
             pos_u32: dev.alloc_buffer(cap_m.saturating_mul(4).max(64), Placement::Host)?,
             rope_pos3: dev.alloc_buffer(cap_m.saturating_mul(12).max(64), Placement::Host)?,
@@ -288,6 +334,7 @@ impl<B: Backend> BlueprintScratch<B> {
             kv_deq_v: None,
             quant_kv_cap_m: 0,
             quant_kv_cap_seq: 0,
+            host_quant_mirror: None,
         })
     }
 
@@ -302,7 +349,11 @@ impl<B: Backend> BlueprintScratch<B> {
         }
         let next = m.next_power_of_two().max(self.cap_m * 2);
         let prev_lora_cap = self.lora_cap_bytes;
+        let prev_mirror = self.host_quant_mirror.take();
+        let prev_reallocs = self.reallocations;
         *self = Self::allocate(dev, bp, self.max_seq_len, next)?;
+        self.reallocations = prev_reallocs.saturating_add(1);
+        self.host_quant_mirror = prev_mirror;
         if prev_lora_cap > 0 {
             self.ensure_lora_scratch(dev, prev_lora_cap)?;
         }
@@ -338,20 +389,22 @@ impl<B: Backend> BlueprintScratch<B> {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn ensure_quant_kv_scratch(
         &mut self,
         dev: &B,
         bp: &DecoderBlueprint,
-        kv_dtype: crate::kv_cache::KvDType,
+        has_fp8: bool,
+        has_rotq4: bool,
         m: usize,
+        active_kv_rows: usize,
         max_kv_rows: usize,
         needs_deq_buf: bool,
     ) -> Result<bool> {
-        if !kv_dtype.is_quantized() {
+        if !has_fp8 && !has_rotq4 && !needs_deq_buf {
             return Ok(false);
         }
         let need_m = m.max(self.cap_m);
-        let need_seq = max_kv_rows.max(1);
         let max_q_dim = bp
             .layers
             .iter()
@@ -366,10 +419,13 @@ impl<B: Backend> BlueprintScratch<B> {
             .unwrap_or(bp.hidden_size);
 
         let mut changed = false;
-        if need_m > self.quant_kv_cap_m {
-            self.fp8_query_seq_idx =
-                Some(dev.alloc_zeroed_buffer(need_m.saturating_mul(4).max(64), Placement::Host)?);
-            if kv_dtype == crate::kv_cache::KvDType::RotQ4 {
+        if (has_fp8 || has_rotq4) && need_m > self.quant_kv_cap_m {
+            if has_fp8 {
+                self.fp8_query_seq_idx = Some(
+                    dev.alloc_zeroed_buffer(need_m.saturating_mul(4).max(64), Placement::Host)?,
+                );
+            }
+            if has_rotq4 {
                 let q_bytes = need_m.saturating_mul(max_q_dim).saturating_mul(2) + 64;
                 self.rot_q = Some(dev.alloc_buffer(q_bytes, Placement::Device)?);
                 self.rot_out = Some(dev.alloc_buffer(q_bytes, Placement::Device)?);
@@ -377,12 +433,22 @@ impl<B: Backend> BlueprintScratch<B> {
             self.quant_kv_cap_m = need_m;
             changed = true;
         }
-        if needs_deq_buf && need_seq > self.quant_kv_cap_seq {
-            let kv_bytes = need_seq.saturating_mul(max_kv_dim).saturating_mul(2) + 64;
-            self.kv_deq_k = Some(dev.alloc_buffer(kv_bytes, Placement::Device)?);
-            self.kv_deq_v = Some(dev.alloc_buffer(kv_bytes, Placement::Device)?);
-            self.quant_kv_cap_seq = need_seq;
-            changed = true;
+        if needs_deq_buf {
+            let need_seq = active_kv_rows
+                .max(1)
+                .next_power_of_two()
+                .max(256)
+                .min(max_kv_rows.max(1));
+            if need_seq > self.quant_kv_cap_seq {
+                let kv_bytes = need_seq.saturating_mul(max_kv_dim).saturating_mul(2) + 64;
+                self.kv_deq_k = Some(dev.alloc_buffer(kv_bytes, Placement::Device)?);
+                self.kv_deq_v = Some(dev.alloc_buffer(kv_bytes, Placement::Device)?);
+                self.quant_kv_cap_seq = need_seq;
+                changed = true;
+            }
+            if self.host_quant_mirror.is_none() {
+                self.host_quant_mirror = Some(HostQuantKvMirror::new(bp.layers.len()));
+            }
         }
         Ok(changed)
     }

@@ -298,7 +298,8 @@ pub(crate) fn forward_cpu<B: Backend>(
             );
         }
 
-        if kv_cache.config().dtype == KvDType::Bf16 {
+        let layer_dtype = kv_cache.layer_dtype(l_idx)?;
+        if layer_dtype == KvDType::Bf16 {
             for t in 0..m {
                 let k_bytes = f32_to_bf16_bytes(&k[t * kv_dim..(t + 1) * kv_dim]);
                 let v_bytes = f32_to_bf16_bytes(&v[t * kv_dim..(t + 1) * kv_dim]);
@@ -319,7 +320,7 @@ pub(crate) fn forward_cpu<B: Backend>(
         }
 
         let cap = kv_cache.layer_capacity(l_idx)?;
-        let (k_all, v_all) = if kv_cache.config().dtype == KvDType::Bf16 {
+        let (k_all, v_all) = if layer_dtype == KvDType::Bf16 {
             (
                 read_bf16(dev, kv_cache.layer_k(l_idx)?, cap * kv_dim)?,
                 read_bf16(dev, kv_cache.layer_v(l_idx)?, cap * kv_dim)?,

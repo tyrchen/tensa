@@ -4,19 +4,22 @@
 #![forbid(unsafe_code)]
 
 use half::bf16;
-use tensa_core::{Backend, BatchOptions, CommandList, DeviceBuffer};
+use tensa_core::{Backend, BatchOptions, CommandList, DeviceBuffer, f8e4m3_to_f32};
 use tensa_ops::{InferPagedAttnParams, MRoPeSectionSpec};
 
 use super::{
     gpu_ops::BlueprintGpuOps,
     lora::LayerLoraOverlay,
-    scratch::BlueprintScratch,
+    scratch::{BlueprintScratch, HostQuantKvMirror},
     spec::{DecoderBlueprint, LayerBlueprint, PosEncodingSpec},
     weights::BlueprintLayerWeights,
 };
 use crate::{
     error::{ModelKitError, Result},
-    kv_cache::{KvDType, UnifiedKvCache},
+    kv_cache::{
+        KvDType, UnifiedKvCache, dequantize_row_rotq4, quantize_row_fp8_e4m3, quantize_row_int8,
+        quantize_row_rotq4,
+    },
     transformer::NormPlacement,
 };
 
@@ -216,19 +219,31 @@ pub(crate) fn finish_attn_o_proj_and_pre_ffn_gpu<B: Backend>(
     Ok(())
 }
 
-/// Returns `true` when `kv_cache` can execute entirely inside a single zero-sync GPU command
-/// batch (no host roundtrip per layer).
-pub(crate) fn supports_single_batch_quant_kv<B: Backend>(
+/// Returns `true` when `dtype` on a single layer can execute inside a zero-sync GPU command batch.
+pub(crate) fn layer_supports_single_batch_kv<B: Backend>(
     ops: &BlueprintGpuOps<B>,
-    kv_cache: &UnifiedKvCache<B>,
+    dtype: KvDType,
     bidirectional: bool,
 ) -> bool {
-    match kv_cache.config().dtype {
+    match dtype {
         KvDType::Bf16 => true,
         KvDType::Fp8E4m3 => !bidirectional && ops.paged_infer.is_some(),
         KvDType::RotQ4 => !bidirectional && ops.kv_rot.is_some() && ops.nope_attn.is_some(),
         KvDType::Int8 | KvDType::F16 | KvDType::F32 => false,
     }
+}
+
+/// Returns `true` when every layer in `kv_cache` can execute inside a single zero-sync GPU
+/// command batch (no host roundtrip per layer).
+pub(crate) fn supports_single_batch_quant_kv<B: Backend>(
+    ops: &BlueprintGpuOps<B>,
+    kv_cache: &UnifiedKvCache<B>,
+    bidirectional: bool,
+) -> bool {
+    kv_cache
+        .layer_dtypes()
+        .iter()
+        .all(|&dt| layer_supports_single_batch_kv(ops, dt, bidirectional))
 }
 
 /// Encodes quantized KV append + attention inside an active single GPU command batch for
@@ -257,7 +272,7 @@ pub(crate) fn encode_quant_kv_and_attn_gpu<B: Backend>(
     let n_heads_u32 = u32::try_from(n_heads)
         .map_err(|_| ModelKitError::InvalidInput("n_heads exceeds u32::MAX".to_owned()))?;
 
-    match kv_cache.config().dtype {
+    match kv_cache.layer_dtype(l_idx)? {
         KvDType::Fp8E4m3 => {
             let paged_ops = ops.paged_infer.as_ref().ok_or_else(|| {
                 ModelKitError::InvalidConfig(
@@ -415,8 +430,12 @@ pub(crate) fn encode_quant_kv_and_attn_gpu<B: Backend>(
 }
 
 /// Host-assisted quantized KV append + BF16 dequantized GPU attention fallback used for
-/// `KvDType::Int8` (or `Fp8E4m3` when `SharedPagedInferOps` is unavailable in the ops library).
-/// Preserves the exact VRAM reduction inside [`UnifiedKvCache<B>`] with zero custom shaders.
+/// `KvDType::Int8` (or `Fp8E4m3`/`RotQ4` when GPU ops are unavailable).
+///
+/// Uses a persistent compressed host mirror (`HostQuantKvMirror`) so decode steps perform zero
+/// history D2H reads, zero per-step heap allocations, bulk H2D persistence of only the newly
+/// appended `m` rows, and active-slice-only (`0..active_slots`) dequantized BF16 upload into
+/// `kv_deq_k`/`kv_deq_v`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn host_assisted_quant_kv_and_attn_gpu<B: Backend>(
     dev: &B,
@@ -437,54 +456,154 @@ pub(crate) fn host_assisted_quant_kv_and_attn_gpu<B: Backend>(
     let kv_dim = n_kv * hd;
     let q_bytes = m.saturating_mul(q_dim).saturating_mul(2);
     let kv_bytes = m.saturating_mul(kv_dim).saturating_mul(2);
+    let ldtype = kv_cache.layer_dtype(l_idx)?;
+    let row_bytes = kv_cache.layer_row_bytes(l_idx)?;
+    let scale_row_bytes = kv_cache.layer_scale_row_bytes(l_idx)?;
+    let cap = kv_cache.layer_capacity(l_idx)?;
+    let end_pos = start_pos + m;
+    let prev_active_slots = start_pos.min(cap);
+    let active_slots = end_pos.min(cap);
 
-    // Commit pending Q/K/V work, read new K/V rows, quantize into `UnifiedKvCache`, dequantize
-    // active rows into `kv_deq_k`/`kv_deq_v`, and resume the GPU batch for `paged_gqa_attn`.
+    // Commit pending Q/K/V work, read ONLY the newly produced `m` K/V rows.
     let prev = std::mem::replace(batch, dev.begin(BatchOptions::default())?);
     prev.commit_and_wait()?;
 
-    let mut k_raw = vec![0_u8; kv_bytes];
-    let mut v_raw = vec![0_u8; kv_bytes];
-    dev.read_device_bytes_at(&scratch.k, 0, &mut k_raw)?;
-    dev.read_device_bytes_at(&scratch.v, 0, &mut v_raw)?;
-    let k_bf16: Vec<bf16> = k_raw
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|&c| bf16::from_le_bytes(c))
-        .collect();
-    let v_bf16: Vec<bf16> = v_raw
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|&c| bf16::from_le_bytes(c))
-        .collect();
+    let num_layers = kv_cache.config().num_layers();
+    let cache_rev = kv_cache.revision();
+    let mirror = scratch
+        .host_quant_mirror
+        .get_or_insert_with(|| HostQuantKvMirror::new(num_layers));
+    if mirror.layers.len() != num_layers {
+        *mirror = HostQuantKvMirror::new(num_layers);
+    }
+    if mirror.synced_revision != cache_rev {
+        mirror.invalidate();
+        mirror.synced_revision = cache_rev;
+    }
 
-    for t in 0..m {
-        let base = t * kv_dim;
-        kv_cache.write_quantized_row_bf16(
+    mirror.k_in_raw.resize(kv_bytes, 0);
+    mirror.v_in_raw.resize(kv_bytes, 0);
+    dev.read_device_bytes_at(&scratch.k, 0, &mut mirror.k_in_raw)?;
+    dev.read_device_bytes_at(&scratch.v, 0, &mut mirror.v_in_raw)?;
+
+    mirror.k_in_bf16.clear();
+    mirror.k_in_bf16.extend(
+        mirror
+            .k_in_raw
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| bf16::from_le_bytes(c)),
+    );
+    mirror.v_in_bf16.clear();
+    mirror.v_in_bf16.extend(
+        mirror
+            .v_in_raw
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| bf16::from_le_bytes(c)),
+    );
+
+    let lm = mirror.layers.get_mut(l_idx).ok_or_else(|| {
+        ModelKitError::InvalidInput(format!("host quant mirror layer {l_idx} out of range"))
+    })?;
+
+    // Hydrate from device in a single bulk read ONLY if the cache was restored/mutated externally.
+    if prev_active_slots > 0 && lm.valid_slots < prev_active_slots {
+        kv_cache.read_layer_bulk_raw(
             dev,
             l_idx,
-            start_pos + t,
-            &k_bf16[base..base + kv_dim],
-            &v_bf16[base..base + kv_dim],
+            prev_active_slots,
+            &mut lm.k_payload,
+            &mut lm.v_payload,
+            &mut lm.k_scales,
+            &mut lm.v_scales,
         )?;
+        lm.valid_slots = prev_active_slots;
     }
 
-    let cap = kv_cache.layer_capacity(l_idx)?;
-    let end_pos = start_pos + m;
-    let lo_pos = end_pos.saturating_sub(cap);
-    let mut deq_k_host = vec![bf16::ZERO; cap * kv_dim];
-    let mut deq_v_host = vec![bf16::ZERO; cap * kv_dim];
-    for pos in lo_pos..end_pos {
-        let slot = kv_cache.slot_for_pos(l_idx, pos)?;
-        let (kr, vr) = kv_cache.read_dequantized_row_f32(dev, l_idx, pos)?;
-        let dst = slot * kv_dim;
-        for i in 0..kv_dim {
-            deq_k_host[dst + i] = bf16::from_f32(kr[i]);
-            deq_v_host[dst + i] = bf16::from_f32(vr[i]);
-        }
+    let need_p_bytes = active_slots.saturating_mul(row_bytes);
+    let need_s_bytes = active_slots.saturating_mul(scale_row_bytes);
+    if lm.k_payload.len() < need_p_bytes {
+        lm.k_payload.resize(need_p_bytes, 0);
+        lm.v_payload.resize(need_p_bytes, 0);
     }
+    if lm.k_scales.len() < need_s_bytes {
+        lm.k_scales.resize(need_s_bytes, 0);
+        lm.v_scales.resize(need_s_bytes, 0);
+    }
+
+    // Quantize the `m` new rows into the host mirror at their physical ring slots.
+    let mut written_slots: Vec<usize> = Vec::with_capacity(m);
+    for t in 0..m {
+        let base = t * kv_dim;
+        let k_row = &mirror.k_in_bf16[base..base + kv_dim];
+        let v_row = &mirror.v_in_bf16[base..base + kv_dim];
+        let slot = kv_cache.slot_for_pos(l_idx, start_pos + t)?;
+        written_slots.push(slot);
+        let p_off = slot * row_bytes;
+        let s_off = slot * scale_row_bytes;
+        quantize_row_into_mirror(
+            ldtype,
+            k_row,
+            v_row,
+            n_kv,
+            hd,
+            &mut lm.k_payload[p_off..p_off + row_bytes],
+            &mut lm.v_payload[p_off..p_off + row_bytes],
+            &mut lm.k_scales[s_off..s_off + scale_row_bytes],
+            &mut lm.v_scales[s_off..s_off + scale_row_bytes],
+        )?;
+    }
+    lm.valid_slots = lm.valid_slots.max(active_slots);
+
+    // Persist ONLY the newly written contiguous slot ranges to `UnifiedKvCache<B>` (typically 1
+    // contiguous range = 4 tiny H2D transfers; at most 2 ranges on ring wrap).
+    let mut idx = 0;
+    while idx < written_slots.len() {
+        let run_start = written_slots[idx];
+        let mut run_len = 1_usize;
+        while idx + run_len < written_slots.len()
+            && written_slots[idx + run_len] == run_start + run_len
+        {
+            run_len += 1;
+        }
+        let p_lo = run_start * row_bytes;
+        let p_hi = (run_start + run_len) * row_bytes;
+        let s_lo = run_start * scale_row_bytes;
+        let s_hi = (run_start + run_len) * scale_row_bytes;
+        kv_cache.write_layer_bulk_raw(
+            dev,
+            l_idx,
+            run_start,
+            &lm.k_payload[p_lo..p_hi],
+            &lm.v_payload[p_lo..p_hi],
+            &lm.k_scales[s_lo..s_hi],
+            &lm.v_scales[s_lo..s_hi],
+        )?;
+        idx += run_len;
+    }
+
+    // Dequantize ONLY `0..active_slots` into reusable BF16 staging buffers and upload active bytes.
+    let active_bytes = active_slots.saturating_mul(kv_dim).saturating_mul(2);
+    mirror.deq_k_bytes.resize(active_bytes, 0);
+    mirror.deq_v_bytes.resize(active_bytes, 0);
+    dequantize_active_slots_to_bf16_bytes(
+        ldtype,
+        active_slots,
+        n_kv,
+        hd,
+        row_bytes,
+        scale_row_bytes,
+        &lm.k_payload,
+        &lm.v_payload,
+        &lm.k_scales,
+        &lm.v_scales,
+        &mut mirror.deq_k_bytes,
+        &mut mirror.deq_v_bytes,
+    )?;
+
     let deq_k_buf = scratch
         .kv_deq_k
         .as_mut()
@@ -493,8 +612,10 @@ pub(crate) fn host_assisted_quant_kv_and_attn_gpu<B: Backend>(
         .kv_deq_v
         .as_mut()
         .ok_or_else(|| ModelKitError::InvalidConfig("kv_deq_v scratch missing".into()))?;
-    dev.write_device_slice(deq_k_buf, &deq_k_host)?;
-    dev.write_device_slice(deq_v_buf, &deq_v_host)?;
+    if active_bytes > 0 {
+        dev.write_device_bytes_at(deq_k_buf, 0, &mirror.deq_k_bytes[..active_bytes])?;
+        dev.write_device_bytes_at(deq_v_buf, 0, &mirror.deq_v_bytes[..active_bytes])?;
+    }
 
     let (slot_view, len_view, stride_u32) = if m == 1 {
         let slots = match &scratch.static_sliding_slots[l_idx] {
@@ -516,12 +637,11 @@ pub(crate) fn host_assisted_quant_kv_and_attn_gpu<B: Backend>(
             u32::try_from(stride).unwrap_or(0),
         )
     };
-    let deq_bytes = cap.saturating_mul(kv_dim).saturating_mul(2);
     ops.infer.paged_gqa_attn(
         batch,
         scratch.q.slice(0, q_bytes)?,
-        deq_k_buf.slice(0, deq_bytes)?,
-        deq_v_buf.slice(0, deq_bytes)?,
+        deq_k_buf.slice(0, active_bytes)?,
+        deq_v_buf.slice(0, active_bytes)?,
         slot_view,
         len_view,
         scratch.attn_out.slice(0, q_bytes)?,
@@ -535,4 +655,197 @@ pub(crate) fn host_assisted_quant_kv_and_attn_gpu<B: Backend>(
         },
     )?;
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn quantize_row_into_mirror(
+    dtype: KvDType,
+    k_row: &[bf16],
+    v_row: &[bf16],
+    n_kv: usize,
+    hd: usize,
+    kp_dst: &mut [u8],
+    vp_dst: &mut [u8],
+    ks_dst: &mut [u8],
+    vs_dst: &mut [u8],
+) -> Result<()> {
+    match dtype {
+        KvDType::Int8 => {
+            let (kp, ks) = quantize_row_int8(k_row, n_kv, hd);
+            let (vp, vs) = quantize_row_int8(v_row, n_kv, hd);
+            kp_dst.copy_from_slice(&kp);
+            vp_dst.copy_from_slice(&vp);
+            write_f32_le(&ks, ks_dst);
+            write_f32_le(&vs, vs_dst);
+            Ok(())
+        }
+        KvDType::Fp8E4m3 => {
+            let (kp, ks) = quantize_row_fp8_e4m3(k_row, n_kv, hd);
+            let (vp, vs) = quantize_row_fp8_e4m3(v_row, n_kv, hd);
+            kp_dst.copy_from_slice(&kp);
+            vp_dst.copy_from_slice(&vp);
+            write_f32_le(&ks, ks_dst);
+            write_f32_le(&vs, vs_dst);
+            Ok(())
+        }
+        KvDType::RotQ4 => {
+            let (kp, km) = quantize_row_rotq4(k_row, n_kv, hd);
+            let (vp, vm) = quantize_row_rotq4(v_row, n_kv, hd);
+            kp_dst.copy_from_slice(&kp);
+            vp_dst.copy_from_slice(&vp);
+            write_u16_le(&km, ks_dst);
+            write_u16_le(&vm, vs_dst);
+            Ok(())
+        }
+        other => Err(ModelKitError::InvalidConfig(format!(
+            "host-assisted quant mirror does not support dtype {other:?}"
+        ))),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn dequantize_active_slots_to_bf16_bytes(
+    dtype: KvDType,
+    active_slots: usize,
+    n_kv: usize,
+    hd: usize,
+    row_bytes: usize,
+    scale_row_bytes: usize,
+    k_payload: &[u8],
+    v_payload: &[u8],
+    k_scales: &[u8],
+    v_scales: &[u8],
+    out_k_bytes: &mut [u8],
+    out_v_bytes: &mut [u8],
+) -> Result<()> {
+    let kv_dim = n_kv * hd;
+    match dtype {
+        KvDType::Int8 => {
+            for s in 0..active_slots {
+                let p_off = s * row_bytes;
+                let s_off = s * scale_row_bytes;
+                let o_off = s * kv_dim * 2;
+                for h in 0..n_kv {
+                    let ks = f32::from_le_bytes(
+                        k_scales[s_off + h * 4..s_off + h * 4 + 4]
+                            .try_into()
+                            .unwrap_or([0; 4]),
+                    );
+                    let vs = f32::from_le_bytes(
+                        v_scales[s_off + h * 4..s_off + h * 4 + 4]
+                            .try_into()
+                            .unwrap_or([0; 4]),
+                    );
+                    let h_p = p_off + h * hd;
+                    let h_o = o_off + h * hd * 2;
+                    for d in 0..hd {
+                        let kb =
+                            bf16::from_f32(f32::from(i8::from_le_bytes([k_payload[h_p + d]])) * ks)
+                                .to_le_bytes();
+                        let vb =
+                            bf16::from_f32(f32::from(i8::from_le_bytes([v_payload[h_p + d]])) * vs)
+                                .to_le_bytes();
+                        out_k_bytes[h_o + d * 2] = kb[0];
+                        out_k_bytes[h_o + d * 2 + 1] = kb[1];
+                        out_v_bytes[h_o + d * 2] = vb[0];
+                        out_v_bytes[h_o + d * 2 + 1] = vb[1];
+                    }
+                }
+            }
+            Ok(())
+        }
+        KvDType::Fp8E4m3 => {
+            for s in 0..active_slots {
+                let p_off = s * row_bytes;
+                let s_off = s * scale_row_bytes;
+                let o_off = s * kv_dim * 2;
+                for h in 0..n_kv {
+                    let ks = f32::from_le_bytes(
+                        k_scales[s_off + h * 4..s_off + h * 4 + 4]
+                            .try_into()
+                            .unwrap_or([0; 4]),
+                    );
+                    let vs = f32::from_le_bytes(
+                        v_scales[s_off + h * 4..s_off + h * 4 + 4]
+                            .try_into()
+                            .unwrap_or([0; 4]),
+                    );
+                    let h_p = p_off + h * hd;
+                    let h_o = o_off + h * hd * 2;
+                    for d in 0..hd {
+                        let kb =
+                            bf16::from_f32(f8e4m3_to_f32(k_payload[h_p + d]) * ks).to_le_bytes();
+                        let vb =
+                            bf16::from_f32(f8e4m3_to_f32(v_payload[h_p + d]) * vs).to_le_bytes();
+                        out_k_bytes[h_o + d * 2] = kb[0];
+                        out_k_bytes[h_o + d * 2 + 1] = kb[1];
+                        out_v_bytes[h_o + d * 2] = vb[0];
+                        out_v_bytes[h_o + d * 2 + 1] = vb[1];
+                    }
+                }
+            }
+            Ok(())
+        }
+        KvDType::RotQ4 => {
+            let mut km = Vec::with_capacity(scale_row_bytes / 2);
+            let mut vm = Vec::with_capacity(scale_row_bytes / 2);
+            for s in 0..active_slots {
+                let p_off = s * row_bytes;
+                let s_off = s * scale_row_bytes;
+                let o_off = s * kv_dim * 2;
+                km.clear();
+                km.extend(
+                    k_scales[s_off..s_off + scale_row_bytes]
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|&c| u16::from_le_bytes(c)),
+                );
+                vm.clear();
+                vm.extend(
+                    v_scales[s_off..s_off + scale_row_bytes]
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|&c| u16::from_le_bytes(c)),
+                );
+                let kr =
+                    dequantize_row_rotq4(&k_payload[p_off..p_off + row_bytes], &km, n_kv, hd, true);
+                let vr =
+                    dequantize_row_rotq4(&v_payload[p_off..p_off + row_bytes], &vm, n_kv, hd, true);
+                for (i, (&kf, &vf)) in kr.iter().zip(vr.iter()).enumerate() {
+                    let kb = bf16::from_f32(kf).to_le_bytes();
+                    let vb = bf16::from_f32(vf).to_le_bytes();
+                    out_k_bytes[o_off + i * 2] = kb[0];
+                    out_k_bytes[o_off + i * 2 + 1] = kb[1];
+                    out_v_bytes[o_off + i * 2] = vb[0];
+                    out_v_bytes[o_off + i * 2 + 1] = vb[1];
+                }
+            }
+            Ok(())
+        }
+        other => Err(ModelKitError::InvalidConfig(format!(
+            "host-assisted dequant does not support dtype {other:?}"
+        ))),
+    }
+}
+
+fn write_f32_le(vals: &[f32], dst: &mut [u8]) {
+    for (i, &v) in vals.iter().enumerate() {
+        let b = v.to_le_bytes();
+        let off = i * 4;
+        if let Some(slot) = dst.get_mut(off..off + 4) {
+            slot.copy_from_slice(&b);
+        }
+    }
+}
+
+fn write_u16_le(vals: &[u16], dst: &mut [u8]) {
+    for (i, &v) in vals.iter().enumerate() {
+        let b = v.to_le_bytes();
+        let off = i * 2;
+        if let Some(slot) = dst.get_mut(off..off + 2) {
+            slot.copy_from_slice(&b);
+        }
+    }
 }
