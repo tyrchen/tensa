@@ -11,7 +11,9 @@ use crate::{
         LayerAttnMode, encode_decoder_layer_forward_with_fp8, encode_decoder_mlp_forward_with_fp8,
     },
     error::Result,
-    fp8_delayed::{Fp8DelayedState, Fp8ProjKind, Fp8ProjScaleSnapshot, Fp8TrainStats},
+    fp8_delayed::{
+        Fp8DelayedState, Fp8ProjKind, Fp8ProjScaleSnapshot, Fp8StepTelemetry, Fp8TrainStats,
+    },
     model::LinearWeight,
 };
 
@@ -22,6 +24,17 @@ impl<B: Backend> CausalLoraTrainer<B> {
         self.fp8_state
             .as_ref()
             .map_or_else(Fp8TrainStats::default, Fp8DelayedState::stats)
+    }
+
+    /// Samples live [`Fp8StepTelemetry`] when Delayed-Scaling FP8 is enabled (`None` otherwise).
+    /// Set `sync_amax = false` on hot steps for zero D2H syncs; `true` on log/audit steps.
+    #[must_use]
+    pub fn fp8_telemetry(&self, sync_amax: bool) -> Option<Fp8StepTelemetry> {
+        let st = self.fp8_state.as_ref()?;
+        Some(
+            st.sample_telemetry(self.model.dev.as_ref(), sync_amax)
+                .unwrap_or_else(|_| Fp8StepTelemetry::from_stats(st.stats(), 0, None)),
+        )
     }
 
     /// Synchronizes host FP8 circuit-breaker flags with device state and returns per-projection

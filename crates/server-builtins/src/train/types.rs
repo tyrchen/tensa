@@ -9,7 +9,7 @@ use std::{
 
 use axum::{http::StatusCode, response::Response};
 use serde::{Deserialize, Serialize};
-use tensa_lm_train::{BaseQuantMode, LoraTarget, SftJobReport};
+use tensa_lm_train::{BaseQuantMode, Fp8StepTelemetry, LoraTarget, SftJobReport};
 use tensa_server::routes::api_error;
 
 use super::datasets::find_cached_hf_snapshot;
@@ -77,6 +77,11 @@ pub struct TrainJobInfo {
     pub out_dir: String,
     /// Auto-selected or requested quantization mode.
     pub quant: String,
+    /// Active training precision (`"bf16"`, `"fp8"`, `"q8"`, `"q4"`, `"dynamic_q4"`).
+    pub precision: String,
+    /// Live Delayed-Scaling FP8 telemetry snapshot when FP8 is active.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fp8_telemetry: Option<Fp8StepTelemetry>,
     /// Active LoRA rank `r`.
     pub rank: usize,
     /// Planned epochs.
@@ -138,6 +143,14 @@ pub struct StartTrainJobRequest {
     pub inline_format: Option<String>,
     /// Optional quantization override (`"bf16"`, `"q8"`, `"q4"`; auto-selected when omitted).
     pub quant: Option<String>,
+    /// Optional first-class training precision (`"bf16"`, `"fp8"`, `"q8"`, `"q4"`). Takes
+    /// precedence over `quant` and `fp8` when provided (`"fp8"` activates Delayed-Scaling FP8
+    /// over BF16 base weights).
+    pub precision: Option<String>,
+    /// Optional Delayed-Scaling FP8 circular amax history length (`>= 1`, default `16`).
+    pub fp8_amax_history: Option<usize>,
+    /// Optional Delayed-Scaling FP8 safety margin (`-8..=8`, default `0`).
+    pub fp8_margin: Option<i32>,
     /// Optional LoRA rank override (`1..=1024`; auto-selected when omitted).
     pub rank: Option<usize>,
     /// Optional epochs override (`1..=100`; auto-selected when omitted).

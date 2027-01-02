@@ -1239,6 +1239,8 @@ export function StudioShell() {
                 modelsRefreshNonce={chatModelsRefreshNonce}
                 onPreferredModelConsumed={() => setPreferredChatModel(null)}
                 onPromoteToTrain={openTrainWithDataset}
+                mountedAdapter={mountedAdapter}
+                onOpenTrain={() => selectTab("train")}
               />
             </div>
           )}

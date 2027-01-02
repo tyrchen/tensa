@@ -201,6 +201,7 @@ pub(in crate::train) fn run_train_sweep(args: TrainSweepArgs) -> Result<()> {
             neftune_alpha: cfg.neftune_alpha,
             eval_every_steps: cfg.eval_every_steps,
             save_every_steps: 0,
+            fp8: cfg.resolved_fp8_config()?,
         };
         let on_event = |ev: TrainJobEvent| {
             if let TrainJobEvent::Eval {

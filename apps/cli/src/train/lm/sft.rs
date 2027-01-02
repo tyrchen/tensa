@@ -37,7 +37,18 @@ pub(in crate::train) fn run_train_sft(args: TrainSftArgs) -> Result<()> {
     if !args.lr.is_finite() || args.lr <= 0.0 {
         bail!("--lr must be finite and > 0");
     }
-    let quant_mode = parse_lm_quant(&args.quant, args.group_size)?;
+    let resolved_precision = match args.precision.as_deref() {
+        Some(raw) => TrainPrecision::parse_with_options(
+            raw,
+            args.group_size,
+            Some(args.fp8_amax_history),
+            Some(args.fp8_margin),
+        )?,
+        None => TrainPrecision::parse_with_options(&args.quant, args.group_size, None, None)?,
+    };
+    let quant_mode = resolved_precision.base_quant_mode();
+    let fp8_cfg = resolved_precision.fp8_config();
+    let precision_label = resolved_precision.as_str().to_owned();
     let model_dir = resolve_causal_lm_dir(&args.model)?;
     let data_path = resolve_dataset_input(&args.data.to_string_lossy())?;
     let eval_path = match &args.eval_data {
@@ -73,7 +84,7 @@ pub(in crate::train) fn run_train_sft(args: TrainSftArgs) -> Result<()> {
                 "sft",
                 "local",
                 &args.model,
-                &args.quant,
+                &precision_label,
                 args.rank,
                 &args.out,
                 &serde_json::json!({}),
@@ -84,6 +95,7 @@ pub(in crate::train) fn run_train_sft(args: TrainSftArgs) -> Result<()> {
     let backend = Arc::new(
         tensa::DefaultBackend::open().context("failed to initialize GPU backend for SFT")?,
     );
+    let fp8_path = resolved_precision.validate_for_device(&backend.caps(), true)?;
     let mut out = io::stdout().lock();
 
     let t_load = Instant::now();
@@ -96,13 +108,14 @@ pub(in crate::train) fn run_train_sft(args: TrainSftArgs) -> Result<()> {
 
     writeln!(
         out,
-        "tensa train sft | device={} | family={:?} ({}L D={} V={}) | quant={quant_mode:?} | \
-         base={:.2} GiB (linear={:.2} GiB) | loaded in {:.2}s",
+        "tensa train sft | device={} | family={:?} ({}L D={} V={}) | precision={} ({fp8_path:?}) \
+         | quant={quant_mode:?} | base={:.2} GiB (linear={:.2} GiB) | loaded in {:.2}s",
         backend.device_name(),
         cfg.family,
         cfg.num_hidden_layers,
         cfg.hidden_size,
         cfg.vocab_size,
+        precision_label,
         model.memory_bytes() as f64 / GIB_F64,
         model.linear_memory_bytes() as f64 / GIB_F64,
         t_load.elapsed().as_secs_f64(),
@@ -171,6 +184,7 @@ pub(in crate::train) fn run_train_sft(args: TrainSftArgs) -> Result<()> {
         neftune_noise_alpha: args.neftune,
         checkpointing: sft_ckpt,
         cuda_graph: !args.no_cuda_graph,
+        fp8: fp8_cfg,
         ..CausalLoraConfig::default()
     };
     let mut trainer = CausalLoraTrainer::new(Arc::clone(&model), lora_cfg)?;
@@ -380,6 +394,11 @@ pub(in crate::train) fn run_train_sft(args: TrainSftArgs) -> Result<()> {
             if step_sup > 0 {
                 last_train_nll = mean_nll;
             }
+            let fp8_tel = if is_log_step {
+                trainer.fp8_telemetry(true)
+            } else {
+                None
+            };
             if let Some(ref mw) = metrics_writer
                 && is_log_step
             {
@@ -412,19 +431,48 @@ pub(in crate::train) fn run_train_sft(args: TrainSftArgs) -> Result<()> {
                 rec.estimated_hbm_bw_pct = Some(compute_tel.estimated_hbm_bw_pct);
                 rec.cuda_graph_captures = Some(sg.captures);
                 rec.cuda_graph_replays = Some(sg.replays());
+                if let Some(tel) = fp8_tel {
+                    rec.apply_fp8_telemetry(tel);
+                }
                 let _ = mw.append(&rec);
             }
             if is_log_step {
+                let fp8_suffix = fp8_tel.map_or_else(String::new, |t| {
+                    format!(
+                        " | fp8({:?} hw={} emul={} ovf={} amax={})",
+                        t.active_path,
+                        t.fp8_gemms,
+                        t.fp8_emulated_gemms,
+                        t.fp8_overflow_count,
+                        t.fp8_amax_max
+                            .map_or_else(|| "n/a".to_owned(), |v| format!("{v:.3}"))
+                    )
+                });
                 writeln!(
                     out,
                     "  [epoch {}/{} step {cur_step}] lr={lr:.2e} nll={mean_nll:.4} ppl={:.2} \
-                     gnorm={:.3} | {tps:.0} tok/s | gpu={:.2} GiB",
+                     gnorm={:.3} | {tps:.0} tok/s | gpu={:.2} GiB{fp8_suffix}",
                     epoch + 1,
                     args.epochs,
                     mean_nll.exp(),
                     opt_gnorm.unwrap_or(0.0),
                     backend.current_allocated_bytes() as f64 / GIB_F64,
                 )?;
+                if fp8_tel.is_some() || std::env::var_os("COLT_JOB_ID").is_some() {
+                    writeln!(
+                        out,
+                        "{}",
+                        format_colt_metric_line_with_fp8(
+                            "train",
+                            cur_step as usize,
+                            total_steps,
+                            Some(mean_nll as f32),
+                            Some(lr),
+                            best_val_nll,
+                            fp8_tel,
+                        )
+                    )?;
+                }
                 out.flush()?;
             }
             if args.save_every > 0

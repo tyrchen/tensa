@@ -5,6 +5,7 @@
 
 mod artifacts;
 mod datasets;
+mod flywheel_runs;
 mod jobs;
 mod jobs_rl;
 mod manager;
@@ -27,6 +28,11 @@ pub use self::{
         ArtifactEvalGateSummary, ArtifactFileDigest, ArtifactIntegrityStatus,
         ArtifactRegistryEntry, EvalGateStatus, PromotionRecord,
     },
+    flywheel_runs::{
+        FlywheelEvalComparison, FlywheelEvalGateRequest, FlywheelMountRequest,
+        FlywheelRecommendedAction, FlywheelRunRecord, FlywheelStage, MountedRollbackTarget,
+        StartFlywheelRunRequest,
+    },
     manager::TrainSessionManager,
     script::{RunScriptRequest, RunScriptResponse, ScriptExampleTemplate},
     sweep::{CreateSweepRequest, ExplicitSweepTrialInput, SweepRecord, SweepTrial},
@@ -44,6 +50,10 @@ use self::{
     artifacts::{list_train_artifacts, promote_train_artifact, rollback_train_artifact},
     datasets::{
         clean_train_dataset, list_train_presets, preview_train_dataset, synth_train_dataset,
+    },
+    flywheel_runs::{
+        cancel_flywheel_run, delete_flywheel_run, get_flywheel_run, list_flywheel_runs,
+        mount_flywheel_run, rollback_flywheel_run, run_flywheel_eval_gate, start_flywheel_run,
     },
     jobs::{
         delete_train_job, get_train_job, get_train_run_details, list_train_jobs, list_train_runs,
@@ -195,6 +205,27 @@ pub fn build_train_v1_router(state: TensaServerState) -> Router {
         .route(
             "/train/feedback/promote",
             post(crate::train_feedback::promote_feedback),
+        )
+        .route(
+            "/train/flywheel/runs",
+            get(list_flywheel_runs).post(start_flywheel_run),
+        )
+        .route(
+            "/train/flywheel/runs/{id}",
+            get(get_flywheel_run).delete(delete_flywheel_run),
+        )
+        .route(
+            "/train/flywheel/runs/{id}/eval-gate",
+            post(run_flywheel_eval_gate),
+        )
+        .route("/train/flywheel/runs/{id}/mount", post(mount_flywheel_run))
+        .route(
+            "/train/flywheel/runs/{id}/rollback",
+            post(rollback_flywheel_run),
+        )
+        .route(
+            "/train/flywheel/runs/{id}/cancel",
+            post(cancel_flywheel_run),
         )
         .route("/train/merge", post(merge_train_adapter))
         .route("/train/push", post(push_train_artifact))

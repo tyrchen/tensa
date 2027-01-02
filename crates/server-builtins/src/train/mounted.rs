@@ -248,7 +248,7 @@ pub(super) async fn compare_train_job(
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct MountJobAdapterRequest {
-    name: Option<String>,
+    pub(super) name: Option<String>,
 }
 
 /// `POST /v1/train/jobs/{id}/mount` — hot-mounts a completed training job's PEFT LoRA adapter for

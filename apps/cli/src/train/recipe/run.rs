@@ -102,6 +102,13 @@ pub(in crate::train) fn run_train_from_config(args: TrainRunConfigArgs) -> Resul
         return Ok(());
     }
 
+    let resolved_fp8 = recipe.precision.resolve_fp8_config()?;
+    let recipe_precision_opt = if resolved_fp8.enabled {
+        Some("fp8".to_owned())
+    } else {
+        None
+    };
+
     let no_cuda_graph = matches!(
         recipe.graph.cuda_graph.trim().to_ascii_lowercase().as_str(),
         "off" | "false" | "0" | "disabled"
@@ -122,6 +129,7 @@ pub(in crate::train) fn run_train_from_config(args: TrainRunConfigArgs) -> Resul
             epochs: Some(recipe.train.epochs),
             rank: Some(recipe.model.rank),
             max_seq_len: Some(recipe.data.max_seq_len),
+            precision: recipe_precision_opt,
             micro_batch: if recipe.train.micro_batch > 0 {
                 recipe.train.micro_batch.to_string()
             } else {
@@ -171,6 +179,9 @@ pub(in crate::train) fn run_train_from_config(args: TrainRunConfigArgs) -> Resul
                 resume: recipe.train.resume,
                 init_adapter: recipe.model.init_adapter,
                 quant: recipe.model.quant,
+                precision: recipe_precision_opt,
+                fp8_amax_history: resolved_fp8.amax_history_len,
+                fp8_margin: resolved_fp8.margin,
                 group_size: recipe.model.group_size,
                 rank: recipe.model.rank,
                 alpha: recipe.model.alpha,
@@ -243,10 +254,14 @@ pub(in crate::train) fn run_train_from_config(args: TrainRunConfigArgs) -> Resul
                     weight_decay: recipe.optimizer.weight_decay,
                     grad_clip: recipe.optimizer.grad_clip_norm,
                     precision: match recipe.precision.dtype.trim().to_ascii_lowercase().as_str() {
-                        "fp8_e4m3" | "mxfp8" | "fp8" => "mxfp8".to_owned(),
+                        "fp8" | "fp8_e4m3" | "fp8_delayed" => "fp8".to_owned(),
+                        "mxfp8" => "mxfp8".to_owned(),
                         "nvfp4" | "fp4" => "nvfp4".to_owned(),
+                        _ if resolved_fp8.enabled => "fp8".to_owned(),
                         _ => "bf16".to_owned(),
                     },
+                    fp8_amax_history: resolved_fp8.amax_history_len,
+                    fp8_margin: resolved_fp8.margin,
                     stochastic_rounding: false,
                     max_examples: recipe.data.max_examples.unwrap_or(0),
                     qat_bits: None,
@@ -632,10 +647,14 @@ pub(in crate::train) fn run_train_from_config(args: TrainRunConfigArgs) -> Resul
                     weight_decay: recipe.optimizer.weight_decay,
                     grad_clip: recipe.optimizer.grad_clip_norm,
                     precision: match recipe.precision.dtype.trim().to_ascii_lowercase().as_str() {
-                        "fp8_e4m3" | "mxfp8" | "fp8" => "mxfp8".to_owned(),
+                        "fp8" | "fp8_e4m3" | "fp8_delayed" => "fp8".to_owned(),
+                        "mxfp8" => "mxfp8".to_owned(),
                         "nvfp4" | "fp4" => "nvfp4".to_owned(),
+                        _ if resolved_fp8.enabled => "fp8".to_owned(),
                         _ => "bf16".to_owned(),
                     },
+                    fp8_amax_history: resolved_fp8.amax_history_len,
+                    fp8_margin: resolved_fp8.margin,
                     stochastic_rounding: false,
                     max_examples: recipe.data.max_examples.unwrap_or(0),
                     qat_bits: None,

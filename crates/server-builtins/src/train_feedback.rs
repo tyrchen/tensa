@@ -228,6 +228,28 @@ fn default_feedback_db_path() -> PathBuf {
     base.join("flywheel_feedback.sqlite3")
 }
 
+/// Computes the aggregate feedback summary from the default SQLite store.
+pub(crate) fn feedback_summary_default() -> Result<FeedbackSummary, String> {
+    let conn = open_db(&default_feedback_db_path())?;
+    compute_summary(&conn)
+}
+
+/// Promotes curated feedback directly from the default SQLite store into `out_dir`.
+pub(crate) fn promote_feedback_default(
+    out_dir: &FsPath,
+    source_filter: Option<&str>,
+    format: &str,
+    max_items: usize,
+) -> Result<PromoteFeedbackResponse, (StatusCode, &'static str, String)> {
+    promote_feedback_at(
+        &default_feedback_db_path(),
+        out_dir,
+        source_filter,
+        format,
+        max_items,
+    )
+}
+
 #[allow(clippy::disallowed_methods)]
 fn open_db(path: &FsPath) -> Result<Connection, String> {
     if let Some(parent) = path.parent() {

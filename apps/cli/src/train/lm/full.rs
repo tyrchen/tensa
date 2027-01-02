@@ -54,7 +54,23 @@ pub(in crate::train) fn run_train_full_with_overrides(
     if !args.lr.is_finite() || args.lr <= 0.0 {
         bail!("--lr must be finite and > 0");
     }
-    let precision_mode: BlockPrecisionMode = args.precision.parse()?;
+    let raw_prec = args.precision.trim().to_ascii_lowercase();
+    let (precision_mode, fp8_cfg, precision_label) = match raw_prec.as_str() {
+        "fp8" | "fp8_delayed" | "fp8-delayed" | "fp8_e4m3" | "fp8-e4m3" => {
+            let cfg = Fp8TrainConfig {
+                enabled: true,
+                amax_history_len: args.fp8_amax_history,
+                margin: args.fp8_margin,
+                ..Fp8TrainConfig::enabled_default()
+            };
+            cfg.validate()?;
+            (BlockPrecisionMode::Bf16, cfg, "fp8")
+        }
+        _ => {
+            let pm: BlockPrecisionMode = args.precision.parse()?;
+            (pm, Fp8TrainConfig::default(), pm.as_str())
+        }
+    };
     let checkpointing_mode: CheckpointingMode = args.checkpointing.parse()?;
 
     let qat = if let Some(recipe) = qat_override {
@@ -91,10 +107,9 @@ pub(in crate::train) fn run_train_full_with_overrides(
     if args.export_quantized && qat.is_none() {
         bail!("--export-quantized requires QAT to be configured (e.g. --qat-bits 4)");
     }
-    if precision_mode != BlockPrecisionMode::Bf16 && qat.is_some() {
+    if (precision_mode != BlockPrecisionMode::Bf16 || fp8_cfg.enabled) && qat.is_some() {
         bail!(
-            "--precision {} cannot be combined with QAT (--qat-bits / recipe qat)",
-            precision_mode.as_str()
+            "--precision {precision_label} cannot be combined with QAT (--qat-bits / recipe qat)"
         );
     }
 
@@ -138,7 +153,7 @@ pub(in crate::train) fn run_train_full_with_overrides(
                 "full",
                 "local",
                 &args.model,
-                precision_mode.as_str(),
+                precision_label,
                 0,
                 &args.out,
                 &serde_json::json!({
@@ -205,6 +220,7 @@ pub(in crate::train) fn run_train_full_with_overrides(
         log_z_target,
         log_z_weight,
         cuda_graph: !args.no_cuda_graph,
+        fp8: fp8_cfg,
         ..CausalFullConfig::default()
     };
     let mut trainer = CausalFullTrainer::new(model, full_cfg)?;
@@ -249,7 +265,7 @@ pub(in crate::train) fn run_train_full_with_overrides(
          examples, {} epochs, batch={}, micro_batch={}, pack_tokens={}",
         backend.device_name(),
         trainable_params,
-        precision_mode.as_str(),
+        precision_label,
         args.optim_8bit,
         checkpointing_mode,
         trainer.resolved_checkpointing(),
@@ -434,6 +450,11 @@ pub(in crate::train) fn run_train_full_with_overrides(
             if step_sup > 0 {
                 last_loss = Some(mean_nll);
             }
+            let fp8_tel = if is_log_step {
+                trainer.fp8_telemetry(true)
+            } else {
+                None
+            };
             if let Some(ref mw) = metrics_writer
                 && is_log_step
             {
@@ -465,9 +486,27 @@ pub(in crate::train) fn run_train_full_with_overrides(
                 rec.estimated_hbm_bw_pct = Some(compute_tel.estimated_hbm_bw_pct);
                 rec.cuda_graph_captures = Some(sg.captures);
                 rec.cuda_graph_replays = Some(sg.replays());
+                if let Some(tel) = fp8_tel {
+                    rec.apply_fp8_telemetry(tel);
+                }
                 let _ = mw.append(&rec);
             }
             if is_log_step {
+                if fp8_tel.is_some() || std::env::var_os("COLT_JOB_ID").is_some() {
+                    writeln!(
+                        out,
+                        "{}",
+                        format_colt_metric_line_with_fp8(
+                            "train",
+                            cur_step as usize,
+                            total_steps,
+                            Some(mean_nll as f32),
+                            Some(lr),
+                            best_val_nll,
+                            fp8_tel,
+                        )
+                    )?;
+                }
                 writeln!(
                     out,
                     "  [epoch {}/{} step {cur_step}/{total_steps}] lr={lr:.2e} nll={mean_nll:.4} \

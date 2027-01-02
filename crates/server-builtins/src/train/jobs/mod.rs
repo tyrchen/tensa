@@ -19,10 +19,11 @@ use axum::{
 };
 use tensa_core::Backend;
 use tensa_lm_train::{
-    BaseQuantMode, CausalLmConfig, CausalLmModel, DetectedDatasetKind, LoraTarget, SftJobConfig,
-    SftJobReport, TrainJobEvent, compute_tokenizer_fingerprint, count_jsonl_examples,
-    default_tok_cache_dir, derive_auto_sft_config, detect_dataset_kind, estimate_auto_max_seq_len,
-    load_or_build_tokenized_dataset, load_sft_jsonl_with_template, run_sft_job_dataset,
+    BaseQuantMode, CausalLmConfig, CausalLmModel, DetectedDatasetKind, Fp8TrainConfig, LoraTarget,
+    SftJobConfig, SftJobReport, TrainJobEvent, TrainPrecision, compute_tokenizer_fingerprint,
+    count_jsonl_examples, default_tok_cache_dir, derive_auto_sft_config, detect_dataset_kind,
+    estimate_auto_max_seq_len, load_or_build_tokenized_dataset, load_sft_jsonl_with_template,
+    run_sft_job_dataset,
 };
 use tensa_server::TensaServerState;
 use tokio::sync::broadcast;
@@ -220,11 +221,39 @@ pub(super) async fn start_train_job(
             .max(1)
     };
     let mut plan = derive_auto_sft_config(approx_rows, 0, cfg_peek.hidden_size);
-    if let Some(ref q) = req.quant {
+    let mut resolved_fp8_cfg = Fp8TrainConfig::default();
+    let mut explicit_precision_label: Option<String> = None;
+    if let Some(ref prec_raw) = req.precision
+        && !prec_raw.trim().is_empty()
+    {
+        match TrainPrecision::parse_with_options(prec_raw, 64, req.fp8_amax_history, req.fp8_margin)
+        {
+            Ok(tp) => {
+                plan.quant = tp.base_quant_mode();
+                resolved_fp8_cfg = tp.fp8_config();
+                explicit_precision_label = Some(tp.as_str().to_owned());
+            }
+            Err(e) => return TrainApiError::bad_request(e.to_string()).into_response(),
+        }
+    } else if let Some(ref q) = req.quant {
         match parse_quant_mode(q, 64) {
             Ok(qm) => plan.quant = qm,
             Err(e) => return e.into_response(),
         }
+    }
+    if req.fp8 == Some(true) {
+        resolved_fp8_cfg.enabled = true;
+        if let Some(h) = req.fp8_amax_history {
+            resolved_fp8_cfg.amax_history_len = h;
+        }
+        if let Some(m) = req.fp8_margin {
+            resolved_fp8_cfg.margin = m;
+        }
+        if let Err(e) = resolved_fp8_cfg.validate() {
+            return TrainApiError::bad_request(e.to_string()).into_response();
+        }
+        plan.quant = BaseQuantMode::Bf16;
+        explicit_precision_label = Some("fp8".to_owned());
     }
     if let Some(r) = req.rank {
         if r == 0 || r > 1024 {
@@ -382,7 +411,17 @@ pub(super) async fn start_train_job(
             .into_response();
         }
     };
-    let req_fp8 = req.fp8.unwrap_or(false);
+    if resolved_fp8_cfg.enabled
+        && matches!(
+            unified_full_method,
+            Some(crate::train_flywheel::LocalUnifiedMethod::FullQat { .. })
+        )
+    {
+        return TrainApiError::bad_request(
+            "`precision: \"fp8\"` cannot be combined with `method: \"full_qat\"`".to_owned(),
+        )
+        .into_response();
+    }
     let req_varlen_packing = req.varlen_packing.unwrap_or(true);
 
     let system_prompt = match req.system_prompt {
@@ -399,6 +438,7 @@ pub(super) async fn start_train_job(
     let mut job_cfg = SftJobConfig::from_auto_plan(&plan, out_dir.clone());
     job_cfg.compare_samples = req.compare_samples.unwrap_or(3).min(8);
     job_cfg.seed = req.seed.unwrap_or(42);
+    job_cfg.fp8 = resolved_fp8_cfg;
     if let Some(ref targets_spec) = req.targets
         && !targets_spec.trim().is_empty()
     {
@@ -442,7 +482,7 @@ pub(super) async fn start_train_job(
         );
     }
 
-    let quant_str = if unified_full_method.is_some() {
+    let quant_str = if unified_full_method.is_some() || resolved_fp8_cfg.enabled {
         "bf16".to_owned()
     } else {
         match plan.quant {
@@ -453,6 +493,7 @@ pub(super) async fn start_train_job(
         }
         .to_owned()
     };
+    let precision_str = explicit_precision_label.unwrap_or_else(|| quant_str.clone());
     let effective_rank = if unified_full_method.is_some() {
         0
     } else {
@@ -472,6 +513,8 @@ pub(super) async fn start_train_job(
         model: model_dir.display().to_string(),
         out_dir: out_dir.display().to_string(),
         quant: quant_str,
+        precision: precision_str,
+        fp8_telemetry: None,
         rank: effective_rank,
         epochs: plan.epochs,
         current_epoch: 0,
@@ -617,7 +660,7 @@ pub(super) async fn start_train_job(
                         um,
                         plan.epochs,
                         plan.lr,
-                        req_fp8,
+                        resolved_fp8_cfg,
                         req_varlen_packing,
                         plan.max_seq_len,
                         system_prompt.as_deref(),
@@ -751,6 +794,7 @@ pub(super) async fn start_train_job(
                                             progress,
                                             train_nll,
                                             tok_per_sec,
+                                            fp8,
                                             ..
                                         } => {
                                             if can_update_phase {
@@ -766,6 +810,9 @@ pub(super) async fn start_train_job(
                                             guard.progress = *progress;
                                             guard.train_nll = Some(*train_nll);
                                             guard.tokens_per_sec = Some(*tok_per_sec);
+                                            if fp8.is_some() {
+                                                guard.fp8_telemetry = *fp8;
+                                            }
                                             if *progress > 0.02 && *progress < 1.0 {
                                                 guard.eta_secs = Some(
                                                     (elapsed * (1.0 - *progress) / *progress)
@@ -850,6 +897,9 @@ pub(super) async fn start_train_job(
                                 "stepsCompleted": report.steps_completed,
                             }),
                         );
+                        if report.fp8_telemetry.is_some() {
+                            guard.fp8_telemetry = report.fp8_telemetry;
+                        }
                         guard.report = Some(report);
                     }
                     Err(err) => {

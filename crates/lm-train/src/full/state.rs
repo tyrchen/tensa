@@ -543,6 +543,18 @@ impl<B: Backend> super::CausalFullTrainer<B> {
             .map_or_else(Fp8TrainStats::default, Fp8DelayedState::stats)
     }
 
+    /// Samples live [`crate::Fp8StepTelemetry`] when Delayed-Scaling FP8 is enabled (`None`
+    /// otherwise). Set `sync_amax = false` on hot steps for zero D2H syncs; `true` on audit
+    /// steps.
+    #[must_use]
+    pub fn fp8_telemetry(&self, sync_amax: bool) -> Option<crate::Fp8StepTelemetry> {
+        let st = self.fp8_state.as_ref()?;
+        Some(
+            st.sample_telemetry(self.model.dev.as_ref(), sync_amax)
+                .unwrap_or_else(|_| crate::Fp8StepTelemetry::from_stats(st.stats(), 0, None)),
+        )
+    }
+
     /// Synchronizes host FP8 circuit-breaker flags with device state and returns per-projection
     /// delayed-scaling snapshots (audit/logging path; never called on hot steps).
     ///

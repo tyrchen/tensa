@@ -135,8 +135,8 @@ pub use composable::{
     WeightedDpoLoss, glob_match,
 };
 pub use compute::{
-    ComputeTarget, ResolvedComputePlan, format_colt_metric_line, render_colt_queue_spec,
-    resolve_compute_target,
+    ComputeTarget, ResolvedComputePlan, format_colt_metric_line, format_colt_metric_line_with_fp8,
+    render_colt_queue_spec, resolve_compute_target,
 };
 pub use config::{CausalLmConfig, CausalLmFamily, LayerAttnKind, LayerAttnSpec};
 pub use continuous_batch::{
@@ -175,7 +175,8 @@ pub use eval_harness::{
     export_failed_cases_to_curriculum, load_task_eval_cases_jsonl,
 };
 pub use fp8_delayed::{
-    Fp8DelayedState, Fp8ProjKind, Fp8ProjScaleSnapshot, Fp8TrainConfig, Fp8TrainPath, Fp8TrainStats,
+    Fp8DelayedState, Fp8ProjKind, Fp8ProjScaleSnapshot, Fp8StepTelemetry, Fp8TrainConfig,
+    Fp8TrainPath, Fp8TrainStats, TrainPrecision,
 };
 pub use full::{
     BlockPrecisionMode, BlockQuantStats, CausalFullConfig, CausalFullTrainer, ChunkedDistillConfig,

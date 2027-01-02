@@ -7,6 +7,7 @@ import {
 import type {
   SmartPlanResponse,
   SubmodulePolicy,
+  TrainPrecisionMode,
   TrainPresetInfo,
 } from "../../trainApi";
 import { PreflightProbeCard } from "./PreflightProbeCard";
@@ -46,6 +47,8 @@ export interface WizardModelStepProps {
   setShowOverrides: Dispatch<SetStateAction<boolean>>;
   quantOverride: "" | "q4" | "dynamic_q4" | "q8" | "bf16";
   setQuantOverride: Dispatch<SetStateAction<"" | "q4" | "dynamic_q4" | "q8" | "bf16">>;
+  trainPrecision: TrainPrecisionMode;
+  setTrainPrecision: Dispatch<SetStateAction<TrainPrecisionMode>>;
   epochsOverride: string;
   setEpochsOverride: Dispatch<SetStateAction<string>>;
   rankOverride: string;
@@ -101,6 +104,7 @@ export function WizardModelStep(p: WizardModelStepProps) {
     deployment, setDeployment, useDistill, setUseDistill, teacherModel, setTeacherModel,
     teacherCache, setTeacherCache, localVramGib, setLocalVramGib, computeMode, setComputeMode,
     smartPlan, setSmartPlan, showOverrides, setShowOverrides, quantOverride, setQuantOverride,
+    trainPrecision, setTrainPrecision,
     epochsOverride, setEpochsOverride, rankOverride, setRankOverride, lrOverride, setLrOverride,
     targetsOverride, setTargetsOverride, neftuneAlpha, setNeftuneAlpha,
     initAdapterPath, setInitAdapterPath, wizardTrack, setWizardTrack, asrArch, setAsrArch,
@@ -407,6 +411,71 @@ export function WizardModelStep(p: WizardModelStepProps) {
                 className="rounded-xl border border-black/10 bg-[#FAF9F5] px-3 py-1.5 font-mono text-xs text-[#141413] outline-none focus:border-[#D97757] dark:border-white/12 dark:bg-[#141413] dark:text-[#F4F3EE]"
               />
             </label>
+
+            {/* First-Class Training Precision Selector (BF16 / FP8 Delayed-Scaling / Q4 QLoRA) */}
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between text-xs">
+                <span className="font-medium text-[#6B6A64] dark:text-[#9E9C94]">
+                  Training Precision
+                </span>
+                <span className="font-mono text-[10px] text-[#7D7B74]">
+                  {trainPrecision === "fp8"
+                    ? "E4M3 fwd · E5M2 bwd · first/last BF16 guard"
+                    : trainPrecision === "bf16"
+                      ? "Full BF16 base + LoRA"
+                      : "4-bit zero-materialization QLoRA"}
+                </span>
+              </div>
+              <div
+                role="radiogroup"
+                aria-label="Training Precision"
+                className="grid grid-cols-1 gap-1.5 sm:grid-cols-3"
+              >
+                {(
+                  [
+                    {
+                      id: "bf16" as const,
+                      label: "BF16 LoRA",
+                      hint: "Exact BF16 base weights",
+                    },
+                    {
+                      id: "fp8" as const,
+                      label: "FP8 Delayed-Scaling",
+                      hint: "SM89+ Tensor Core / Emulated parity",
+                    },
+                    {
+                      id: "q4" as const,
+                      label: "Q4 QLoRA",
+                      hint: "Lowest single-GPU VRAM",
+                    },
+                  ] as const
+                ).map((opt) => {
+                  const active = trainPrecision === opt.id;
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      role="radio"
+                      aria-checked={active}
+                      onClick={() => {
+                        setTrainPrecision(opt.id);
+                        setQuantOverride(opt.id === "q4" ? "q4" : "bf16");
+                      }}
+                      className={`rounded-xl border px-2.5 py-2 text-left transition ${
+                        active
+                          ? "border-[#D97757] bg-[#FFF8F5] ring-1 ring-[#D97757]/40 dark:bg-[#241B17]"
+                          : "border-black/10 bg-[#FAF9F5] hover:border-black/25 dark:border-white/10 dark:bg-[#141413]"
+                      }`}
+                    >
+                      <div className="text-[11px] font-semibold text-[#141413] dark:text-[#F4F3EE]">
+                        {opt.label}
+                      </div>
+                      <div className="text-[10px] text-[#7D7B74]">{opt.hint}</div>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
 
             <SmartPlanBanner
               datasetKind={advisorDatasetKind}

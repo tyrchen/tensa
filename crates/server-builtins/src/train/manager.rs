@@ -12,6 +12,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, mpsc, oneshot};
 
 use super::{
     artifacts::ArtifactRegistryState,
+    flywheel_runs::FlywheelRunStore,
     session_actor::TrainCommand,
     sweep::SweepStore,
     types::{TrainApiError, TrainEvent, TrainJobInfo, TrainManagerConfig},
@@ -41,6 +42,7 @@ pub struct TrainSessionManager {
     pub(super) artifact_registry: Arc<ArtifactRegistryState>,
     pub(super) workbench: Arc<WorkbenchState>,
     pub(super) sweeps: Arc<SweepStore>,
+    pub(super) flywheel_runs: Arc<FlywheelRunStore>,
     pub(super) script_slots: Arc<Semaphore>,
     /// Atomic capacity semaphore acquired *before* loading weights onto GPU, preventing concurrent
     /// `POST /v1/train/sessions` or `POST /v1/train/jobs` races from oversubscribing GPU VRAM.
@@ -58,6 +60,9 @@ impl TrainSessionManager {
     #[must_use]
     pub fn new(config: TrainManagerConfig) -> Self {
         let cap = config.max_sessions.max(1);
+        let flywheel_runs = Arc::new(FlywheelRunStore::open(
+            config.allowed_output_root.as_deref(),
+        ));
         Self {
             config: Arc::new(config),
             sessions: Arc::new(DashMap::new()),
@@ -67,6 +72,7 @@ impl TrainSessionManager {
             artifact_registry: Arc::new(ArtifactRegistryState::default()),
             workbench: Arc::new(WorkbenchState::default()),
             sweeps: Arc::new(SweepStore::default()),
+            flywheel_runs,
             script_slots: Arc::new(Semaphore::new(2)),
             session_slots: Arc::new(Semaphore::new(cap)),
         }
@@ -96,6 +102,12 @@ impl TrainSessionManager {
         Arc::clone(&self.worker_queue)
     }
 
+    /// Returns the SQLite-backed closed-loop flywheel run orchestrator store.
+    #[must_use]
+    pub(crate) fn flywheel_runs(&self) -> Arc<FlywheelRunStore> {
+        Arc::clone(&self.flywheel_runs)
+    }
+
     /// Returns the active security & concurrency configuration for training endpoints.
     #[must_use]
     pub fn config(&self) -> &TrainManagerConfig {
@@ -109,6 +121,7 @@ impl TrainSessionManager {
 
     /// Closes all active training sessions and cancels any running jobs cleanly.
     pub async fn shutdown_all(&self) {
+        self.flywheel_runs.shutdown_all();
         if let Ok(mut g) = self.mounted.write() {
             *g = None;
         }

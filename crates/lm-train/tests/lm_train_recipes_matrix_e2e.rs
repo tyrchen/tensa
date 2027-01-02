@@ -319,6 +319,7 @@ fn t04_recipe_config_json_roundtrip_and_quant_algo_matrix() {
             checkpoint_dir: Some(PathBuf::from("./ckpt")),
             resume: Some(PathBuf::from("./resume")),
             sweep: None,
+            precision: None,
             fp8: false,
             fp8_config: None,
         };
@@ -1241,6 +1242,7 @@ fn minimal_job_cfg(out_dir: PathBuf, epochs: usize, batch_size: usize) -> SftJob
         neftune_alpha: 0.0,
         eval_every_steps: 0,
         save_every_steps: 0,
+        fp8: tensa_lm_train::Fp8TrainConfig::default(),
     }
 }
 

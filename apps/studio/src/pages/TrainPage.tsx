@@ -19,6 +19,7 @@ import { ArtifactRegistryPanel } from "../components/train/ArtifactRegistryPanel
 import { CartridgeRouterWorkbench } from "../components/train/CartridgeRouterWorkbench";
 import { ClosedLoopFlywheelPanel } from "../components/train/ClosedLoopFlywheelPanel";
 import { EvalArenaPanel } from "../components/train/EvalArenaPanel";
+import { FlywheelLoopTracker } from "../components/train/FlywheelLoopTracker";
 import { FlywheelPanel } from "../components/train/FlywheelPanel";
 import { HardwareTelemetryPanel } from "../components/train/HardwareTelemetryPanel";
 import { ScriptWorkbenchPanel } from "../components/train/ScriptWorkbenchPanel";
@@ -599,6 +600,12 @@ export function TrainPage({
 
         {viewMode === "wizard" && (
           <div className="w-full min-w-0 space-y-5">
+            <FlywheelLoopTracker
+              onNotice={setNotice}
+              onError={setError}
+              onOpenChat={onOpenChat}
+              onModelActivity={onModelActivity}
+            />
             <QuickTrainWizard
               onNotice={setNotice}
               onError={setError}

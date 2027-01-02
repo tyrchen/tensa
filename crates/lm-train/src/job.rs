@@ -27,13 +27,15 @@ use std::{
 use serde::{Deserialize, Serialize};
 use tensa_ops::{CCE_IGNORE_INDEX, TrainBackend};
 
+pub use crate::plan::{AutoSftPlan, derive_auto_sft_config};
 use crate::{
     checkpoint::run_with_oom_backoff,
     checkpointing::CheckpointingMode,
     data::{CausalExample, pack_indices_by_token_budget},
     error::{LmTrainError, Result},
+    fp8_delayed::{Fp8StepTelemetry, Fp8TrainConfig},
     lora::{CausalLoraConfig, CausalLoraTrainer, LoraTarget, SplitMix64},
-    model::{BaseQuantMode, CausalLmModel},
+    model::CausalLmModel,
     sampler::{CausalSampler, SamplingParams},
     step_graph::bucket_token_len,
     telemetry::{
@@ -42,124 +44,6 @@ use crate::{
     },
     tok_cache::SftDataset,
 };
-
-const GIB: usize = 1024 * 1024 * 1024;
-
-/// Single-GPU auto-derived training hyperparameters produced by [`derive_auto_sft_config`].
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AutoSftPlan {
-    /// Recommended base model preset when the user did not specify `--model`.
-    pub recommended_model: String,
-    /// Recommended quantization mode (`bf16` / `q8` / `q4`).
-    pub quant: BaseQuantMode,
-    /// LoRA rank `r`.
-    pub rank: usize,
-    /// LoRA scaling `alpha`.
-    pub alpha: f32,
-    /// LoRA+ B-matrix LR multiplier.
-    pub lora_plus: f32,
-    /// Use 8-bit block-quantized AdamW.
-    pub optim_8bit: bool,
-    /// Peak learning rate.
-    pub lr: f32,
-    /// Number of training epochs.
-    pub epochs: usize,
-    /// Effective mini-batch size.
-    pub batch_size: usize,
-    /// Maximum sequences per packed micro-batch.
-    pub micro_batch: usize,
-    /// Token-budget packing cap (`0` disables token packing).
-    pub pack_tokens: usize,
-    /// Maximum sequence length in tokens.
-    pub max_seq_len: usize,
-    /// Held-out validation split ratio (`0.0..0.5`).
-    pub val_ratio: f32,
-    /// Stop early after this many consecutive non-improving validation evaluations (`0` disables).
-    pub early_stop_patience: usize,
-    /// Optional intra-epoch validation interval in optimizer steps (`0` = end-of-epoch only; auto
-    /// defaults to `200` on large datasets with `>= 400` steps/epoch).
-    #[serde(default)]
-    pub eval_every_steps: usize,
-    /// Human-readable explanation of why these settings were chosen.
-    pub rationale: String,
-}
-
-/// Derives sensible single-GPU SFT defaults from dataset size, available VRAM budget (in bytes,
-/// `0` when unknown), and model hidden size (`0` when model is not yet loaded).
-#[must_use]
-#[allow(clippy::cast_precision_loss)]
-pub fn derive_auto_sft_config(
-    num_examples: usize,
-    vram_budget_bytes: usize,
-    hidden_size: usize,
-) -> AutoSftPlan {
-    let budget = if vram_budget_bytes == 0 {
-        16 * GIB
-    } else {
-        vram_budget_bytes
-    };
-    let recommended_model = if budget >= 12 * GIB {
-        "qwen3-1.7b".to_owned()
-    } else {
-        "qwen3-0.6b".to_owned()
-    };
-
-    // Tiny models (< 1B, hidden_size <= 1024) on >= 16 GiB fit easily in full BF16; larger models
-    // default to zero-materialization Q4 QLoRA + 8-bit AdamW.
-    let quant = if hidden_size > 0 && hidden_size <= 1024 && budget >= 16 * GIB {
-        BaseQuantMode::Bf16
-    } else {
-        BaseQuantMode::Q4 { group_size: 64 }
-    };
-
-    let (rank, epochs, lr) = if num_examples <= 60 {
-        (8, 5, 3.0e-4_f32)
-    } else if num_examples <= 500 {
-        (16, 3, 3.0e-4_f32)
-    } else {
-        (32, 2, 2.0e-4_f32)
-    };
-    let alpha = (rank * 2) as f32;
-    let pack_tokens = if budget >= 20 * GIB { 2048 } else { 1024 };
-    let batch_size = if num_examples < 16 { 2 } else { 4 };
-    let micro_batch = batch_size.min(4);
-    let val_ratio = if num_examples >= 5 { 0.1 } else { 0.0 };
-    let early_stop_patience = 2;
-    let steps_per_epoch = num_examples.div_ceil(batch_size.max(1));
-    let eval_every_steps = if steps_per_epoch >= 400 { 200 } else { 0 };
-
-    let rationale = format!(
-        "auto-tuned for {num_examples} examples on {:.1} GiB single-GPU budget: quant={quant:?}, \
-         r={rank}, epochs={epochs}, lr={lr:.1e}, pack_tokens={pack_tokens}, val_split={:.0}%{}",
-        budget as f64 / GIB as f64,
-        val_ratio * 100.0,
-        if eval_every_steps > 0 {
-            format!(", eval_every={eval_every_steps} steps")
-        } else {
-            String::new()
-        }
-    );
-
-    AutoSftPlan {
-        recommended_model,
-        quant,
-        rank,
-        alpha,
-        lora_plus: 4.0,
-        optim_8bit: true,
-        lr,
-        epochs,
-        batch_size,
-        micro_batch,
-        pack_tokens,
-        max_seq_len: 512,
-        val_ratio,
-        early_stop_patience,
-        eval_every_steps,
-        rationale,
-    }
-}
 
 fn default_targets_spec() -> String {
     "all".to_owned()
@@ -235,6 +119,9 @@ pub struct SftJobConfig {
     /// Enable whole-step CUDA Graph capture/replay on static-bucket CUDA runs (default `true`).
     #[serde(default = "default_cuda_graph_true")]
     pub cuda_graph: bool,
+    /// Optional Delayed-Scaling FP8 Tensor Core configuration (disabled by default for BF16/Q4).
+    #[serde(default)]
+    pub fp8: Fp8TrainConfig,
 }
 
 impl SftJobConfig {
@@ -267,6 +154,7 @@ impl SftJobConfig {
             save_every_steps: 0,
             checkpointing: CheckpointingMode::Auto,
             cuda_graph: true,
+            fp8: Fp8TrainConfig::default(),
         }
     }
 }
@@ -324,6 +212,9 @@ pub enum TrainJobEvent {
         grad_norm: f64,
         /// Instantaneous token throughput (`tok/s`).
         tok_per_sec: f64,
+        /// Optional live Delayed-Scaling FP8 telemetry snapshot when FP8 is enabled.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fp8: Option<Fp8StepTelemetry>,
     },
     /// Held-out validation checkpoint evaluation (mid-epoch or end-of-epoch).
     Eval {
@@ -398,6 +289,9 @@ pub struct SftJobReport {
     pub elapsed_secs: f64,
     /// Before vs After held-out comparisons.
     pub comparisons: Vec<BeforeAfterSample>,
+    /// Final Delayed-Scaling FP8 telemetry snapshot when FP8 was active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fp8_telemetry: Option<Fp8StepTelemetry>,
 }
 
 /// Deterministically splits `0..total` into `(train_indices, val_indices)` without copying any
@@ -568,6 +462,7 @@ where
         neftune_noise_alpha: cfg.neftune_alpha,
         checkpointing: cfg.checkpointing,
         cuda_graph: cfg.cuda_graph,
+        fp8: cfg.fp8,
         ..Default::default()
     };
     let mut trainer = CausalLoraTrainer::new(Arc::clone(&model), lora_cfg)?;
@@ -780,6 +675,9 @@ where
             let tok_per_sec = (total_toks as f64) / step_secs;
             #[allow(clippy::cast_precision_loss)]
             let progress = ((opt.step as f64) / (total_steps.max(1) as f64)).clamp(0.0, 1.0);
+            let sync_fp8 =
+                opt.step == 1 || opt.step.is_multiple_of(5) || opt.step as usize == total_steps;
+            let fp8_tel = trainer.fp8_telemetry(sync_fp8);
 
             if let Some(ref mw) = metrics_writer {
                 let seg_lens: Vec<usize> =
@@ -806,6 +704,9 @@ where
                 rec.estimated_hbm_bw_pct = Some(compute_tel.estimated_hbm_bw_pct);
                 rec.cuda_graph_captures = Some(sg.captures);
                 rec.cuda_graph_replays = Some(sg.replays());
+                if let Some(tel) = fp8_tel {
+                    rec.apply_fp8_telemetry(tel);
+                }
                 let _ = mw.append(&rec);
             }
 
@@ -819,6 +720,7 @@ where
                 train_nll: mean_nll,
                 grad_norm: f64::from(opt.grad_norm),
                 tok_per_sec,
+                fp8: fp8_tel,
             });
 
             if cfg.eval_every_steps > 0
@@ -969,6 +871,7 @@ where
     }
 
     let elapsed_secs = t0.elapsed().as_secs_f64();
+    let fp8_telemetry = trainer.fp8_telemetry(true);
     let report = SftJobReport {
         model_type: model.config().model_type.clone(),
         out_dir: cfg.out_dir.display().to_string(),
@@ -984,6 +887,7 @@ where
         best_val_nll,
         elapsed_secs,
         comparisons: comparisons.clone(),
+        fp8_telemetry,
     };
 
     // Persist human- & UI-readable eval report + HuggingFace Model Card (`README.md`) +
@@ -1060,12 +964,16 @@ mod tests {
 
     #[test]
     fn test_should_derive_sensible_single_gpu_auto_sft_configs() {
+        const GIB: usize = 1024 * 1024 * 1024;
         let small = derive_auto_sft_config(30, 8 * GIB, 1024);
         assert_eq!(small.recommended_model, "qwen3-0.6b");
         assert_eq!(small.rank, 8);
         assert_eq!(small.epochs, 5);
         assert!(small.optim_8bit);
-        assert!(matches!(small.quant, BaseQuantMode::Q4 { .. }));
+        assert!(matches!(
+            small.quant,
+            crate::model::BaseQuantMode::Q4 { .. }
+        ));
 
         let medium = derive_auto_sft_config(200, 24 * GIB, 2048);
         assert_eq!(medium.recommended_model, "qwen3-1.7b");
@@ -1074,7 +982,7 @@ mod tests {
         assert_eq!(medium.pack_tokens, 2048);
 
         let bf16_tiny = derive_auto_sft_config(100, 24 * GIB, 1024);
-        assert_eq!(bf16_tiny.quant, BaseQuantMode::Bf16);
+        assert_eq!(bf16_tiny.quant, crate::model::BaseQuantMode::Bf16);
         assert_eq!(bf16_tiny.eval_every_steps, 0);
 
         let large = derive_auto_sft_config(10_000, 24 * GIB, 2048);

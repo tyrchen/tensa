@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     decision::{ComputeAdvice, SmartTrainRecommendation},
     error::{LmTrainError, Result},
+    fp8_delayed::Fp8StepTelemetry,
 };
 
 /// Single-GPU execution target for `tensa train --compute <TARGET>`.
@@ -248,6 +249,21 @@ pub fn format_colt_metric_line(
     lr: Option<f32>,
     eval_nll: Option<f64>,
 ) -> String {
+    format_colt_metric_line_with_fp8(phase, step, total_steps, loss, lr, eval_nll, None)
+}
+
+/// Formats a single-line CTTP v1 `@@colt-metric` JSON progress event with optional live FP8
+/// telemetry (`fp8_gemms`, `fp8_emulated_gemms`, `fp8_overflow_count`, `fp8_amax_max`).
+#[must_use]
+pub fn format_colt_metric_line_with_fp8(
+    phase: &str,
+    step: usize,
+    total_steps: usize,
+    loss: Option<f32>,
+    lr: Option<f32>,
+    eval_nll: Option<f64>,
+    fp8: Option<Fp8StepTelemetry>,
+) -> String {
     let mut obj = serde_json::Map::new();
     obj.insert("phase".to_owned(), serde_json::json!(phase));
     obj.insert("step".to_owned(), serde_json::json!(step));
@@ -266,6 +282,26 @@ pub fn format_colt_metric_line(
         && ev.is_finite()
     {
         obj.insert("eval_nll".to_owned(), serde_json::json!(ev));
+    }
+    if let Some(fp8_tel) = fp8 {
+        obj.insert(
+            "fp8_path".to_owned(),
+            serde_json::json!(fp8_tel.active_path),
+        );
+        obj.insert("fp8_gemms".to_owned(), serde_json::json!(fp8_tel.fp8_gemms));
+        obj.insert(
+            "fp8_emulated_gemms".to_owned(),
+            serde_json::json!(fp8_tel.fp8_emulated_gemms),
+        );
+        obj.insert(
+            "fp8_overflow_count".to_owned(),
+            serde_json::json!(fp8_tel.fp8_overflow_count),
+        );
+        if let Some(amax) = fp8_tel.fp8_amax_max
+            && amax.is_finite()
+        {
+            obj.insert("fp8_amax_max".to_owned(), serde_json::json!(amax));
+        }
     }
     let json = serde_json::Value::Object(obj).to_string();
     format!("@@colt-metric {json}")

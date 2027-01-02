@@ -584,6 +584,122 @@ pub fn estimate_training_plan(
     })
 }
 
+/// Single-GPU auto-derived training hyperparameters produced by [`derive_auto_sft_config`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutoSftPlan {
+    /// Recommended base model preset when the user did not specify `--model`.
+    pub recommended_model: String,
+    /// Recommended quantization mode (`bf16` / `q8` / `q4`).
+    pub quant: BaseQuantMode,
+    /// LoRA rank `r`.
+    pub rank: usize,
+    /// LoRA scaling `alpha`.
+    pub alpha: f32,
+    /// LoRA+ B-matrix LR multiplier.
+    pub lora_plus: f32,
+    /// Use 8-bit block-quantized AdamW.
+    pub optim_8bit: bool,
+    /// Peak learning rate.
+    pub lr: f32,
+    /// Number of training epochs.
+    pub epochs: usize,
+    /// Effective mini-batch size.
+    pub batch_size: usize,
+    /// Maximum sequences per packed micro-batch.
+    pub micro_batch: usize,
+    /// Token-budget packing cap (`0` disables token packing).
+    pub pack_tokens: usize,
+    /// Maximum sequence length in tokens.
+    pub max_seq_len: usize,
+    /// Held-out validation split ratio (`0.0..0.5`).
+    pub val_ratio: f32,
+    /// Stop early after this many consecutive non-improving validation evaluations (`0` disables).
+    pub early_stop_patience: usize,
+    /// Optional intra-epoch validation interval in optimizer steps (`0` = end-of-epoch only; auto
+    /// defaults to `200` on large datasets with `>= 400` steps/epoch).
+    #[serde(default)]
+    pub eval_every_steps: usize,
+    /// Human-readable explanation of why these settings were chosen.
+    pub rationale: String,
+}
+
+/// Derives sensible single-GPU SFT defaults from dataset size, available VRAM budget (in bytes,
+/// `0` when unknown), and model hidden size (`0` when model is not yet loaded).
+#[must_use]
+#[allow(clippy::cast_precision_loss)]
+pub fn derive_auto_sft_config(
+    num_examples: usize,
+    vram_budget_bytes: usize,
+    hidden_size: usize,
+) -> AutoSftPlan {
+    let budget = if vram_budget_bytes == 0 {
+        16 * GIB
+    } else {
+        vram_budget_bytes
+    };
+    let recommended_model = if budget >= 12 * GIB {
+        "qwen3-1.7b".to_owned()
+    } else {
+        "qwen3-0.6b".to_owned()
+    };
+
+    // Tiny models (< 1B, hidden_size <= 1024) on >= 16 GiB fit easily in full BF16; larger models
+    // default to zero-materialization Q4 QLoRA + 8-bit AdamW.
+    let quant = if hidden_size > 0 && hidden_size <= 1024 && budget >= 16 * GIB {
+        BaseQuantMode::Bf16
+    } else {
+        BaseQuantMode::Q4 { group_size: 64 }
+    };
+
+    let (rank, epochs, lr) = if num_examples <= 60 {
+        (8, 5, 3.0e-4_f32)
+    } else if num_examples <= 500 {
+        (16, 3, 3.0e-4_f32)
+    } else {
+        (32, 2, 2.0e-4_f32)
+    };
+    let alpha = (rank * 2) as f32;
+    let pack_tokens = if budget >= 20 * GIB { 2048 } else { 1024 };
+    let batch_size = if num_examples < 16 { 2 } else { 4 };
+    let micro_batch = batch_size.min(4);
+    let val_ratio = if num_examples >= 5 { 0.1 } else { 0.0 };
+    let early_stop_patience = 2;
+    let steps_per_epoch = num_examples.div_ceil(batch_size.max(1));
+    let eval_every_steps = if steps_per_epoch >= 400 { 200 } else { 0 };
+
+    let rationale = format!(
+        "auto-tuned for {num_examples} examples on {:.1} GiB single-GPU budget: quant={quant:?}, \
+         r={rank}, epochs={epochs}, lr={lr:.1e}, pack_tokens={pack_tokens}, val_split={:.0}%{}",
+        budget as f64 / GIB as f64,
+        val_ratio * 100.0,
+        if eval_every_steps > 0 {
+            format!(", eval_every={eval_every_steps} steps")
+        } else {
+            String::new()
+        }
+    );
+
+    AutoSftPlan {
+        recommended_model,
+        quant,
+        rank,
+        alpha,
+        lora_plus: 4.0,
+        optim_8bit: true,
+        lr,
+        epochs,
+        batch_size,
+        micro_batch,
+        pack_tokens,
+        max_seq_len: 512,
+        val_ratio,
+        early_stop_patience,
+        eval_every_steps,
+        rationale,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

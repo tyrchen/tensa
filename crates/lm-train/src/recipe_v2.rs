@@ -659,13 +659,26 @@ impl TryFrom<TrainRecipeConfig> for TrainRecipeV2 {
         };
         let fp8_cfg = v1.resolved_fp8_config()?;
         let has_fp8_cfg = v1.fp8_config.is_some();
+        let effective_quant = if fp8_cfg.enabled {
+            "bf16".to_owned()
+        } else if let Some(ref prec) = v1.precision {
+            let parsed = crate::fp8_delayed::TrainPrecision::parse_with_options(
+                prec,
+                v1.group_size,
+                None,
+                None,
+            )?;
+            parsed.as_str().to_owned()
+        } else {
+            v1.quant
+        };
         let recipe = Self {
             schema_version: TRAIN_RECIPE_SCHEMA_VERSION,
             method,
             model: ModelSpecV2 {
                 path: v1.model.unwrap_or_else(|| "auto".to_owned()),
                 family: "auto".to_owned(),
-                quant: v1.quant,
+                quant: effective_quant,
                 group_size: v1.group_size,
                 rank: v1.rank,
                 alpha: v1.alpha,
