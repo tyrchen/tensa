@@ -254,16 +254,7 @@ impl tensa_runtime::ModelLoader for Qwen3EmbedLoader {
             .token_to_id("<|endoftext|>")
             .or_else(|| tokenizer.token_to_id("<|im_end|>"));
 
-        #[cfg(all(target_os = "macos", not(feature = "cuda")))]
-        let causal = tensa_qwen3::CausalQwen3::load_with_metal_context(
-            Arc::clone(&self.backend),
-            &self.model_dir,
-            self.max_kv_slots,
-        )
-        .map_err(|e| load_err(e.to_string()))?;
-
-        #[cfg(feature = "cuda")]
-        let causal = tensa_qwen3::CausalQwen3::load_with_cuda_context(
+        let causal = tensa_qwen3::CausalQwen3::load_from_dir(
             Arc::clone(&self.backend),
             &self.model_dir,
             self.max_kv_slots,

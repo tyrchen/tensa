@@ -11,10 +11,9 @@ use std::{
 use half::bf16;
 use tensa_core::Backend;
 use tensa_model_kit::{
-    ModelKitError,
+    BlueprintDecoderModel, BlueprintSession, ModelKitError, SamplerConfig,
     diffusion::{ConditioningEmbeddings, InProcessConditioner},
 };
-use tensa_qwen3::CausalQwen3;
 use tokenizers::Tokenizer;
 
 use crate::error::{Result, ZImageError};
@@ -23,13 +22,13 @@ use crate::error::{Result, ZImageError};
 const DEFAULT_FALLBACK_TOKEN_ID: u32 = 151_643;
 
 /// In-process `Qwen3` text encoder implementing [`InProcessConditioner<B>`] on top of
-/// [`tensa_qwen3::CausalQwen3<B>`].
+/// [`BlueprintDecoderModel<B>`].
 ///
-/// Extracts post-final-norm hidden states via [`CausalQwen3::forward_hidden_f32`] and uploads
+/// Extracts post-final-norm hidden states via [`BlueprintSession::prefill_hidden_f32`] and uploads
 /// BF16 embeddings directly to `B` with zero Python runtime or external API dependency.
 pub struct Qwen3TextConditioner<B: Backend> {
     dev: Arc<B>,
-    model: Mutex<CausalQwen3<B>>,
+    session: Mutex<BlueprintSession<B>>,
     tokenizer: Tokenizer,
     max_seq_len: usize,
     cap_feat_dim: usize,
@@ -47,15 +46,16 @@ impl<B: Backend> fmt::Debug for Qwen3TextConditioner<B> {
 }
 
 impl<B: Backend> Qwen3TextConditioner<B> {
-    /// Wraps a loaded [`CausalQwen3<B>`] model and Hugging Face `tokenizer.json` into an
+    /// Wraps a loaded [`BlueprintDecoderModel<B>`] and Hugging Face `tokenizer.json` into an
     /// in-process Z-Image prompt conditioner.
     ///
     /// # Errors
     ///
-    /// Returns [`ZImageError::InvalidConfig`] if `max_seq_len == 0` or `cap_feat_dim == 0`.
+    /// Returns [`ZImageError::InvalidConfig`] if `max_seq_len == 0` or `cap_feat_dim == 0`, or
+    /// [`ZImageError::ModelKit`] if session allocation fails.
     pub fn new(
         dev: Arc<B>,
-        model: CausalQwen3<B>,
+        model: Arc<BlueprintDecoderModel<B>>,
         tokenizer: Tokenizer,
         max_seq_len: usize,
         cap_feat_dim: usize,
@@ -65,13 +65,14 @@ impl<B: Backend> Qwen3TextConditioner<B> {
                 "max_seq_len and cap_feat_dim must be > 0".to_owned(),
             ));
         }
+        let session = model.new_session(max_seq_len, SamplerConfig::greedy())?;
         let fallback_token_id = tokenizer
             .token_to_id("<|endoftext|>")
             .or_else(|| tokenizer.token_to_id("<|im_end|>"))
             .unwrap_or(DEFAULT_FALLBACK_TOKEN_ID);
         Ok(Self {
             dev,
-            model: Mutex::new(model),
+            session: Mutex::new(session),
             tokenizer,
             max_seq_len,
             cap_feat_dim,
@@ -86,7 +87,7 @@ impl<B: Backend> Qwen3TextConditioner<B> {
     /// Returns [`ZImageError::Tokenizer`] if `tokenizer_path` cannot be loaded.
     pub fn from_tokenizer_file(
         dev: Arc<B>,
-        model: CausalQwen3<B>,
+        model: Arc<BlueprintDecoderModel<B>>,
         tokenizer_path: &Path,
         max_seq_len: usize,
         cap_feat_dim: usize,
@@ -96,7 +97,7 @@ impl<B: Backend> Qwen3TextConditioner<B> {
         Self::new(dev, model, tokenizer, max_seq_len, cap_feat_dim)
     }
 
-    /// Maximum prompt sequence length enforced before running `CausalQwen3`.
+    /// Maximum prompt sequence length enforced before running the text encoder.
     #[must_use]
     pub const fn max_seq_len(&self) -> usize {
         self.max_seq_len
@@ -125,12 +126,10 @@ impl<B: Backend> InProcessConditioner<B> for Qwen3TextConditioner<B> {
         let seq_len = ids.len();
 
         let hidden_f32 = {
-            let mut guard = self.model.lock().map_err(|_| {
+            let mut guard = self.session.lock().map_err(|_| {
                 ModelKitError::InvalidInput("Qwen3TextConditioner mutex poisoned".to_owned())
             })?;
-            guard
-                .forward_hidden_f32(&ids, 0)
-                .map_err(|e| ModelKitError::InvalidInput(format!("Qwen3 forward failed: {e}")))?
+            guard.prefill_hidden_f32(&ids)?
         };
 
         let expected = seq_len.checked_mul(self.cap_feat_dim).ok_or_else(|| {

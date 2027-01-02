@@ -8792,6 +8792,7 @@ dependencies = [
  "tensa-core",
  "tensa-cuda",
  "tensa-metal",
+ "tensa-model-kit",
  "tensa-ops",
  "thiserror 2.0.21",
 ]
@@ -8808,6 +8809,7 @@ dependencies = [
  "tensa-core",
  "tensa-cuda",
  "tensa-metal",
+ "tensa-model-kit",
  "tensa-ops",
  "tensa-qwen3",
  "thiserror 2.0.21",
@@ -9181,7 +9183,6 @@ dependencies = [
  "tensa-metal",
  "tensa-model-kit",
  "tensa-ops",
- "tensa-qwen3",
  "thiserror 2.0.21",
  "tokenizers 0.23.2",
  "tracing",

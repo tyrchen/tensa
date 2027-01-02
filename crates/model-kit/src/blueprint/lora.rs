@@ -2,13 +2,16 @@
 //! [`super::BlueprintDecoderModel<B>`] and [`super::BlueprintSession<B>`].
 #![forbid(unsafe_code)]
 
-use std::fmt;
+use std::{fmt, path::Path};
 
-use tensa_core::Backend;
+use tensa_core::{Backend, SafetensorsRepo};
 use tensa_ops::RuntimeLoraOverlay;
 
 use super::weights::{BlueprintWeights, ChannelWeights};
-use crate::error::{ModelKitError, Result};
+use crate::{
+    error::{ModelKitError, Result},
+    weight_loader::read_bf16_bytes,
+};
 
 /// Target linear projection within a decoder transformer layer for [`BlueprintLoraOverlay<B>`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -116,6 +119,77 @@ impl<B: Backend> BlueprintLoraOverlay<B> {
             max_rank: 0,
             memory_bytes: 0,
         }
+    }
+
+    /// Loads a PEFT / MLX `.safetensors` LoRA adapter file into a [`BlueprintLoraOverlay<B>`]
+    /// with scaling factor `scale` (`alpha / rank`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModelKitError`] on I/O, shape mismatch, or if zero layers match `0..num_layers`.
+    pub fn load_safetensors(dev: &B, path: &Path, num_layers: usize, scale: f32) -> Result<Self> {
+        const TARGETS: [(&str, BlueprintLoraTarget); 7] = [
+            ("self_attn.q_proj", BlueprintLoraTarget::QProj),
+            ("self_attn.k_proj", BlueprintLoraTarget::KProj),
+            ("self_attn.v_proj", BlueprintLoraTarget::VProj),
+            ("self_attn.o_proj", BlueprintLoraTarget::OProj),
+            ("mlp.gate_proj", BlueprintLoraTarget::GateProj),
+            ("mlp.up_proj", BlueprintLoraTarget::UpProj),
+            ("mlp.down_proj", BlueprintLoraTarget::DownProj),
+        ];
+        let find = |repo: &SafetensorsRepo, layer: usize, proj: &str, ab: &str| {
+            [
+                format!("model.layers.{layer}.{proj}.lora_{ab}"),
+                format!("model.layers.{layer}.{proj}.lora_{ab}.weight"),
+                format!("base_model.model.model.layers.{layer}.{proj}.lora_{ab}.weight"),
+                format!("base_model.model.model.layers.{layer}.{proj}.lora_{ab}"),
+            ]
+            .into_iter()
+            .find(|k| repo.contains(k))
+        };
+        let repo = SafetensorsRepo::open_file(path)?;
+        let mut overlay = Self::new(num_layers);
+        let mut loaded = false;
+        for idx in 0..num_layers {
+            for (proj, target) in TARGETS {
+                let (Some(ak), Some(bk)) =
+                    (find(&repo, idx, proj, "A"), find(&repo, idx, proj, "B"))
+                else {
+                    continue;
+                };
+                let a_sh = &repo
+                    .meta(&ak)
+                    .ok_or_else(|| ModelKitError::MissingTensor { name: ak.clone() })?
+                    .shape;
+                let b_sh = &repo
+                    .meta(&bk)
+                    .ok_or_else(|| ModelKitError::MissingTensor { name: bk.clone() })?
+                    .shape;
+                if a_sh.len() != 2 || b_sh.len() != 2 || a_sh[0] != b_sh[1] {
+                    return Err(ModelKitError::InvalidInput(format!(
+                        "invalid LoRA shapes for layer {idx} `{proj}`: A={a_sh:?}, B={b_sh:?}"
+                    )));
+                }
+                let (rank, in_dim, out_dim) = (a_sh[0], a_sh[1], b_sh[0]);
+                if rank == 0 {
+                    continue;
+                }
+                let a_bytes = read_bf16_bytes(&repo, &ak, rank.saturating_mul(in_dim))?;
+                let b_bytes = read_bf16_bytes(&repo, &bk, out_dim.saturating_mul(rank))?;
+                let pair = RuntimeLoraOverlay::from_bf16_bytes(
+                    dev, &a_bytes, &b_bytes, out_dim, in_dim, rank, scale,
+                )?;
+                overlay.insert(idx, target, pair)?;
+                loaded = true;
+            }
+        }
+        if !loaded {
+            return Err(ModelKitError::InvalidInput(format!(
+                "LoRA adapter at {} matched 0 layers (expected 0..{num_layers})",
+                path.display()
+            )));
+        }
+        Ok(overlay)
     }
 
     /// Inserts or replaces the [`RuntimeLoraOverlay<B>`] for `(layer_idx, target)`.

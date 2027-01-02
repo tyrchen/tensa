@@ -412,16 +412,7 @@ impl ModelLoader for Qwen3RerankLoader {
         let yes_token_id = resolve_single_token_id(&tokenizer, "yes").map_err(load_err)?;
         let no_token_id = resolve_single_token_id(&tokenizer, "no").map_err(load_err)?;
 
-        #[cfg(all(target_os = "macos", not(feature = "cuda")))]
-        let causal = CausalQwen3::load_with_metal_context(
-            Arc::clone(&self.backend),
-            &self.model_dir,
-            self.max_kv_slots,
-        )
-        .map_err(|e| load_err(e.to_string()))?;
-
-        #[cfg(feature = "cuda")]
-        let causal = CausalQwen3::load_with_cuda_context(
+        let causal = CausalQwen3::load_from_dir(
             Arc::clone(&self.backend),
             &self.model_dir,
             self.max_kv_slots,
