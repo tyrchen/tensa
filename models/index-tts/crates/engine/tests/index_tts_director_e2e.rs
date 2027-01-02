@@ -11,8 +11,14 @@
 #![warn(rust_2024_compatibility, missing_docs, missing_debug_implementations)]
 #![allow(clippy::disallowed_methods)]
 
+mod common;
+
 use std::path::PathBuf;
 
+use common::{
+    TestResult, assert_direct_units_invalid, assert_director_plans_err, assert_director_yaml_err,
+    base_director_request, offline_director,
+};
 use secrecy::SecretString;
 use tensa_index_tts::{
     core::config::{
@@ -25,13 +31,8 @@ use tensa_index_tts::{
     },
 };
 
-type TestResult = Result<(), Box<dyn std::error::Error>>;
-
 fn base_request(script: &str) -> Result<SynthesisRequest, Box<dyn std::error::Error>> {
-    Ok(SynthesisRequest::builder()
-        .text(SynthesisText::new(script)?)
-        .speaker(SpeakerSource::VoiceId(VoiceId::new("narrator")?))
-        .build())
+    base_director_request("narrator", script)
 }
 
 // ============================================================================
@@ -429,19 +430,18 @@ fn director_e2e_emo_duplicate_key_last_write_wins_and_boundary_weights() -> Test
     assert!((emo.calm - 1.0).abs() < 1e-6);
     assert!((emo.sad - 0.0).abs() < 1e-6);
 
-    for bad in [
-        "[[emo=happy:-0.01]]x",
-        "[[emo=happy:1.001]]x",
-        "[[emo=happy:NaN]]x",
-        "[[emo=happy:inf]]x",
-        "[[emo=0,0,0,0,0,0,0]]x",
-        "[[emo=0,0,0,0,0,0,0,0,0]]x",
-    ] {
-        assert!(
-            plan_utterances(&base_request(bad)?, 200).is_err(),
-            "expected error for {bad:?}"
-        );
-    }
+    assert_director_plans_err(
+        "narrator",
+        &[
+            "[[emo=happy:-0.01]]x",
+            "[[emo=happy:1.001]]x",
+            "[[emo=happy:NaN]]x",
+            "[[emo=happy:inf]]x",
+            "[[emo=0,0,0,0,0,0,0]]x",
+            "[[emo=0,0,0,0,0,0,0,0,0]]x",
+        ],
+        200,
+    )?;
     Ok(())
 }
 
@@ -503,16 +503,18 @@ fn director_e2e_speed_exact_bounds_and_clamping_both_ends() -> TestResult {
     // 0.4 / 4.0 = 0.1 -> clamped to lower bound 0.25.
     assert!((fast_plan.utterances[0].request.cfm.duration_factor.get() - 0.25).abs() < 1e-6);
 
-    for bad in [
-        "[[speed=0.0]]x",
-        "[[speed=-0.5]]x",
-        "[[speed=0.249]]x",
-        "[[speed=4.001]]x",
-        "[[speed=NaN]]x",
-        "[[speed=-inf]]x",
-    ] {
-        assert!(plan_utterances(&base_request(bad)?, 200).is_err());
-    }
+    assert_director_plans_err(
+        "narrator",
+        &[
+            "[[speed=0.0]]x",
+            "[[speed=-0.5]]x",
+            "[[speed=0.249]]x",
+            "[[speed=4.001]]x",
+            "[[speed=NaN]]x",
+            "[[speed=-inf]]x",
+        ],
+        200,
+    )?;
     Ok(())
 }
 
@@ -524,15 +526,17 @@ fn director_e2e_temperature_and_temp_alias_exact_bounds() -> TestResult {
     assert!((plan.utterances[0].request.sampling.temperature.get() - 0.05).abs() < 1e-6);
     assert!((plan.utterances[1].request.sampling.temperature.get() - 2.0).abs() < 1e-6);
 
-    for bad in [
-        "[[temp=0.049]]x",
-        "[[temperature=2.001]]x",
-        "[[temp=NaN]]x",
-        "[[temp=inf]]x",
-        "[[temp=]]x",
-    ] {
-        assert!(plan_utterances(&base_request(bad)?, 200).is_err());
-    }
+    assert_director_plans_err(
+        "narrator",
+        &[
+            "[[temp=0.049]]x",
+            "[[temperature=2.001]]x",
+            "[[temp=NaN]]x",
+            "[[temp=inf]]x",
+            "[[temp=]]x",
+        ],
+        200,
+    )?;
     Ok(())
 }
 
@@ -546,15 +550,17 @@ fn director_e2e_pause_ms_suffix_exact_bounds_and_overwrite_semantics() -> TestRe
     assert_eq!(plan.utterances[1].pause_before_ms, 5000);
     assert_eq!(plan.utterances[2].pause_before_ms, 0);
 
-    for bad in [
-        "一[[pause=5001]]二",
-        "一[[pause=5001ms]]二",
-        "一[[pause=1s]]二",
-        "一[[pause=-10]]二",
-        "一[[pause=1.5]]二",
-    ] {
-        assert!(plan_utterances(&base_request(bad)?, 200).is_err());
-    }
+    assert_director_plans_err(
+        "narrator",
+        &[
+            "一[[pause=5001]]二",
+            "一[[pause=5001ms]]二",
+            "一[[pause=1s]]二",
+            "一[[pause=-10]]二",
+            "一[[pause=1.5]]二",
+        ],
+        200,
+    )?;
     Ok(())
 }
 
@@ -831,39 +837,25 @@ async fn director_e2e_config_yaml_rejects_invalid_model_chars_length_and_oversiz
         Err(DirectorError::Config { .. })
     ));
 
-    // >64 KiB file rejected before YAML deserialization.
-    let huge = dir.path().join("huge.yaml");
-    std::fs::write(&huge, format!("model: ok\n# {}\n", "x".repeat(66_000)))?;
-    assert!(matches!(
-        DirectorConfig::from_yaml_file(&huge).await,
-        Err(DirectorError::Invalid(_))
-    ));
-
-    // Invalid model/timeout/maxTokens values rejected.
-    let long_model = "m".repeat(129);
-    for (idx, body) in [
-        "model: \"\"\n".to_owned(),
-        format!("model: {long_model}\n"),
-        "model: bad/model\n".to_owned(),
-        "model: bad model\n".to_owned(),
-        "timeoutSecs: 0\n".to_owned(),
-        "timeoutSecs: 121\n".to_owned(),
-        "maxTokens: 255\n".to_owned(),
-        "maxTokens: 8193\n".to_owned(),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let p = dir.path().join(format!("invalid_{idx}.yaml"));
-        std::fs::write(&p, &body)?;
-        assert!(
-            matches!(
-                DirectorConfig::from_yaml_file(&p).await,
-                Err(DirectorError::Invalid(_))
-            ),
-            "expected Invalid for YAML {body:?}"
-        );
-    }
+    // >64 KiB file and invalid model/timeout/maxTokens values rejected as Invalid.
+    let huge = format!("model: ok\n# {}\n", "x".repeat(66_000));
+    let long_model = format!("model: {}\n", "m".repeat(129));
+    assert_director_yaml_err(
+        dir.path(),
+        &[
+            ("huge.yaml", huge.as_str()),
+            ("invalid_0.yaml", "model: \"\"\n"),
+            ("invalid_1.yaml", long_model.as_str()),
+            ("invalid_2.yaml", "model: bad/model\n"),
+            ("invalid_3.yaml", "model: bad model\n"),
+            ("invalid_4.yaml", "timeoutSecs: 0\n"),
+            ("invalid_5.yaml", "timeoutSecs: 121\n"),
+            ("invalid_6.yaml", "maxTokens: 255\n"),
+            ("invalid_7.yaml", "maxTokens: 8193\n"),
+        ],
+        true,
+    )
+    .await?;
     Ok(())
 }
 
@@ -955,55 +947,38 @@ fn director_e2e_director_new_validates_config_and_error_display_safe() {
 
 #[tokio::test]
 async fn director_e2e_director_offline_guards_byte_cap_unit_cap_and_brief_cap() -> TestResult {
-    let director = Director::new(
-        DirectorConfig::default(),
-        SecretString::from("sk-offline-guard-key"),
-    )?;
-
-    // Total bytes across units exceeding 16,384 rejected locally.
-    let big_a = "a".repeat(8_200);
-    let big_b = "b".repeat(8_185);
-    assert!(matches!(
-        director
-            .direct_units(&[&big_a, &big_b], ReadingStyle::Natural, None)
-            .await,
-        Err(DirectorError::Invalid(_))
-    ));
-
-    // Brief with NUL byte rejected locally.
-    assert!(matches!(
-        director
-            .direct_units(&["有效文本"], ReadingStyle::Natural, Some("tone\0bad"))
-            .await,
-        Err(DirectorError::Invalid(_))
-    ));
-
-    // Brief exceeding 1,024 bytes rejected locally.
-    let long_brief = "z".repeat(1_025);
-    assert!(matches!(
-        director
-            .direct_units(&["有效文本"], ReadingStyle::Poetry, Some(&long_brief))
-            .await,
-        Err(DirectorError::Invalid(_))
-    ));
-
-    // `annotate` local guards: whitespace-only, NUL byte, >16,384 bytes, >128 paragraphs, >128
-    // poetry couplets.
-    let over_bytes = "x".repeat(16_385);
-    let over_paras = "段。\n\n".repeat(129);
-    let over_couplets = "句。\n".repeat(129);
-    for bad in ["   \n\t ", "abc\0def", &over_bytes, &over_paras] {
-        assert!(
-            matches!(
-                director.annotate(bad, false).await,
-                Err(DirectorError::Invalid(_))
+    let director = offline_director()?;
+    let (big_a, big_b, long_brief) = ("a".repeat(8_200), "b".repeat(8_185), "z".repeat(1_025));
+    assert_direct_units_invalid(
+        &director,
+        &[
+            (
+                &[big_a.as_str(), big_b.as_str()],
+                ReadingStyle::Natural,
+                None,
             ),
-            "expected offline annotate reject"
-        );
+            (&["有效文本"], ReadingStyle::Natural, Some("tone\0bad")),
+            (&["有效文本"], ReadingStyle::Poetry, Some(&long_brief)),
+        ],
+    )
+    .await;
+
+    let (over_bytes, over_paras, over_couplets) = (
+        "x".repeat(16_385),
+        "段。\n\n".repeat(129),
+        "句。\n".repeat(129),
+    );
+    for (bad, poetry) in [
+        ("   \n\t ", false),
+        ("abc\0def", false),
+        (over_bytes.as_str(), false),
+        (over_paras.as_str(), false),
+        (over_couplets.as_str(), true),
+    ] {
+        assert!(matches!(
+            director.annotate(bad, poetry).await,
+            Err(DirectorError::Invalid(_))
+        ));
     }
-    assert!(matches!(
-        director.annotate(&over_couplets, true).await,
-        Err(DirectorError::Invalid(_))
-    ));
     Ok(())
 }

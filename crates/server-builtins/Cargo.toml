@@ -94,7 +94,7 @@ image = [
     "dep:base64",
     "dep:image",
     "dep:tensa-flux-schnell",
-    "dep:tensa-qwen3",
+    "dep:tensa-model-kit",
     "dep:tensa-z-image",
     "dep:tokenizers",
 ]

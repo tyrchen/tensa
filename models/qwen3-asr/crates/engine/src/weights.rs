@@ -4,13 +4,20 @@ use std::{
     collections::HashMap,
     fs,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
+use half::bf16;
 use serde::Deserialize;
 use tensa_core::{Backend, SafetensorsRepo, UnifiedArenaBuilder};
+use tensa_model_kit::{
+    blueprint::{BlueprintLoraOverlay, BlueprintLoraTarget},
+    weight_loader::read_bf16_bytes,
+};
+use tensa_ops::RuntimeLoraOverlay;
 use tensa_qwen3::{
-    QuantLinear, Qwen3LayerWeights, WeightSpan, convert_bytes_to_f16, plan_f16_norm,
-    plan_f16_norm_exact, plan_interleaved_gate_up, plan_quant_linear, require_quant_dims,
+    QuantLinear, WeightSpan, convert_bytes_to_f16, plan_f16_norm, plan_f16_norm_exact,
+    plan_quant_linear, require_quant_dims,
 };
 
 use crate::{
@@ -65,29 +72,39 @@ pub(crate) struct AudioLayerWeights {
     pub(crate) out_loras: Vec<AsrLoraPair>,
 }
 
-#[derive(Debug, Default)]
-pub(crate) struct DecoderLoraSlot {
-    pub(crate) q: Vec<AsrLoraPair>,
-    pub(crate) k: Vec<AsrLoraPair>,
-    pub(crate) v: Vec<AsrLoraPair>,
-    pub(crate) o: Vec<AsrLoraPair>,
-    pub(crate) gate: Vec<AsrLoraPair>,
-    pub(crate) up: Vec<AsrLoraPair>,
-    pub(crate) down: Vec<AsrLoraPair>,
+pub(crate) struct LoadedAsrLoras<B: Backend> {
+    pub(crate) audio_arena: Option<B::Buffer>,
+    pub(crate) audio_pairs: HashMap<String, Vec<AsrLoraPair>>,
+    pub(crate) decoder_overlay: Option<Arc<BlueprintLoraOverlay<B>>>,
+    pub(crate) names: Vec<String>,
+    pub(crate) max_audio_rank: usize,
 }
 
-impl DecoderLoraSlot {
-    pub(crate) fn has_gate_or_up(&self) -> bool {
-        !self.gate.is_empty() || !self.up.is_empty()
-    }
+struct RawDecoderLora {
+    a_bf16: Vec<u8>,
+    b_bf16: Vec<u8>,
+    rank: usize,
+    in_dim: usize,
+    out_dim: usize,
+    scale: f32,
 }
 
-pub(crate) type LoadedAsrLoras<B> = (
-    Option<<B as Backend>::Buffer>,
-    HashMap<String, Vec<AsrLoraPair>>,
-    Vec<String>,
-    usize,
-);
+fn parse_decoder_lora_target(prefix: &str) -> Option<(usize, BlueprintLoraTarget)> {
+    let rest = prefix.strip_prefix("model.layers.")?;
+    let (idx_str, proj) = rest.split_once('.')?;
+    let idx = idx_str.parse::<usize>().ok()?;
+    let target = match proj {
+        "self_attn.q_proj" => BlueprintLoraTarget::QProj,
+        "self_attn.k_proj" => BlueprintLoraTarget::KProj,
+        "self_attn.v_proj" => BlueprintLoraTarget::VProj,
+        "self_attn.o_proj" => BlueprintLoraTarget::OProj,
+        "mlp.gate_proj" => BlueprintLoraTarget::GateProj,
+        "mlp.up_proj" => BlueprintLoraTarget::UpProj,
+        "mlp.down_proj" => BlueprintLoraTarget::DownProj,
+        _ => return None,
+    };
+    Some((idx, target))
+}
 
 fn parse_lora_key(key: &str) -> Option<(String, bool)> {
     let mut k = key;
@@ -123,18 +140,20 @@ fn tensor_f16_bytes(repo: &SafetensorsRepo, name: &str) -> Result<(Vec<usize>, V
 
 struct AsrLoraAccumulator {
     builder: UnifiedArenaBuilder,
-    pairs: HashMap<String, Vec<AsrLoraPair>>,
+    audio_pairs: HashMap<String, Vec<AsrLoraPair>>,
+    decoder_pairs: HashMap<(usize, BlueprintLoraTarget), Vec<RawDecoderLora>>,
     names: Vec<String>,
-    max_rank: usize,
+    max_audio_rank: usize,
 }
 
 impl AsrLoraAccumulator {
     fn new() -> Self {
         Self {
             builder: UnifiedArenaBuilder::new(),
-            pairs: HashMap::new(),
+            audio_pairs: HashMap::new(),
+            decoder_pairs: HashMap::new(),
             names: Vec::new(),
-            max_rank: 0,
+            max_audio_rank: 0,
         }
     }
 
@@ -179,32 +198,59 @@ impl AsrLoraAccumulator {
             let Some((Some(ak), Some(bk))) = pair_keys.remove(&prefix) else {
                 continue;
             };
-            let (a_shape, a_bytes) = tensor_f16_bytes(&repo, &ak)?;
-            let (b_shape, b_bytes) = tensor_f16_bytes(&repo, &bk)?;
-            if a_shape.len() != 2 || b_shape.len() != 2 || a_shape[0] != b_shape[1] {
+            let Some(a_meta) = repo.meta(&ak) else {
+                continue;
+            };
+            let Some(b_meta) = repo.meta(&bk) else {
+                continue;
+            };
+            let (a_shape, b_shape) = (&a_meta.shape, &b_meta.shape);
+            if a_shape.len() != 2
+                || b_shape.len() != 2
+                || a_shape[0] != b_shape[1]
+                || a_shape[0] == 0
+            {
                 continue;
             }
-            let r_usize = a_shape[0];
-            if r_usize == 0 {
-                continue;
-            }
-            self.max_rank = self.max_rank.max(r_usize);
+            let (r_usize, in_dim, out_dim) = (a_shape[0], a_shape[1], b_shape[0]);
             #[allow(clippy::cast_precision_loss)]
             let scale = meta.scale.unwrap_or_else(|| match (meta.alpha, meta.rank) {
                 (Some(alpha), Some(r)) if r > 0 => alpha / (r as f32),
                 (Some(alpha), None) => alpha / (r_usize as f32),
                 _ => 1.0,
             });
-            let a_mat = self.builder.push_owned_bytes(a_bytes)?.into();
-            let b_mat = self.builder.push_owned_bytes(b_bytes)?.into();
-            self.pairs.entry(prefix).or_default().push(AsrLoraPair {
-                a_mat,
-                b_mat,
-                rank: u32::try_from(r_usize).unwrap_or(1),
-                in_dim: u32::try_from(a_shape[1]).unwrap_or(1),
-                out_dim: u32::try_from(b_shape[0]).unwrap_or(1),
-                scale,
-            });
+            if let Some(dec_key) = parse_decoder_lora_target(&prefix) {
+                let a_bf16 = read_bf16_bytes(&repo, &ak, r_usize.saturating_mul(in_dim))?;
+                let b_bf16 = read_bf16_bytes(&repo, &bk, out_dim.saturating_mul(r_usize))?;
+                self.decoder_pairs
+                    .entry(dec_key)
+                    .or_default()
+                    .push(RawDecoderLora {
+                        a_bf16,
+                        b_bf16,
+                        rank: r_usize,
+                        in_dim,
+                        out_dim,
+                        scale,
+                    });
+            } else {
+                let (_, a_bytes) = tensor_f16_bytes(&repo, &ak)?;
+                let (_, b_bytes) = tensor_f16_bytes(&repo, &bk)?;
+                self.max_audio_rank = self.max_audio_rank.max(r_usize);
+                let a_mat = self.builder.push_owned_bytes(a_bytes)?.into();
+                let b_mat = self.builder.push_owned_bytes(b_bytes)?.into();
+                self.audio_pairs
+                    .entry(prefix)
+                    .or_default()
+                    .push(AsrLoraPair {
+                        a_mat,
+                        b_mat,
+                        rank: u32::try_from(r_usize).unwrap_or(1),
+                        in_dim: u32::try_from(in_dim).unwrap_or(1),
+                        out_dim: u32::try_from(out_dim).unwrap_or(1),
+                        scale,
+                    });
+            }
             attached = true;
         }
         if attached {
@@ -260,30 +306,87 @@ fn read_lora_meta(path: &Path, dir: &Path) -> LoraMetaJson {
     }
 }
 
+fn build_decoder_overlay<B: Backend>(
+    dev: &B,
+    num_layers: usize,
+    pairs: HashMap<(usize, BlueprintLoraTarget), Vec<RawDecoderLora>>,
+) -> Result<Option<Arc<BlueprintLoraOverlay<B>>>> {
+    if pairs.is_empty() {
+        return Ok(None);
+    }
+    let mut overlay = BlueprintLoraOverlay::new(num_layers);
+    for ((layer_idx, target), group) in pairs {
+        if layer_idx >= num_layers || group.is_empty() {
+            continue;
+        }
+        let pair = if group.len() == 1 {
+            let p = &group[0];
+            RuntimeLoraOverlay::from_bf16_bytes(
+                dev, &p.a_bf16, &p.b_bf16, p.out_dim, p.in_dim, p.rank, p.scale,
+            )?
+        } else {
+            let (in_dim, out_dim) = (group[0].in_dim, group[0].out_dim);
+            let total_r: usize = group.iter().map(|p| p.rank).sum();
+            let mut a_cat = Vec::with_capacity(total_r * in_dim * 2);
+            for p in &group {
+                for &c in p.a_bf16.as_chunks::<2>().0 {
+                    a_cat.extend_from_slice(
+                        &bf16::from_f32(bf16::from_le_bytes(c).to_f32() * p.scale).to_le_bytes(),
+                    );
+                }
+            }
+            let mut b_cat = Vec::with_capacity(out_dim * total_r * 2);
+            for row in 0..out_dim {
+                for p in &group {
+                    let rb = p.rank * 2;
+                    b_cat.extend_from_slice(&p.b_bf16[row * rb..(row + 1) * rb]);
+                }
+            }
+            RuntimeLoraOverlay::from_bf16_bytes(dev, &a_cat, &b_cat, out_dim, in_dim, total_r, 1.0)?
+        };
+        overlay.insert(layer_idx, target, pair)?;
+    }
+    Ok((!overlay.is_empty()).then(|| Arc::new(overlay)))
+}
+
 pub(crate) fn load_asr_loras<B: Backend>(
     dev: &B,
     dir: &Path,
     base_quant_parity: &str,
-    base_vocab_size: usize,
+    cfg: &AsrVoiceConfig,
 ) -> Result<LoadedAsrLoras<B>> {
     let adapter_files = discover_asr_lora_files(dir);
     if adapter_files.is_empty() {
-        return Ok((None, HashMap::new(), Vec::new(), 0));
+        return Ok(LoadedAsrLoras {
+            audio_arena: None,
+            audio_pairs: HashMap::new(),
+            decoder_overlay: None,
+            names: Vec::new(),
+            max_audio_rank: 0,
+        });
     }
     let mut acc = AsrLoraAccumulator::new();
     for path in &adapter_files {
-        acc.ingest_adapter(path, dir, base_quant_parity, base_vocab_size)?;
+        acc.ingest_adapter(path, dir, base_quant_parity, cfg.text.vocab_size)?;
     }
-    if acc.names.is_empty() {
-        return Ok((None, HashMap::new(), Vec::new(), 0));
-    }
-    let (arena, _) = acc.builder.build(dev, None)?;
-    Ok((Some(arena), acc.pairs, acc.names, acc.max_rank))
+    let audio_arena = if acc.audio_pairs.is_empty() {
+        None
+    } else {
+        Some(acc.builder.build(dev, None)?.0)
+    };
+    let decoder_overlay =
+        build_decoder_overlay(dev, cfg.text.num_hidden_layers, acc.decoder_pairs)?;
+    Ok(LoadedAsrLoras {
+        audio_arena,
+        audio_pairs: acc.audio_pairs,
+        decoder_overlay,
+        names: acc.names,
+        max_audio_rank: acc.max_audio_rank,
+    })
 }
 
 pub(crate) fn validate_asr_config(cfg: &AsrVoiceConfig) -> Result<()> {
-    let a = &cfg.audio;
-    let t = &cfg.text;
+    let (a, t) = (&cfg.audio, &cfg.text);
     if a.num_mel_bins == 0
         || a.d_model == 0
         || a.encoder_layers == 0
@@ -293,12 +396,7 @@ pub(crate) fn validate_asr_config(cfg: &AsrVoiceConfig) -> Result<()> {
         || a.downsample_hidden_size == 0
         || a.output_dim == 0
         || a.max_source_positions == 0
-    {
-        return Err(AsrError::Weights(format!(
-            "invalid audio config dimensions: {a:?}"
-        )));
-    }
-    if t.vocab_size == 0
+        || t.vocab_size == 0
         || t.hidden_size == 0
         || t.intermediate_size == 0
         || t.num_hidden_layers == 0
@@ -306,15 +404,10 @@ pub(crate) fn validate_asr_config(cfg: &AsrVoiceConfig) -> Result<()> {
         || t.num_key_value_heads == 0
         || t.head_dim == 0
         || !t.num_attention_heads.is_multiple_of(t.num_key_value_heads)
+        || a.output_dim != t.hidden_size
     {
         return Err(AsrError::Weights(format!(
-            "invalid text config dimensions: {t:?}"
-        )));
-    }
-    if a.output_dim != t.hidden_size {
-        return Err(AsrError::Weights(format!(
-            "audio.output_dim ({}) != text.hidden_size ({})",
-            a.output_dim, t.hidden_size
+            "invalid ASR config dimensions: audio={a:?}, text={t:?}"
         )));
     }
     Ok(())
@@ -326,14 +419,9 @@ pub(crate) fn require_dense_dims(
     expected_out: usize,
     expected_in: usize,
 ) -> Result<()> {
-    let exp_out = u32::try_from(expected_out)
-        .map_err(|_| AsrError::Weights(format!("expected out_dim overflow for `{name}`")))?;
-    let exp_in = u32::try_from(expected_in)
-        .map_err(|_| AsrError::Weights(format!("expected in_dim overflow for `{name}`")))?;
-    if lin.out_dim != exp_out || lin.in_dim != exp_in {
+    if (lin.out_dim as usize, lin.in_dim as usize) != (expected_out, expected_in) {
         return Err(AsrError::Weights(format!(
-            "dense projection `{name}` dimension mismatch: got ({}x{}), expected \
-             ({exp_out}x{exp_in})",
+            "dense `{name}` dims ({}x{}) != ({expected_out}x{expected_in})",
             lin.out_dim, lin.in_dim
         )));
     }
@@ -342,13 +430,13 @@ pub(crate) fn require_dense_dims(
 
 fn require_quant_rows(repo: &SafetensorsRepo, prefix: &str, expected_rows: usize) -> Result<()> {
     let name = format!("{prefix}.weight");
-    let meta = repo
+    let shape = &repo
         .meta(&name)
-        .ok_or_else(|| AsrError::Weights(format!("missing tensor `{name}`")))?;
-    if meta.shape.len() != 2 || meta.shape[0] != expected_rows {
+        .ok_or_else(|| AsrError::Weights(format!("missing `{name}`")))?
+        .shape;
+    if shape.len() != 2 || shape[0] != expected_rows {
         return Err(AsrError::Weights(format!(
-            "projection `{prefix}` row mismatch: got {:?}, expected {expected_rows} rows",
-            meta.shape
+            "`{prefix}` rows {shape:?} != {expected_rows}"
         )));
     }
     Ok(())
@@ -360,16 +448,11 @@ fn validate_asr_lora_pairs(
     expected_out: usize,
     target: &str,
 ) -> Result<()> {
-    let exp_in = u32::try_from(expected_in)
-        .map_err(|_| AsrError::Weights(format!("{target} expected_in overflow")))?;
-    let exp_out = u32::try_from(expected_out)
-        .map_err(|_| AsrError::Weights(format!("{target} expected_out overflow")))?;
-    for pair in pairs {
-        if pair.in_dim != exp_in || pair.out_dim != exp_out {
+    for p in pairs {
+        if (p.in_dim as usize, p.out_dim as usize) != (expected_in, expected_out) {
             return Err(AsrError::Weights(format!(
-                "LoRA projection `{target}` dimension mismatch: adapter has ({}x{}), expected \
-                 ({exp_in}x{exp_out})",
-                pair.in_dim, pair.out_dim
+                "LoRA `{target}` dims ({}x{}) != ({expected_in}x{expected_out})",
+                p.in_dim, p.out_dim
             )));
         }
     }
@@ -383,30 +466,20 @@ pub(crate) fn plan_audio_layers(
     lora_map: &mut HashMap<String, Vec<AsrLoraPair>>,
 ) -> Result<Vec<AudioLayerWeights>> {
     let q = cfg.quantization;
-    let d_model = cfg.audio.d_model;
-    let ffn_dim = cfg.audio.encoder_ffn_dim;
+    let (d_model, ffn_dim) = (cfg.audio.d_model, cfg.audio.encoder_ffn_dim);
     let mut audio_layers = Vec::with_capacity(cfg.audio.encoder_layers);
     for i in 0..cfg.audio.encoder_layers {
         let p = format!("audio_tower.layers.{i}");
-        let attn_ln_w = plan_f16_norm_exact(
-            builder,
-            repo,
-            &format!("{p}.self_attn_layer_norm.weight"),
-            d_model,
-        )?;
-        let attn_ln_b = plan_f16_norm_exact(
-            builder,
-            repo,
-            &format!("{p}.self_attn_layer_norm.bias"),
-            d_model,
-        )?;
-        let qp = format!("{p}.self_attn.q_proj");
-        let kp = format!("{p}.self_attn.k_proj");
-        let vp = format!("{p}.self_attn.v_proj");
-        let op = format!("{p}.self_attn.out_proj");
-        require_quant_rows(repo, &qp, d_model)?;
-        require_quant_rows(repo, &kp, d_model)?;
-        require_quant_rows(repo, &vp, d_model)?;
+        let (qp, kp, vp, op) = (
+            format!("{p}.self_attn.q_proj"),
+            format!("{p}.self_attn.k_proj"),
+            format!("{p}.self_attn.v_proj"),
+            format!("{p}.self_attn.out_proj"),
+        );
+        let (fc1_name, fc2_name) = (format!("{p}.fc1"), format!("{p}.fc2"));
+        for proj in [&qp, &kp, &vp] {
+            require_quant_rows(repo, proj, d_model)?;
+        }
         let qkv_proj = plan_quant_linear(
             builder,
             repo,
@@ -420,16 +493,6 @@ pub(crate) fn plan_audio_layers(
             d_model * 3,
             d_model,
         )?;
-        let qkv_bias = plan_concat_f16_exact(
-            builder,
-            repo,
-            &[
-                format!("{qp}.bias"),
-                format!("{kp}.bias"),
-                format!("{vp}.bias"),
-            ],
-            d_model,
-        )?;
         let out_proj = plan_quant_linear(
             builder,
             repo,
@@ -438,20 +501,6 @@ pub(crate) fn plan_audio_layers(
             q.group_size,
         )?;
         require_quant_dims(&op, &out_proj, d_model, d_model)?;
-        let out_bias = plan_f16_norm_exact(builder, repo, &format!("{op}.bias"), d_model)?;
-        let final_ln_w = plan_f16_norm_exact(
-            builder,
-            repo,
-            &format!("{p}.final_layer_norm.weight"),
-            d_model,
-        )?;
-        let final_ln_b = plan_f16_norm_exact(
-            builder,
-            repo,
-            &format!("{p}.final_layer_norm.bias"),
-            d_model,
-        )?;
-        let fc1_name = format!("{p}.fc1");
         let fc1 = plan_quant_linear(
             builder,
             repo,
@@ -460,8 +509,6 @@ pub(crate) fn plan_audio_layers(
             q.group_size,
         )?;
         require_quant_dims(&fc1_name, &fc1, ffn_dim, d_model)?;
-        let fc1_bias = plan_f16_norm_exact(builder, repo, &format!("{p}.fc1.bias"), ffn_dim)?;
-        let fc2_name = format!("{p}.fc2");
         let fc2 = plan_quant_linear(
             builder,
             repo,
@@ -470,148 +517,61 @@ pub(crate) fn plan_audio_layers(
             q.group_size,
         )?;
         require_quant_dims(&fc2_name, &fc2, d_model, ffn_dim)?;
-        let fc2_bias = plan_f16_norm_exact(builder, repo, &format!("{p}.fc2.bias"), d_model)?;
-        let q_loras = lora_map.remove(&qp).unwrap_or_default();
-        let k_loras = lora_map.remove(&kp).unwrap_or_default();
-        let v_loras = lora_map.remove(&vp).unwrap_or_default();
-        let out_loras = lora_map.remove(&op).unwrap_or_default();
-        validate_asr_lora_pairs(&q_loras, d_model, d_model, &qp)?;
-        validate_asr_lora_pairs(&k_loras, d_model, d_model, &kp)?;
-        validate_asr_lora_pairs(&v_loras, d_model, d_model, &vp)?;
-        validate_asr_lora_pairs(&out_loras, d_model, d_model, &op)?;
+        let take_lora =
+            |map: &mut HashMap<String, Vec<AsrLoraPair>>, key: &str| -> Result<Vec<AsrLoraPair>> {
+                let pairs = map.remove(key).unwrap_or_default();
+                validate_asr_lora_pairs(&pairs, d_model, d_model, key)?;
+                Ok(pairs)
+            };
         audio_layers.push(AudioLayerWeights {
-            attn_ln_w,
-            attn_ln_b,
+            attn_ln_w: plan_f16_norm_exact(
+                builder,
+                repo,
+                &format!("{p}.self_attn_layer_norm.weight"),
+                d_model,
+            )?,
+            attn_ln_b: plan_f16_norm_exact(
+                builder,
+                repo,
+                &format!("{p}.self_attn_layer_norm.bias"),
+                d_model,
+            )?,
             qkv_proj,
-            qkv_bias,
+            qkv_bias: plan_concat_f16_exact(
+                builder,
+                repo,
+                &[
+                    format!("{qp}.bias"),
+                    format!("{kp}.bias"),
+                    format!("{vp}.bias"),
+                ],
+                d_model,
+            )?,
             out_proj,
-            out_bias,
-            final_ln_w,
-            final_ln_b,
+            out_bias: plan_f16_norm_exact(builder, repo, &format!("{op}.bias"), d_model)?,
+            final_ln_w: plan_f16_norm_exact(
+                builder,
+                repo,
+                &format!("{p}.final_layer_norm.weight"),
+                d_model,
+            )?,
+            final_ln_b: plan_f16_norm_exact(
+                builder,
+                repo,
+                &format!("{p}.final_layer_norm.bias"),
+                d_model,
+            )?,
             fc1,
-            fc1_bias,
+            fc1_bias: plan_f16_norm_exact(builder, repo, &format!("{p}.fc1.bias"), ffn_dim)?,
             fc2,
-            fc2_bias,
-            q_loras,
-            k_loras,
-            v_loras,
-            out_loras,
+            fc2_bias: plan_f16_norm_exact(builder, repo, &format!("{p}.fc2.bias"), d_model)?,
+            q_loras: take_lora(lora_map, &qp)?,
+            k_loras: take_lora(lora_map, &kp)?,
+            v_loras: take_lora(lora_map, &vp)?,
+            out_loras: take_lora(lora_map, &op)?,
         });
     }
     Ok(audio_layers)
-}
-
-pub(crate) fn plan_decoder_layers(
-    builder: &mut UnifiedArenaBuilder,
-    repo: &SafetensorsRepo,
-    cfg: &AsrVoiceConfig,
-    lora_map: &mut HashMap<String, Vec<AsrLoraPair>>,
-) -> Result<(Vec<Qwen3LayerWeights>, Vec<DecoderLoraSlot>)> {
-    let q = cfg.quantization;
-    let h = cfg.text.hidden_size;
-    let inter = cfg.text.intermediate_size;
-    let hd = cfg.text.head_dim;
-    let q_dim = cfg.text.num_attention_heads * hd;
-    let kv_dim = cfg.text.num_key_value_heads * hd;
-    let mut decoder_layers = Vec::with_capacity(cfg.text.num_hidden_layers);
-    let mut decoder_loras = Vec::with_capacity(cfg.text.num_hidden_layers);
-    for i in 0..cfg.text.num_hidden_layers {
-        let p = format!("model.layers.{i}");
-        let input_norm =
-            plan_f16_norm_exact(builder, repo, &format!("{p}.input_layernorm.weight"), h)?;
-        let qp = format!("{p}.self_attn.q_proj");
-        let kp = format!("{p}.self_attn.k_proj");
-        let vp = format!("{p}.self_attn.v_proj");
-        let op = format!("{p}.self_attn.o_proj");
-        let gp = format!("{p}.mlp.gate_proj");
-        let up = format!("{p}.mlp.up_proj");
-        let dp = format!("{p}.mlp.down_proj");
-        require_quant_rows(repo, &qp, q_dim)?;
-        require_quant_rows(repo, &kp, kv_dim)?;
-        require_quant_rows(repo, &vp, kv_dim)?;
-        let qkv_proj = plan_quant_linear(
-            builder,
-            repo,
-            &[qp.clone(), kp.clone(), vp.clone()],
-            q.decoder_bits,
-            q.group_size,
-        )?;
-        require_quant_dims(
-            &format!("{p}.self_attn.qkv_proj"),
-            &qkv_proj,
-            q_dim + 2 * kv_dim,
-            h,
-        )?;
-        let q_norm =
-            plan_f16_norm_exact(builder, repo, &format!("{p}.self_attn.q_norm.weight"), hd)?;
-        let k_norm =
-            plan_f16_norm_exact(builder, repo, &format!("{p}.self_attn.k_norm.weight"), hd)?;
-        let o_proj = plan_quant_linear(
-            builder,
-            repo,
-            std::slice::from_ref(&op),
-            q.decoder_bits,
-            q.group_size,
-        )?;
-        require_quant_dims(&op, &o_proj, h, q_dim)?;
-        let post_attn_norm = plan_f16_norm_exact(
-            builder,
-            repo,
-            &format!("{p}.post_attention_layernorm.weight"),
-            h,
-        )?;
-        let gate_up_proj =
-            plan_interleaved_gate_up(builder, repo, &gp, &up, q.decoder_bits, q.group_size)?;
-        require_quant_dims(
-            &format!("{p}.mlp.gate_up_proj"),
-            &gate_up_proj,
-            inter * 2,
-            h,
-        )?;
-        let down_proj = plan_quant_linear(
-            builder,
-            repo,
-            std::slice::from_ref(&dp),
-            q.decoder_bits,
-            q.group_size,
-        )?;
-        require_quant_dims(&dp, &down_proj, h, inter)?;
-        decoder_layers.push(Qwen3LayerWeights {
-            input_norm,
-            qkv_proj,
-            q_norm,
-            k_norm,
-            has_qk_norm: true,
-            o_proj,
-            post_attn_norm,
-            gate_up_proj,
-            down_proj,
-        });
-        let q_l = lora_map.remove(&qp).unwrap_or_default();
-        let k_l = lora_map.remove(&kp).unwrap_or_default();
-        let v_l = lora_map.remove(&vp).unwrap_or_default();
-        let o_l = lora_map.remove(&op).unwrap_or_default();
-        let g_l = lora_map.remove(&gp).unwrap_or_default();
-        let u_l = lora_map.remove(&up).unwrap_or_default();
-        let d_l = lora_map.remove(&dp).unwrap_or_default();
-        validate_asr_lora_pairs(&q_l, h, q_dim, &qp)?;
-        validate_asr_lora_pairs(&k_l, h, kv_dim, &kp)?;
-        validate_asr_lora_pairs(&v_l, h, kv_dim, &vp)?;
-        validate_asr_lora_pairs(&o_l, q_dim, h, &op)?;
-        validate_asr_lora_pairs(&g_l, h, inter, &gp)?;
-        validate_asr_lora_pairs(&u_l, h, inter, &up)?;
-        validate_asr_lora_pairs(&d_l, inter, h, &dp)?;
-        decoder_loras.push(DecoderLoraSlot {
-            q: q_l,
-            k: k_l,
-            v: v_l,
-            o: o_l,
-            gate: g_l,
-            up: u_l,
-            down: d_l,
-        });
-    }
-    Ok((decoder_layers, decoder_loras))
 }
 
 pub(crate) fn plan_dense_linear(

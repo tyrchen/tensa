@@ -65,6 +65,100 @@ pub enum BinaryOp {
     AddScaled = 3,
 }
 
+/// Maximum `(batch * num_heads * l_q)` elements supported by preallocated FP32 LSE scratch for
+/// shared `tensa-ops` `vbf16_mha_sdpa_fa2_d64_lse` (falls back to `nope_gqa_attn_bf16` above this).
+const LSE_SCRATCH_ELEMS: usize = 262_144;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct VisionActParams {
+    count: u32,
+    act_mode: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct AudioInferElemActParams {
+    count: u32,
+    mode: u32,
+    alpha: f32,
+    _pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct AudioElemParams {
+    n: u32,
+    param: f32,
+    beta: f32,
+    _pad0: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct GeGluParams {
+    rows: u32,
+    half_dim: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct AddScaledParams {
+    count: u32,
+    alpha: f32,
+    beta: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ConcatChannelsParams {
+    batch: u32,
+    c1: u32,
+    c2: u32,
+    hw: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Vbf16ConcatParams {
+    batch: u32,
+    c_a: u32,
+    c_b: u32,
+    hw: u32,
+    beta_a: f32,
+    beta_b: f32,
+    _pad0: u32,
+    _pad1: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct MhaSdpaParams {
+    batch: u32,
+    num_heads: u32,
+    q_len: u32,
+    k_len: u32,
+    head_dim: u32,
+    scale: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct NopeAttnParams {
+    q_len: u32,
+    kv_len: u32,
+    start_pos: u32,
+    n_heads: u32,
+    n_kv_heads: u32,
+    head_dim: u32,
+    num_splits: u32,
+    group_size: u32,
+    scale: f32,
+    pad0: u32,
+    pad1: u32,
+    pad2: u32,
+}
+
 /// Precompiled FP32 compute pipelines for TTS and general Transformer workloads.
 pub struct MetalOps {
     shared: SharedF32Ops,
@@ -72,39 +166,45 @@ pub struct MetalOps {
     groupnorm1_f32: ComputePipeline,
     eval_batchnorm_f32: ComputePipeline,
     l2_norm_f32: ComputePipeline,
-    unary_act_f32: ComputePipeline,
+    unary_act_special_f32: ComputePipeline,
+    vision_act_f32: ComputePipeline,
+    audio_gelu_fwd_f32: ComputePipeline,
+    audio_infer_elem_act_f32: ComputePipeline,
+    vision_geglu_f32: ComputePipeline,
     gated_split_f32: ComputePipeline,
     clip_f32: ComputePipeline,
-    binary_f32: ComputePipeline,
+    add_scaled_f32: ComputePipeline,
+    audio_axpby_f32: ComputePipeline,
+    mul_f32: ComputePipeline,
     affine_scalar_f32: ComputePipeline,
     broadcast_col_f32: ComputePipeline,
     broadcast_row_mul_f32: ComputePipeline,
     adaln_modulate_f32: ComputePipeline,
     gated_residual_f32: ComputePipeline,
     embedding_gather_f32: ComputePipeline,
-    concat_last_dim_f32: ComputePipeline,
+    concat_channels_f32: ComputePipeline,
     slice_last_dim_f32: ComputePipeline,
     repeat_2x_f32: ComputePipeline,
     transpose_2d_f32: ComputePipeline,
     cfm_cfg_euler_step_f32: ComputePipeline,
     argmax_f32: ComputePipeline,
-    copy_f32: ComputePipeline,
     rope_traditional_f32: ComputePipeline,
-    kv_cache_write_f32: ComputePipeline,
     sdpa_causal_kv_f32: ComputePipeline,
     gpt_head_attn_weights_f32: ComputePipeline,
     sdpa_full_f32: ComputePipeline,
-    sdpa_full_d64_f32: ComputePipeline,
+    mha_sdpa_fa2_f32: Option<ComputePipeline>,
     rel_key_attn_f32: ComputePipeline,
     rel_pos_attn_f32: ComputePipeline,
     rmsnorm_adaln_bf16: ComputePipeline,
-    concat_last_dim_bf16: ComputePipeline,
+    vbf16_concat_channels_nhwc: ComputePipeline,
     wavenet_act_bf16: ComputePipeline,
     wavenet_rs_add_bf16: ComputePipeline,
     im2col_1d_bf16: ComputePipeline,
     copy_bf16: ComputePipeline,
     split_qkv_rope_traditional_bf16: ComputePipeline,
-    sdpa_full_d64_bf16: ComputePipeline,
+    vbf16_mha_sdpa_fa2_d64_lse: Option<ComputePipeline>,
+    nope_gqa_attn_bf16: ComputePipeline,
+    lse_scratch: MetalBuffer,
     dummy_buf: MetalBuffer,
 }
 
@@ -131,39 +231,45 @@ impl MetalOps {
             groupnorm1_f32: ctx.pipeline("groupnorm1_f32")?,
             eval_batchnorm_f32: ctx.pipeline("eval_batchnorm_f32")?,
             l2_norm_f32: ctx.pipeline("l2_norm_f32")?,
-            unary_act_f32: ctx.pipeline("unary_act_f32")?,
+            unary_act_special_f32: ctx.pipeline("unary_act_special_f32")?,
+            vision_act_f32: shared_ops.pipeline("vision_act_f32")?,
+            audio_gelu_fwd_f32: shared_ops.pipeline("audio_gelu_fwd_f32")?,
+            audio_infer_elem_act_f32: shared_ops.pipeline("audio_infer_elem_act_f32")?,
+            vision_geglu_f32: shared_ops.pipeline("vision_geglu_f32")?,
             gated_split_f32: ctx.pipeline("gated_split_f32")?,
             clip_f32: ctx.pipeline("clip_f32")?,
-            binary_f32: ctx.pipeline("binary_f32")?,
+            add_scaled_f32: shared_ops.pipeline("add_scaled_f32")?,
+            audio_axpby_f32: shared_ops.pipeline("audio_axpby_f32")?,
+            mul_f32: ctx.pipeline("mul_f32")?,
             affine_scalar_f32: ctx.pipeline("affine_scalar_f32")?,
             broadcast_col_f32: ctx.pipeline("broadcast_col_f32")?,
             broadcast_row_mul_f32: ctx.pipeline("broadcast_row_mul_f32")?,
             adaln_modulate_f32: ctx.pipeline("adaln_modulate_f32")?,
             gated_residual_f32: ctx.pipeline("gated_residual_f32")?,
             embedding_gather_f32: ctx.pipeline("embedding_gather_f32")?,
-            concat_last_dim_f32: ctx.pipeline("concat_last_dim_f32")?,
+            concat_channels_f32: shared_ops.pipeline("concat_channels_f32")?,
             slice_last_dim_f32: ctx.pipeline("slice_last_dim_f32")?,
             repeat_2x_f32: ctx.pipeline("repeat_2x_f32")?,
             transpose_2d_f32: ctx.pipeline("transpose_2d_f32")?,
             cfm_cfg_euler_step_f32: ctx.pipeline("cfm_cfg_euler_step_f32")?,
             argmax_f32: ctx.pipeline("argmax_f32")?,
-            copy_f32: ctx.pipeline("copy_f32")?,
             rope_traditional_f32: ctx.pipeline("rope_traditional_f32")?,
-            kv_cache_write_f32: ctx.pipeline("kv_cache_write_f32")?,
             sdpa_causal_kv_f32: ctx.pipeline("sdpa_causal_kv_f32")?,
             gpt_head_attn_weights_f32: ctx.pipeline("gpt_head_attn_weights_f32")?,
             sdpa_full_f32: ctx.pipeline("sdpa_full_f32")?,
-            sdpa_full_d64_f32: ctx.pipeline("sdpa_full_d64_f32")?,
+            mha_sdpa_fa2_f32: shared_ops.pipeline("mha_sdpa_fa2_f32").ok(),
             rel_key_attn_f32: ctx.pipeline("rel_key_attn_f32")?,
             rel_pos_attn_f32: ctx.pipeline("rel_pos_attn_f32")?,
             rmsnorm_adaln_bf16: ctx.pipeline("rmsnorm_adaln_bf16")?,
-            concat_last_dim_bf16: ctx.pipeline("concat_last_dim_bf16")?,
+            vbf16_concat_channels_nhwc: shared_ops.pipeline("vbf16_concat_channels_nhwc")?,
             wavenet_act_bf16: ctx.pipeline("wavenet_act_bf16")?,
             wavenet_rs_add_bf16: ctx.pipeline("wavenet_rs_add_bf16")?,
             im2col_1d_bf16: ctx.pipeline("im2col_1d_bf16")?,
             copy_bf16: shared_ops.pipeline("infer_copy_bf16")?,
             split_qkv_rope_traditional_bf16: ctx.pipeline("split_qkv_rope_traditional_bf16")?,
-            sdpa_full_d64_bf16: ctx.pipeline("sdpa_full_d64_bf16")?,
+            vbf16_mha_sdpa_fa2_d64_lse: shared_ops.pipeline("vbf16_mha_sdpa_fa2_d64_lse").ok(),
+            nope_gqa_attn_bf16: shared_ops.pipeline("nope_gqa_attn_bf16")?,
+            lse_scratch: ctx.alloc_buffer(LSE_SCRATCH_ELEMS * 4)?,
             dummy_buf: ctx.alloc_buffer(64)?,
         })
     }
@@ -485,12 +591,61 @@ impl MetalOps {
         if count == 0 {
             return;
         }
-        let mode = act as u32;
-        batch.set_pipeline(&self.unary_act_f32);
-        batch.set_slice(0, x);
-        batch.set_slice(1, y);
-        batch.set_bytes(2, &(count as u32));
-        batch.set_bytes(3, &mode);
+        match act {
+            UnaryAct::GeluExact => {
+                let params = AudioElemParams {
+                    n: count as u32,
+                    param: 0.0,
+                    beta: 0.0,
+                    _pad0: 0,
+                };
+                batch.set_pipeline(&self.audio_gelu_fwd_f32);
+                batch.set_slice(0, x);
+                batch.set_slice(1, y);
+                batch.set_bytes(2, &params);
+            }
+            UnaryAct::Silu | UnaryAct::Relu | UnaryAct::Sigmoid | UnaryAct::Tanh => {
+                let act_mode = match act {
+                    UnaryAct::Silu => 1u32,
+                    UnaryAct::Relu => 2u32,
+                    UnaryAct::Sigmoid => 3u32,
+                    UnaryAct::Tanh => 4u32,
+                    _ => unreachable!(),
+                };
+                let params = VisionActParams {
+                    count: count as u32,
+                    act_mode,
+                };
+                batch.set_pipeline(&self.vision_act_f32);
+                batch.set_slice(0, x);
+                batch.set_slice(1, y);
+                batch.set_bytes(2, &params);
+            }
+            UnaryAct::Mish => {
+                let params = AudioInferElemActParams {
+                    count: count as u32,
+                    mode: 1,
+                    alpha: 0.0,
+                    _pad: 0,
+                };
+                batch.set_pipeline(&self.audio_infer_elem_act_f32);
+                batch.set_slice(0, x);
+                batch.set_slice(1, y);
+                batch.set_bytes(2, &params);
+            }
+            UnaryAct::GeluApprox | UnaryAct::SafeLog => {
+                let mode = if act == UnaryAct::GeluApprox {
+                    0u32
+                } else {
+                    1u32
+                };
+                batch.set_pipeline(&self.unary_act_special_f32);
+                batch.set_slice(0, x);
+                batch.set_slice(1, y);
+                batch.set_bytes(2, &(count as u32));
+                batch.set_bytes(3, &mode);
+            }
+        }
         batch.dispatch_threads((count, 1, 1), (count.min(256), 1, 1));
     }
 
@@ -505,6 +660,19 @@ impl MetalOps {
         mode: GatedSplitMode,
     ) {
         if rows == 0 || dim == 0 {
+            return;
+        }
+        if mode == GatedSplitMode::GeGlu {
+            let total = rows * dim;
+            let params = GeGluParams {
+                rows: rows as u32,
+                half_dim: dim as u32,
+            };
+            batch.set_pipeline(&self.vision_geglu_f32);
+            batch.set_slice(0, x);
+            batch.set_slice(1, y);
+            batch.set_bytes(2, &params);
+            batch.dispatch_threads((total, 1, 1), (total.min(256), 1, 1));
             return;
         }
         let m = mode as u32;
@@ -574,14 +742,33 @@ impl MetalOps {
         if count == 0 {
             return;
         }
-        let mode = op as u32;
-        batch.set_pipeline(&self.binary_f32);
-        batch.set_slice(0, a);
-        batch.set_slice(1, b);
-        batch.set_slice(2, dst);
-        batch.set_bytes(3, &(count as u32));
-        batch.set_bytes(4, &mode);
-        batch.set_bytes(5, &alpha);
+        match op {
+            BinaryOp::Mul => {
+                batch.set_pipeline(&self.mul_f32);
+                batch.set_slice(0, a);
+                batch.set_slice(1, b);
+                batch.set_slice(2, dst);
+                batch.set_bytes(3, &(count as u32));
+            }
+            BinaryOp::Add | BinaryOp::Sub | BinaryOp::AddScaled => {
+                let beta = match op {
+                    BinaryOp::Add => 1.0_f32,
+                    BinaryOp::Sub => -1.0_f32,
+                    BinaryOp::AddScaled => alpha,
+                    BinaryOp::Mul => unreachable!(),
+                };
+                let params = AddScaledParams {
+                    count: count as u32,
+                    alpha: 1.0,
+                    beta,
+                };
+                batch.set_pipeline(&self.add_scaled_f32);
+                batch.set_slice(0, a);
+                batch.set_slice(1, b);
+                batch.set_slice(2, dst);
+                batch.set_bytes(3, &params);
+            }
+        }
         batch.dispatch_threads((count, 1, 1), (count.min(256), 1, 1));
     }
 
@@ -747,18 +934,23 @@ impl MetalOps {
         ca: usize,
         cb: usize,
     ) {
-        let total = ca + cb;
-        if rows == 0 || total == 0 {
+        let total_c = ca + cb;
+        if rows == 0 || total_c == 0 {
             return;
         }
-        batch.set_pipeline(&self.concat_last_dim_f32);
+        let total = rows * total_c;
+        let params = ConcatChannelsParams {
+            batch: rows as u32,
+            c1: ca as u32,
+            c2: cb as u32,
+            hw: 1,
+        };
+        batch.set_pipeline(&self.concat_channels_f32);
         batch.set_slice(0, a);
         batch.set_slice(1, b);
         batch.set_slice(2, dst);
-        batch.set_bytes(3, &(rows as u32));
-        batch.set_bytes(4, &(ca as u32));
-        batch.set_bytes(5, &(cb as u32));
-        batch.dispatch_threads((total, rows, 1), (total.min(32), rows.min(8), 1));
+        batch.set_bytes(3, &params);
+        batch.dispatch_threads((total, 1, 1), (total.min(256), 1, 1));
     }
 
     /// Extracts `src[rows, c_in][:, col_start..col_start + c_out]` into `dst[rows, c_out]`.
@@ -885,10 +1077,17 @@ impl MetalOps {
         if count == 0 {
             return;
         }
-        batch.set_pipeline(&self.copy_f32);
+        let params = AudioElemParams {
+            n: count as u32,
+            param: 1.0,
+            beta: 0.0,
+            _pad0: 0,
+        };
+        batch.set_pipeline(&self.audio_axpby_f32);
         batch.set_slice(0, src);
-        batch.set_slice(1, dst);
-        batch.set_bytes(2, &(count as u32));
+        batch.set_slice(1, src);
+        batch.set_slice(2, dst);
+        batch.set_bytes(3, &params);
         batch.dispatch_threads((count, 1, 1), (count.min(256), 1, 1));
     }
 
@@ -938,21 +1137,19 @@ impl MetalOps {
         kv_stride: usize,
         pos_offset: usize,
     ) {
-        if seq_len == 0 || kv_stride == 0 {
+        let elems = seq_len.saturating_mul(kv_stride);
+        if elems == 0 {
             return;
         }
-        batch.set_pipeline(&self.kv_cache_write_f32);
-        batch.set_slice(0, k_in);
-        batch.set_slice(1, v_in);
-        batch.set_slice(2, k_cache);
-        batch.set_slice(3, v_cache);
-        batch.set_bytes(4, &(seq_len as u32));
-        batch.set_bytes(5, &(kv_stride as u32));
-        batch.set_bytes(6, &(pos_offset as u32));
-        batch.dispatch_threads(
-            (kv_stride, seq_len, 1),
-            (kv_stride.min(64), seq_len.min(4), 1),
-        );
+        let byte_off = pos_offset.saturating_mul(kv_stride).saturating_mul(4);
+        let byte_len = elems.saturating_mul(4);
+        if let (Ok(k_dst), Ok(v_dst)) = (
+            k_cache.subslice(byte_off, byte_len),
+            v_cache.subslice(byte_off, byte_len),
+        ) {
+            self.copy_f32(batch, k_in, k_dst, elems);
+            self.copy_f32(batch, v_in, v_dst, elems);
+        }
     }
 
     /// Causal MHA/GQA SDPA in FP32 (`B == 1`).
@@ -1044,13 +1241,32 @@ impl MetalOps {
         if b == 0 || l_q == 0 || l_k == 0 || num_heads == 0 {
             return;
         }
+        if key_bias.is_none()
+            && num_heads == num_kv_heads
+            && head_dim <= 128
+            && (head_dim & 7) == 0
+            && l_q >= 8
+            && let Some(fa2) = &self.mha_sdpa_fa2_f32
+        {
+            let params = MhaSdpaParams {
+                batch: b as u32,
+                num_heads: num_heads as u32,
+                q_len: l_q as u32,
+                k_len: l_k as u32,
+                head_dim: head_dim as u32,
+                scale,
+            };
+            batch.set_pipeline(fa2);
+            batch.set_slice(0, q);
+            batch.set_slice(1, k);
+            batch.set_slice(2, v);
+            batch.set_slice(3, out);
+            batch.set_bytes(4, &params);
+            batch.dispatch_threadgroups((l_q.div_ceil(16), b * num_heads, 1), (64, 1, 1));
+            return;
+        }
         let has_bias = u32::from(key_bias.is_some());
-        let use_tiled_d64 = head_dim == 64 && l_q >= 8;
-        batch.set_pipeline(if use_tiled_d64 {
-            &self.sdpa_full_d64_f32
-        } else {
-            &self.sdpa_full_f32
-        });
+        batch.set_pipeline(&self.sdpa_full_f32);
         batch.set_slice(0, q);
         batch.set_slice(1, k);
         batch.set_slice(2, v);
@@ -1064,11 +1280,7 @@ impl MetalOps {
         batch.set_bytes(10, &(head_dim as u32));
         batch.set_bytes(11, &scale);
         batch.set_bytes(12, &has_bias);
-        if use_tiled_d64 {
-            batch.dispatch_threadgroups((num_heads, l_q.div_ceil(8), b), (32, 8, 1));
-        } else {
-            batch.dispatch_threadgroups((num_heads, l_q, b), (32, 1, 1));
-        }
+        batch.dispatch_threadgroups((num_heads, l_q, b), (32, 1, 1));
     }
 
     /// Fused online-softmax Relative-Key Self-Attention for `SemanticModel` (`w2v-bert-2.0`).
@@ -1286,13 +1498,21 @@ impl MetalOps {
         if rows == 0 || total == 0 {
             return;
         }
-        batch.set_pipeline(&self.concat_last_dim_bf16);
+        let params = Vbf16ConcatParams {
+            batch: 1,
+            c_a: dim_a as u32,
+            c_b: dim_b as u32,
+            hw: rows as u32,
+            beta_a: 0.0,
+            beta_b: 0.0,
+            _pad0: 0,
+            _pad1: 0,
+        };
+        batch.set_pipeline(&self.vbf16_concat_channels_nhwc);
         batch.set_slice(0, a);
         batch.set_slice(1, b);
         batch.set_slice(2, dst);
-        batch.set_bytes(3, &(rows as u32));
-        batch.set_bytes(4, &(dim_a as u32));
-        batch.set_bytes(5, &(dim_b as u32));
+        batch.set_bytes(3, &params);
         batch.dispatch_threads((total, rows, 1), (total.min(64), rows.min(4), 1));
     }
 
@@ -1448,20 +1668,64 @@ impl MetalOps {
         num_kv_heads: usize,
         scale: f32,
     ) {
-        if b == 0 || l_q == 0 || l_k == 0 || num_heads == 0 {
+        if b == 0 || l_q == 0 || l_k == 0 || num_heads == 0 || num_kv_heads == 0 {
             return;
         }
-        batch.set_pipeline(&self.sdpa_full_d64_bf16);
-        batch.set_slice(0, q);
-        batch.set_slice(1, k);
-        batch.set_slice(2, v);
-        batch.set_slice(3, out);
-        batch.set_bytes(4, &(b as u32));
-        batch.set_bytes(5, &(l_q as u32));
-        batch.set_bytes(6, &(l_k as u32));
-        batch.set_bytes(7, &(num_heads as u32));
-        batch.set_bytes(8, &(num_kv_heads as u32));
-        batch.set_bytes(9, &scale);
-        batch.dispatch_threadgroups((num_heads, l_q.div_ceil(32), b), (128, 1, 1));
+        if num_heads == num_kv_heads
+            && b.saturating_mul(num_heads).saturating_mul(l_q) <= LSE_SCRATCH_ELEMS
+            && let Some(fa2) = &self.vbf16_mha_sdpa_fa2_d64_lse
+        {
+            let params = MhaSdpaParams {
+                batch: b as u32,
+                num_heads: num_heads as u32,
+                q_len: l_q as u32,
+                k_len: l_k as u32,
+                head_dim: 64,
+                scale,
+            };
+            batch.set_pipeline(fa2);
+            batch.set_slice(0, q);
+            batch.set_slice(1, k);
+            batch.set_slice(2, v);
+            batch.set_slice(3, out);
+            batch.set_slice(4, self.lse_scratch.as_slice());
+            batch.set_bytes(5, &params);
+            batch.dispatch_threadgroups((1, l_q.div_ceil(64), b * num_heads), (128, 1, 1));
+            return;
+        }
+        let q_batch_bytes = l_q * num_heads * 64 * 2;
+        let kv_batch_bytes = l_k * num_kv_heads * 64 * 2;
+        let gqa = num_heads / num_kv_heads;
+        let g_blocks = gqa.div_ceil(16);
+        let params = NopeAttnParams {
+            q_len: l_q as u32,
+            kv_len: l_k as u32,
+            start_pos: l_k as u32,
+            n_heads: num_heads as u32,
+            n_kv_heads: num_kv_heads as u32,
+            head_dim: 64,
+            num_splits: 1,
+            group_size: 32,
+            scale,
+            pad0: 0,
+            pad1: 0,
+            pad2: 0,
+        };
+        for bi in 0..b {
+            if let (Ok(qb), Ok(kb), Ok(vb), Ok(ob)) = (
+                q.subslice(bi * q_batch_bytes, q_batch_bytes),
+                k.subslice(bi * kv_batch_bytes, kv_batch_bytes),
+                v.subslice(bi * kv_batch_bytes, kv_batch_bytes),
+                out.subslice(bi * q_batch_bytes, q_batch_bytes),
+            ) {
+                batch.set_pipeline(&self.nope_gqa_attn_bf16);
+                batch.set_slice(0, qb);
+                batch.set_slice(1, kb);
+                batch.set_slice(2, vb);
+                batch.set_slice(3, ob);
+                batch.set_bytes(4, &params);
+                batch.dispatch_threadgroups((num_kv_heads * g_blocks, l_q, 1), (128, 1, 1));
+            }
+        }
     }
 }

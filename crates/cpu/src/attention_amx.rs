@@ -12,6 +12,7 @@ use std::{cell::RefCell, sync::Mutex};
 
 use pulp::{Arch, Simd, WithSimd};
 use rayon::prelude::*;
+use tensa_cpu_kernels::math::exp_fast as fast_exp_f32;
 
 use crate::{
     gemm::sgemm_strided_f32,
@@ -29,24 +30,6 @@ pub(crate) const AMX_MAX_SEQ: usize = 512;
 
 /// Minimum `s_q * s_kv * d` per head above which AMX `cblas_sgemm` beats 4-row NEON.
 pub(crate) const AMX_MIN_WORK: usize = 16_384;
-
-#[inline(always)]
-fn fast_exp_f32(x: f32) -> f32 {
-    let x = x.clamp(-88.0, 88.0);
-    const LOG2E: f32 = std::f32::consts::LOG2_E;
-    const LN2_HI: f32 = 0.693_145_75;
-    const LN2_LO: f32 = 1.428_606_8e-6;
-    let fx = (x * LOG2E).round();
-    let r = (-fx).mul_add(LN2_LO, (-fx).mul_add(LN2_HI, x));
-    let p = 0.001_388_888_9_f32.mul_add(r, 0.008_333_334);
-    let p = p.mul_add(r, 0.041_666_668);
-    let p = p.mul_add(r, 0.166_666_67);
-    let p = p.mul_add(r, 0.5);
-    let p = p.mul_add(r, 1.0);
-    let poly = p.mul_add(r, 1.0);
-    let bits = ((fx as i32) + 127) << 23;
-    poly * f32::from_bits(bits as u32)
-}
 
 #[inline(always)]
 fn fast_exp4_f32(xs: [f32; 4]) -> [f32; 4] {

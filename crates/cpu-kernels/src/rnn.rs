@@ -4,12 +4,27 @@
 //! Designed for streaming edge audio models such as Silero VAD (LSTM), GTCRN (GRU), and
 //! DeepFilterNet3 (GRU).
 
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+use core::arch::wasm32::{
+    f32x4, f32x4_add, f32x4_div, f32x4_mul, f32x4_neg, f32x4_splat, f32x4_sub,
+};
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+use crate::simd::{exp_fast_x4, fma_x4, store_v4, tanh_fast_x4};
 use crate::{
     math::{sigmoid, tanh_fast},
     simd::linear_vec,
 };
 
-/// Single-step LSTM cell matching PyTorch `nn.LSTMCell` gate order `[i, f, g, o]`.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn sigmoid_x4(x: core::arch::wasm32::v128) -> core::arch::wasm32::v128 {
+    let one = f32x4_splat(1.0);
+    f32x4_div(one, f32x4_add(one, exp_fast_x4(f32x4_neg(x))))
+}
+
+/// Single-step LSTM cell matching PyTorch `nn.LSTMCell` gate order `[i, f, g, o]`
+/// (4-wide SIMD128 gate activations on `wasm32`).
 ///
 /// - `x`: `[in_dim]`
 /// - `h_prev`, `c_prev`, `h_out`, `c_out`: `[hidden_dim]`
@@ -42,7 +57,41 @@ pub fn lstm_step_f32(
     linear_vec(x, in_dim, w_ih, gates, b_ih, gi);
     linear_vec(h_prev, h_dim, w_hh, gates, b_hh, &mut gh[..gates]);
 
-    for k in 0..h_dim {
+    let mut k = 0usize;
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    while k + 4 <= h_dim {
+        let vi = sigmoid_x4(f32x4_add(
+            f32x4(gi[k], gi[k + 1], gi[k + 2], gi[k + 3]),
+            f32x4(gh[k], gh[k + 1], gh[k + 2], gh[k + 3]),
+        ));
+        let f_off = h_dim + k;
+        let vf = sigmoid_x4(f32x4_add(
+            f32x4(gi[f_off], gi[f_off + 1], gi[f_off + 2], gi[f_off + 3]),
+            f32x4(gh[f_off], gh[f_off + 1], gh[f_off + 2], gh[f_off + 3]),
+        ));
+        let g_off = 2 * h_dim + k;
+        let vg = tanh_fast_x4(f32x4_add(
+            f32x4(gi[g_off], gi[g_off + 1], gi[g_off + 2], gi[g_off + 3]),
+            f32x4(gh[g_off], gh[g_off + 1], gh[g_off + 2], gh[g_off + 3]),
+        ));
+        let o_off = 3 * h_dim + k;
+        let vo = sigmoid_x4(f32x4_add(
+            f32x4(gi[o_off], gi[o_off + 1], gi[o_off + 2], gi[o_off + 3]),
+            f32x4(gh[o_off], gh[o_off + 1], gh[o_off + 2], gh[o_off + 3]),
+        ));
+        let vcp = f32x4(c_prev[k], c_prev[k + 1], c_prev[k + 2], c_prev[k + 3]);
+        let vc = fma_x4(vi, vg, f32x4_mul(vf, vcp));
+        let vh = f32x4_mul(vo, tanh_fast_x4(vc));
+        if let Ok(a) = <&mut [f32; 4]>::try_from(&mut c_out[k..k + 4]) {
+            store_v4(a, vc);
+        }
+        if let Ok(a) = <&mut [f32; 4]>::try_from(&mut h_out[k..k + 4]) {
+            store_v4(a, vh);
+        }
+        k += 4;
+    }
+
+    while k < h_dim {
         let i_gate = sigmoid(gi[k] + gh[k]);
         let f_gate = sigmoid(gi[h_dim + k] + gh[h_dim + k]);
         let g_gate = tanh_fast(gi[2 * h_dim + k] + gh[2 * h_dim + k]);
@@ -50,11 +99,12 @@ pub fn lstm_step_f32(
         let c = f_gate * c_prev[k] + i_gate * g_gate;
         c_out[k] = c;
         h_out[k] = o_gate * tanh_fast(c);
+        k += 1;
     }
 }
 
 /// Single-step GRU cell matching PyTorch `nn.GRUCell` (`linear_before_reset = 1`) gate order
-/// `[r, z, n]`:
+/// `[r, z, n]` (4-wide SIMD128 gate activations on `wasm32`):
 ///
 /// ```text
 /// r = sigmoid(W_ir x + b_ir + W_hr h + b_hr)
@@ -91,11 +141,41 @@ pub fn gru_step_f32(
     linear_vec(x, in_dim, w_ih, gates, b_ih, gi);
     linear_vec(h_prev, h_dim, w_hh, gates, b_hh, &mut gh[..gates]);
 
-    for k in 0..h_dim {
+    let mut k = 0usize;
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        let one = f32x4_splat(1.0);
+        while k + 4 <= h_dim {
+            let vr = sigmoid_x4(f32x4_add(
+                f32x4(gi[k], gi[k + 1], gi[k + 2], gi[k + 3]),
+                f32x4(gh[k], gh[k + 1], gh[k + 2], gh[k + 3]),
+            ));
+            let z_off = h_dim + k;
+            let vz = sigmoid_x4(f32x4_add(
+                f32x4(gi[z_off], gi[z_off + 1], gi[z_off + 2], gi[z_off + 3]),
+                f32x4(gh[z_off], gh[z_off + 1], gh[z_off + 2], gh[z_off + 3]),
+            ));
+            let n_off = 2 * h_dim + k;
+            let vn = tanh_fast_x4(fma_x4(
+                vr,
+                f32x4(gh[n_off], gh[n_off + 1], gh[n_off + 2], gh[n_off + 3]),
+                f32x4(gi[n_off], gi[n_off + 1], gi[n_off + 2], gi[n_off + 3]),
+            ));
+            let vhp = f32x4(h_prev[k], h_prev[k + 1], h_prev[k + 2], h_prev[k + 3]);
+            let vh = fma_x4(vz, vhp, f32x4_mul(f32x4_sub(one, vz), vn));
+            if let Ok(a) = <&mut [f32; 4]>::try_from(&mut h_out[k..k + 4]) {
+                store_v4(a, vh);
+            }
+            k += 4;
+        }
+    }
+
+    while k < h_dim {
         let r = sigmoid(gi[k] + gh[k]);
         let z = sigmoid(gi[h_dim + k] + gh[h_dim + k]);
         let n = tanh_fast(gi[2 * h_dim + k] + r * gh[2 * h_dim + k]);
         h_out[k] = (1.0 - z) * n + z * h_prev[k];
+        k += 1;
     }
 }
 

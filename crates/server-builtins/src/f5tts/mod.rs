@@ -29,6 +29,7 @@ use self::{
     actor::{F5SynthJob, validate_chunk_budget},
     discovery::{LoraSource, hash_bytes},
 };
+use crate::media_common::f32_pcm_to_s16le;
 
 /// Parameters forwarded from `POST /v1/audio/speech` to the F5-TTS actor.
 #[derive(Debug)]
@@ -76,17 +77,6 @@ pub struct F5SynthOutcome {
     pub payload: Vec<u8>,
     /// Synthesis telemetry.
     pub stats: F5SynthStats,
-}
-
-fn f32_pcm_to_s16le(samples: &[f32]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(samples.len().saturating_mul(2));
-    for &sample in samples {
-        let clamped = sample.clamp(-1.0, 1.0);
-        #[allow(clippy::cast_possible_truncation)]
-        let i16_val = (clamped * 32767.0).round() as i16;
-        out.extend_from_slice(&i16_val.to_le_bytes());
-    }
-    out
 }
 
 async fn build_f5_job(
@@ -146,7 +136,7 @@ async fn build_f5_job(
     } else if let Some(voice_raw) = params.voice.map(str::trim).filter(|s| !s.is_empty()) {
         let vname = F5VoiceName::parse(voice_raw).map_err(|e| e.to_string())?;
         let voices_dir = handle.voices_dir().to_path_buf();
-        let loaded = tokio::task::spawn_blocking(move || {
+        let (ref_text, wav_24k, hash, lora) = tokio::task::spawn_blocking(move || {
             let store = F5VoiceStore::open(voices_dir)?;
             let snap = store.load_snapshot(&vname)?;
             let hash = hash_bytes(&snap.ref_wav_bytes);
@@ -162,7 +152,6 @@ async fn build_f5_job(
         .await
         .map_err(|e| format!("voice load worker failed: {e}"))?
         .map_err(|e| e.to_string())?;
-        let (ref_text, wav_24k, hash, lora) = loaded;
         (wav_24k, hash, ref_text, lora)
     } else {
         return Err(

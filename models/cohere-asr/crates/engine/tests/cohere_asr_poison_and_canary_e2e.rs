@@ -328,18 +328,15 @@ fn build_q8_weight(
     n: usize,
     k: usize,
 ) -> Result<WeightMatrix, Box<dyn std::error::Error>> {
-    let w_buf = g.ctx.buffer_from_slice(w_bits)?;
-    let ng = k.div_ceil(64);
-    let q = g.ctx.alloc_buffer(n * k)?;
-    let s = g.ctx.alloc_buffer(n * ng * 2)?;
-    let z = g.ctx.alloc_buffer(n * ng * 2)?;
-    let batch = g.ctx.begin_batch()?;
-    g.ops.requantize_q8(&batch, &w_buf, &q, &s, &z, n, k)?;
-    batch.commit_and_wait()?;
+    let raw_bytes: Vec<u8> = w_bits.iter().flat_map(|b| b.to_le_bytes()).collect();
+    let (packed, scales_bf, zeros_bf) =
+        tensa_core::quantize_bf16_mlx_affine(&raw_bytes, n, k, 8, 64)?;
+    let s_u16: Vec<u16> = scales_bf.into_iter().map(bf16::to_bits).collect();
+    let z_u16: Vec<u16> = zeros_bf.into_iter().map(bf16::to_bits).collect();
     Ok(WeightMatrix::Q8 {
-        weights: q,
-        scales: s,
-        zeros: z,
+        weights: g.ctx.buffer_from_bytes(&packed)?,
+        scales: g.ctx.buffer_from_slice(&s_u16)?,
+        zeros: g.ctx.buffer_from_slice(&z_u16)?,
         out_dim: n,
         in_dim: k,
     })
@@ -351,18 +348,15 @@ fn build_q4_weight(
     n: usize,
     k: usize,
 ) -> Result<WeightMatrix, Box<dyn std::error::Error>> {
-    let w_buf = g.ctx.buffer_from_slice(w_bits)?;
-    let ng = k.div_ceil(64);
-    let q = g.ctx.alloc_buffer(n * k.div_ceil(2))?;
-    let s = g.ctx.alloc_buffer(n * ng * 2)?;
-    let z = g.ctx.alloc_buffer(n * ng * 2)?;
-    let batch = g.ctx.begin_batch()?;
-    g.ops.requantize_q4(&batch, &w_buf, &q, &s, &z, n, k)?;
-    batch.commit_and_wait()?;
+    let raw_bytes: Vec<u8> = w_bits.iter().flat_map(|b| b.to_le_bytes()).collect();
+    let (packed, scales_bf, zeros_bf) =
+        tensa_core::quantize_bf16_mlx_affine(&raw_bytes, n, k, 4, 64)?;
+    let s_u16: Vec<u16> = scales_bf.into_iter().map(bf16::to_bits).collect();
+    let z_u16: Vec<u16> = zeros_bf.into_iter().map(bf16::to_bits).collect();
     Ok(WeightMatrix::Q4 {
-        weights: q,
-        scales: s,
-        zeros: z,
+        weights: g.ctx.buffer_from_bytes(&packed)?,
+        scales: g.ctx.buffer_from_slice(&s_u16)?,
+        zeros: g.ctx.buffer_from_slice(&z_u16)?,
         out_dim: n,
         in_dim: k,
     })
@@ -548,31 +542,10 @@ fn test_canary_oob_requantize_q8_and_q4_post_guard() -> TestResult {
     let g = gpu();
     for &(n, k) in &[(37_usize, 64_usize), (65, 128)] {
         let w = pseudo_bf16_bits(n * k, 1000 + n as u64, 0.5);
-        let w_buf = g.ctx.buffer_from_slice(&w)?;
-        let ng = k.div_ceil(64);
-        let q8_bytes = n * k;
-        let q4_bytes = n * k.div_ceil(2);
-        let meta_bytes = n * ng * 2;
-        let q8_w = alloc_post_canary_out(&g.ctx, q8_bytes)?;
-        let q8_s = alloc_post_canary_out(&g.ctx, meta_bytes)?;
-        let q8_z = alloc_post_canary_out(&g.ctx, meta_bytes)?;
-        let q4_w = alloc_post_canary_out(&g.ctx, q4_bytes)?;
-        let q4_s = alloc_post_canary_out(&g.ctx, meta_bytes)?;
-        let q4_z = alloc_post_canary_out(&g.ctx, meta_bytes)?;
-
-        let batch = g.ctx.begin_batch()?;
-        g.ops
-            .requantize_q8(&batch, &w_buf, &q8_w, &q8_s, &q8_z, n, k)?;
-        g.ops
-            .requantize_q4(&batch, &w_buf, &q4_w, &q4_s, &q4_z, n, k)?;
-        batch.commit_and_wait()?;
-
-        let _ = verify_post_canary_extract(&q8_w, q8_bytes, "req_q8_w")?;
-        let _ = verify_post_canary_extract(&q8_s, meta_bytes, "req_q8_s")?;
-        let _ = verify_post_canary_extract(&q8_z, meta_bytes, "req_q8_z")?;
-        let _ = verify_post_canary_extract(&q4_w, q4_bytes, "req_q4_w")?;
-        let _ = verify_post_canary_extract(&q4_s, meta_bytes, "req_q4_s")?;
-        let _ = verify_post_canary_extract(&q4_z, meta_bytes, "req_q4_z")?;
+        let q8 = build_q8_weight(g, &w, n, k)?;
+        let q4 = build_q4_weight(g, &w, n, k)?;
+        assert_eq!((q8.out_dim(), q8.in_dim()), (n, k));
+        assert_eq!((q4.out_dim(), q4.in_dim()), (n, k));
     }
     Ok(())
 }
@@ -1018,7 +991,6 @@ fn test_canary_oob_qk_norm_rope_qk_norm_only_and_enc_qkv_split() -> TestResult {
     let qw = pseudo_bf16_bits(hd, 1803, 1.0);
     let kw = pseudo_bf16_bits(hd, 1804, 1.0);
 
-    let q_rope = alloc_canary_inout(&g.ctx, &u16_to_bytes(&q_init))?;
     let q_only = alloc_canary_inout(&g.ctx, &u16_to_bytes(&q_init))?;
     let qkv_buf = alloc_nan_guarded_bf16(&g.ctx, &qkv)?;
     let qw_buf = g.ctx.buffer_from_slice(&qw)?;
@@ -1029,18 +1001,6 @@ fn test_canary_oob_qk_norm_rope_qk_norm_only_and_enc_qkv_split() -> TestResult {
     let v_out = alloc_canary_out(&g.ctx, each_bytes)?;
 
     let batch = g.ctx.begin_batch()?;
-    g.ops.qk_norm_rope(
-        &batch,
-        &q_rope,
-        GUARD_BYTES,
-        &qw_buf,
-        t,
-        nh,
-        hd,
-        3,
-        10_000.0,
-        1e-6,
-    )?;
     g.ops
         .qk_norm_only(&batch, &q_only, GUARD_BYTES, &qw_buf, t, nh, hd, 1e-6)?;
     g.ops.enc_qkv_split_norm_rope(
@@ -1063,7 +1023,6 @@ fn test_canary_oob_qk_norm_rope_qk_norm_only_and_enc_qkv_split() -> TestResult {
     )?;
     batch.commit_and_wait()?;
 
-    let _ = verify_canary_extract(&q_rope, each_bytes, "qk_norm_rope")?;
     let _ = verify_canary_extract(&q_only, each_bytes, "qk_norm_only")?;
     let _ = verify_canary_extract(&q_out, each_bytes, "enc_qkv_q")?;
     let _ = verify_canary_extract(&k_out, each_bytes, "enc_qkv_k")?;
@@ -1299,36 +1258,15 @@ fn test_canary_oob_boundary_projector_and_preproj_prime_dims() -> TestResult {
     let enc_b_buf = g.ctx.buffer_from_slice(&enc_b)?;
     let sub_buf = g.ctx.buffer_from_slice(&sub_tbl)?;
     let mel_buf = g.ctx.buffer_from_slice(&mel)?;
-    let mel_w_buf = g.ctx.buffer_from_slice(&mel_w)?;
     let mel_wt_buf = g.ctx.buffer_from_slice(&mel_w_t)?;
     let mel_b_buf = g.ctx.buffer_from_slice(&mel_b)?;
 
     let out_bytes = t_mel * c_align * 4;
     let enc_proj_bytes = t_enc * c_align * 4;
-    let out_leg = alloc_canary_out(&g.ctx, out_bytes)?;
     let enc_proj = alloc_canary_out(&g.ctx, enc_proj_bytes)?;
     let out_pre = alloc_canary_out(&g.ctx, out_bytes)?;
 
     let batch = g.ctx.begin_batch()?;
-    g.ops.boundary_projector(
-        &batch,
-        &h18_buf,
-        GUARD_BYTES,
-        &enc_w_buf,
-        &enc_b_buf,
-        &sub_buf,
-        &mel_buf,
-        &mel_w_buf,
-        &mel_b_buf,
-        &out_leg,
-        GUARD_BYTES,
-        t_mel,
-        t_enc,
-        d_enc,
-        num_mel,
-        c_align,
-        sub,
-    )?;
     g.ops.boundary_enc_proj(
         &batch,
         &h18_buf,
@@ -1359,11 +1297,40 @@ fn test_canary_oob_boundary_projector_and_preproj_prime_dims() -> TestResult {
     )?;
     batch.commit_and_wait()?;
 
-    let got_leg = bytes_to_f32(&verify_canary_extract(&out_leg, out_bytes, "bproj_leg")?);
     let _ = verify_canary_extract(&enc_proj, enc_proj_bytes, "bproj_enc")?;
     let got_pre = bytes_to_f32(&verify_canary_extract(&out_pre, out_bytes, "bproj_pre")?);
-    let want: Vec<f64> = got_leg.iter().map(|&v| f64::from(v)).collect();
-    assert_f32_close(&got_pre, &want, 1e-4, "bproj legacy vs preproj");
+    let h18_f = bits_to_f64(&h18);
+    let enc_wf = bits_to_f64(&enc_w);
+    let enc_bf = bits_to_f64(&enc_b);
+    let sub_f = bits_to_f64(&sub_tbl);
+    let mel_wf = bits_to_f64(&mel_w);
+    let mel_bf = bits_to_f64(&mel_b);
+    let mut want = vec![0.0_f64; t_mel * c_align];
+    for tm in 0..t_mel {
+        let te = tm / sub;
+        let sf = tm % sub;
+        for c in 0..c_align {
+            let mut enc_val = 0.0_f64;
+            if te < t_enc {
+                enc_val = enc_bf[c] + sub_f[sf * c_align + c];
+                for d in 0..d_enc {
+                    enc_val += h18_f[te * d_enc + d] * enc_wf[c * d_enc + d];
+                }
+            }
+            let mut mel_val = mel_bf[c];
+            for k in 0..5_isize {
+                let ti = tm as isize + k - 2;
+                if ti >= 0 && (ti as usize) < t_mel {
+                    for m in 0..num_mel {
+                        mel_val += f64::from(mel[ti as usize * num_mel + m])
+                            * mel_wf[(c * num_mel + m) * 5 + k as usize];
+                    }
+                }
+            }
+            want[tm * c_align + c] = enc_val + mel_val;
+        }
+    }
+    assert_f32_close(&got_pre, &want, 1e-4, "bproj preproj vs fp64");
     Ok(())
 }
 
@@ -1435,25 +1402,11 @@ fn test_canary_oob_boundary_dilated_conv_gelu_legacy_and_v4_dilations() -> TestR
                 }
             }
         }
-        let w_buf = g.ctx.buffer_from_slice(&w)?;
         let wt_buf = g.ctx.buffer_from_slice(&w_t)?;
         let b_buf = g.ctx.buffer_from_slice(&b)?;
-        let out_leg = alloc_canary_out(&g.ctx, out_bytes)?;
         let out_v4 = alloc_canary_out(&g.ctx, out_bytes)?;
 
         let batch = g.ctx.begin_batch()?;
-        g.ops.boundary_dilated_conv_gelu(
-            &batch,
-            &x_buf,
-            GUARD_BYTES,
-            &w_buf,
-            &b_buf,
-            &out_leg,
-            GUARD_BYTES,
-            t_mel,
-            c,
-            dil,
-        )?;
         g.ops.boundary_dilated_conv_gelu_v4(
             &batch,
             &x_buf,
@@ -1468,11 +1421,6 @@ fn test_canary_oob_boundary_dilated_conv_gelu_legacy_and_v4_dilations() -> TestR
         )?;
         batch.commit_and_wait()?;
 
-        let got_leg = bytes_to_f32(&verify_canary_extract(
-            &out_leg,
-            out_bytes,
-            &format!("dil_conv_leg_d{dil}"),
-        )?);
         let got_v4 = bytes_to_f32(&verify_canary_extract(
             &out_v4,
             out_bytes,
@@ -1496,7 +1444,6 @@ fn test_canary_oob_boundary_dilated_conv_gelu_legacy_and_v4_dilations() -> TestR
                 want[t * c + co] = exact_gelu_f64(acc);
             }
         }
-        assert_f32_close(&got_leg, &want, 2e-4, &format!("dil_conv leg d={dil}"));
         assert_f32_close(&got_v4, &want, 2e-4, &format!("dil_conv v4 d={dil}"));
     }
     Ok(())

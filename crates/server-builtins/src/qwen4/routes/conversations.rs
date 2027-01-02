@@ -22,6 +22,7 @@ use uuid::Uuid;
 use crate::qwen4::{
     AppState,
     middleware::ApiError,
+    routes::validate_ascii_id as validate_identifier,
     store::{
         DEFAULT_USER_ID, MAX_MESSAGES_JSON_BYTES, MAX_SETTINGS_JSON_BYTES, StoredConversation,
     },
@@ -46,39 +47,60 @@ pub struct UserQuery {
     pub user_id: Option<String>,
 }
 
-fn validate_identifier(id: &str, label: &str) -> Result<(), ApiError> {
-    if id.is_empty()
-        || id.len() > 64
-        || !id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-    {
+fn validate_bounded_str(raw: &str, label: &str, max_bytes: usize) -> Result<String, ApiError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > max_bytes {
         return Err(ApiError::bad_request(format!(
-            "{label} must match ^[A-Za-z0-9_-]{{1,64}}$"
+            "{label} must be 1..={max_bytes} bytes"
+        )));
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn validate_json_bytes(
+    val: &impl serde::Serialize,
+    max_bytes: usize,
+    label: &str,
+) -> Result<(), ApiError> {
+    let size = serde_json::to_vec(val).map_or(max_bytes + 1, |b| b.len());
+    if size > max_bytes {
+        return Err(ApiError::bad_request(format!(
+            "{label} exceeds maximum size of {max_bytes} bytes"
         )));
     }
     Ok(())
 }
 
 fn resolve_user_id(headers: &HeaderMap, query: &UserQuery) -> Result<String, ApiError> {
-    if let Some(val) = headers.get(USER_ID_HEADER) {
-        let raw = val.to_str().map_err(|_| {
-            ApiError::bad_request("user id header must contain valid ASCII characters")
-        })?;
-        let trimmed = raw.trim();
-        if !trimmed.is_empty() {
-            validate_identifier(trimmed, "user id")?;
-            return Ok(trimmed.to_owned());
+    let header_raw = headers
+        .get(USER_ID_HEADER)
+        .map(|val| {
+            val.to_str().map_err(|_| {
+                ApiError::bad_request("user id header must contain valid ASCII characters")
+            })
+        })
+        .transpose()?;
+    let candidate = header_raw
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            query
+                .user_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
+    match candidate {
+        Some(id) => {
+            validate_identifier(id, "user id")?;
+            Ok(id.to_owned())
         }
+        None => Ok(DEFAULT_USER_ID.to_owned()),
     }
-    if let Some(ref raw) = query.user_id {
-        let trimmed = raw.trim();
-        if !trimmed.is_empty() {
-            validate_identifier(trimmed, "user id")?;
-            return Ok(trimmed.to_owned());
-        }
-    }
-    Ok(DEFAULT_USER_ID.to_owned())
+}
+
+fn db_err(action: &str, err: impl std::fmt::Display) -> ApiError {
+    ApiError::internal(format!("failed {action}: {err}"))
 }
 
 fn slugify_user_id(name: &str) -> String {
@@ -144,11 +166,8 @@ pub async fn list_users(State(state): State<AppState>) -> Result<Json<Value>, Ap
     let users = store
         .list_users()
         .await
-        .map_err(|err| ApiError::internal(format!("failed listing users: {err}")))?;
-    Ok(Json(json!({
-        "users": users,
-        "persistent": true,
-    })))
+        .map_err(|err| db_err("listing users", err))?;
+    Ok(Json(json!({ "users": users, "persistent": true })))
 }
 
 /// `POST /v1/users` — creates a new Studio user profile.
@@ -156,12 +175,7 @@ pub async fn create_user(
     State(state): State<AppState>,
     Json(req): Json<CreateUserRequest>,
 ) -> Result<Json<Value>, ApiError> {
-    let name = req.name.trim().to_owned();
-    if name.is_empty() || name.len() > MAX_USER_NAME_BYTES {
-        return Err(ApiError::bad_request(format!(
-            "user name must be 1..={MAX_USER_NAME_BYTES} bytes"
-        )));
-    }
+    let name = validate_bounded_str(&req.name, "user name", MAX_USER_NAME_BYTES)?;
     let id = match req.id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(explicit) => {
             validate_identifier(explicit, "user id")?;
@@ -212,37 +226,23 @@ pub async fn update_user(
     Json(req): Json<UpdateUserRequest>,
 ) -> Result<Json<Value>, ApiError> {
     validate_identifier(&id, "user id")?;
-    let name = match req.name {
-        Some(raw) => {
-            let trimmed = raw.trim().to_owned();
-            if trimmed.is_empty() || trimmed.len() > MAX_USER_NAME_BYTES {
-                return Err(ApiError::bad_request(format!(
-                    "user name must be 1..={MAX_USER_NAME_BYTES} bytes"
-                )));
-            }
-            Some(trimmed)
-        }
-        None => None,
-    };
-    let avatar_color = match req.avatar_color {
-        Some(raw) => {
-            let trimmed = raw.trim().to_owned();
-            if trimmed.is_empty() || trimmed.len() > MAX_COLOR_BYTES {
-                return Err(ApiError::bad_request(format!(
-                    "avatarColor must be 1..={MAX_COLOR_BYTES} bytes"
-                )));
-            }
-            Some(trimmed)
-        }
-        None => None,
-    };
+    let name = req
+        .name
+        .as_deref()
+        .map(|s| validate_bounded_str(s, "user name", MAX_USER_NAME_BYTES))
+        .transpose()?;
+    let avatar_color = req
+        .avatar_color
+        .as_deref()
+        .map(|s| validate_bounded_str(s, "avatarColor", MAX_COLOR_BYTES))
+        .transpose()?;
     let Some(ref store) = state.store else {
         return Err(ApiError::not_found("user store is not persistent"));
     };
     let Some(user) = store
         .update_user(id, name, avatar_color)
         .await
-        .map_err(|err| ApiError::internal(format!("failed updating user: {err}")))?
+        .map_err(|err| db_err("updating user", err))?
     else {
         return Err(ApiError::not_found("user not found"));
     };
@@ -277,21 +277,20 @@ pub async fn list_conversations(
     Query(query): Query<UserQuery>,
 ) -> Result<Json<Value>, ApiError> {
     let user_id = resolve_user_id(&headers, &query)?;
-    let Some(ref store) = state.store else {
-        return Ok(Json(json!({
-            "userId": user_id,
-            "conversations": [],
-            "persistent": false,
-        })));
+    let (conversations, persistent) = match state.store {
+        Some(ref store) => (
+            store
+                .list_conversations_for_user(&user_id)
+                .await
+                .map_err(|err| db_err("loading conversations", err))?,
+            true,
+        ),
+        None => (Vec::new(), false),
     };
-    let conversations = store
-        .list_conversations_for_user(&user_id)
-        .await
-        .map_err(|err| ApiError::internal(format!("failed loading conversations: {err}")))?;
     Ok(Json(json!({
         "userId": user_id,
         "conversations": conversations,
-        "persistent": true,
+        "persistent": persistent,
     })))
 }
 
@@ -323,26 +322,23 @@ pub async fn upsert_conversation(
             "apiMode must be one of: anthropic, chat, responses",
         ));
     }
-    let approx_bytes = serde_json::to_vec(&conv.messages)
-        .map(|b| b.len())
-        .unwrap_or(MAX_MESSAGES_JSON_BYTES + 1);
-    if approx_bytes > MAX_MESSAGES_JSON_BYTES {
-        return Err(ApiError::bad_request(format!(
-            "conversation messages exceed maximum size of {MAX_MESSAGES_JSON_BYTES} bytes"
-        )));
-    }
+    validate_json_bytes(
+        &conv.messages,
+        MAX_MESSAGES_JSON_BYTES,
+        "conversation messages",
+    )?;
 
-    let Some(ref store) = state.store else {
-        return Ok(Json(
-            json!({ "ok": true, "userId": user_id, "persistent": false }),
-        ));
+    let persistent = if let Some(ref store) = state.store {
+        store
+            .upsert_conversation_for_user(&user_id, conv)
+            .await
+            .map_err(|err| db_err("saving conversation", err))?;
+        true
+    } else {
+        false
     };
-    store
-        .upsert_conversation_for_user(&user_id, conv)
-        .await
-        .map_err(|err| ApiError::internal(format!("failed saving conversation: {err}")))?;
     Ok(Json(
-        json!({ "ok": true, "userId": user_id, "persistent": true }),
+        json!({ "ok": true, "userId": user_id, "persistent": persistent }),
     ))
 }
 
@@ -361,7 +357,7 @@ pub async fn delete_conversation(
     let deleted = store
         .delete_conversation_for_user(&user_id, id)
         .await
-        .map_err(|err| ApiError::internal(format!("failed deleting conversation: {err}")))?;
+        .map_err(|err| db_err("deleting conversation", err))?;
     Ok(Json(
         json!({ "deleted": deleted, "userId": user_id, "persistent": true }),
     ))
@@ -375,20 +371,19 @@ pub async fn get_studio_settings(
     Query(query): Query<UserQuery>,
 ) -> Result<Json<Value>, ApiError> {
     let user_id = resolve_user_id(&headers, &query)?;
-    let Some(ref store) = state.store else {
-        return Ok(Json(
-            json!({ "userId": user_id, "settings": null, "persistent": false }),
-        ));
+    let (settings, persistent) = match state.store {
+        Some(ref store) => (
+            store
+                .get_settings_for_user(&user_id)
+                .await
+                .map_err(|err| db_err("loading studio settings", err))?,
+            true,
+        ),
+        None => (None, false),
     };
-    let settings = store
-        .get_settings_for_user(&user_id)
-        .await
-        .map_err(|err| ApiError::internal(format!("failed loading studio settings: {err}")))?;
-    Ok(Json(json!({
-        "userId": user_id,
-        "settings": settings,
-        "persistent": true,
-    })))
+    Ok(Json(
+        json!({ "userId": user_id, "settings": settings, "persistent": persistent }),
+    ))
 }
 
 /// `PUT /v1/studio/settings` — saves non-secret Web Studio settings for the active user.
@@ -404,24 +399,17 @@ pub async fn put_studio_settings(
             "settings payload must be a JSON object",
         ));
     }
-    let approx_bytes = serde_json::to_vec(&body)
-        .map(|b| b.len())
-        .unwrap_or(MAX_SETTINGS_JSON_BYTES + 1);
-    if approx_bytes > MAX_SETTINGS_JSON_BYTES {
-        return Err(ApiError::bad_request(format!(
-            "settings payload exceeds {MAX_SETTINGS_JSON_BYTES} bytes"
-        )));
-    }
-    let Some(ref store) = state.store else {
-        return Ok(Json(
-            json!({ "ok": true, "userId": user_id, "persistent": false }),
-        ));
+    validate_json_bytes(&body, MAX_SETTINGS_JSON_BYTES, "settings payload")?;
+    let persistent = if let Some(ref store) = state.store {
+        store
+            .put_settings_for_user(&user_id, body)
+            .await
+            .map_err(|err| db_err("saving studio settings", err))?;
+        true
+    } else {
+        false
     };
-    store
-        .put_settings_for_user(&user_id, body)
-        .await
-        .map_err(|err| ApiError::internal(format!("failed saving studio settings: {err}")))?;
     Ok(Json(
-        json!({ "ok": true, "userId": user_id, "persistent": true }),
+        json!({ "ok": true, "userId": user_id, "persistent": persistent }),
     ))
 }

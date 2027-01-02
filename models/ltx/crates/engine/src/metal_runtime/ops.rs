@@ -2,6 +2,9 @@
 
 use std::sync::Arc;
 
+use half::bf16;
+use tensa_ops::{AdaLnModulateParams, GatedResidualAddParams};
+
 use crate::metal_runtime::{
     MetalError,
     context::{
@@ -12,10 +15,30 @@ use crate::metal_runtime::{
 
 type Pso = ComputePipeline;
 
+const ZEROS_BF16_ELEMS: usize = 65_536;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Vbf16ActParams {
+    count: u32,
+    act_mode: u32,
+    beta: f32,
+    scale: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct AddScaledF32Params {
+    count: u32,
+    alpha: f32,
+    beta: f32,
+}
+
 /// Pre-compiled Metal compute pipelines and safe dispatchers for LTX-2.5 inference.
 pub struct MetalOps {
     ctx: Arc<MetalContext>,
     dummy_buf: MetalBuffer,
+    zeros_bf16: MetalBuffer,
     fwht_block_bf16: Pso,
     gelu_fwht_block_bf16: Pso,
     int8_gemv: Pso,
@@ -23,19 +46,19 @@ pub struct MetalOps {
     int8_gemm_nax_32: Option<Pso>,
     int8_gemm_nax_64: Option<Pso>,
     rmsnorm_bf16: Pso,
-    rmsnorm_adaln_bf16: Pso,
+    adaln_modulate_bf16: Pso,
     rmsnorm_adaln_fwht_bf16: Pso,
-    layernorm_adaln_bf16: Pso,
     affine_mod_bf16: Pso,
-    add_broadcast_row_bf16: Pso,
-    residual_gate_add_bf16: Pso,
+    bias_add_rows_bf16: Pso,
+    gated_residual_add_bf16: Pso,
     gelu_approx_bf16: Pso,
     geglu_bf16: Pso,
     embed_lookup_bf16: Pso,
-    scale_bf16: Pso,
+    vbf16_add_scaled: Pso,
+    vbf16_add_scaled_vec8: Pso,
     apply_attn_gate_bf16: Pso,
     scatter_layer_rms_bf16: Pso,
-    ancestral_euler_step_f32: Pso,
+    add_scaled_f32: Pso,
     apply_split_rope_bf16: Pso,
     apply_shared_rope_bf16: Pso,
     flash_sdpa_bf16_m3: Pso,
@@ -58,6 +81,8 @@ impl MetalOps {
     /// Returns [`MetalError`] if any shader pipeline fails to compile.
     pub fn new(ctx: Arc<MetalContext>) -> Result<Self, MetalError> {
         let dummy_buf = ctx.alloc_buffer(64)?;
+        let zeros_bf16 = ctx.buffer_from_slice(&vec![bf16::ZERO; ZEROS_BF16_ELEMS])?;
+        let shared_ops = ctx.load_shared_ops_library()?;
         let use_nax = ctx.supports_nax();
         Ok(Self {
             fwht_block_bf16: ctx.pipeline("fwht_block_bf16")?,
@@ -74,20 +99,20 @@ impl MetalOps {
             } else {
                 None
             },
-            rmsnorm_bf16: ctx.pipeline("rmsnorm_bf16")?,
-            rmsnorm_adaln_bf16: ctx.pipeline("rmsnorm_adaln_bf16")?,
+            rmsnorm_bf16: shared_ops.pipeline("rmsnorm_bf16")?,
+            adaln_modulate_bf16: shared_ops.pipeline("adaln_modulate_bf16")?,
             rmsnorm_adaln_fwht_bf16: ctx.pipeline("rmsnorm_adaln_fwht_bf16")?,
-            layernorm_adaln_bf16: ctx.pipeline("layernorm_adaln_bf16")?,
             affine_mod_bf16: ctx.pipeline("affine_mod_bf16")?,
-            add_broadcast_row_bf16: ctx.pipeline("add_broadcast_row_bf16")?,
-            residual_gate_add_bf16: ctx.pipeline("residual_gate_add_bf16")?,
+            bias_add_rows_bf16: shared_ops.pipeline("bias_add_rows_bf16")?,
+            gated_residual_add_bf16: shared_ops.pipeline("gated_residual_add_bf16")?,
             gelu_approx_bf16: ctx.pipeline("gelu_approx_bf16")?,
-            geglu_bf16: ctx.pipeline("geglu_bf16")?,
+            geglu_bf16: shared_ops.pipeline("geglu_bf16")?,
             embed_lookup_bf16: ctx.pipeline("embed_lookup_bf16")?,
-            scale_bf16: ctx.pipeline("scale_bf16")?,
+            vbf16_add_scaled: shared_ops.pipeline("vbf16_add_scaled")?,
+            vbf16_add_scaled_vec8: shared_ops.pipeline("vbf16_add_scaled_vec8")?,
             apply_attn_gate_bf16: ctx.pipeline("apply_attn_gate_bf16")?,
             scatter_layer_rms_bf16: ctx.pipeline("scatter_layer_rms_bf16")?,
-            ancestral_euler_step_f32: ctx.pipeline("ancestral_euler_step_f32")?,
+            add_scaled_f32: shared_ops.pipeline("add_scaled_f32")?,
             apply_split_rope_bf16: ctx.pipeline("apply_split_rope_bf16")?,
             apply_shared_rope_bf16: ctx.pipeline("apply_shared_rope_bf16")?,
             flash_sdpa_bf16_m3: ctx.pipeline("flash_sdpa_bf16_m3")?,
@@ -98,6 +123,7 @@ impl MetalOps {
             },
             ctx,
             dummy_buf,
+            zeros_bf16,
         })
     }
 
@@ -349,25 +375,44 @@ impl MetalOps {
     ) -> Result<(), MetalError> {
         check_bf16_bounds("rmsnorm.x", x, num_rows, dim)?;
         check_bf16_bounds("rmsnorm.y", y, num_rows, dim)?;
-        let (w_slice, has_weight) = match weight {
-            Some(w) => {
-                check_bf16_bounds("rmsnorm.weight", w, 1, dim)?;
-                (w, 1u32)
-            }
-            None => (self.dummy_buf.as_slice(), 0u32),
-        };
+        if let Some(w) = weight {
+            check_bf16_bounds("rmsnorm.weight", w, 1, dim)?;
+        }
         if num_rows == 0 || dim == 0 {
             return Ok(());
         }
         let dim_u = to_u32("rmsnorm.dim", dim)?;
-        batch.set_pipeline(&self.rmsnorm_bf16);
-        batch.set_slice(0, x);
-        batch.set_slice(1, w_slice);
-        batch.set_slice(2, y);
-        batch.set_bytes(3, &dim_u);
-        batch.set_bytes(4, &eps);
-        batch.set_bytes(5, &has_weight);
-        batch.dispatch_threadgroups((num_rows, 1, 1), (256, 1, 1));
+        if let Some(w) = weight {
+            batch.set_pipeline(&self.rmsnorm_bf16);
+            batch.set_slice(0, x);
+            batch.set_slice(1, w);
+            batch.set_slice(2, y);
+            batch.set_bytes(3, &dim_u);
+            batch.set_bytes(4, &eps);
+            batch.dispatch_threadgroups((num_rows, 1, 1), (256, 1, 1));
+        } else {
+            let params = AdaLnModulateParams {
+                num_tokens: to_u32("rmsnorm.num_rows", num_rows)?,
+                hidden_dim: dim_u,
+                broadcast_cond: 1,
+                use_rmsnorm: 1,
+                eps,
+                pad0: 0,
+            };
+            let owned_zeros = if dim > ZEROS_BF16_ELEMS {
+                Some(self.ctx.buffer_from_slice(&vec![bf16::ZERO; dim])?)
+            } else {
+                None
+            };
+            let zeros_buf = owned_zeros.as_ref().unwrap_or(&self.zeros_bf16);
+            batch.set_pipeline(&self.adaln_modulate_bf16);
+            batch.set_slice(0, x);
+            batch.set_buffer(1, zeros_buf, 0);
+            batch.set_buffer(2, zeros_buf, 0);
+            batch.set_slice(3, y);
+            batch.set_bytes(4, &params);
+            batch.dispatch_threadgroups((num_rows, 1, 1), (256, 1, 1));
+        }
         Ok(())
     }
 
@@ -396,16 +441,20 @@ impl MetalOps {
         if num_rows == 0 || dim == 0 {
             return Ok(());
         }
-        let dim_u = to_u32("rmsnorm_adaln.dim", dim)?;
-        let per_row_u = u32::from(per_row_mod);
-        batch.set_pipeline(&self.rmsnorm_adaln_bf16);
+        let params = AdaLnModulateParams {
+            num_tokens: to_u32("rmsnorm_adaln.rows", num_rows)?,
+            hidden_dim: to_u32("rmsnorm_adaln.dim", dim)?,
+            broadcast_cond: u32::from(!per_row_mod),
+            use_rmsnorm: 1,
+            eps,
+            pad0: 0,
+        };
+        batch.set_pipeline(&self.adaln_modulate_bf16);
         batch.set_slice(0, x);
-        batch.set_slice(1, scale);
-        batch.set_slice(2, shift);
+        batch.set_slice(1, shift);
+        batch.set_slice(2, scale);
         batch.set_slice(3, y);
-        batch.set_bytes(4, &dim_u);
-        batch.set_bytes(5, &eps);
-        batch.set_bytes(6, &per_row_u);
+        batch.set_bytes(4, &params);
         batch.dispatch_threadgroups((num_rows, 1, 1), (256, 1, 1));
         Ok(())
     }
@@ -497,14 +546,20 @@ impl MetalOps {
         if num_rows == 0 || dim == 0 {
             return Ok(());
         }
-        let dim_u = to_u32("layernorm_adaln.dim", dim)?;
-        batch.set_pipeline(&self.layernorm_adaln_bf16);
+        let params = AdaLnModulateParams {
+            num_tokens: to_u32("layernorm_adaln.rows", num_rows)?,
+            hidden_dim: to_u32("layernorm_adaln.dim", dim)?,
+            broadcast_cond: 1,
+            use_rmsnorm: 0,
+            eps,
+            pad0: 0,
+        };
+        batch.set_pipeline(&self.adaln_modulate_bf16);
         batch.set_slice(0, x);
-        batch.set_slice(1, scale);
-        batch.set_slice(2, shift);
+        batch.set_slice(1, shift);
+        batch.set_slice(2, scale);
         batch.set_slice(3, y);
-        batch.set_bytes(4, &dim_u);
-        batch.set_bytes(5, &eps);
+        batch.set_bytes(4, &params);
         batch.dispatch_threadgroups((num_rows, 1, 1), (256, 1, 1));
         Ok(())
     }
@@ -564,7 +619,7 @@ impl MetalOps {
         }
         let rows_u = to_u32("add_broadcast_row.rows", num_rows)?;
         let dim_u = to_u32("add_broadcast_row.dim", dim)?;
-        batch.set_pipeline(&self.add_broadcast_row_bf16);
+        batch.set_pipeline(&self.bias_add_rows_bf16);
         batch.set_slice(0, x);
         batch.set_slice(1, vec);
         batch.set_bytes(2, &rows_u);
@@ -597,18 +652,19 @@ impl MetalOps {
         if num_rows == 0 || dim == 0 {
             return Ok(());
         }
-        let rows_u = to_u32("residual_gate_add.rows", num_rows)?;
-        let dim_u = to_u32("residual_gate_add.dim", dim)?;
-        let per_row_u = u32::from(per_row_gate);
-        batch.set_pipeline(&self.residual_gate_add_bf16);
+        let params = GatedResidualAddParams {
+            num_tokens: to_u32("residual_gate_add.rows", num_rows)?,
+            hidden_dim: to_u32("residual_gate_add.dim", dim)?,
+            broadcast_gate: u32::from(!per_row_gate),
+            pad0: 0,
+        };
+        batch.set_pipeline(&self.gated_residual_add_bf16);
         batch.set_slice(0, x);
         batch.set_slice(1, y);
         batch.set_slice(2, gate);
         batch.set_slice(3, out);
-        batch.set_bytes(4, &rows_u);
-        batch.set_bytes(5, &dim_u);
-        batch.set_bytes(6, &per_row_u);
-        batch.dispatch_threads((dim, num_rows, 1), (dim.min(256), 1, 1));
+        batch.set_bytes(4, &params);
+        batch.dispatch_threadgroups((num_rows, 1, 1), (256, 1, 1));
         Ok(())
     }
 
@@ -771,13 +827,26 @@ impl MetalOps {
         if n == 0 {
             return Ok(());
         }
-        let n_u = to_u32("scale.n", n)?;
-        batch.set_pipeline(&self.scale_bf16);
-        batch.set_slice(0, x);
-        batch.set_slice(1, out);
-        batch.set_bytes(2, &n_u);
-        batch.set_bytes(3, &scalar);
-        batch.dispatch_threads((n, 1, 1), (n.min(256), 1, 1));
+        let params = Vbf16ActParams {
+            count: to_u32("scale.n", n)?,
+            act_mode: 0,
+            beta: 0.0,
+            scale: scalar,
+        };
+        if n.is_multiple_of(8) && x.offset().is_multiple_of(16) && out.offset().is_multiple_of(16) {
+            let n8 = n / 8;
+            batch.set_pipeline(&self.vbf16_add_scaled_vec8);
+            batch.set_slice(0, x);
+            batch.set_slice(1, out);
+            batch.set_bytes(2, &params);
+            batch.dispatch_threads((n8, 1, 1), (n8.min(256), 1, 1));
+        } else {
+            batch.set_pipeline(&self.vbf16_add_scaled);
+            batch.set_slice(0, x);
+            batch.set_slice(1, out);
+            batch.set_bytes(2, &params);
+            batch.dispatch_threads((n, 1, 1), (n.min(256), 1, 1));
+        }
         Ok(())
     }
 
@@ -908,15 +977,30 @@ impl MetalOps {
             return Ok(());
         }
         let n_u = to_u32("euler.n", n)?;
-        batch.set_pipeline(&self.ancestral_euler_step_f32);
-        batch.set_slice(0, sample);
-        batch.set_slice(1, velocity);
-        batch.set_slice(2, noise);
-        batch.set_slice(3, out);
-        batch.set_bytes(4, &n_u);
-        batch.set_bytes(5, &dt);
-        batch.set_bytes(6, &noise_coeff);
+        let step_params = AddScaledF32Params {
+            count: n_u,
+            alpha: dt,
+            beta: 1.0,
+        };
+        batch.set_pipeline(&self.add_scaled_f32);
+        batch.set_slice(0, velocity);
+        batch.set_slice(1, sample);
+        batch.set_slice(2, out);
+        batch.set_bytes(3, &step_params);
         batch.dispatch_threads((n, 1, 1), (n.min(256), 1, 1));
+        if noise_coeff != 0.0 {
+            let noise_params = AddScaledF32Params {
+                count: n_u,
+                alpha: noise_coeff,
+                beta: 1.0,
+            };
+            batch.set_pipeline(&self.add_scaled_f32);
+            batch.set_slice(0, noise);
+            batch.set_slice(1, out);
+            batch.set_slice(2, out);
+            batch.set_bytes(3, &noise_params);
+            batch.dispatch_threads((n, 1, 1), (n.min(256), 1, 1));
+        }
         Ok(())
     }
 

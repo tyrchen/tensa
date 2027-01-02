@@ -31,6 +31,8 @@ pub(crate) struct SharedSlicePipelines {
     pub(crate) f32_gemm: ComputePipeline,
     pub(crate) f32_gemm_nax: Option<ComputePipeline>,
     pub(crate) add_scaled_f32: ComputePipeline,
+    pub(crate) f32_to_f16: ComputePipeline,
+    pub(crate) f16_to_f32: ComputePipeline,
     pub(crate) dummy_f32: MetalBuffer,
 }
 
@@ -48,6 +50,8 @@ impl SharedSlicePipelines {
             f32_gemm: ops_lib.pipeline("f32_gemm")?,
             f32_gemm_nax: ops_lib.pipeline("f32_gemm_nax").ok(),
             add_scaled_f32: ops_lib.pipeline("add_scaled_f32")?,
+            f32_to_f16: ops_lib.pipeline("mamba2_ssm_state_f32_to_f16")?,
+            f16_to_f32: ops_lib.pipeline("mamba2_ssm_state_f16_to_f32")?,
             dummy_f32: rt.alloc_device_buffer(4)?,
         })
     }

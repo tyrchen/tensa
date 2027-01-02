@@ -367,6 +367,32 @@ fn extract_runner(model: &dyn tensa_runtime::LoadedModel) -> Option<ImageRunner>
     None
 }
 
+async fn acquire_validated_runner(
+    state: &TensaServerState,
+    model_id: &str,
+    opts: AcquireOptions,
+    req: &ValidatedImageRequest,
+) -> Result<(tensa_runtime::ModelLease, ImageRunner), (StatusCode, &'static str, String)> {
+    let lease = state.models.acquire(model_id, opts).await.map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "model_load_failed",
+            e.to_string(),
+        )
+    })?;
+    let runner = extract_runner(lease.model().as_ref()).ok_or_else(|| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "invalid_model_type",
+            "registered image model is neither a FLUX nor Z-Image pipeline".to_owned(),
+        )
+    })?;
+    runner
+        .validate_for_engine(req)
+        .map_err(|e| (StatusCode::BAD_REQUEST, "invalid_config", e))?;
+    Ok((lease, runner))
+}
+
 /// `POST /v1/images/generations` — OpenAI-compatible Text-to-Image endpoint supporting both
 /// `FLUX.1-schnell` (+ runtime LoRA) and `Tongyi-MAI/Z-Image-Turbo` (6B S3-DiT).
 async fn handle_create_image(
@@ -389,9 +415,8 @@ async fn handle_create_image(
         Ok(id) => id,
         Err(resp) => return resp,
     };
-    let keep_alive = parse_keep_alive_header(&headers);
     let opts = AcquireOptions {
-        keep_alive,
+        keep_alive: parse_keep_alive_header(&headers),
         ..AcquireOptions::default()
     };
 
@@ -407,26 +432,10 @@ async fn handle_create_image(
         );
     };
 
-    let lease = match state.models.acquire(&model_id, opts).await {
-        Ok(l) => l,
-        Err(err) => {
-            return api_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "model_load_failed",
-                err.to_string(),
-            );
-        }
+    let (lease, runner) = match acquire_validated_runner(state, &model_id, opts, &req).await {
+        Ok(pair) => pair,
+        Err((status, code, msg)) => return api_error(status, code, msg),
     };
-    let Some(runner) = extract_runner(lease.model().as_ref()) else {
-        return api_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "invalid_model_type",
-            "registered image model is neither a FLUX nor Z-Image pipeline",
-        );
-    };
-    if let Err(err) = runner.validate_for_engine(&req) {
-        return api_error(StatusCode::BAD_REQUEST, "invalid_config", err);
-    }
 
     let generated = tokio::task::spawn_blocking(move || {
         let (_permit, _lease) = (permit, lease);
@@ -440,9 +449,8 @@ async fn handle_create_image(
                 .items
                 .into_iter()
                 .map(|item| {
-                    let b64 = base64::engine::general_purpose::STANDARD.encode(&item.png_bytes);
                     serde_json::json!({
-                        "b64_json": b64,
+                        "b64_json": base64::engine::general_purpose::STANDARD.encode(&item.png_bytes),
                         "seed": item.seed,
                     })
                 })
@@ -450,9 +458,7 @@ async fn handle_create_image(
             (
                 StatusCode::OK,
                 Json(serde_json::json!({
-                    "created": std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map_or(0, |d| d.as_secs()),
+                    "created": crate::chat_runtime::unix_timestamp(),
                     "model": model_id,
                     "engine": batch.engine,
                     "activeLoras": batch.active_loras,
@@ -484,9 +490,7 @@ fn spawn_image_job(
     let semaphore = router_state.worker_semaphore;
     let (record, cancel_token) = state.jobs.create(ModelCapability::Image, &model_id);
     let job_id = record.id.clone();
-    let bg_state = state.clone();
-    let bg_job_id = job_id.clone();
-    let bg_model_id = model_id.clone();
+    let (bg_state, bg_job_id, bg_model_id) = (state.clone(), job_id.clone(), model_id.clone());
     let _work_guard = state.work_tracker().track();
 
     tokio::spawn(async move {
@@ -506,37 +510,25 @@ fn spawn_image_job(
             0.1,
             format!("loading {bg_model_id}"),
         );
-        let lease = match bg_state.models.acquire(&bg_model_id, opts).await {
-            Ok(l) => l,
-            Err(err) => {
-                let _ = bg_state.jobs.fail(&bg_job_id, err.to_string());
-                return;
-            }
-        };
+        let (lease, runner) =
+            match acquire_validated_runner(&bg_state, &bg_model_id, opts, &req).await {
+                Ok(pair) => pair,
+                Err((_, _, msg)) => {
+                    let _ = bg_state.jobs.fail(&bg_job_id, msg);
+                    return;
+                }
+            };
         if cancel_token.is_cancelled() || bg_state.shutdown.is_triggered() {
-            drop(lease);
             return;
         }
-        let Some(runner) = extract_runner(lease.model().as_ref()) else {
-            let _ = bg_state
-                .jobs
-                .fail(&bg_job_id, "unexpected image model type".to_owned());
-            return;
-        };
-        if let Err(err) = runner.validate_for_engine(&req) {
-            let _ = bg_state.jobs.fail(&bg_job_id, err);
-            return;
-        }
-        let engine_name = runner.engine_name();
         let _ = bg_state.jobs.update_progress(
             &bg_job_id,
             JobState::Running,
             0.3,
-            format!("generating image ({engine_name})"),
+            format!("generating image ({})", runner.engine_name()),
         );
         let title: String = req.prompt.chars().take(120).collect();
-        let width = req.width;
-        let height = req.height;
+        let (width, height) = (req.width, req.height);
         let res = tokio::task::spawn_blocking(move || {
             let (_permit, _lease) = (permit, lease);
             let mut single_req = req;
@@ -545,15 +537,9 @@ fn spawn_image_job(
         })
         .await;
 
-        match res {
-            Ok(Ok(batch)) => {
-                let Some(first) = batch.items.into_iter().next() else {
-                    let _ = bg_state
-                        .jobs
-                        .fail(&bg_job_id, "image backend produced zero images".to_owned());
-                    return;
-                };
-                match bg_state
+        let err_msg = match res {
+            Ok(Ok(batch)) => match batch.items.into_iter().next() {
+                Some(first) => match bg_state
                     .artifacts
                     .put_bytes_with_metadata(
                         ModelCapability::Image,
@@ -575,28 +561,21 @@ fn spawn_image_job(
                 {
                     Ok(art) => {
                         let _ = bg_state.jobs.complete(&bg_job_id, Some(art.id));
+                        return;
                     }
-                    Err(err) => {
-                        let _ = bg_state.jobs.fail(&bg_job_id, err.to_string());
-                    }
-                }
-            }
-            Ok(Err(err)) => {
-                let _ = bg_state.jobs.fail(&bg_job_id, err);
-            }
-            Err(err) => {
-                let _ = bg_state.jobs.fail(&bg_job_id, err.to_string());
-            }
-        }
+                    Err(err) => err.to_string(),
+                },
+                None => "image backend produced zero images".to_owned(),
+            },
+            Ok(Err(err)) => err,
+            Err(err) => err.to_string(),
+        };
+        let _ = bg_state.jobs.fail(&bg_job_id, err_msg);
     });
 
     (
         StatusCode::ACCEPTED,
-        Json(serde_json::json!({
-            "id": job_id,
-            "model": model_id,
-            "state": "queued",
-        })),
+        Json(serde_json::json!({ "id": job_id, "model": model_id, "state": "queued" })),
     )
         .into_response()
 }

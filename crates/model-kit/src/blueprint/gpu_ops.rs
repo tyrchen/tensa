@@ -8,15 +8,17 @@ use tensa_core::{
     Backend, DeviceBuffer, DeviceKind, DeviceView, KernelEncoder, KernelLibrary, Placement,
 };
 use tensa_ops::{
-    ActivationDType, RuntimeLoraOverlay, SharedDenseBf16Ops, SharedDiffusionOps, SharedGgufOps,
-    SharedInferOps, SharedLinearWeight, SharedMoeRouterOps, SharedNvfpOps, SharedQuantOps,
-    SharedSwiGluMoeOps, SoftcapParams, UnifiedLinearOps,
+    ActivationDType, InferArgmaxParams, InferEmbedParams, RuntimeLoraOverlay, SharedDenseBf16Ops,
+    SharedDiffusionOps, SharedGgufOps, SharedInferOps, SharedLinearWeight, SharedMoeRouterOps,
+    SharedNvfpOps, SharedQuantOps, SharedSwiGluMoeOps, SoftcapParams, UnifiedLinearOps,
 };
 
 use super::{
+    BlueprintOutput, BlueprintReadout,
     lora::LayerLoraOverlay,
+    scratch::BlueprintScratch,
     spec::{ChannelMixerSpec, DecoderBlueprint, MoeRouterSpec},
-    weights::{DenseFfnWeights, ProjWeight},
+    weights::{BlueprintEmbedWeights, BlueprintWeights, DenseFfnWeights, ProjWeight},
 };
 use crate::error::{ModelKitError, Result};
 
@@ -275,5 +277,243 @@ impl<B: Backend> BlueprintGpuOps<B> {
             lora_scratch,
         )?;
         Ok(())
+    }
+
+    pub(crate) fn encode_embed(
+        &self,
+        batch: &mut B::Batch,
+        bp: &DecoderBlueprint,
+        weights: &BlueprintWeights<B>,
+        scratch: &BlueprintScratch<B>,
+        m: usize,
+    ) -> Result<()> {
+        let (d, h_bytes) = (
+            bp.hidden_size,
+            m.saturating_mul(bp.hidden_size).saturating_mul(2),
+        );
+        match &weights.embed_tokens {
+            BlueprintEmbedWeights::Bf16(buf) => self.dense.embed_lookup_bf16(
+                batch,
+                scratch.token_ids.slice(0, m * 4)?,
+                buf.view(),
+                scratch.h.slice(0, h_bytes)?,
+                m,
+                d,
+                bp.vocab_size,
+                bp.embed_scale,
+            )?,
+            BlueprintEmbedWeights::MlxQuant(SharedLinearWeight::Quant(qw)) => {
+                self.infer.embed_lookup_quant(
+                    batch,
+                    scratch.token_ids.slice(0, m * 4)?,
+                    qw.w_q.view(),
+                    qw.scales.view(),
+                    qw.biases.view(),
+                    scratch.h.slice(0, h_bytes)?,
+                    qw.bits,
+                    InferEmbedParams {
+                        m: u32::try_from(m).unwrap_or(1),
+                        hidden: u32::try_from(d).unwrap_or(1),
+                        g: qw.group_size,
+                        vocab_size: u32::try_from(bp.vocab_size).unwrap_or(1),
+                    },
+                )?
+            }
+            BlueprintEmbedWeights::MlxQuant(_) => {
+                return Err(ModelKitError::InvalidConfig(
+                    "quantized embed must be Quant".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn encode_lm_head(
+        &self,
+        batch: &mut B::Batch,
+        bp: &DecoderBlueprint,
+        weights: &BlueprintWeights<B>,
+        x_bf16: B::View<'_>,
+        logits_bf16: B::View<'_>,
+        rows: usize,
+    ) -> Result<()> {
+        let (d, v) = (bp.hidden_size, bp.vocab_size);
+        match (&weights.lm_head, &weights.embed_tokens) {
+            (Some(w), _) | (None, BlueprintEmbedWeights::MlxQuant(w)) => {
+                w.encode_forward_bf16(
+                    batch,
+                    &self.unified_linear_ops(),
+                    x_bf16,
+                    B::reborrow(logits_bf16),
+                    rows,
+                )?;
+            }
+            (None, BlueprintEmbedWeights::Bf16(buf)) => {
+                self.dense.linear_bf16(
+                    batch,
+                    x_bf16,
+                    buf.view(),
+                    None,
+                    B::reborrow(logits_bf16),
+                    rows,
+                    d,
+                    v,
+                    true,
+                )?;
+            }
+        }
+        if let Some(cap) = bp.final_logit_softcap {
+            self.softcap_dispatch(
+                batch,
+                B::reborrow(logits_bf16),
+                logits_bf16,
+                rows.saturating_mul(v),
+                cap,
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn encode_readout(
+        &self,
+        batch: &mut B::Batch,
+        bp: &DecoderBlueprint,
+        weights: &BlueprintWeights<B>,
+        scratch: &BlueprintScratch<B>,
+        m: usize,
+        readout: BlueprintReadout,
+    ) -> Result<()> {
+        if readout == BlueprintReadout::KvOnly {
+            return Ok(());
+        }
+        let (d, v, eps) = (bp.hidden_size, bp.vocab_size, bp.final_norm.eps());
+        let last_only = matches!(
+            readout,
+            BlueprintReadout::LastLogits | BlueprintReadout::LastHidden
+        );
+        let (rows, src_off) = if last_only {
+            (1, (m - 1).saturating_mul(d).saturating_mul(2))
+        } else {
+            (m, 0)
+        };
+        let elems = rows.saturating_mul(d);
+        let norm_dst = if last_only {
+            scratch.last_h.slice(0, d * 2)?
+        } else {
+            scratch.norm_buf.slice(0, elems * 2)?
+        };
+        self.dense.rmsnorm_bf16(
+            batch,
+            scratch.h.slice(src_off, elems * 2)?,
+            weights.final_norm.view(),
+            B::reborrow(norm_dst),
+            rows,
+            d,
+            eps,
+        )?;
+        match readout {
+            BlueprintReadout::KvOnly => Ok(()),
+            BlueprintReadout::LastHidden | BlueprintReadout::AllHidden => {
+                self.dense.bf16_to_f32(
+                    batch,
+                    norm_dst,
+                    scratch.hidden_f32.slice(0, elems * 4)?,
+                    elems,
+                )?;
+                Ok(())
+            }
+            BlueprintReadout::LastLogits => {
+                self.encode_lm_head(
+                    batch,
+                    bp,
+                    weights,
+                    norm_dst,
+                    scratch.logits_bf16.slice(0, v * 2)?,
+                    1,
+                )?;
+                self.dense.bf16_to_f32(
+                    batch,
+                    scratch.logits_bf16.slice(0, v * 2)?,
+                    scratch.logits_f32.slice(0, v * 4)?,
+                    v,
+                )?;
+                Ok(())
+            }
+            BlueprintReadout::AllArgmax => {
+                let (Some(lg), Some(pv), Some(pi), Some(out_ids)) = (
+                    &scratch.argmax_logits_bf16,
+                    &scratch.argmax_partial_vals,
+                    &scratch.argmax_partial_idxs,
+                    &scratch.argmax_out_ids,
+                ) else {
+                    return Err(ModelKitError::InvalidConfig(
+                        "argmax scratch missing".into(),
+                    ));
+                };
+                self.encode_lm_head(batch, bp, weights, norm_dst, lg.slice(0, m * v * 2)?, m)?;
+                self.infer.argmax_two_stage(
+                    batch,
+                    lg.slice(0, m * v * 2)?,
+                    pv.slice(0, m * 256 * 4)?,
+                    pi.slice(0, m * 256 * 4)?,
+                    out_ids.slice(0, m * 4)?,
+                    InferArgmaxParams {
+                        m: u32::try_from(m).unwrap_or(1),
+                        n: u32::try_from(v).unwrap_or(1),
+                        num_blocks: 256,
+                    },
+                )?;
+                Ok(())
+            }
+        }
+    }
+}
+
+pub(crate) fn read_blueprint_output<B: Backend>(
+    dev: &B,
+    bp: &DecoderBlueprint,
+    scratch: &BlueprintScratch<B>,
+    m: usize,
+    readout: BlueprintReadout,
+) -> Result<BlueprintOutput> {
+    let read_f32 = |buf: &B::Buffer, count: usize| -> Result<Vec<f32>> {
+        let mut raw = vec![0_u8; count.saturating_mul(4)];
+        dev.read_device_bytes_at(buf, 0, &mut raw)?;
+        Ok(raw
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| f32::from_le_bytes(c))
+            .collect())
+    };
+    match readout {
+        BlueprintReadout::KvOnly => Ok(BlueprintOutput::None),
+        BlueprintReadout::LastLogits => Ok(BlueprintOutput::Floats(read_f32(
+            &scratch.logits_f32,
+            bp.vocab_size,
+        )?)),
+        BlueprintReadout::LastHidden => Ok(BlueprintOutput::Floats(read_f32(
+            &scratch.hidden_f32,
+            bp.hidden_size,
+        )?)),
+        BlueprintReadout::AllHidden => Ok(BlueprintOutput::Floats(read_f32(
+            &scratch.hidden_f32,
+            m.saturating_mul(bp.hidden_size),
+        )?)),
+        BlueprintReadout::AllArgmax => {
+            let out_buf = scratch
+                .argmax_out_ids
+                .as_ref()
+                .ok_or_else(|| ModelKitError::InvalidConfig("argmax_out_ids missing".into()))?;
+            let mut raw = vec![0_u8; m.saturating_mul(4)];
+            dev.read_device_bytes_at(out_buf, 0, &mut raw)?;
+            Ok(BlueprintOutput::Tokens(
+                raw.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|&c| u32::from_le_bytes(c))
+                    .collect(),
+            ))
+        }
     }
 }

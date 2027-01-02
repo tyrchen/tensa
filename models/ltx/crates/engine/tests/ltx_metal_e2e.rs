@@ -15,8 +15,16 @@
     clippy::cast_possible_wrap
 )]
 
-use std::{collections::BTreeMap, fs, sync::Arc};
+mod common;
 
+use std::sync::Arc;
+
+use common::{
+    ckpt::write_st, cosine_sim, cpu_conv1d_f64, cpu_conv2d_f64, cpu_conv3d_f64, cpu_flash_sdpa_f32,
+    cpu_fwht_block as cpu_fwht_block_f64, cpu_gelu_tanh_f64, cpu_layernorm_adaln_f64,
+    cpu_linear_bf16_f64, cpu_linear_int8_f64, cpu_transpose_conv1d_f64, det_vec, f64_to_f32,
+    from_bf16, max_abs_err, to_bf16,
+};
 use half::bf16;
 use tempfile::tempdir;
 use tensa_ltx::{
@@ -26,101 +34,6 @@ use tensa_ltx::{
         VaeMetalOps,
     },
 };
-
-fn det_vec(seed: u64, len: usize, scale: f32) -> Vec<f32> {
-    let mut s = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
-    (0..len)
-        .map(|_| {
-            s = s.wrapping_add(0x9E37_79B9_7F4A_7C15);
-            let mut z = s;
-            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-            z ^= z >> 31;
-            let u = ((z >> 11) as f64) / ((1u64 << 53) as f64);
-            ((u * 2.0 - 1.0) as f32) * scale
-        })
-        .collect()
-}
-
-fn to_bf16(vals: &[f32]) -> Vec<bf16> {
-    vals.iter().map(|&v| bf16::from_f32(v)).collect()
-}
-
-fn from_bf16(vals: &[bf16]) -> Vec<f32> {
-    vals.iter().map(|v| v.to_f32()).collect()
-}
-
-fn cosine_sim(a: &[f32], b: &[f32]) -> f64 {
-    assert_eq!(a.len(), b.len());
-    let (mut dot, mut na, mut nb) = (0.0_f64, 0.0_f64, 0.0_f64);
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        let (xd, yd) = (f64::from(x), f64::from(y));
-        dot += xd * yd;
-        na += xd * xd;
-        nb += yd * yd;
-    }
-    if na == 0.0 && nb == 0.0 {
-        return 1.0;
-    }
-    dot / (na.sqrt() * nb.sqrt() + 1e-12)
-}
-
-fn max_abs_err(a: &[f32], b: &[f32]) -> f32 {
-    assert_eq!(a.len(), b.len());
-    a.iter()
-        .zip(b.iter())
-        .map(|(&x, &y)| (x - y).abs())
-        .fold(0.0_f32, f32::max)
-}
-
-fn cpu_fwht_block_f64(data: &mut [f64], group_size: usize) {
-    let inv_sqrt = 1.0 / (group_size as f64).sqrt();
-    let is_pow4 =
-        group_size >= 4 && group_size.is_power_of_two() && (group_size & 0x5555_5555) != 0;
-    for chunk in data.chunks_exact_mut(group_size) {
-        if is_pow4 {
-            let mut stride = 1;
-            while stride < group_size {
-                for base in (0..group_size).step_by(stride * 4) {
-                    for off in 0..stride {
-                        let a = chunk[base + off];
-                        let b = chunk[base + off + stride];
-                        let c = chunk[base + off + 2 * stride];
-                        let d = chunk[base + off + 3 * stride];
-                        let s = (a + b) + (c + d);
-                        chunk[base + off] = s - 2.0 * d;
-                        chunk[base + off + stride] = s - 2.0 * c;
-                        chunk[base + off + 2 * stride] = s - 2.0 * b;
-                        chunk[base + off + 3 * stride] = s - 2.0 * a;
-                    }
-                }
-                stride <<= 2;
-            }
-        } else {
-            let mut stride = 1;
-            while stride < group_size {
-                for base in (0..group_size).step_by(stride * 2) {
-                    for off in 0..stride {
-                        let a = chunk[base + off];
-                        let b = chunk[base + off + stride];
-                        chunk[base + off] = a + b;
-                        chunk[base + off + stride] = a - b;
-                    }
-                }
-                stride <<= 1;
-            }
-        }
-        for v in chunk.iter_mut() {
-            *v *= inv_sqrt;
-        }
-    }
-}
-
-fn cpu_gelu_tanh_f64(v: f64) -> f64 {
-    const SQRT_2_OVER_PI: f64 = 0.797_884_560_802_865_4;
-    let inner = (SQRT_2_OVER_PI * (v + 0.044_715 * v * v * v)).clamp(-15.0, 15.0);
-    0.5 * v * (1.0 + inner.tanh())
-}
 
 #[test]
 fn metal_e2e_context_new_metal3_shared_and_scratch_arena_lifecycle() {
@@ -247,21 +160,14 @@ fn metal_e2e_bf16_linear_gemv_and_prime_dim_gemm_with_and_without_bias() {
             let w = to_bf16(&det_vec(302 + n as u64, n * k, 0.3));
             let bias_v = to_bf16(&det_vec(303 + k as u64, n, 0.2));
 
-            let mut cpu = vec![0.0_f32; m * n];
-            for r in 0..m {
-                for c in 0..n {
-                    let mut acc = if with_bias {
-                        f64::from(bias_v[c].to_f32())
-                    } else {
-                        0.0
-                    };
-                    for kk in 0..k {
-                        acc +=
-                            f64::from(x[r * k + kk].to_f32()) * f64::from(w[c * k + kk].to_f32());
-                    }
-                    cpu[r * n + c] = acc as f32;
-                }
-            }
+            let cpu = f64_to_f32(&cpu_linear_bf16_f64(
+                &x,
+                &w,
+                with_bias.then_some(bias_v.as_slice()),
+                m,
+                k,
+                n,
+            ));
 
             let lin = LinearWeight::Bf16 {
                 weight: ctx.buffer_from_slice(&w).expect("w"),
@@ -314,20 +220,15 @@ fn metal_e2e_int8_rowwise_linear_without_convrot_and_scalar_broadcast_scale() {
         let scales: Vec<f32> = (0..n).map(|i| 0.004 + (i as f32) * 0.0002).collect();
         let bias = to_bf16(&det_vec(420, n, 0.25));
 
-        let mut cpu = vec![0.0_f32; m * n];
-        for r in 0..m {
-            for c in 0..n {
-                let mut acc = 0.0_f64;
-                for kk in 0..k {
-                    acc += f64::from(x[r * k + kk].to_f32()) * f64::from(w_i8[c * k + kk]);
-                }
-                acc *= f64::from(scales[c]);
-                if with_bias {
-                    acc += f64::from(bias[c].to_f32());
-                }
-                cpu[r * n + c] = acc as f32;
-            }
-        }
+        let cpu = f64_to_f32(&cpu_linear_int8_f64(
+            &x,
+            &w_i8,
+            &scales,
+            with_bias.then_some(bias.as_slice()),
+            m,
+            k,
+            n,
+        ));
 
         let lin = LinearWeight::Int8 {
             weight: ctx.buffer_from_slice(&w_i8).expect("w"),
@@ -471,22 +372,7 @@ fn metal_e2e_layernorm_adaln_zero_mean_vs_fp64_cpu_reference() {
     let scale = to_bf16(&det_vec(522, dim, 0.3));
     let shift = to_bf16(&det_vec(523, dim, 0.3));
 
-    let mut cpu = vec![0.0_f32; rows * dim];
-    for r in 0..rows {
-        let row = &x[r * dim..(r + 1) * dim];
-        let mean: f64 = row.iter().map(|v| f64::from(v.to_f32())).sum::<f64>() / (dim as f64);
-        let var: f64 = row
-            .iter()
-            .map(|v| (f64::from(v.to_f32()) - mean).powi(2))
-            .sum::<f64>()
-            / (dim as f64);
-        let inv_std = (var + f64::from(eps)).sqrt().recip();
-        for d in 0..dim {
-            let norm = (f64::from(row[d].to_f32()) - mean) * inv_std;
-            cpu[r * dim + d] =
-                (norm * (1.0 + f64::from(scale[d].to_f32())) + f64::from(shift[d].to_f32())) as f32;
-        }
-    }
+    let cpu = f64_to_f32(&cpu_layernorm_adaln_f64(&x, &scale, &shift, rows, dim, eps));
 
     let x_buf = ctx.buffer_from_slice(&x).expect("x");
     let sc_buf = ctx.buffer_from_slice(&scale).expect("sc");
@@ -1032,46 +918,20 @@ fn metal_e2e_flash_sdpa_windowed_and_left_pad_masked_gemma_dims() {
         }
         b.commit_and_wait().expect("wait");
 
-        let mut cpu = vec![0.0_f32; seq * h_q * d];
-        let gqa = h_q / h_kv;
-        for h in 0..h_q {
-            let kvh = h / gqa;
-            for qi in 0..seq {
-                let mut k_lo = first_valid_k;
-                if window > 0 {
-                    k_lo = k_lo.max(qi.saturating_sub(window - 1));
-                }
-                let k_hi = qi + 1;
-                if k_lo >= k_hi {
-                    continue; // left-padded query row -> 0
-                }
-                let mut scores = Vec::with_capacity(k_hi - k_lo);
-                let mut max_s = f64::NEG_INFINITY;
-                for ki in k_lo..k_hi {
-                    let mut dot = 0.0_f64;
-                    for dd in 0..d {
-                        dot += f64::from(q[(qi * h_q + h) * d + dd].to_f32())
-                            * f64::from(k[(ki * h_kv + kvh) * d + dd].to_f32());
-                    }
-                    let s = dot * f64::from(scale);
-                    max_s = max_s.max(s);
-                    scores.push(s);
-                }
-                let mut sum = 0.0_f64;
-                for s in &mut scores {
-                    *s = (*s - max_s).exp();
-                    sum += *s;
-                }
-                for dd in 0..d {
-                    let mut acc = 0.0_f64;
-                    for (idx, ki) in (k_lo..k_hi).enumerate() {
-                        acc +=
-                            (scores[idx] / sum) * f64::from(v[(ki * h_kv + kvh) * d + dd].to_f32());
-                    }
-                    cpu[(qi * h_q + h) * d + dd] = acc as f32;
-                }
-            }
-        }
+        let cpu = cpu_flash_sdpa_f32(
+            &q,
+            &k,
+            &v,
+            seq,
+            seq,
+            h_q,
+            h_kv,
+            d,
+            scale,
+            true,
+            window,
+            first_valid_k,
+        );
 
         let got = from_bf16(&out_buf.read_vec::<bf16>(0, seq * h_q * d).expect("r"));
         // Compare valid rows `[first_valid_k..seq)`.
@@ -1118,55 +978,18 @@ fn metal_e2e_vae_conv3d_all_three_temporal_pad_modes_vs_cpu() {
         .expect("conv3d");
         b.commit_and_wait().expect("wait");
 
-        let pad_t: isize = if mode == 2 { 2 } else { 1 };
-        let mut cpu = vec![0.0_f32; co * t * h * w];
-        for oc in 0..co {
-            for ot in 0..t {
-                for oh in 0..h {
-                    for ow in 0..w {
-                        let mut acc = if with_bias { f64::from(bias[oc]) } else { 0.0 };
-                        for ic in 0..ci {
-                            for dt in 0..3isize {
-                                let mut it = ot as isize + dt - pad_t;
-                                if it < 0 {
-                                    if mode != 0 {
-                                        it = 0;
-                                    } else {
-                                        continue;
-                                    }
-                                } else if it >= t as isize {
-                                    if mode != 0 {
-                                        it = t as isize - 1;
-                                    } else {
-                                        continue;
-                                    }
-                                }
-                                for dh in 0..3isize {
-                                    let ih = oh as isize + dh - 1;
-                                    if ih < 0 || ih >= h as isize {
-                                        continue;
-                                    }
-                                    for dw in 0..3isize {
-                                        let iw = ow as isize + dw - 1;
-                                        if iw < 0 || iw >= w as isize {
-                                            continue;
-                                        }
-                                        let xi = (((ic * t + it as usize) * h + ih as usize) * w)
-                                            + iw as usize;
-                                        let wi = (((oc * ci + ic) * 3 + dt as usize) * 3
-                                            + dh as usize)
-                                            * 3
-                                            + dw as usize;
-                                        acc += f64::from(x[xi]) * f64::from(wt[wi]);
-                                    }
-                                }
-                            }
-                        }
-                        cpu[((oc * t + ot) * h + oh) * w + ow] = acc as f32;
-                    }
-                }
-            }
-        }
+        let cpu = f64_to_f32(&cpu_conv3d_f64(
+            &x,
+            &wt,
+            with_bias.then_some(bias.as_slice()),
+            ci,
+            co,
+            t,
+            h,
+            w,
+            (3, 3, 3),
+            mode,
+        ));
         let got = y_buf.read_vec::<f32>(0, co * t * h * w).expect("read");
         let err = max_abs_err(&got, &cpu);
         assert!(err < 1e-4, "conv3d mode={mode} bias={with_bias} err={err}");
@@ -1225,55 +1048,21 @@ fn metal_e2e_vae_conv2d_untiled_and_conv1d_untiled_no_bias_vs_cpu() {
     .expect("conv1d");
     b.commit_and_wait().expect("wait");
 
-    // CPU Conv2D reference
-    let mut cpu2 = vec![0.0_f32; bs * co * h * w];
-    for bi in 0..bs {
-        for oc in 0..co {
-            for oh in 0..h {
-                for ow in 0..w {
-                    let mut acc = 0.0_f64;
-                    for ic in 0..ci {
-                        for k_h in 0..kh {
-                            let ih = oh as isize + k_h as isize - (kh / 2) as isize;
-                            if ih < 0 || ih >= h as isize {
-                                continue;
-                            }
-                            for k_w in 0..kw {
-                                let iw = ow as isize + k_w as isize - (kw / 2) as isize;
-                                if iw < 0 || iw >= w as isize {
-                                    continue;
-                                }
-                                acc += f64::from(
-                                    x2[((bi * ci + ic) * h + ih as usize) * w + iw as usize],
-                                ) * f64::from(w2[((oc * ci + ic) * kh + k_h) * kw + k_w]);
-                            }
-                        }
-                    }
-                    cpu2[((bi * co + oc) * h + oh) * w + ow] = acc as f32;
-                }
-            }
-        }
-    }
+    let cpu2 = f64_to_f32(&cpu_conv2d_f64(
+        &x2,
+        &w2,
+        None,
+        bs,
+        ci,
+        co,
+        h,
+        w,
+        (kh, kw),
+        false,
+    ));
     assert!(max_abs_err(&y2_buf.read_vec::<f32>(0, cpu2.len()).expect("r"), &cpu2) < 1e-4);
 
-    // CPU Conv1D reference
-    let pad1 = ((ks - 1) * dil) as isize / 2;
-    let mut cpu1 = vec![0.0_f32; co1 * len];
-    for oc in 0..co1 {
-        for t in 0..len {
-            let mut acc = 0.0_f64;
-            for ic in 0..ci1 {
-                for k in 0..ks {
-                    let ti = t as isize + (k * dil) as isize - pad1;
-                    if ti >= 0 && ti < len as isize {
-                        acc += f64::from(x1[ic * len + ti as usize])
-                            * f64::from(w1[(oc * ci1 + ic) * ks + k]);
-                    }
-                }
-            }
-            cpu1[oc * len + t] = acc as f32;
-        }
-    }
+    let cpu1 = f64_to_f32(&cpu_conv1d_f64(&x1, &w1, None, ci1, co1, len, ks, dil));
     assert!(max_abs_err(&y1_buf.read_vec::<f32>(0, cpu1.len()).expect("r"), &cpu1) < 1e-4);
 }
 
@@ -1312,27 +1101,18 @@ fn metal_e2e_vae_transpose_conv1d_strided_padded_vs_cpu() {
         .expect("tconv1d");
         b.commit_and_wait().expect("wait");
 
-        let mut cpu = vec![0.0_f32; co * l_out];
-        for oc in 0..co {
-            for op in 0..l_out {
-                let mut acc = if with_bias { f64::from(bias[oc]) } else { 0.0 };
-                for k in 0..k_size {
-                    let num = op as isize + pad as isize - k as isize;
-                    if num < 0 || num % (stride as isize) != 0 {
-                        continue;
-                    }
-                    let ip = (num / stride as isize) as usize;
-                    if ip >= l_in {
-                        continue;
-                    }
-                    for ic in 0..ci {
-                        acc += f64::from(x[ic * l_in + ip])
-                            * f64::from(w[(ic * co + oc) * k_size + k]);
-                    }
-                }
-                cpu[oc * l_out + op] = acc as f32;
-            }
-        }
+        let cpu = f64_to_f32(&cpu_transpose_conv1d_f64(
+            &x,
+            &w,
+            with_bias.then_some(bias.as_slice()),
+            ci,
+            co,
+            l_in,
+            l_out,
+            k_size,
+            stride,
+            pad,
+        ));
         let got = y_buf.read_vec::<f32>(0, co * l_out).expect("read");
         assert!(
             max_abs_err(&got, &cpu) < 1e-4,
@@ -1653,31 +1433,6 @@ fn metal_e2e_safetensors_loader_sharded_quant_meta_conv3d_and_scalar_scale() {
     let dir = tempdir().expect("dir");
     let ctx = MetalContext::new().expect("ctx");
 
-    // Helper to build a single shard file.
-    let write_shard = |path: &std::path::Path,
-                       meta: Option<serde_json::Value>,
-                       tensors: &[(&str, &str, Vec<usize>, Vec<u8>)]| {
-        let mut hdr = BTreeMap::new();
-        if let Some(m) = meta {
-            hdr.insert("__metadata__".to_owned(), m);
-        }
-        let mut payload = Vec::new();
-        for (name, dtype, shape, bytes) in tensors {
-            let start = payload.len();
-            payload.extend_from_slice(bytes);
-            let end = payload.len();
-            hdr.insert(
-                (*name).to_owned(),
-                serde_json::json!({"dtype": dtype, "shape": shape, "data_offsets": [start, end]}),
-            );
-        }
-        let hdr_bytes = serde_json::to_vec(&hdr).expect("hdr");
-        let mut out = (hdr_bytes.len() as u64).to_le_bytes().to_vec();
-        out.extend_from_slice(&hdr_bytes);
-        out.extend_from_slice(&payload);
-        fs::write(path, out).expect("write");
-    };
-
     // Shard 1: INT8 linear with scalar `[1]` scale AND `_quantization_metadata` in header (no
     // `.comfy_quant` tensor).
     let shard1 = dir.path().join("shard-00001.safetensors");
@@ -1690,7 +1445,7 @@ fn metal_e2e_safetensors_loader_sharded_quant_meta_conv3d_and_scalar_scale() {
             }
         }).to_string()
     });
-    write_shard(
+    write_st(
         &shard1,
         Some(qmeta),
         &[
@@ -1705,7 +1460,7 @@ fn metal_e2e_safetensors_loader_sharded_quant_meta_conv3d_and_scalar_scale() {
     let c3d_bytes: Vec<u8> = c3d.iter().flat_map(|v| v.to_le_bytes()).collect();
     let f32_vec: Vec<f32> = vec![1.5, -2.5, 0.25, 4.0];
     let f32_vec_bytes: Vec<u8> = f32_vec.iter().flat_map(|v| v.to_le_bytes()).collect();
-    write_shard(
+    write_st(
         &shard2,
         None,
         &[

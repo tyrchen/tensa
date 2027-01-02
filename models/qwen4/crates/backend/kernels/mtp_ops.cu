@@ -6,12 +6,6 @@
 
 namespace mtp_detail {
 
-struct FullRmsParams {
-    uint S;
-    uint D;
-    float eps;
-};
-
 struct MtpAddParams {
     uint S;
     uint HC;
@@ -63,49 +57,7 @@ __device__ __forceinline__ void store_bf4(bfloat* p, const F4 v) {
 
 }  // namespace mtp_detail
 
-// 1. Full-vector bf16 RMSNorm ([S, D] -> [S, D]), 256 threads (8 warps) per row.
-//    dispatch_threadgroups (1, S, 1), threadgroup (256, 1, 1).
-Q4_KERNEL rms_norm_full_native(Q4_GRID_PARAM, const bfloat* __restrict__ x, const bfloat* __restrict__ w,
-                               bfloat* __restrict__ out, const mtp_detail::FullRmsParams p) {
-    using namespace mtp_detail;
-    const uint tid = thread_index_in_threadgroup();
-    const uint lane = thread_index_in_simdgroup();
-    const uint sg_id = simdgroup_index_in_threadgroup();
-    const uint s = threadgroup_position_in_grid().y;
-    // Block-uniform exit: the whole block leaves before any barrier.
-    if (s >= p.S) return;
-
-    const size_t base = size_t(s) * size_t(p.D);
-    const bfloat* x_row = x + base;
-    bfloat* o_row = out + base;
-    const uint d4 = p.D >> 2;
-
-    float sq = 0.0f;
-    for (uint i = tid; i < d4; i += 256) {
-        const F4 vf = load_bf4(x_row + 4 * i);
-        sq = fmaf(vf.x, vf.x, fmaf(vf.y, vf.y, fmaf(vf.z, vf.z, fmaf(vf.w, vf.w, sq))));
-    }
-
-    __shared__ float sg_sums[8];
-    const float sg_sq = simd_sum(sq);
-    if (lane == 0) sg_sums[sg_id] = sg_sq;
-    threadgroup_barrier_all();
-    if (sg_id == 0) {
-        const float tot = simd_sum((lane < 8) ? sg_sums[lane] : 0.0f);
-        if (lane == 0) sg_sums[0] = rsqrtf(tot / float(p.D) + p.eps);
-    }
-    threadgroup_barrier_all();
-    const float inv_rms = sg_sums[0];
-
-    for (uint i = tid; i < d4; i += 256) {
-        const F4 vf = load_bf4(x_row + 4 * i);
-        const F4 wf = load_bf4(w + 4 * i);
-        store_bf4(o_row + 4 * i,
-                  F4{vf.x * inv_rms * wf.x, vf.y * inv_rms * wf.y, vf.z * inv_rms * wf.z, vf.w * inv_rms * wf.w});
-    }
-}
-
-// 2. MTP broadcast residual: out[s, c, d] = proj_emb[s, d] + proj_hid[s, c, d], 4 elements/thread.
+// 1. MTP broadcast residual: out[s, c, d] = proj_emb[s, d] + proj_hid[s, c, d], 4 elements/thread.
 //    dispatch_threads grid (D / 4, HC, S), threadgroup (min(D / 4, 256), 1, 1).
 Q4_KERNEL mtp_add_broadcast_native(Q4_GRID_PARAM, const bfloat* __restrict__ proj_emb,
                                    const bfloat* __restrict__ proj_hid, bfloat* __restrict__ out,

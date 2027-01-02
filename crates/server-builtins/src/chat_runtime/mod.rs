@@ -207,6 +207,12 @@ impl ChatApiError {
         )
     }
 
+    /// `504 Gateway Timeout`.
+    #[must_use]
+    pub fn timeout(msg: impl Into<String>) -> Self {
+        Self::new(StatusCode::GATEWAY_TIMEOUT, "timeout_error", msg, None)
+    }
+
     /// Converts a [`RuntimeError`] from `tensa-runtime` into the canonical HTTP error envelope.
     #[must_use]
     pub fn from_runtime_error(err: RuntimeError) -> Self {

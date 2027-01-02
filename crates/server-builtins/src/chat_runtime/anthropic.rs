@@ -3,7 +3,10 @@
 //! chat model families.
 #![forbid(unsafe_code)]
 
-use std::collections::VecDeque;
+use std::{
+    collections::VecDeque,
+    sync::{Arc, OnceLock},
+};
 
 use axum::{
     Json,
@@ -107,6 +110,8 @@ pub enum NormalizedAnthropicBlock {
     },
     /// Inline base64 image converted to a `data:<media_type>;base64,<data>` URI.
     ImageDataUri(String),
+    /// Deterministic placeholder for an omitted multimodal/unknown attachment.
+    Placeholder(&'static str),
 }
 
 /// Normalized Anthropic conversation turn.
@@ -175,6 +180,7 @@ pub fn parse_anthropic_tool_choice(
             let name = obj
                 .get("name")
                 .and_then(Value::as_str)
+                .filter(|n| !n.is_empty())
                 .ok_or_else(|| ChatApiError::bad_request("tool_choice.type=`tool` needs `name`"))?;
             if let Some(check) = validate_name
                 && !check(name)
@@ -273,12 +279,25 @@ pub fn parse_anthropic_messages(
     parse_images: bool,
     validate_tool_name: Option<fn(&str) -> bool>,
 ) -> Result<Vec<NormalizedAnthropicMessage>, ChatApiError> {
+    parse_anthropic_messages_ext(raw, parse_images, validate_tool_name, false, false)
+}
+
+/// Extended Anthropic message parser supporting optional inline `system`/`developer` roles,
+/// `is_error` tool-result prefixing, and deterministic multimodal omission placeholders.
+pub(crate) fn parse_anthropic_messages_ext(
+    raw: &[Value],
+    parse_images: bool,
+    validate_tool_name: Option<fn(&str) -> bool>,
+    allow_system_role: bool,
+    emit_placeholders: bool,
+) -> Result<Vec<NormalizedAnthropicMessage>, ChatApiError> {
     validate_message_count(raw.len(), DEFAULT_MAX_CHAT_MESSAGES)?;
     let mut out = Vec::with_capacity(raw.len());
     for m in raw {
         let role = match m.get("role").and_then(Value::as_str) {
             Some("user") => "user",
             Some("assistant") => "assistant",
+            Some("system" | "developer") if allow_system_role => "system",
             other => {
                 return Err(ChatApiError::bad_request(format!(
                     "unsupported Anthropic role `{other:?}`"
@@ -287,7 +306,7 @@ pub fn parse_anthropic_messages(
         };
         let mut blocks = Vec::new();
         match m.get("content") {
-            Some(Value::String(s)) if !s.is_empty() => {
+            Some(Value::String(s)) if !s.is_empty() || emit_placeholders => {
                 blocks.push(NormalizedAnthropicBlock::Text(s.clone()));
             }
             Some(Value::Array(items)) => {
@@ -311,6 +330,7 @@ pub fn parse_anthropic_messages(
                                 blocks.push(NormalizedAnthropicBlock::Thinking(t.to_owned()));
                             }
                         }
+                        Some("redacted_thinking") => {}
                         Some("tool_use") => {
                             let id = b
                                 .get("id")
@@ -340,7 +360,7 @@ pub fn parse_anthropic_messages(
                                 .and_then(Value::as_str)
                                 .unwrap_or("")
                                 .to_owned();
-                            let content = match b.get("content") {
+                            let mut content = match b.get("content") {
                                 Some(Value::String(s)) => s.clone(),
                                 Some(Value::Array(bs)) => {
                                     if bs.len() > DEFAULT_MAX_CONTENT_PARTS {
@@ -350,12 +370,27 @@ pub fn parse_anthropic_messages(
                                         )));
                                     }
                                     bs.iter()
-                                        .filter_map(|p| p.get("text").and_then(Value::as_str))
+                                        .filter_map(|p| {
+                                            match p.get("type").and_then(Value::as_str) {
+                                                Some("image") if emit_placeholders => {
+                                                    Some("[image omitted]")
+                                                }
+                                                Some("document") if emit_placeholders => {
+                                                    Some("[document omitted]")
+                                                }
+                                                _ => p.get("text").and_then(Value::as_str),
+                                            }
+                                        })
                                         .collect::<Vec<_>>()
                                         .join("\n")
                                 }
                                 _ => String::new(),
                             };
+                            if b.get("is_error").and_then(Value::as_bool).unwrap_or(false)
+                                && !content.starts_with("[Tool Error]")
+                            {
+                                content = format!("[Tool Error]\n{content}");
+                            }
                             blocks.push(NormalizedAnthropicBlock::ToolResult {
                                 tool_use_id,
                                 content,
@@ -379,10 +414,15 @@ pub fn parse_anthropic_messages(
                                 .and_then(Value::as_str)
                                 .unwrap_or("image/png")
                                 .trim();
-                            if !matches!(
-                                media,
-                                "image/png" | "image/jpeg" | "image/webp" | "image/gif"
-                            ) {
+                            let valid_media = if allow_system_role {
+                                media.starts_with("image/")
+                            } else {
+                                matches!(
+                                    media,
+                                    "image/png" | "image/jpeg" | "image/webp" | "image/gif"
+                                )
+                            };
+                            if !valid_media {
                                 return Err(ChatApiError::bad_request(format!(
                                     "unsupported Anthropic image media_type `{media}`"
                                 )));
@@ -391,9 +431,26 @@ pub fn parse_anthropic_messages(
                                 "data:{media};base64,{data}"
                             )));
                         }
+                        Some("image") if emit_placeholders => {
+                            blocks.push(NormalizedAnthropicBlock::Placeholder("[image omitted]"));
+                        }
+                        Some("document") if emit_placeholders => {
+                            blocks
+                                .push(NormalizedAnthropicBlock::Placeholder("[document omitted]"));
+                        }
+                        _ if emit_placeholders => {
+                            blocks.push(NormalizedAnthropicBlock::Placeholder(
+                                "[attachment omitted]",
+                            ));
+                        }
                         _ => {}
                     }
                 }
+            }
+            _ if emit_placeholders => {
+                return Err(ChatApiError::bad_request(
+                    "message `content` must be a string or array of content blocks",
+                ));
             }
             _ => {}
         }
@@ -529,6 +586,14 @@ pub struct AnthropicSseConfig {
     pub keep_alive_secs: Option<u64>,
 }
 
+/// Optional crate-internal extensions for [`build_anthropic_messages_sse_with_extras`].
+#[derive(Debug, Default)]
+pub(crate) struct AnthropicSseExtras {
+    pub(crate) initial_input_tokens: usize,
+    pub(crate) thinking_signature: Option<String>,
+    pub(crate) saved_state_id: Option<Arc<OnceLock<String>>>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActiveBlockKind {
     Thinking,
@@ -538,13 +603,26 @@ enum ActiveBlockKind {
 struct AnthropicSseEncoder {
     msg_id: String,
     model_id: String,
+    extras: AnthropicSseExtras,
     active_block: Option<(usize, ActiveBlockKind)>,
     next_block_idx: usize,
 }
 
 impl AnthropicSseEncoder {
     fn close_active_block(&mut self, out: &mut VecDeque<Event>) {
-        if let Some((idx, _)) = self.active_block.take() {
+        if let Some((idx, kind)) = self.active_block.take() {
+            if kind == ActiveBlockKind::Thinking
+                && let Some(ref sig) = self.extras.thinking_signature
+            {
+                out.push_back(anthropic_sse_event(
+                    "content_block_delta",
+                    &json!({
+                        "type": "content_block_delta",
+                        "index": idx,
+                        "delta": { "type": "signature_delta", "signature": sig }
+                    }),
+                ));
+            }
             out.push_back(anthropic_sse_event(
                 "content_block_stop",
                 &json!({ "type": "content_block_stop", "index": idx }),
@@ -588,7 +666,7 @@ impl SseEventEncoder for AnthropicSseEncoder {
                     "content": [],
                     "stop_reason": Value::Null,
                     "stop_sequence": Value::Null,
-                    "usage": { "input_tokens": 0, "output_tokens": 0 }
+                    "usage": { "input_tokens": self.extras.initial_input_tokens, "output_tokens": 0 }
                 }
             }),
         ));
@@ -625,7 +703,7 @@ impl SseEventEncoder for AnthropicSseEncoder {
                 let id = if tc.id.is_empty() {
                     new_wire_id("toolu", '_')
                 } else {
-                    tc.id
+                    tc.id.replace("call_", "toolu_")
                 };
                 let args_str =
                     serde_json::to_string(&tc.arguments).unwrap_or_else(|_| "{}".to_owned());
@@ -655,21 +733,24 @@ impl SseEventEncoder for AnthropicSseEncoder {
 
     fn on_done(&mut self, done: ChatCompletionOutput, out: &mut VecDeque<Event>) {
         self.close_active_block(out);
-        out.push_back(anthropic_sse_event(
-            "message_delta",
-            &json!({
-                "type": "message_delta",
-                "delta": {
-                    "stop_reason": done.finish_reason.as_anthropic_str(),
-                    "stop_sequence": done.matched_stop,
-                },
-                "usage": {
-                    "input_tokens": done.usage.prompt_tokens,
-                    "cache_read_input_tokens": done.usage.cached_tokens,
-                    "output_tokens": done.usage.completion_tokens,
-                }
-            }),
-        ));
+        let mut payload = json!({
+            "type": "message_delta",
+            "delta": {
+                "stop_reason": done.finish_reason.as_anthropic_str(),
+                "stop_sequence": done.matched_stop,
+            },
+            "usage": {
+                "input_tokens": done.usage.prompt_tokens,
+                "cache_read_input_tokens": done.usage.cached_tokens,
+                "output_tokens": done.usage.completion_tokens,
+            }
+        });
+        if let Some(sid) = self.extras.saved_state_id.as_ref().and_then(|s| s.get())
+            && let Some(obj) = payload.as_object_mut()
+        {
+            obj.insert("state_id".to_owned(), Value::String(sid.clone()));
+        }
+        out.push_back(anthropic_sse_event("message_delta", &payload));
         out.push_back(anthropic_sse_event(
             "message_stop",
             &json!({ "type": "message_stop" }),
@@ -707,6 +788,30 @@ where
     S: ChatEventSource,
     F: FnMut(S::Item) -> Option<ChatStreamEvent> + Send + 'static,
 {
+    build_anthropic_messages_sse_with_extras(
+        cfg,
+        AnthropicSseExtras::default(),
+        rx,
+        shutdown_rx,
+        guard,
+        map_event,
+    )
+}
+
+/// Crate-internal variant of [`build_anthropic_messages_sse`] attaching optional initial input
+/// token count, thinking block signature, and post-generation `state_id`.
+pub(crate) fn build_anthropic_messages_sse_with_extras<S, F>(
+    cfg: AnthropicSseConfig,
+    extras: AnthropicSseExtras,
+    rx: S,
+    shutdown_rx: Option<watch::Receiver<bool>>,
+    guard: Option<RequestLifecycleGuard>,
+    map_event: F,
+) -> Response
+where
+    S: ChatEventSource,
+    F: FnMut(S::Item) -> Option<ChatStreamEvent> + Send + 'static,
+{
     drive_sse_stream(
         rx,
         shutdown_rx,
@@ -716,6 +821,7 @@ where
         AnthropicSseEncoder {
             msg_id: cfg.msg_id,
             model_id: cfg.model_id,
+            extras,
             active_block: None,
             next_block_idx: 0,
         },

@@ -7,6 +7,8 @@
 #![forbid(unsafe_code)]
 #![allow(clippy::disallowed_methods)]
 
+mod common;
+
 #[cfg(all(target_os = "macos", not(feature = "cuda")))]
 mod metal_tests {
     use std::path::PathBuf;
@@ -14,52 +16,12 @@ mod metal_tests {
     use anyhow::{Context, Result, bail};
     use tensa_qwen4::engine::{
         GdnStateDtype, LayerCache, ModelCache, ModelFingerprint, PAGE_TOKENS, PagedKvConfig,
-        QsaKvMode, TextConfig, delete_cache_snapshot, list_cache_snapshots, load_cache_snapshot,
+        QsaKvMode, delete_cache_snapshot, list_cache_snapshots, load_cache_snapshot,
         save_cache_snapshot,
     };
     use tensa_qwen4_backend::{Backend, DeviceBuffer};
 
-    fn tiny_qwen4_text_config() -> TextConfig {
-        serde_json::from_value(serde_json::json!({
-            "hidden_size": 256,
-            "num_hidden_layers": 4,
-            "vocab_size": 1024,
-            "rms_norm_eps": 1e-6,
-            "num_attention_heads": 16,
-            "num_key_value_heads": 2,
-            "head_dim": 256,
-            "linear_num_key_heads": 4,
-            "linear_num_value_heads": 8,
-            "linear_key_head_dim": 64,
-            "linear_value_head_dim": 64,
-            "linear_conv_kernel_dim": 4,
-            "num_experts": 8,
-            "num_experts_per_tok": 2,
-            "moe_intermediate_size": 128,
-            "shared_expert_intermediate_size": 128,
-            "layer_types": [
-                "linear_attention",
-                "linear_attention",
-                "linear_attention",
-                "full_attention"
-            ],
-            "indexer_n_heads": 4,
-            "indexer_head_dim": 128,
-            "indexer_compress_ratio": 4,
-            "indexer_budget": 2048,
-            "hc_count": 4,
-            "hc_lowrank_dim": 32,
-            "ple_conv_kernel_size": 3,
-            "ple_layer_ids": [1],
-            "ngram_size": 3,
-            "heads_per_ngram": 4,
-            "rope_parameters": {
-                "partial_rotary_factor": 0.25,
-                "rope_theta": 1000000.0
-            }
-        }))
-        .unwrap_or_else(|e| panic!("invalid tiny TextConfig json: {e}"))
-    }
+    use super::common::config::tiny_4layer_text_config;
 
     fn unique_test_dir(tag: &str) -> Result<PathBuf> {
         let nanos = std::time::SystemTime::now()
@@ -78,7 +40,7 @@ mod metal_tests {
     fn test_should_roundtrip_paged_q4_nvme_snapshot_enforce_integrity_and_isolate_overlay()
     -> Result<()> {
         let ctx = tensa_metal::MetalContext::new()?;
-        let tc = tiny_qwen4_text_config();
+        let tc = tiny_4layer_text_config(true);
         let root = unique_test_dir("paged")?;
         let snap_root = root.join("snapshots");
         let spill_dir = root.join("spill");
@@ -338,7 +300,7 @@ mod metal_tests {
     #[test]
     fn test_should_roundtrip_contiguous_bf16_snapshot_losslessly() -> Result<()> {
         let ctx = tensa_metal::MetalContext::new()?;
-        let tc = tiny_qwen4_text_config();
+        let tc = tiny_4layer_text_config(true);
         let root = unique_test_dir("contig")?;
         let snap_root = root.join("snapshots");
         let fp = ModelFingerprint::compute(&tc, &root, "dense=native");

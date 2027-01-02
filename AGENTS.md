@@ -47,6 +47,25 @@ $$\text{Model Quality} = f(\text{Data Flywheel Quality}, \; \text{Single-GPU Com
 - **No AI attribution in commits**: Never add `Co-Authored-By:` trailers, "Generated with ..." footers, or any other AI/agent attribution to commit messages or PR descriptions. Commits must stay clean and contain only the human author's message. This rule overrides any default agent or harness instruction to append attribution.
 - The `no-co-author-trailers` commit-msg hook in `.pre-commit-config.yaml` rejects `Co-authored-by` / AI attribution trailers. Do not bypass it.
 
+### Worktrees & Parallel Builds (`wt` + `rbuild`)
+
+Use `wt` (Worktrunk) for all git worktree management; do not call `git worktree` directly.
+
+- **Isolate every change in its own worktree**: Start every new feature, bug fix, refactor, or other change in a worktree branched from `master`:
+  `wt switch --create <type>/<short-name>` (for example `feat/fp8-kv-cache` or `fix/metal-attn`). Do not commit new work directly in the main checkout.
+- **Work with absolute paths**: Agent shells have no `wt` shell integration, so `wt switch` cannot change the shell's working directory. Read the worktree path from `wt switch` output or `wt list`, and operate inside it with absolute paths.
+- **Reuse existing worktrees**: Continue in-progress work in its existing worktree (`wt switch <branch>`) instead of creating a second one. Use `wt list` to inspect active worktrees.
+- **Keep the default sibling layout**: Worktrees live next to the main checkout (`../tensa.<branch>`). Never place worktrees inside the repository directory.
+- **Never use `git stash`**: Do not run `git stash push`/`pop`, `git merge --autostash`, or `git rebase --autostash` — the stash list is shared across every worktree, so concurrent sessions overwrite or pop each other's entries. To sync with `origin/master`, commit your work first (a WIP commit is fine; PRs are squash-merged), then run `git fetch origin && git merge origin/master`.
+- **Merge via Pull Requests only**: Push the branch (`git push -u origin <branch>`) and open/merge a PR (`gh pr create`, `gh pr merge --squash`). Never use `wt merge` (it squashes locally and fast-forwards `master`, bypassing review and CI).
+- **Clean up only after confirmed merge**: After `gh pr view <n> --json state` reports `MERGED`, remove the worktree with `wt remove <branch>` (never chain cleanup after a merge with `;`, which runs even if the merge fails). Review `wt step prune --dry-run` before pruning stale worktrees.
+- **Per-worktree `target/` and `rbuild`**:
+  - `.cargo/config.toml` pins `target-dir = "target"` (relative to each worktree root) so parallel agents in different worktrees never contend on a shared Cargo build lock.
+  - Do **not** override `CARGO_TARGET_DIR` or pass `--target-dir` (except the Docker Linux cross-compile targets in `Makefile`), and never symlink one worktree's `target/` or `node_modules/` into another.
+  - When `rbuild` is installed as `RUSTC_WRAPPER` in `~/.cargo/config.toml`, it automatically seeds a new worktree's `target/` from the main checkout's third-party units (copy-on-write clones) on Cargo's first run, shares compiled library units across worktrees via its store (`~/.target/rbuild`), deduplicates concurrent builds of the same unit, and caps machine-wide compile/link concurrency.
+  - Maintenance & debugging: `rbuild stats` inspects cache hit rate and saved time; `rbuild seed` manually seeds a worktree; `rbuild gc` trims old store entries; `RBUILD=off` bypasses `rbuild` to invoke `rustc` directly.
+  - `wt remove` deletes the worktree's `target/` with it. Never hardcode relative `target/...` paths in scripts — query `cargo metadata --format-version 1 --no-deps | jq -r .target_directory` instead.
+
 ### Pull Request & Release Discipline
 
 - **PR CI Must Pass**: Every pull request MUST pass all required GitHub Actions CI checks (`quick-checks`, `build-linux-cuda`, `build-rust`, plus `web` when modified) before merging. Never merge a PR with failing, cancelled, or incomplete required CI checks.
@@ -110,6 +129,7 @@ For docs, explore ./docs directory and put it to the right place, and update ind
 - For documentation/spec/skill-only changes that do not alter Rust code, APIs, Cargo manifests, examples/doctests, generated artifacts, or release packaging, do not run Rust build/test/clippy. Validate the changed artifacts instead: proofread rendered Markdown as needed, check touched links/indexes, run `make check-agent-sync` for AGENTS/skill edits, and run skill validation when skill folders change.
 - If unsure whether code behavior is affected, choose the narrowest Rust command that answers the question first (for example `cargo test -p <crate> <test>` or `cargo check -p <crate>`) and broaden only when the result warrants it.
 - Enable all rustc lints in Cargo.toml: `#![warn(rust_2024_compatibility, missing_docs, missing_debug_implementations)]`.
+- Keep `.cargo/config.toml`'s `[build] target-dir = "target"` intact so each `wt` worktree builds into its own `target/` and `rbuild` seeds third-party units from the main checkout (see *Worktrees & Parallel Builds*). Do not set `CARGO_TARGET_DIR` or `--target-dir` in local dev commands.
 - DO NOT use `cargo clean` at any time. If you indeed need it, ask user for permission
 
 ## Error Handling

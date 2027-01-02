@@ -3,10 +3,10 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>tensa Inference — 22 Multimodal Model Families on Metal 4 NAX &amp; CUDA</title>
+    <title>tensa Inference — 24 Multimodal Model Families on Metal 4 NAX &amp; CUDA</title>
     <meta
       name="description"
-      content="One pure-Rust, zero-Python native GPU inference platform for 22 multimodal model families (Qwen4, Nemotron-H, Qwen3, Gemma 4 Dense + Vision, Realtime Voice, Vision Routing, ASR, 48 kHz TTS, Music, Wan 2.2 FP8, MovieRoll &amp; LTX-2.5 Video, FLUX &amp; Z-Image, SVG) on Apple Silicon Metal 4 NAX and NVIDIA CUDA Tensor Cores."
+      content="One pure-Rust, zero-Python native GPU inference platform for 24 multimodal model families (Qwen4, Nemotron-H, Qwen3, Gemma 4 Dense + Vision, Realtime Voice, Vision Routing, ASR, 48 kHz TTS, Music, Wan 2.2 FP8, MovieRoll &amp; LTX-2.5 Video, FLUX &amp; Z-Image, SVG) on Apple Silicon Metal 4 NAX and NVIDIA CUDA Tensor Cores."
     />
     <script>
       try {
@@ -1102,7 +1102,7 @@
             </svg>
             <span>tensa</span>
           </a>
-          <a class="ver-chip" href="https://github.com/tyrchen/tensa/releases/latest" target="_blank" rel="noreferrer">v0.21.0</a>
+          <a class="ver-chip" href="https://github.com/tyrchen/tensa/releases/latest" target="_blank" rel="noreferrer">v2027.1.0</a>
         </div>
         <nav class="nav-links" aria-label="Primary">
           <a href="index.html" data-i18n="nav_overview">Overview</a>
@@ -1136,7 +1136,7 @@
               <span class="kicker-dot" aria-hidden="true"></span>
               <span data-i18n="hero_badge">Pure Rust · Apple Metal 4 NAX + NVIDIA CUDA SM80+</span>
             </div>
-            <h1 data-i18n="hero_title">One runtime.<br />22 model families.<br /><span class="hero-accent">Zero Python.</span></h1>
+            <h1 data-i18n="hero_title">One runtime.<br />24 model families.<br /><span class="hero-accent">Zero Python.</span></h1>
             <p class="hero-lead" data-i18n="hero_lead">
               Native Apple Metal and NVIDIA CUDA inference in a single binary with an embedded 10-tab Studio UI. Boots empty, runs to the hardware roofline (updated 2027-01-01 on A100-40GB vs vLLM 0.36.0), and unloads back to 0.00 GiB.
             </p>
@@ -1205,7 +1205,7 @@
                 <div class="bento-kicker" data-i18n="b2_k">On-Demand GPU Memory</div>
                 <div class="bento-stat grad-ember">0.00 GiB</div>
                 <h3 class="bento-title" data-i18n="b2_t">Zero idle footprint.</h3>
-                <p class="bento-desc" data-i18n="b2_d">Boots completely empty. Loads any of 22 model families on first request, then trims CUDA memory pools and Metal residency sets cleanly back to zero.</p>
+                <p class="bento-desc" data-i18n="b2_d">Boots completely empty. Loads any of 24 model families on first request, then trims CUDA memory pools and Metal residency sets cleanly back to zero.</p>
               </div>
               <div class="bento-compare">
                 <div class="bc-row">
@@ -3340,7 +3340,7 @@ tensa chat --model gemma4 "Compare Rust lifetimes and borrowing concisely."
 curl -fsSL https://tyrchen.github.io/tensa/install.sh | sh
 
 # Or pin a specific version / custom install directory
-curl -fsSL https://tyrchen.github.io/tensa/install.sh | TENSA_VERSION=v0.21.0 sh
+curl -fsSL https://tyrchen.github.io/tensa/install.sh | TENSA_VERSION=v2027.1.0 sh
 
 # Verify Apple Metal / NVIDIA CUDA GPU backend
 tensa hardware
@@ -3431,7 +3431,7 @@ curl -s -X POST http://127.0.0.1:8420/v1/runtime/models/unload \\
         nav_rel: "发行版",
         nav_data: "原始 JSON",
         hero_badge: "纯 Rust · Apple Metal 4 NAX + NVIDIA CUDA SM80+",
-        hero_title: "一套引擎。<br />22 类模型家族。<br /><span class=\"hero-accent\">零 Python。</span>",
+        hero_title: "一套引擎。<br />24 类模型家族。<br /><span class=\"hero-accent\">零 Python。</span>",
         hero_lead: "原生 Apple Metal 与 NVIDIA CUDA 推理引擎，内嵌 10 标签页 Studio 工作台。空载启动，满速释放硬件性能（2027-01-01 A100-40GB 直面对决 vLLM 0.36.0 已更新），卸载严格归零至 0.00 GiB。",
         cta_hub: "浏览实测基准",
         cta_start: "快速开始",

@@ -430,3 +430,24 @@ TENSA_KERNEL flash_sdpa_bf16_nax(
     }
 #endif
 }
+
+/// LTX-2.5 Gated Attention modulation: `x[l, h, d] *= 2.0 * sigmoid(gate_logits[l, h])`.
+TENSA_KERNEL apply_attn_gate_bf16(
+    TENSA_GRID_PARAM,
+    bf16_t* x,
+    const bf16_t* gate_logits,
+    uint seq_len,
+    uint num_heads,
+    uint head_dim
+) {
+    const uint3 gid = thread_position_in_grid();
+    const uint d = gid.x;
+    const uint h = gid.y;
+    const uint l = gid.z;
+    if (d >= head_dim || h >= num_heads || l >= seq_len) return;
+    const float g = bf16_to_f32(gate_logits[static_cast<ulong>(l) * static_cast<ulong>(num_heads) + static_cast<ulong>(h)]);
+    const float mult = 2.0f / (1.0f + expf(-g));
+    const ulong idx = (static_cast<ulong>(l) * static_cast<ulong>(num_heads) + static_cast<ulong>(h))
+        * static_cast<ulong>(head_dim) + static_cast<ulong>(d);
+    x[idx] = f32_to_bf16(bf16_to_f32(x[idx]) * mult);
+}

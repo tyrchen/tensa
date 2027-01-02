@@ -9,6 +9,9 @@ use std::sync::Arc;
 use tensa_ops::SharedBf16Ops;
 #[cfg(feature = "cuda")]
 use tensa_ops::cuda::SharedBf16Ops;
+use tensa_ops::{
+    InferArgmaxParams, InferCausalAttnParams, InferNormParams, NopeAttnParams, NopeKvAppendParams,
+};
 
 use crate::metal_runtime::{
     MetalError,
@@ -17,16 +20,22 @@ use crate::metal_runtime::{
 };
 
 struct CachedPipelines {
-    requantize_bf16_q8: ComputePipeline,
-    requantize_bf16_q4: ComputePipeline,
-    add_bias_rows_bf16: ComputePipeline,
+    // Shared `tensa-ops` pipelines
+    bias_add_rows_bf16: ComputePipeline,
+    infer_rms_norm_bf16: ComputePipeline,
+    nope_kv_append_bf16: ComputePipeline,
+    infer_causal_gqa_attn_bf16: ComputePipeline,
+    nope_gqa_attn_bf16: ComputePipeline,
+    infer_argmax_stage1_bf16: ComputePipeline,
+    infer_argmax_stage2_f32: ComputePipeline,
+    infer_copy_bf16: ComputePipeline,
+    // Cohere-ASR model-specific pipelines
     subsampler_conv0_bf16: ComputePipeline,
     subsampler_dw_conv2d_bf16: ComputePipeline,
     subsampler_pw_conv2d_silu_bf16: ComputePipeline,
     subsampler_flatten_bf16: ComputePipeline,
     conformer_glu_mask_bf16: ComputePipeline,
     conformer_dw_conv1d_silu_bf16: ComputePipeline,
-    qk_norm_rope_bf16: ComputePipeline,
     enc_qkv_split_norm_rope_bf16: ComputePipeline,
     encoder_flash_attn_bf16: ComputePipeline,
     #[cfg(all(target_os = "macos", not(feature = "cuda")))]
@@ -37,31 +46,16 @@ struct CachedPipelines {
     encoder_flash_attn_nax_d128: Option<ComputePipeline>,
     #[cfg(feature = "cuda")]
     encoder_flash_attn_fa2_bf16: ComputePipeline,
-    qk_norm_only_bf16: ComputePipeline,
-    kv_cache_write_bf16: ComputePipeline,
     dec_qkv_split_norm_rope_kv_bf16: ComputePipeline,
     dec_qkv_split_norm_rope_kv_devpos_bf16: ComputePipeline,
-    decoder_causal_gqa_bf16: ComputePipeline,
-    decoder_causal_gqa_batched_bf16: ComputePipeline,
     decoder_causal_gqa_batched_devpos_bf16: ComputePipeline,
-    decoder_cross_attn_bf16: ComputePipeline,
-    decoder_cross_attn_fast_bf16: ComputePipeline,
-    argmax_pass1_bf16: ComputePipeline,
-    argmax_pass2: ComputePipeline,
-    argmax_pass1_batched_bf16: ComputePipeline,
-    argmax_pass2_batched: ComputePipeline,
-    gather_last_rows_bf16: ComputePipeline,
-    ctc_head_bf16_to_f32: ComputePipeline,
     ctc_head_tiled_f32: ComputePipeline,
     #[cfg(all(target_os = "macos", not(feature = "cuda")))]
     ctc_head_nax_f32: Option<ComputePipeline>,
-    boundary_projector_f32: ComputePipeline,
     boundary_enc_proj_f32: ComputePipeline,
     boundary_projector_preproj_f32: ComputePipeline,
     masked_groupnorm1_f32: ComputePipeline,
-    boundary_dilated_conv_gelu_f32: ComputePipeline,
     boundary_dilated_conv_gelu_v4_f32: ComputePipeline,
-    boundary_pw_conv_f32: ComputePipeline,
     boundary_pw_conv_v4_f32: ComputePipeline,
 }
 
@@ -87,20 +81,25 @@ impl MetalOps {
     /// Returns [`MetalError`] if shared or model pipelines cannot be initialized.
     pub fn new(ctx: Arc<MetalContext>) -> Result<Self, MetalError> {
         let shared = Arc::new(SharedBf16Ops::for_runtime(&ctx)?);
+        let shared_ops = ctx.load_shared_ops_library()?;
         #[cfg(all(target_os = "macos", not(feature = "cuda")))]
         let use_nax = ctx.supports_nax();
 
         let psos = Arc::new(CachedPipelines {
-            requantize_bf16_q8: ctx.pipeline("requantize_bf16_q8")?,
-            requantize_bf16_q4: ctx.pipeline("requantize_bf16_q4")?,
-            add_bias_rows_bf16: ctx.pipeline("add_bias_rows_bf16")?,
+            bias_add_rows_bf16: shared_ops.pipeline("bias_add_rows_bf16")?,
+            infer_rms_norm_bf16: shared_ops.pipeline("infer_rms_norm_bf16")?,
+            nope_kv_append_bf16: shared_ops.pipeline("nope_kv_append_bf16")?,
+            infer_causal_gqa_attn_bf16: shared_ops.pipeline("infer_causal_gqa_attn_bf16")?,
+            nope_gqa_attn_bf16: shared_ops.pipeline("nope_gqa_attn_bf16")?,
+            infer_argmax_stage1_bf16: shared_ops.pipeline("infer_argmax_stage1_bf16")?,
+            infer_argmax_stage2_f32: shared_ops.pipeline("infer_argmax_stage2_f32")?,
+            infer_copy_bf16: shared_ops.pipeline("infer_copy_bf16")?,
             subsampler_conv0_bf16: ctx.pipeline("subsampler_conv0_bf16")?,
             subsampler_dw_conv2d_bf16: ctx.pipeline("subsampler_dw_conv2d_bf16")?,
             subsampler_pw_conv2d_silu_bf16: ctx.pipeline("subsampler_pw_conv2d_silu_bf16")?,
             subsampler_flatten_bf16: ctx.pipeline("subsampler_flatten_bf16")?,
             conformer_glu_mask_bf16: ctx.pipeline("conformer_glu_mask_bf16")?,
             conformer_dw_conv1d_silu_bf16: ctx.pipeline("conformer_dw_conv1d_silu_bf16")?,
-            qk_norm_rope_bf16: ctx.pipeline("qk_norm_rope_bf16")?,
             enc_qkv_split_norm_rope_bf16: ctx.pipeline("enc_qkv_split_norm_rope_bf16")?,
             encoder_flash_attn_bf16: ctx.pipeline("encoder_flash_attn_bf16")?,
             #[cfg(all(target_os = "macos", not(feature = "cuda")))]
@@ -123,23 +122,11 @@ impl MetalOps {
             },
             #[cfg(feature = "cuda")]
             encoder_flash_attn_fa2_bf16: ctx.pipeline("encoder_flash_attn_fa2_bf16")?,
-            qk_norm_only_bf16: ctx.pipeline("qk_norm_only_bf16")?,
-            kv_cache_write_bf16: ctx.pipeline("kv_cache_write_bf16")?,
             dec_qkv_split_norm_rope_kv_bf16: ctx.pipeline("dec_qkv_split_norm_rope_kv_bf16")?,
             dec_qkv_split_norm_rope_kv_devpos_bf16: ctx
                 .pipeline("dec_qkv_split_norm_rope_kv_devpos_bf16")?,
-            decoder_causal_gqa_bf16: ctx.pipeline("decoder_causal_gqa_bf16")?,
-            decoder_causal_gqa_batched_bf16: ctx.pipeline("decoder_causal_gqa_batched_bf16")?,
             decoder_causal_gqa_batched_devpos_bf16: ctx
                 .pipeline("decoder_causal_gqa_batched_devpos_bf16")?,
-            decoder_cross_attn_bf16: ctx.pipeline("decoder_cross_attn_bf16")?,
-            decoder_cross_attn_fast_bf16: ctx.pipeline("decoder_cross_attn_fast_bf16")?,
-            argmax_pass1_bf16: ctx.pipeline("argmax_pass1_bf16")?,
-            argmax_pass2: ctx.pipeline("argmax_pass2")?,
-            argmax_pass1_batched_bf16: ctx.pipeline("argmax_pass1_batched_bf16")?,
-            argmax_pass2_batched: ctx.pipeline("argmax_pass2_batched")?,
-            gather_last_rows_bf16: ctx.pipeline("gather_last_rows_bf16")?,
-            ctc_head_bf16_to_f32: ctx.pipeline("ctc_head_bf16_to_f32")?,
             ctc_head_tiled_f32: ctx.pipeline("ctc_head_tiled_f32")?,
             #[cfg(all(target_os = "macos", not(feature = "cuda")))]
             ctc_head_nax_f32: if use_nax {
@@ -147,13 +134,10 @@ impl MetalOps {
             } else {
                 None
             },
-            boundary_projector_f32: ctx.pipeline("boundary_projector_f32")?,
             boundary_enc_proj_f32: ctx.pipeline("boundary_enc_proj_f32")?,
             boundary_projector_preproj_f32: ctx.pipeline("boundary_projector_preproj_f32")?,
             masked_groupnorm1_f32: ctx.pipeline("masked_groupnorm1_f32")?,
-            boundary_dilated_conv_gelu_f32: ctx.pipeline("boundary_dilated_conv_gelu_f32")?,
             boundary_dilated_conv_gelu_v4_f32: ctx.pipeline("boundary_dilated_conv_gelu_v4_f32")?,
-            boundary_pw_conv_f32: ctx.pipeline("boundary_pw_conv_f32")?,
             boundary_pw_conv_v4_f32: ctx.pipeline("boundary_pw_conv_v4_f32")?,
         });
 
@@ -164,66 +148,6 @@ impl MetalOps {
     #[must_use]
     pub fn ctx(&self) -> &Arc<MetalContext> {
         &self.ctx
-    }
-
-    /// Online BF16 -> Q8 quantization on GPU.
-    ///
-    /// # Errors
-    /// Returns [`MetalError`] on dispatch error.
-    #[allow(clippy::too_many_arguments)]
-    pub fn requantize_q8(
-        &self,
-        batch: &CommandBatch,
-        src: &MetalBuffer,
-        q_out: &MetalBuffer,
-        scales: &MetalBuffer,
-        zeros: &MetalBuffer,
-        n_rows: usize,
-        k_dim: usize,
-    ) -> Result<(), MetalError> {
-        batch.set_pipeline(&self.psos.requantize_bf16_q8);
-        batch.set_buffer(0, src, 0);
-        batch.set_buffer(1, q_out, 0);
-        batch.set_buffer(2, scales, 0);
-        batch.set_buffer(3, zeros, 0);
-        batch.set_bytes(4, &(n_rows as u32));
-        batch.set_bytes(5, &(k_dim as u32));
-        let num_groups = k_dim.div_ceil(64);
-        batch.dispatch_threads(
-            (num_groups, n_rows, 1),
-            (8.min(num_groups), 16.min(n_rows), 1),
-        );
-        Ok(())
-    }
-
-    /// Online BF16 -> Q4 quantization on GPU.
-    ///
-    /// # Errors
-    /// Returns [`MetalError`] on dispatch error.
-    #[allow(clippy::too_many_arguments)]
-    pub fn requantize_q4(
-        &self,
-        batch: &CommandBatch,
-        src: &MetalBuffer,
-        q_out: &MetalBuffer,
-        scales: &MetalBuffer,
-        zeros: &MetalBuffer,
-        n_rows: usize,
-        k_dim: usize,
-    ) -> Result<(), MetalError> {
-        batch.set_pipeline(&self.psos.requantize_bf16_q4);
-        batch.set_buffer(0, src, 0);
-        batch.set_buffer(1, q_out, 0);
-        batch.set_buffer(2, scales, 0);
-        batch.set_buffer(3, zeros, 0);
-        batch.set_bytes(4, &(n_rows as u32));
-        batch.set_bytes(5, &(k_dim as u32));
-        let num_groups = k_dim.div_ceil(64);
-        batch.dispatch_threads(
-            (num_groups, n_rows, 1),
-            (8.min(num_groups), 16.min(n_rows), 1),
-        );
-        Ok(())
     }
 
     /// Dispatches `Y[M, N] = X[M, K] @ W[N, K]^T + bias[N]` via shared [`SharedBf16Ops`]
@@ -289,7 +213,8 @@ impl MetalOps {
         Ok(())
     }
 
-    /// Adds `bias[n_dim]` to every row of `y[m_dim, n_dim]`.
+    /// Adds `bias[n_dim]` to every row of `y[m_dim, n_dim]` via shared `tensa-ops`
+    /// `bias_add_rows_bf16`.
     ///
     /// # Errors
     /// Returns [`MetalError`] on dispatch error.
@@ -302,7 +227,10 @@ impl MetalOps {
         m_dim: usize,
         n_dim: usize,
     ) -> Result<(), MetalError> {
-        batch.set_pipeline(&self.psos.add_bias_rows_bf16);
+        if m_dim == 0 || n_dim == 0 {
+            return Ok(());
+        }
+        batch.set_pipeline(&self.psos.bias_add_rows_bf16);
         batch.set_buffer(0, y_buf, y_off);
         batch.set_buffer(1, bias, 0);
         batch.set_bytes(2, &(m_dim as u32));
@@ -654,36 +582,6 @@ impl MetalOps {
         Ok(())
     }
 
-    /// In-place per-head QK RMSNorm + half-split RoPE on `[T, H, D]`.
-    ///
-    /// # Errors
-    /// Returns [`MetalError`] on dispatch error.
-    #[allow(clippy::too_many_arguments)]
-    pub fn qk_norm_rope(
-        &self,
-        batch: &CommandBatch,
-        buf: &MetalBuffer,
-        off: usize,
-        norm_w: &MetalBuffer,
-        t_dim: usize,
-        num_heads: usize,
-        head_dim: usize,
-        pos_offset: usize,
-        rope_theta: f32,
-        eps: f32,
-    ) -> Result<(), MetalError> {
-        batch.set_pipeline(&self.psos.qk_norm_rope_bf16);
-        batch.set_buffer(0, buf, off);
-        batch.set_buffer(1, norm_w, 0);
-        batch.set_bytes(2, &(num_heads as u32));
-        batch.set_bytes(3, &(head_dim as u32));
-        batch.set_bytes(4, &(pos_offset as u32));
-        batch.set_bytes(5, &rope_theta);
-        batch.set_bytes(6, &eps);
-        batch.dispatch_threadgroups((num_heads, t_dim, 1), (32, 1, 1));
-        Ok(())
-    }
-
     /// Fused Encoder QKV split + per-head QK-Norm + half-split RoPE.
     ///
     /// # Errors
@@ -833,7 +731,8 @@ impl MetalOps {
         Ok(())
     }
 
-    /// Per-head RMSNorm without RoPE (for Cross-Attention Q and K).
+    /// Per-head RMSNorm without RoPE (for Cross-Attention Q and K) via shared `tensa-ops`
+    /// `infer_rms_norm_bf16`.
     ///
     /// # Errors
     /// Returns [`MetalError`] on dispatch error.
@@ -849,17 +748,26 @@ impl MetalOps {
         head_dim: usize,
         eps: f32,
     ) -> Result<(), MetalError> {
-        batch.set_pipeline(&self.psos.qk_norm_only_bf16);
+        let rows = t_dim * num_heads;
+        if rows == 0 || head_dim == 0 {
+            return Ok(());
+        }
+        let params = InferNormParams {
+            m: rows as u32,
+            d: head_dim as u32,
+            eps,
+        };
+        batch.set_pipeline(&self.psos.infer_rms_norm_bf16);
         batch.set_buffer(0, buf, off);
         batch.set_buffer(1, norm_w, 0);
-        batch.set_bytes(2, &(num_heads as u32));
-        batch.set_bytes(3, &(head_dim as u32));
-        batch.set_bytes(4, &eps);
-        batch.dispatch_threadgroups((num_heads, t_dim, 1), (32, 1, 1));
+        batch.set_buffer(2, buf, off);
+        batch.set_bytes(3, &params);
+        batch.dispatch_threadgroups((rows, 1, 1), (32, 1, 1));
         Ok(())
     }
 
-    /// Writes `K, V` into static KV cache at `pos_offset`.
+    /// Writes `K, V` into static KV cache at `pos_offset` via shared `tensa-ops`
+    /// `nope_kv_append_bf16`.
     ///
     /// # Errors
     /// Returns [`MetalError`] on dispatch error.
@@ -877,15 +785,27 @@ impl MetalOps {
         kv_dim: usize,
         pos_offset: usize,
     ) -> Result<(), MetalError> {
-        batch.set_pipeline(&self.psos.kv_cache_write_bf16);
+        if seq_len == 0 || kv_dim == 0 {
+            return Ok(());
+        }
+        let capacity = k_cache.byte_len() / (kv_dim * 2);
+        let params = NopeKvAppendParams {
+            num_tokens: seq_len as u32,
+            n_kv_heads: 1,
+            head_dim: kv_dim as u32,
+            start_pos: pos_offset as u32,
+            capacity: capacity as u32,
+            pad0: 0,
+            pad1: 0,
+            pad2: 0,
+        };
+        batch.set_pipeline(&self.psos.nope_kv_append_bf16);
         batch.set_buffer(0, k_buf, k_off);
         batch.set_buffer(1, v_buf, v_off);
         batch.set_buffer(2, k_cache, 0);
         batch.set_buffer(3, v_cache, 0);
-        batch.set_bytes(4, &(seq_len as u32));
-        batch.set_bytes(5, &(kv_dim as u32));
-        batch.set_bytes(6, &(pos_offset as u32));
-        batch.dispatch_threads((kv_dim, seq_len, 1), (32.min(kv_dim), 8.min(seq_len), 1));
+        batch.set_bytes(4, &params);
+        batch.dispatch_threadgroups((kv_dim.div_ceil(64), seq_len, 1), (64, 1, 1));
         Ok(())
     }
 
@@ -990,7 +910,8 @@ impl MetalOps {
         Ok(())
     }
 
-    /// Causal GQA Self-Attention over static self-KV cache (single-track legacy helper).
+    /// Causal GQA Self-Attention over static self-KV cache via shared `tensa-ops`
+    /// `infer_causal_gqa_attn_bf16` (4-warp Split-KV FlashDecoding).
     ///
     /// # Errors
     /// Returns [`MetalError`] on dispatch error.
@@ -1010,21 +931,27 @@ impl MetalOps {
         num_kv_heads: usize,
         head_dim: usize,
     ) -> Result<(), MetalError> {
-        batch.set_pipeline(&self.psos.decoder_causal_gqa_bf16);
-        batch.set_buffer(0, q_buf, q_off);
-        batch.set_buffer(1, k_cache, 0);
-        batch.set_buffer(2, v_cache, 0);
-        batch.set_buffer(3, out_buf, out_off);
-        batch.set_bytes(4, &(t_q as u32));
-        batch.set_bytes(5, &(pos_offset as u32));
-        batch.set_bytes(6, &(num_q_heads as u32));
-        batch.set_bytes(7, &(num_kv_heads as u32));
-        batch.set_bytes(8, &(head_dim as u32));
-        batch.dispatch_threadgroups((num_q_heads, t_q, 1), (32, 1, 1));
-        Ok(())
+        self.decoder_causal_gqa_batched(
+            batch,
+            q_buf,
+            q_off,
+            k_cache,
+            v_cache,
+            out_buf,
+            out_off,
+            1,
+            t_q,
+            pos_offset,
+            0,
+            0,
+            num_q_heads,
+            num_kv_heads,
+            head_dim,
+        )
     }
 
-    /// 4-warp Split-KV Batched Causal GQA Self-Attention supporting both `B = 1` and `B = 2`.
+    /// 4-warp Split-KV Batched Causal GQA Self-Attention supporting both `B = 1` and `B = 2`
+    /// via shared `tensa-ops` `infer_causal_gqa_attn_bf16` (or `nope_gqa_attn_bf16` fallback).
     ///
     /// # Errors
     /// Returns [`MetalError`] on dispatch error.
@@ -1047,19 +974,60 @@ impl MetalOps {
         num_kv_heads: usize,
         head_dim: usize,
     ) -> Result<(), MetalError> {
-        batch.set_pipeline(&self.psos.decoder_causal_gqa_batched_bf16);
-        batch.set_buffer(0, q_buf, q_off);
-        batch.set_buffer(1, k_cache, 0);
-        batch.set_buffer(2, v_cache, 0);
-        batch.set_buffer(3, out_buf, out_off);
-        batch.set_bytes(4, &(t_q as u32));
-        batch.set_bytes(5, &(pos_offset as u32));
-        batch.set_bytes(6, &(kv_cache_stride as u32));
-        batch.set_bytes(7, &(batch_slot_offset as u32));
-        batch.set_bytes(8, &(num_q_heads as u32));
-        batch.set_bytes(9, &(num_kv_heads as u32));
-        batch.set_bytes(10, &(head_dim as u32));
-        batch.dispatch_threadgroups((num_q_heads, batch_size * t_q, 1), (128, 1, 1));
+        if batch_size == 0 || t_q == 0 || num_q_heads == 0 {
+            return Ok(());
+        }
+        let scale = (head_dim as f32).sqrt().recip();
+        let q_batch_bytes = t_q * num_q_heads * head_dim * 2;
+        let kv_slot_bytes = kv_cache_stride * num_kv_heads * head_dim * 2;
+        let use_infer_4warp = head_dim <= 128 && head_dim.is_multiple_of(4);
+
+        for b in 0..batch_size {
+            let qb_off = q_off + b * q_batch_bytes;
+            let ob_off = out_off + b * q_batch_bytes;
+            let kv_off = (b + batch_slot_offset) * kv_slot_bytes;
+            if use_infer_4warp {
+                let params = InferCausalAttnParams {
+                    m: t_q as u32,
+                    start_pos: pos_offset as u32,
+                    n_heads: num_q_heads as u32,
+                    n_kv: num_kv_heads as u32,
+                    head_dim: head_dim as u32,
+                    scale,
+                };
+                batch.set_pipeline(&self.psos.infer_causal_gqa_attn_bf16);
+                batch.set_buffer(0, q_buf, qb_off);
+                batch.set_buffer(1, k_cache, kv_off);
+                batch.set_buffer(2, v_cache, kv_off);
+                batch.set_buffer(3, out_buf, ob_off);
+                batch.set_bytes(4, &params);
+                batch.dispatch_threadgroups((num_q_heads, t_q, 1), (128, 1, 1));
+            } else {
+                let kv_len = pos_offset + t_q;
+                let gqa = num_q_heads / num_kv_heads;
+                let params = NopeAttnParams {
+                    q_len: t_q as u32,
+                    kv_len: kv_len as u32,
+                    start_pos: pos_offset as u32,
+                    n_heads: num_q_heads as u32,
+                    n_kv_heads: num_kv_heads as u32,
+                    head_dim: head_dim as u32,
+                    num_splits: 1,
+                    group_size: 0,
+                    scale,
+                    pad0: 0,
+                    pad1: 0,
+                    pad2: 0,
+                };
+                batch.set_pipeline(&self.psos.nope_gqa_attn_bf16);
+                batch.set_buffer(0, q_buf, qb_off);
+                batch.set_buffer(1, k_cache, kv_off);
+                batch.set_buffer(2, v_cache, kv_off);
+                batch.set_buffer(3, out_buf, ob_off);
+                batch.set_bytes(4, &params);
+                batch.dispatch_threadgroups((num_kv_heads * gqa.div_ceil(16), t_q, 1), (128, 1, 1));
+            }
+        }
         Ok(())
     }
 
@@ -1103,7 +1071,9 @@ impl MetalOps {
         Ok(())
     }
 
-    /// Cross-Attention over static Encoder KV cache (4-warp Split-KV vectorized fast path).
+    /// Cross-Attention over static Encoder KV cache via shared `tensa-ops`
+    /// `infer_causal_gqa_attn_bf16` (4-warp Split-KV for `t_q == 1`) and `nope_gqa_attn_bf16`
+    /// (`start_pos = valid_enc` non-causal full-KV for `t_q > 1`).
     ///
     /// # Errors
     /// Returns [`MetalError`] on dispatch error.
@@ -1122,33 +1092,54 @@ impl MetalOps {
         num_heads: usize,
         head_dim: usize,
     ) -> Result<(), MetalError> {
-        if valid_enc >= 8 {
-            batch.set_pipeline(&self.psos.decoder_cross_attn_fast_bf16);
+        if t_q == 0 || num_heads == 0 {
+            return Ok(());
+        }
+        let scale = (head_dim as f32).sqrt().recip();
+        if t_q == 1 && valid_enc > 0 && head_dim <= 128 && head_dim.is_multiple_of(4) {
+            let params = InferCausalAttnParams {
+                m: 1,
+                start_pos: (valid_enc - 1) as u32,
+                n_heads: num_heads as u32,
+                n_kv: num_heads as u32,
+                head_dim: head_dim as u32,
+                scale,
+            };
+            batch.set_pipeline(&self.psos.infer_causal_gqa_attn_bf16);
             batch.set_buffer(0, q_buf, q_off);
             batch.set_buffer(1, k_enc, 0);
             batch.set_buffer(2, v_enc, 0);
             batch.set_buffer(3, out_buf, out_off);
-            batch.set_bytes(4, &(t_q as u32));
-            batch.set_bytes(5, &(valid_enc as u32));
-            batch.set_bytes(6, &(num_heads as u32));
-            batch.set_bytes(7, &(head_dim as u32));
-            batch.dispatch_threadgroups((num_heads, t_q, 1), (128, 1, 1));
+            batch.set_bytes(4, &params);
+            batch.dispatch_threadgroups((num_heads, 1, 1), (128, 1, 1));
         } else {
-            batch.set_pipeline(&self.psos.decoder_cross_attn_bf16);
+            let params = NopeAttnParams {
+                q_len: t_q as u32,
+                kv_len: valid_enc as u32,
+                start_pos: valid_enc as u32,
+                n_heads: num_heads as u32,
+                n_kv_heads: num_heads as u32,
+                head_dim: head_dim as u32,
+                num_splits: 1,
+                group_size: 0,
+                scale,
+                pad0: 0,
+                pad1: 0,
+                pad2: 0,
+            };
+            batch.set_pipeline(&self.psos.nope_gqa_attn_bf16);
             batch.set_buffer(0, q_buf, q_off);
             batch.set_buffer(1, k_enc, 0);
             batch.set_buffer(2, v_enc, 0);
             batch.set_buffer(3, out_buf, out_off);
-            batch.set_bytes(4, &(t_q as u32));
-            batch.set_bytes(5, &(valid_enc as u32));
-            batch.set_bytes(6, &(num_heads as u32));
-            batch.set_bytes(7, &(head_dim as u32));
-            batch.dispatch_threadgroups((num_heads, t_q, 1), (32, 1, 1));
+            batch.set_bytes(4, &params);
+            batch.dispatch_threadgroups((num_heads, t_q, 1), (128, 1, 1));
         }
         Ok(())
     }
 
-    /// Two-pass GPU argmax writing a single `u32` token ID into `out_id`.
+    /// Two-pass GPU argmax writing a single `u32` token ID into `out_id` via shared `tensa-ops`
+    /// `infer_argmax_stage1_bf16` + `infer_argmax_stage2_f32`.
     ///
     /// # Errors
     /// Returns [`MetalError`] on dispatch error.
@@ -1163,24 +1154,13 @@ impl MetalOps {
         out_id: &MetalBuffer,
         vocab_size: usize,
     ) -> Result<(), MetalError> {
-        batch.set_pipeline(&self.psos.argmax_pass1_bf16);
-        batch.set_buffer(0, logits, logits_off);
-        batch.set_buffer(1, block_vals, 0);
-        batch.set_buffer(2, block_idxs, 0);
-        batch.set_bytes(3, &(vocab_size as u32));
-        batch.dispatch_threadgroups((64, 1, 1), (256, 1, 1));
-
-        batch.set_pipeline(&self.psos.argmax_pass2);
-        batch.set_buffer(0, block_vals, 0);
-        batch.set_buffer(1, block_idxs, 0);
-        batch.set_buffer(2, out_id, 0);
-        batch.set_bytes(3, &64u32);
-        batch.dispatch_threadgroups((1, 1, 1), (1, 1, 1));
-        Ok(())
+        self.argmax_batched_bf16(
+            batch, logits, logits_off, block_vals, block_idxs, out_id, 1, vocab_size,
+        )
     }
 
     /// Batched two-pass GPU argmax over `[B, vocab_size]` writing `B` `u32` token IDs into
-    /// `out_id`.
+    /// `out_id` via shared `tensa-ops` `infer_argmax_stage1_bf16` + `infer_argmax_stage2_f32`.
     ///
     /// # Errors
     /// Returns [`MetalError`] on dispatch error.
@@ -1196,23 +1176,32 @@ impl MetalOps {
         batch_size: usize,
         vocab_size: usize,
     ) -> Result<(), MetalError> {
-        batch.set_pipeline(&self.psos.argmax_pass1_batched_bf16);
+        if batch_size == 0 || vocab_size == 0 {
+            return Ok(());
+        }
+        let params = InferArgmaxParams {
+            m: batch_size as u32,
+            n: vocab_size as u32,
+            num_blocks: 64,
+        };
+        batch.set_pipeline(&self.psos.infer_argmax_stage1_bf16);
         batch.set_buffer(0, logits, logits_off);
         batch.set_buffer(1, block_vals, 0);
         batch.set_buffer(2, block_idxs, 0);
-        batch.set_bytes(3, &(vocab_size as u32));
+        batch.set_bytes(3, &params);
         batch.dispatch_threadgroups((64, batch_size, 1), (256, 1, 1));
 
-        batch.set_pipeline(&self.psos.argmax_pass2_batched);
+        batch.set_pipeline(&self.psos.infer_argmax_stage2_f32);
         batch.set_buffer(0, block_vals, 0);
         batch.set_buffer(1, block_idxs, 0);
         batch.set_buffer(2, out_id, 0);
-        batch.set_bytes(3, &64u32);
-        batch.dispatch_threadgroups((1, batch_size, 1), (1, 1, 1));
+        batch.set_bytes(3, &params);
+        batch.dispatch_threadgroups((1, batch_size, 1), (256, 1, 1));
         Ok(())
     }
 
-    /// Gathers the last row of each sequence `[B, seq_len, d_dim]` -> `[B, d_dim]`.
+    /// Gathers the last row of each sequence `[B, seq_len, d_dim]` -> `[B, d_dim]` via shared
+    /// `tensa-ops` `infer_copy_bf16`.
     ///
     /// # Errors
     /// Returns [`MetalError`] on dispatch error.
@@ -1228,16 +1217,20 @@ impl MetalOps {
         seq_len: usize,
         d_dim: usize,
     ) -> Result<(), MetalError> {
-        batch.set_pipeline(&self.psos.gather_last_rows_bf16);
-        batch.set_buffer(0, src, src_off);
-        batch.set_buffer(1, dst, dst_off);
-        batch.set_bytes(2, &(batch_size as u32));
-        batch.set_bytes(3, &(seq_len as u32));
-        batch.set_bytes(4, &(d_dim as u32));
-        batch.dispatch_threads(
-            (d_dim, batch_size, 1),
-            (32.min(d_dim), batch_size.min(8), 1),
-        );
+        if batch_size == 0 || seq_len == 0 || d_dim == 0 {
+            return Ok(());
+        }
+        let row_bytes = d_dim * 2;
+        let count_u = d_dim as u32;
+        batch.set_pipeline(&self.psos.infer_copy_bf16);
+        for b in 0..batch_size {
+            let s_off = src_off + (b * seq_len + (seq_len - 1)) * row_bytes;
+            let d_off = dst_off + b * row_bytes;
+            batch.set_buffer(0, src, s_off);
+            batch.set_buffer(1, dst, d_off);
+            batch.set_bytes(2, &count_u);
+            batch.dispatch_threads((d_dim, 1, 1), (256.min(d_dim), 1, 1));
+        }
         Ok(())
     }
 
@@ -1294,24 +1287,11 @@ impl MetalOps {
             return Ok(());
         }
 
-        if t_enc >= 4 {
-            batch.set_pipeline(&self.psos.ctc_head_tiled_f32);
-            batch.set_buffer(0, h_buf, h_off);
-            batch.set_buffer(1, w, 0);
-            batch.set_buffer(2, bias, 0);
-            batch.set_buffer(3, out_f32, 0);
-            batch.set_bytes(4, &(t_enc as u32));
-            batch.set_bytes(5, &(d_enc as u32));
-            batch.set_bytes(6, &(vocab as u32));
-            #[cfg(feature = "cuda")]
-            let bn = 64usize;
-            #[cfg(not(feature = "cuda"))]
-            let bn = 32usize;
-            batch.dispatch_threadgroups((vocab.div_ceil(bn), t_enc.div_ceil(32), 1), (128, 1, 1));
+        if t_enc == 0 || vocab == 0 {
             return Ok(());
         }
 
-        batch.set_pipeline(&self.psos.ctc_head_bf16_to_f32);
+        batch.set_pipeline(&self.psos.ctc_head_tiled_f32);
         batch.set_buffer(0, h_buf, h_off);
         batch.set_buffer(1, w, 0);
         batch.set_buffer(2, bias, 0);
@@ -1319,51 +1299,11 @@ impl MetalOps {
         batch.set_bytes(4, &(t_enc as u32));
         batch.set_bytes(5, &(d_enc as u32));
         batch.set_bytes(6, &(vocab as u32));
-        batch.dispatch_threads((vocab, t_enc, 1), (16.min(vocab), 16.min(t_enc), 1));
-        Ok(())
-    }
-
-    /// Word boundary head projector (legacy single-pass variant).
-    ///
-    /// # Errors
-    /// Returns [`MetalError`] on dispatch error.
-    #[allow(clippy::too_many_arguments)]
-    pub fn boundary_projector(
-        &self,
-        batch: &CommandBatch,
-        h18_buf: &MetalBuffer,
-        h18_off: usize,
-        enc_w: &MetalBuffer,
-        enc_b: &MetalBuffer,
-        sub: &MetalBuffer,
-        mel_f32: &MetalBuffer,
-        mel_w: &MetalBuffer,
-        mel_b: &MetalBuffer,
-        out_f32: &MetalBuffer,
-        out_off: usize,
-        t_mel: usize,
-        t_enc: usize,
-        d_enc: usize,
-        num_mel: usize,
-        c_align: usize,
-        sub_factor: usize,
-    ) -> Result<(), MetalError> {
-        batch.set_pipeline(&self.psos.boundary_projector_f32);
-        batch.set_buffer(0, h18_buf, h18_off);
-        batch.set_buffer(1, enc_w, 0);
-        batch.set_buffer(2, enc_b, 0);
-        batch.set_buffer(3, sub, 0);
-        batch.set_buffer(4, mel_f32, 0);
-        batch.set_buffer(5, mel_w, 0);
-        batch.set_buffer(6, mel_b, 0);
-        batch.set_buffer(7, out_f32, out_off);
-        batch.set_bytes(8, &(t_mel as u32));
-        batch.set_bytes(9, &(t_enc as u32));
-        batch.set_bytes(10, &(d_enc as u32));
-        batch.set_bytes(11, &(num_mel as u32));
-        batch.set_bytes(12, &(c_align as u32));
-        batch.set_bytes(13, &(sub_factor as u32));
-        batch.dispatch_threads((c_align, t_mel, 1), (16.min(c_align), 16.min(t_mel), 1));
+        #[cfg(feature = "cuda")]
+        let bn = 64usize;
+        #[cfg(not(feature = "cuda"))]
+        let bn = 32usize;
+        batch.dispatch_threadgroups((vocab.div_ceil(bn), t_enc.div_ceil(32), 1), (128, 1, 1));
         Ok(())
     }
 
@@ -1465,36 +1405,6 @@ impl MetalOps {
         Ok(())
     }
 
-    /// Dilated Conv1d (`k=5`, `dilation=d`) + exact GELU in FP32 (legacy layout).
-    ///
-    /// # Errors
-    /// Returns [`MetalError`] on dispatch error.
-    #[allow(clippy::too_many_arguments)]
-    pub fn boundary_dilated_conv_gelu(
-        &self,
-        batch: &CommandBatch,
-        x_buf: &MetalBuffer,
-        x_off: usize,
-        w: &MetalBuffer,
-        b: &MetalBuffer,
-        out_buf: &MetalBuffer,
-        out_off: usize,
-        t_mel: usize,
-        c_dim: usize,
-        dilation: usize,
-    ) -> Result<(), MetalError> {
-        batch.set_pipeline(&self.psos.boundary_dilated_conv_gelu_f32);
-        batch.set_buffer(0, x_buf, x_off);
-        batch.set_buffer(1, w, 0);
-        batch.set_buffer(2, b, 0);
-        batch.set_buffer(3, out_buf, out_off);
-        batch.set_bytes(4, &(t_mel as u32));
-        batch.set_bytes(5, &(c_dim as u32));
-        batch.set_bytes(6, &(dilation as u32));
-        batch.dispatch_threads((c_dim, t_mel, 1), (16.min(c_dim), 16.min(t_mel), 1));
-        Ok(())
-    }
-
     /// Vectorized dilated Conv1d (`k=5`, `dilation=d`) + exact GELU using transposed `w_t[C, 5,
     /// C]`.
     ///
@@ -1549,12 +1459,7 @@ impl MetalOps {
         add_residual: bool,
         apply_mask: bool,
     ) -> Result<(), MetalError> {
-        let pso = if c_in >= 4 {
-            &self.psos.boundary_pw_conv_v4_f32
-        } else {
-            &self.psos.boundary_pw_conv_f32
-        };
-        batch.set_pipeline(pso);
+        batch.set_pipeline(&self.psos.boundary_pw_conv_v4_f32);
         batch.set_buffer(0, x_buf, x_off);
         batch.set_buffer(1, w, 0);
         batch.set_buffer(2, b, 0);

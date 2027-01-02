@@ -152,9 +152,8 @@ pub(crate) fn register_gemma4_bwd_kernels(b: &mut CpuLibraryBuilder) {
         let n = p.count as usize;
         let x = args.buffer_slice::<f32>(0, n)?;
         let y = args.buffer_mut_slice::<f32>(1, n)?;
-        for i in 0..n {
-            y[i] = x[i].clamp(p.min_val, p.max_val);
-        }
+        y.copy_from_slice(x);
+        tensa_cpu_kernels::simd::clamp_inplace(y, p.min_val, p.max_val);
         Ok(())
     });
 

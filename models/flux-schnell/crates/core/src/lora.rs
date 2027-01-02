@@ -7,10 +7,12 @@
 
 use std::{collections::HashMap, path::Path};
 
-use half::{bf16, f16};
-use safetensors::{Dtype, SafeTensors};
+use half::bf16;
+use safetensors::SafeTensors;
+use tensa_core::Backend;
+use tensa_ops::RuntimeLoraOverlay;
 
-use crate::{FluxError, Result};
+use crate::{FluxError, Result, vae::decode_vae_tensor_f32};
 
 /// Single low-rank adapter pair `(A, B)` targeting one linear weight matrix `[out_dim, in_dim]`.
 #[derive(Debug, Clone)]
@@ -66,13 +68,13 @@ impl LoraAdapter {
                 .tensor(name)
                 .map_err(|e| FluxError::Safetensors(format!("tensor '{name}': {e}")))?;
             if let Some(prefix) = strip_lora_a_suffix(name) {
-                let data = decode_tensor_f32(view.dtype(), view.data())?;
+                let data = decode_vae_tensor_f32(view.dtype(), view.data())?;
                 a_map.insert(canonical_prefix(prefix), (data, view.shape().to_vec()));
             } else if let Some(prefix) = strip_lora_b_suffix(name) {
-                let data = decode_tensor_f32(view.dtype(), view.data())?;
+                let data = decode_vae_tensor_f32(view.dtype(), view.data())?;
                 b_map.insert(canonical_prefix(prefix), (data, view.shape().to_vec()));
             } else if let Some(prefix) = name.strip_suffix(".alpha") {
-                let data = decode_tensor_f32(view.dtype(), view.data())?;
+                let data = decode_vae_tensor_f32(view.dtype(), view.data())?;
                 if let Some(&v) = data.first() {
                     alpha_map.insert(canonical_prefix(prefix), v);
                 }
@@ -189,6 +191,30 @@ fn strip_lora_b_suffix(name: &str) -> Option<&str> {
         .or_else(|| name.strip_suffix(".lora_up.weight"))
 }
 
+impl LoraLayer {
+    /// Uploads this layer as a zero-overhead [`RuntimeLoraOverlay<B>`] onto `dev` with effective
+    /// scaling `scale * self.alpha_over_rank`.
+    ///
+    /// # Errors
+    /// Returns [`FluxError::InvalidConfig`] on invalid geometry or device upload failure.
+    pub fn to_runtime_overlay<B: Backend>(
+        &self,
+        dev: &B,
+        scale: f32,
+    ) -> Result<RuntimeLoraOverlay<B>> {
+        RuntimeLoraOverlay::from_f32_slices(
+            dev,
+            &self.a,
+            &self.b,
+            self.out_dim,
+            self.in_dim,
+            self.rank,
+            scale * self.alpha_over_rank,
+        )
+        .map_err(|e| FluxError::InvalidConfig(format!("failed to upload RuntimeLoraOverlay: {e}")))
+    }
+}
+
 fn canonical_prefix(raw: &str) -> String {
     raw.trim_start_matches("transformer.")
         .trim_start_matches("diffusion_model.")
@@ -196,51 +222,10 @@ fn canonical_prefix(raw: &str) -> String {
         .to_owned()
 }
 
-fn decode_tensor_f32(dtype: Dtype, bytes: &[u8]) -> Result<Vec<f32>> {
-    match dtype {
-        Dtype::F32 => {
-            if !bytes.len().is_multiple_of(4) {
-                return Err(FluxError::Safetensors("unaligned F32 tensor".to_owned()));
-            }
-            Ok(bytes
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|c| f32::from_le_bytes(*c))
-                .collect())
-        }
-        Dtype::BF16 => {
-            if !bytes.len().is_multiple_of(2) {
-                return Err(FluxError::Safetensors("unaligned BF16 tensor".to_owned()));
-            }
-            Ok(bytes
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|c| bf16::from_le_bytes(*c).to_f32())
-                .collect())
-        }
-        Dtype::F16 => {
-            if !bytes.len().is_multiple_of(2) {
-                return Err(FluxError::Safetensors("unaligned F16 tensor".to_owned()));
-            }
-            Ok(bytes
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|c| f16::from_le_bytes(*c).to_f32())
-                .collect())
-        }
-        other => Err(FluxError::Safetensors(format!(
-            "unsupported LoRA tensor dtype {other:?}"
-        ))),
-    }
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
-    use safetensors::tensor::TensorView;
+    use safetensors::{Dtype, tensor::TensorView};
 
     use super::*;
 

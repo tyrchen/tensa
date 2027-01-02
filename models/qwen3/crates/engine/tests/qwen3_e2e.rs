@@ -388,10 +388,13 @@ fn bidir_and_causal_qwen3_metal_e2e_prefix_pld_lora_and_lifecycle() {
     assert_eq!(prefix_logits.len(), 64);
     assert_eq!(causal.checkout_prefix_lcp(&seq, 1), 4);
     let cached_last = causal.forward_last_logits(&seq[4..], 4).unwrap();
+    // BF16 has 7 mantissa bits (1 ULP = 2^-7 * |x| ≈ 0.78% relative), so multi-token prefill
+    // vs single-token decode can differ by 1-2 BF16 ULPs.
     for (i, (&a, &b)) in cold_last.iter().zip(cached_last.iter()).enumerate() {
+        let tol = 2e-2 * a.abs().max(b.abs()).max(1.0);
         assert!(
-            (a - b).abs() < 1e-3,
-            "KV prefix reuse mismatch at vocab {i}: cold={a} cached={b}"
+            (a - b).abs() <= tol,
+            "KV prefix reuse mismatch at vocab {i}: cold={a} cached={b} (tol={tol})"
         );
     }
 
@@ -457,9 +460,10 @@ fn bidir_and_causal_qwen3_metal_e2e_prefix_pld_lora_and_lifecycle() {
     let _ = causal.ensure_prefix_with_logits(&prefix_a).unwrap();
     let after_a_restored = causal.forward_last_logits(&[23, 31], 3).unwrap();
     for (i, (&a, &b)) in cold_last.iter().zip(after_a_restored.iter()).enumerate() {
+        let tol = 2e-2 * a.abs().max(b.abs()).max(1.0);
         assert!(
-            (a - b).abs() < 1e-3,
-            "restored prefix A KV mismatch at vocab {i}: cold={a} got={b}"
+            (a - b).abs() <= tol,
+            "restored prefix A KV mismatch at vocab {i}: cold={a} got={b} (tol={tol})"
         );
     }
 

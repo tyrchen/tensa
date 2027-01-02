@@ -39,7 +39,7 @@ pub use marlin::{MarlinView, MarlinWeight};
 use mxfp_ops::MxfpKernels;
 use quant::QuantKernels;
 use tensa_core::{Backend, KernelLibrary, Placement, Result};
-use tensa_ops::SharedGgufMoeOps;
+use tensa_ops::{ActivationDType, SharedDenseBf16Ops, SharedGgufMoeOps, SharedInferOps};
 use vision::VisionKernels;
 
 use crate::qwen4_backend::LaunchTuning;
@@ -80,8 +80,6 @@ struct P4AdvancedKernels<B: Backend> {
     qsa_kv_dequantize_q8: Option<B::Kernel>,
     moe_gate_up_swiglu_3b: Option<B::Kernel>,
     moe_down_combine_3b: Option<B::Kernel>,
-    lora_project_a_bf16: Option<B::Kernel>,
-    lora_add_b_bf16: Option<B::Kernel>,
     qsa_dense_splitkv_s1: Option<B::Kernel>,
     qsa_indexed_splitkv_s1: Option<B::Kernel>,
     qsa_splitkv_reduce: Option<B::Kernel>,
@@ -155,8 +153,6 @@ impl<B: Backend> P4AdvancedKernels<B> {
         let qsa_kv_dequantize_q8 = lib.kernel("qsa_kv_dequantize_q8_native").ok();
         let moe_gate_up_swiglu_3b = lib.kernel("moe_gate_up_swiglu_qmv_3b").ok();
         let moe_down_combine_3b = lib.kernel("moe_down_combine_qmv_3b").ok();
-        let lora_project_a_bf16 = lib.kernel("lora_project_a_bf16_native").ok();
-        let lora_add_b_bf16 = lib.kernel("lora_add_b_bf16_native").ok();
         let qsa_dense_splitkv_s1 = lib.kernel("qsa_dense_sdpa_splitkv_s1_native").ok();
         let qsa_indexed_splitkv_s1 = lib.kernel("qsa_indexed_sdpa_splitkv_s1_native").ok();
         let qsa_splitkv_reduce = lib.kernel("qsa_sdpa_splitkv_reduce_gated_native").ok();
@@ -200,8 +196,6 @@ impl<B: Backend> P4AdvancedKernels<B> {
             qsa_kv_dequantize_q8,
             moe_gate_up_swiglu_3b,
             moe_down_combine_3b,
-            lora_project_a_bf16,
-            lora_add_b_bf16,
             qsa_dense_splitkv_s1,
             qsa_indexed_splitkv_s1,
             qsa_splitkv_reduce,
@@ -291,11 +285,38 @@ struct BatchedSlotKernels<B: Backend> {
     mtp_scatter_rows: B::Kernel,
 }
 
-/// Owned `tensa-ops` library + native GGUF 3D MoE Top-K pipelines (`clade:RFC-176`).
+/// Owned `tensa-ops` library + shared generic inference/dense/GGUF-MoE pipelines.
 #[derive(Debug)]
-struct GgufMoeKernels<B: Backend> {
+pub(crate) struct SharedOps<B: Backend> {
     _library: B::Library,
-    ops: SharedGgufMoeOps<B>,
+    pub(crate) dense_bf16: SharedDenseBf16Ops<B>,
+    pub(crate) infer_bf16: SharedInferOps<B>,
+    pub(crate) argmax_stage1_bf16: B::Kernel,
+    pub(crate) gguf_moe: Option<SharedGgufMoeOps<B>>,
+}
+
+impl<B: Backend> SharedOps<B> {
+    pub(crate) fn from_library(
+        dev: &B,
+        library: B::Library,
+        enable_gguf_moe: bool,
+    ) -> Result<Self> {
+        let dense_bf16 = SharedDenseBf16Ops::from_library(dev, &library)?;
+        let infer_bf16 = SharedInferOps::from_library(&library, ActivationDType::Bf16)?;
+        let argmax_stage1_bf16 = library.kernel("infer_argmax_stage1_bf16")?;
+        let gguf_moe = if enable_gguf_moe {
+            Some(SharedGgufMoeOps::from_library(&library)?)
+        } else {
+            None
+        };
+        Ok(Self {
+            _library: library,
+            dense_bf16,
+            infer_bf16,
+            argmax_stage1_bf16,
+            gguf_moe,
+        })
+    }
 }
 
 /// Every kernel of the Qwen4 forward pass, MTP speculative decoding, sampling, and load-time
@@ -304,8 +325,8 @@ struct GgufMoeKernels<B: Backend> {
 pub struct Qwen4Kernels<B: Backend> {
     /// Owned Qwen4 shader/kernel library backing these handles.
     library: B::Library,
-    /// Optional native GGUF 3D MoE Top-K pipelines backed by `tensa-ops`.
-    gguf_moe: Option<GgufMoeKernels<B>>,
+    /// Shared `tensa-ops` pipelines (`dense_bf16`, `infer_bf16`, and optional GGUF 3D MoE).
+    pub(crate) ops: Option<SharedOps<B>>,
     /// Affine quantized linear projections (`3/4/6/8-bit`, `S=1`, `S=2..8`, tiled GEMM `S>=9`).
     pub(crate) quant: QuantKernels<B>,
     /// Optional OCP MXFP4 / MXFP8 / Int4Row (W4A8) hardware multi-plane NAX & SIMT kernels.
@@ -328,8 +349,6 @@ pub struct Qwen4Kernels<B: Backend> {
     pub hc_up_post_mix_fused: [[B::Kernel; 3]; 4],
     /// Standalone in-place Hyper-Connections inject add.
     pub hc_inject_add: B::Kernel,
-    /// Fused `silu(gate) * up` splitting a concatenated `gate_up` projection.
-    pub swiglu_split: B::Kernel,
     /// Mega-fused `S=1..4` MoE shared expert `gate_up + SwiGLU + shared_expert_gate`
     /// (`[s-1][8b/6b/4b]`).
     pub moe_shared_fused: [[B::Kernel; 3]; 4],
@@ -400,8 +419,6 @@ pub struct Qwen4Kernels<B: Backend> {
     pub ple_short_conv_add: B::Kernel,
     /// Single-pass vectorized BF16 argmax over `[S, V]`.
     pub argmax_bf16: B::Kernel,
-    /// Full-vector vectorized BF16 RMSNorm (MTP `pre_fc_norm_embedding` / `pre_fc_norm_hidden`).
-    pub rms_norm_full: B::Kernel,
     /// MTP broadcast residual fusion `proj_emb + proj_hid`.
     pub mtp_add_broadcast: B::Kernel,
     /// GPU-side token ID pack `dst[dst_idx] = src[src_idx]`.
@@ -489,8 +506,9 @@ pub struct Qwen4Kernels<B: Backend> {
     pub hc_splitk4_f32_down: Option<[B::Kernel; 3]>,
     /// Split-K=4 fused HC up + post-mix (`m1..m4 x [8b/6b/4b]`).
     pub hc_splitk4_up_mix: Option<[[B::Kernel; 3]; 4]>,
-    /// Optional 2-stage barrier-synchronized multi-block BF16 argmax (Metal, portable M1–M5+).
-    pub argmax_bf16_two_stage: Option<(B::Kernel, B::Kernel)>,
+    /// Optional Stage-2 barrier-synchronized multi-block BF16 argmax (Metal, portable M1–M5+;
+    /// paired with `tensa-ops` `infer_argmax_stage1_bf16` or fused `lm_head_argmax_qmv`).
+    pub argmax_bf16_stage2: Option<B::Kernel>,
     /// Optional fused `lm_head + Stage-1 Tile-Argmax` kernels (`S == 1` QMV, `[8b/6b/4b]`),
     /// paired with `argmax_bf16_two_stage.1` via explicit `batch.barrier()`.
     pub lm_head_argmax_qmv: Option<[B::Kernel; 3]>,
@@ -544,8 +562,8 @@ impl<B: Backend> Qwen4Kernels<B> {
 
     /// Returns `true` when native GGUF 3D MoE Top-K kernels (`tensa-ops`) are loaded.
     #[must_use]
-    pub const fn has_gguf_moe(&self) -> bool {
-        self.gguf_moe.is_some()
+    pub fn has_gguf_moe(&self) -> bool {
+        self.ops.as_ref().is_some_and(|o| o.gguf_moe.is_some())
     }
 
     /// Returns `true` when equal-width `W <= 8` speculative tree-verify kernels are loaded.
@@ -686,10 +704,10 @@ impl<B: Backend> Qwen4Kernels<B> {
         self.marlin.is_some()
     }
 
-    /// Returns `true` when dynamic LoRA hot-mount kernels (`lora_project_a_bf16_native` +
-    /// `lora_add_b_bf16_native`, `clade:DES-478` V5-P4) are compiled on this backend.
+    /// Returns `true` when dynamic LoRA hot-mount kernels (`tensa-ops` `SharedInferOps`,
+    /// `clade:DES-478` V5-P4) are loaded on this backend.
     #[must_use]
     pub const fn has_lora(&self) -> bool {
-        self.p4.lora_project_a_bf16.is_some() && self.p4.lora_add_b_bf16.is_some()
+        self.ops.is_some()
     }
 }

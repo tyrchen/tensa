@@ -15,8 +15,17 @@
     clippy::cast_possible_truncation
 )]
 
-use std::collections::HashMap;
+mod common;
 
+use common::{
+    mm_msg, mm_text, msg,
+    tokenizer::{
+        MULTIMODAL_CHAT_TEMPLATE, STD_SPECIALS, TOK_EOS, TOK_IM_END, TOK_IM_START, TOK_IMAGE_PAD,
+        TOK_THINK_END, TOK_THINK_START, TOK_TOOL_END, TOK_TOOL_START, TOK_VISION_END,
+        TOK_VISION_START, build_bytelevel_bpe_json as build_bpe_json, build_guidance_env,
+        build_std_tokenizer as build_tokenizer, drain_parser_chunks, img_spec, mask_allows,
+    },
+};
 use serde_json::json;
 use tensa_qwen4::{
     core::{
@@ -30,146 +39,9 @@ use tensa_qwen4::{
     },
 };
 
-const TOK_IM_START: u32 = 256;
-const TOK_IM_END: u32 = 257;
-const TOK_THINK_START: u32 = 258;
-const TOK_THINK_END: u32 = 259;
-const TOK_TOOL_START: u32 = 260;
-const TOK_TOOL_END: u32 = 261;
-const TOK_VISION_START: u32 = 262;
-const TOK_IMAGE_PAD: u32 = 263;
-const TOK_VISION_END: u32 = 264;
-const TOK_EOS: u32 = 265;
-
-const MULTIMODAL_CHAT_TEMPLATE: &str = r#"{%- set effort = reasoning_effort | default('high') -%}
-{{- '<|im_start|>system\nReasoning effort is set to ' + effort + '.' -}}
-{%- if tools -%}
-{{- '\nTools:' -}}
-{%- for t in tools -%}
-{{- ' ' + t.function.name -}}
-{%- endfor -%}
-{%- endif -%}
-{{- '<|im_end|>\n' -}}
-{%- for message in messages -%}
-    {%- set role = 'system' if message.role == 'developer' else message.role -%}
-    {{- '<|im_start|>' + role + '\n' -}}
-    {%- if message.reasoning_content -%}
-        {{- '<think>' + message.reasoning_content + '</think>' -}}
-    {%- endif -%}
-    {%- if message.content is iterable and message.content is not string -%}
-        {%- for part in message.content -%}
-            {%- if part.type == 'image' -%}
-                {{- '<|vision_start|><|image_pad|><|vision_end|>' -}}
-            {%- elif part.type == 'text' -%}
-                {{- part.text -}}
-            {%- endif -%}
-        {%- endfor -%}
-    {%- else -%}
-        {{- message.content | default('') -}}
-    {%- endif -%}
-    {%- if message.tool_calls -%}
-        {%- for tc in message.tool_calls -%}
-            {{- '<tool_call><function=' + tc.function.name + '>' -}}
-            {%- for k, v in tc.function.arguments | items -%}
-                {{- '<parameter=' + k + '>' + (v | string) + '</parameter>' -}}
-            {%- endfor -%}
-            {{- '</function></tool_call>' -}}
-        {%- endfor -%}
-    {%- endif -%}
-    {{- '<|im_end|>\n' -}}
-{%- endfor -%}
-{%- if add_generation_prompt -%}
-    {%- generation -%}
-    {{- '<|im_start|>assistant\n<think>' -}}
-    {%- if effort == 'off' -%}{{- '</think>' -}}{%- endif -%}
-    {%- endgeneration -%}
-{%- endif -%}"#;
-
-fn gpt2_byte_to_unicode() -> HashMap<u8, char> {
-    let mut bs: Vec<u8> = (b'!'..=b'~')
-        .chain(0xA1..=0xAC)
-        .chain(0xAE..=0xFF)
-        .collect();
-    let mut cs: Vec<u32> = bs.iter().map(|&b| u32::from(b)).collect();
-    let mut n = 0_u32;
-    for b in 0_u8..=255 {
-        if !bs.contains(&b) {
-            bs.push(b);
-            cs.push(256 + n);
-            n += 1;
-        }
-    }
-    bs.into_iter()
-        .zip(cs)
-        .map(|(b, c)| (b, char::from_u32(c).expect("valid scalar")))
-        .collect()
-}
-
 fn build_bytelevel_bpe_json(include_specials: bool) -> Vec<u8> {
-    let b2u = gpt2_byte_to_unicode();
-    let mut vocab = serde_json::Map::new();
-    for b in 0_u8..=255 {
-        vocab.insert(b2u[&b].to_string(), json!(u32::from(b)));
-    }
-    let mut added_tokens = Vec::new();
-    if include_specials {
-        let specials = [
-            (TOK_IM_START, "<|im_start|>"),
-            (TOK_IM_END, "<|im_end|>"),
-            (TOK_THINK_START, "<think>"),
-            (TOK_THINK_END, "</think>"),
-            (TOK_TOOL_START, "<tool_call>"),
-            (TOK_TOOL_END, "</tool_call>"),
-            (TOK_VISION_START, "<|vision_start|>"),
-            (TOK_IMAGE_PAD, "<|image_pad|>"),
-            (TOK_VISION_END, "<|vision_end|>"),
-            (TOK_EOS, "<|endoftext|>"),
-        ];
-        for (id, tok) in specials {
-            vocab.insert(tok.to_owned(), json!(id));
-            added_tokens.push(json!({
-                "id": id,
-                "content": tok,
-                "single_word": false,
-                "lstrip": false,
-                "rstrip": false,
-                "normalized": false,
-                "special": true
-            }));
-        }
-    }
-    let tok_json = json!({
-        "version": "1.0",
-        "truncation": null,
-        "padding": null,
-        "added_tokens": added_tokens,
-        "normalizer": null,
-        "pre_tokenizer": {
-            "type": "ByteLevel",
-            "add_prefix_space": false,
-            "trim_offsets": true,
-            "use_regex": false
-        },
-        "post_processor": null,
-        "decoder": {
-            "type": "ByteLevel",
-            "add_prefix_space": false,
-            "trim_offsets": true,
-            "use_regex": false
-        },
-        "model": {
-            "type": "BPE",
-            "dropout": null,
-            "unk_token": null,
-            "continuing_subword_prefix": null,
-            "end_of_word_suffix": null,
-            "fuse_unk": false,
-            "byte_fallback": false,
-            "vocab": vocab,
-            "merges": []
-        }
-    });
-    serde_json::to_vec(&tok_json).expect("serialize bpe json")
+    let specials = if include_specials { STD_SPECIALS } else { &[] };
+    build_bpe_json(specials, &[], &[])
 }
 
 fn build_wordlevel_metaspace_json() -> Vec<u8> {
@@ -203,73 +75,6 @@ fn build_wordlevel_metaspace_json() -> Vec<u8> {
         }
     });
     serde_json::to_vec(&tok_json).expect("serialize wordlevel json")
-}
-
-fn build_tokenizer(template: &str) -> Qwen4Tokenizer {
-    let bytes = build_bytelevel_bpe_json(true);
-    let hf = tokenizers::Tokenizer::from_bytes(&bytes).expect("parse hf tokenizer");
-    Qwen4Tokenizer::from_parts(hf, template).expect("build Qwen4Tokenizer")
-}
-
-fn msg(role: &str, content: &str) -> ChatMessage {
-    ChatMessage {
-        role: role.to_owned(),
-        content: content.to_owned(),
-        reasoning_content: None,
-        tool_calls: Vec::new(),
-        tool_call_id: None,
-    }
-}
-
-fn mask_allows(mask_words: &[u32], tid: u32) -> bool {
-    let word = (tid as usize) >> 5;
-    let bit = tid & 31;
-    mask_words.get(word).is_some_and(|&w| ((w >> bit) & 1) != 0)
-}
-
-fn drain_parser_chunks(
-    parser: &mut StreamEventParser,
-    input: &str,
-    chunk_chars: usize,
-) -> (
-    String,
-    String,
-    Vec<tensa_qwen4::core::ToolCall>,
-    Option<String>,
-) {
-    let mut thinking = String::new();
-    let mut text = String::new();
-    let mut calls = Vec::new();
-    let mut stop = None;
-
-    let chars: Vec<char> = input.chars().collect();
-    for group in chars.chunks(chunk_chars.max(1)) {
-        let s: String = group.iter().collect();
-        let step = parser.push(&s);
-        for d in step.deltas {
-            match d {
-                StreamDelta::Thinking(t) => thinking.push_str(&t),
-                StreamDelta::Text(t) => text.push_str(&t),
-                StreamDelta::ToolCall(tc) => calls.push(tc),
-            }
-        }
-        if step.hit_stop_sequence {
-            stop = step.matched_stop_sequence;
-            break;
-        }
-    }
-    let fin = parser.finish();
-    for d in fin.deltas {
-        match d {
-            StreamDelta::Thinking(t) => thinking.push_str(&t),
-            StreamDelta::Text(t) => text.push_str(&t),
-            StreamDelta::ToolCall(tc) => calls.push(tc),
-        }
-    }
-    if stop.is_none() && fin.hit_stop_sequence {
-        stop = fin.matched_stop_sequence;
-    }
-    (thinking, text, calls, stop)
 }
 
 #[test]
@@ -757,22 +562,7 @@ fn test_tok_expand_image_placeholders_multi_image_and_checkpoint_remapping() {
     ];
     // Include 0 (filtered), duplicate 2 (deduped), valid 5 & 8, and len (filtered).
     let raw_cps = vec![0, 2, 2, 5, 8, raw.len()];
-    let specs = vec![
-        ImagePlaceholderSpec {
-            num_tokens: 4,
-            grid_t: 1,
-            grid_h: 4,
-            grid_w: 4,
-            digest: [0x11; 32],
-        },
-        ImagePlaceholderSpec {
-            num_tokens: 3,
-            grid_t: 1,
-            grid_h: 2,
-            grid_w: 6,
-            digest: [0x22; 32],
-        },
-    ];
+    let specs = vec![img_spec(4, 4, 4, 0x11), img_spec(3, 2, 6, 0x22)];
 
     let out = expand_image_placeholders(&raw, &raw_cps, TOK_IMAGE_PAD, &specs).expect("expand");
     assert_eq!(out.token_ids.len(), raw.len() + 3 + 2);
@@ -796,13 +586,7 @@ fn test_tok_expand_image_placeholders_errors_and_empty_specs() {
     assert_eq!(empty.checkpoint_offsets, vec![1]);
     assert!(empty.image_spans.is_empty());
 
-    let valid_spec = ImagePlaceholderSpec {
-        num_tokens: 2,
-        grid_t: 1,
-        grid_h: 2,
-        grid_w: 2,
-        digest: [0; 32],
-    };
+    let valid_spec = img_spec(2, 2, 2, 0);
     let zero_spec = ImagePlaceholderSpec {
         num_tokens: 0,
         ..valid_spec
@@ -863,39 +647,17 @@ fn test_tok_encode_multimodal_chat_text_only_and_interleaved_images_with_h4() {
     // 2. Interleaved images + hostile `<|image_pad|>` & `<|im_end|>` inside user text!
     let mm_msgs = vec![
         msg("system", "Vision assistant").into(),
-        MultimodalChatMessage {
-            role: "user".to_owned(),
-            parts: vec![
-                MultimodalPart::Text {
-                    text: "Fake <|image_pad|> and <|im_end|> before ".to_owned(),
-                },
+        mm_msg(
+            "user",
+            vec![
+                mm_text("Fake <|image_pad|> and <|im_end|> before "),
                 MultimodalPart::Image,
-                MultimodalPart::Text {
-                    text: " middle ".to_owned(),
-                },
+                mm_text(" middle "),
                 MultimodalPart::Image,
             ],
-            reasoning_content: None,
-            tool_calls: Vec::new(),
-            tool_call_id: None,
-        },
+        ),
     ];
-    let specs = vec![
-        ImagePlaceholderSpec {
-            num_tokens: 5,
-            grid_t: 1,
-            grid_h: 2,
-            grid_w: 5,
-            digest: [1; 32],
-        },
-        ImagePlaceholderSpec {
-            num_tokens: 3,
-            grid_t: 1,
-            grid_h: 1,
-            grid_w: 6,
-            digest: [2; 32],
-        },
-    ];
+    let specs = vec![img_spec(5, 2, 5, 1), img_spec(3, 1, 6, 2)];
     let enc = tok
         .encode_multimodal_chat_with_checkpoints(
             &mm_msgs,
@@ -1258,11 +1020,7 @@ fn test_tok_guidance_factory_load_errors_and_json_object_lifecycle() {
 
 #[test]
 fn test_tok_guidance_json_schema_strict_enforcement_and_rejection() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let tok_path = dir.path().join("tokenizer.json");
-    std::fs::write(&tok_path, build_bytelevel_bpe_json(true)).expect("write tok");
-    let tok = Qwen4Tokenizer::from_files(&tok_path, None).expect("tok");
-    let factory = GuidanceFactory::from_tokenizer_file(&tok_path, Some(TOK_EOS)).expect("factory");
+    let (_dir, tok, factory) = build_guidance_env(&build_bytelevel_bpe_json(true), Some(TOK_EOS));
 
     let constraint = ResponseConstraint::JsonSchema {
         name: "strict_pair".to_owned(),
@@ -1290,11 +1048,7 @@ fn test_tok_guidance_json_schema_strict_enforcement_and_rejection() {
 
 #[test]
 fn test_tok_guidance_compute_ff_tokens_deterministic_prefix() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let tok_path = dir.path().join("tokenizer.json");
-    std::fs::write(&tok_path, build_bytelevel_bpe_json(true)).expect("write tok");
-    let tok = Qwen4Tokenizer::from_files(&tok_path, None).expect("tok");
-    let factory = GuidanceFactory::from_tokenizer_file(&tok_path, Some(TOK_EOS)).expect("factory");
+    let (_dir, tok, factory) = build_guidance_env(&build_bytelevel_bpe_json(true), Some(TOK_EOS));
 
     let constraint = ResponseConstraint::Regex {
         pattern: r"FIXED:[0-9]".to_owned(),
@@ -1316,11 +1070,7 @@ fn test_tok_guidance_compute_ff_tokens_deterministic_prefix() {
 
 #[test]
 fn test_tok_guidance_regex_and_lark_with_speculative_rollback() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let tok_path = dir.path().join("tokenizer.json");
-    std::fs::write(&tok_path, build_bytelevel_bpe_json(true)).expect("write tok");
-    let tok = Qwen4Tokenizer::from_files(&tok_path, None).expect("tok");
-    let factory = GuidanceFactory::from_tokenizer_file(&tok_path, Some(TOK_EOS)).expect("factory");
+    let (_dir, tok, factory) = build_guidance_env(&build_bytelevel_bpe_json(true), Some(TOK_EOS));
 
     // 1. Regex matcher accepts valid code and rejects non-digit.
     let mut rx = factory
@@ -1364,10 +1114,7 @@ fn test_tok_guidance_regex_and_lark_with_speculative_rollback() {
 
 #[test]
 fn test_tok_guidance_invalid_schema_regex_and_lark_rejection() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let tok_path = dir.path().join("tokenizer.json");
-    std::fs::write(&tok_path, build_bytelevel_bpe_json(true)).expect("write tok");
-    let factory = GuidanceFactory::from_tokenizer_file(&tok_path, Some(TOK_EOS)).expect("factory");
+    let (_dir, _tok, factory) = build_guidance_env(&build_bytelevel_bpe_json(true), Some(TOK_EOS));
 
     // Invalid Regex
     assert!(matches!(

@@ -29,38 +29,37 @@
     clippy::disallowed_methods
 )]
 
-use std::{
-    any::Any,
-    collections::{BTreeMap, HashMap},
-    io::Cursor,
-    path::Path,
-    sync::{Arc, Mutex},
-    time::{Duration, Instant},
-};
+mod common;
 
-use arc_swap::ArcSwap;
+use std::{sync::Arc, time::Duration};
+
 use axum::{
     Router,
     body::{Body, to_bytes},
-    http::{HeaderMap, Method, Request, StatusCode, header},
+    http::{Method, Request, StatusCode, header},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
-use half::bf16;
-use image::{ImageFormat, Rgb, RgbImage};
-use safetensors::{Dtype, tensor::TensorView};
+use common::{
+    fixtures::write_tiny_embed_checkpoint,
+    http::{
+        encode_solid_png_b64, expect_get, expect_post_val, get_hdrs_text as get_text,
+        parse_sse_events, parse_val, post_json_hdrs_text as post_json, post_sse_events,
+        send_json_hdrs_text as send_req, shared_gpu_backend, weather_tool_anthropic,
+        weather_tool_openai,
+    },
+    mock_gemma4::MockGemma4Executor,
+    mock_qwen4::{
+        MockQwenActorConfig, VocabIds, build_indexed_qwen4_tokenizer, make_qwen4_app_state,
+        spawn_default_qwen_actor,
+    },
+    runtime_stubs::{
+        MockMemoryDriver, new_default_platform, new_platform_bundle, register_stub_model,
+    },
+};
 use serde_json::{Value, json};
-use tensa_core::{Backend, DeviceKind, MetalTier};
 use tensa_embedding_gemma2::cosine_similarity;
-use tensa_gemma4::{ChatMessage, GenerationResult, StreamDelta, ToolCallRecord, ToolDefinition};
-use tensa_qwen4::{
-    core::{FinishReason, ServerConfig, StateId},
-    engine::StreamGenerationStats,
-    tokenizer::Qwen4Tokenizer,
-};
-use tensa_runtime::{
-    AcquireOptions, ArtifactStore, JobManager, LoadedModel, MemoryDriver, ModelCapability,
-    ModelDescriptor, ModelLoader, ModelManager, Result as RuntimeResult, RuntimeConfig,
-};
+use tensa_qwen4::{core::ServerConfig, tokenizer::Qwen4Tokenizer};
+use tensa_runtime::{AcquireOptions, ModelCapability, RuntimeConfig};
 use tensa_server::{
     PluginContext, PluginRegistry, TensaServerState, routes::resolve_model_for_capability,
 };
@@ -72,472 +71,12 @@ use tensa_server_builtins::{
         EmbeddingInputField, EmbeddingVectorPayload, EmbeddingsRequest, EmbeddingsResponse,
         EmbeddingsUsage, EncodingFormat, encode_f32_base64,
     },
-    gemma4::{
-        BoxFuture, Gemma4ApiError, Gemma4AppState, Gemma4ChatInput, Gemma4CompletionInput,
-        Gemma4Executor, Gemma4Metrics, Gemma4StreamEvent,
-    },
-    qwen4::{
-        AppState, ChatBackend,
-        actor::{
-            ActorCommand, ActorError, ActorHandle, ContextListResponse, ContextOpError, EngineInfo,
-            ForkResult, SnapshotResult, StateSummary, TokenEvent,
-        },
-        metrics::ServerMetrics,
-        middleware,
-        store::ConversationStore,
-    },
+    gemma4::{Gemma4AppState, Gemma4Metrics},
+    qwen4::{AppState, ChatBackend, metrics::ServerMetrics, store::ConversationStore},
 };
-use tokenizers::Tokenizer;
-use tokio::sync::{Semaphore, mpsc};
 use tower::ServiceExt;
 
-// ===========================================================================
-// Shared in-memory test harness (pure CPU + optional synthetic GPU checkpoint)
-// ===========================================================================
-
-#[derive(Debug)]
-struct MockDriver {
-    working_set_bytes: u64,
-}
-
-impl Default for MockDriver {
-    fn default() -> Self {
-        Self {
-            working_set_bytes: 16 * 1024 * 1024 * 1024,
-        }
-    }
-}
-
-impl MemoryDriver for MockDriver {
-    fn device_name(&self) -> String {
-        "MockGPU-D25".to_owned()
-    }
-    fn device_kind(&self) -> DeviceKind {
-        DeviceKind::Metal
-    }
-    fn metal_tier(&self) -> Option<MetalTier> {
-        Some(MetalTier::Metal4)
-    }
-    fn recommended_max_working_set_bytes(&self) -> u64 {
-        self.working_set_bytes
-    }
-    fn current_allocated_bytes(&self) -> u64 {
-        0
-    }
-    fn reclaim(&self, drop_handle: Box<dyn FnOnce() + Send + 'static>) {
-        drop_handle();
-    }
-}
-
-#[derive(Debug)]
-struct StubLoadedModel {
-    caps: Vec<ModelCapability>,
-    mem: u64,
-}
-
-impl LoadedModel for StubLoadedModel {
-    fn capabilities(&self) -> &[ModelCapability] {
-        &self.caps
-    }
-    fn memory_bytes(&self) -> u64 {
-        self.mem
-    }
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-}
-
-#[derive(Debug)]
-struct StubModelLoader {
-    caps: Vec<ModelCapability>,
-    mem: u64,
-}
-
-impl ModelLoader for StubModelLoader {
-    fn load(&self, _desc: &ModelDescriptor) -> RuntimeResult<Box<dyn LoadedModel>> {
-        Ok(Box::new(StubLoadedModel {
-            caps: self.caps.clone(),
-            mem: self.mem,
-        }))
-    }
-}
-
-fn encode_solid_png_b64(w: u32, h: u32, rgb: [u8; 3]) -> String {
-    let img = RgbImage::from_pixel(w, h, Rgb(rgb));
-    let mut buf = Cursor::new(Vec::new());
-    img.write_to(&mut buf, ImageFormat::Png)
-        .expect("encode png");
-    BASE64_STANDARD.encode(buf.into_inner())
-}
-
-// --- Synthetic tiny EmbeddingGemma2 checkpoint for real /v1/embeddings HTTP tests ---
-
-const EMB_VOCAB: usize = 64;
-const EMB_HIDDEN: usize = 128;
 const EMB_DIM: usize = 256;
-const EMB_INTER: usize = 256;
-const EMB_PLE: usize = 64;
-
-fn det_bf16_bytes(seed: u64, len: usize, scale: f32) -> Vec<u8> {
-    let mut x = seed ^ 0x9E37_79B9_7F4A_7C15;
-    let mut out = Vec::with_capacity(len * 2);
-    for _ in 0..len {
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        let u = ((x >> 40) as f32) / ((1_u32 << 24) as f32) * 2.0 - 1.0;
-        out.extend_from_slice(&bf16::from_f32(u * scale).to_le_bytes());
-    }
-    out
-}
-
-fn ones_bf16_bytes(len: usize) -> Vec<u8> {
-    let bits = bf16::from_f32(1.0).to_le_bytes();
-    let mut out = Vec::with_capacity(len * 2);
-    for _ in 0..len {
-        out.extend_from_slice(&bits);
-    }
-    out
-}
-
-fn write_tiny_embed_checkpoint(dir: &Path, with_vision: bool) {
-    let mut cfg = json!({
-        "model_type": "embedding_gemma2",
-        "boi_token_id": 50,
-        "image_token_id": 51,
-        "eoi_token_id": 52,
-        "vision_soft_tokens_per_image": 16,
-        "text_config": {
-            "model_type": "embedding_gemma2_text",
-            "hidden_size": EMB_HIDDEN,
-            "embedding_dim": EMB_DIM,
-            "intermediate_size": EMB_INTER,
-            "num_hidden_layers": 2,
-            "num_attention_heads": 2,
-            "num_key_value_heads": 2,
-            "head_dim": 128,
-            "hidden_size_per_layer_input": EMB_PLE,
-            "sliding_window": 4,
-            "vocab_size": EMB_VOCAB,
-            "max_position_embeddings": 8192,
-            "rms_norm_eps": 1e-6,
-            "pad_token_id": 0,
-            "bos_token_id": 2,
-            "eos_token_id": 1,
-            "layer_types": ["sliding_attention", "full_attention"],
-            "per_layer_config": {
-                "01": { "head_dim": 256, "num_key_value_heads": 1 }
-            }
-        }
-    });
-    if with_vision {
-        cfg["vision_config"] = json!({
-            "hidden_size": 128,
-            "intermediate_size": 256,
-            "num_hidden_layers": 1,
-            "num_attention_heads": 2,
-            "num_key_value_heads": 2,
-            "head_dim": 64,
-            "patch_size": 16,
-            "pooling_kernel_size": 2,
-            "position_embedding_size": 64,
-            "default_output_length": 16,
-            "rms_norm_eps": 1e-6,
-            "use_clipped_linears": false,
-            "standardize": false
-        });
-    }
-    std::fs::write(dir.join("config.json"), cfg.to_string()).expect("write config.json");
-
-    let mut vocab = serde_json::Map::new();
-    let words = [
-        "<pad>",
-        "<eos>",
-        "<bos>",
-        "<unk>",
-        "hello",
-        "world",
-        "apple",
-        "orange",
-        "costco",
-        "receipt",
-        "milk",
-        "invoice",
-        "task:",
-        "search",
-        "result",
-        "|",
-        "query:",
-        "title:",
-        "none",
-        "text:",
-        "sentence",
-        "similarity",
-        "photo",
-        "red",
-        "blue",
-        "rust",
-        "server",
-        "one",
-        "two",
-        "three",
-        "four",
-    ];
-    for (i, w) in words.iter().enumerate() {
-        vocab.insert((*w).to_owned(), json!(i));
-    }
-    for i in words.len()..EMB_VOCAB {
-        vocab.insert(format!("w_{i}"), json!(i));
-    }
-    let tok_json = json!({
-        "version": "1.0",
-        "truncation": null,
-        "padding": null,
-        "added_tokens": [
-            {"id": 0, "content": "<pad>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
-            {"id": 1, "content": "<eos>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
-            {"id": 2, "content": "<bos>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}
-        ],
-        "normalizer": null,
-        "pre_tokenizer": { "type": "WhitespaceSplit" },
-        "post_processor": {
-            "type": "TemplateProcessing",
-            "single": [
-                { "SpecialToken": { "id": "<bos>", "type_id": 0 } },
-                { "Sequence": { "id": "A", "type_id": 0 } },
-                { "SpecialToken": { "id": "<eos>", "type_id": 0 } }
-            ],
-            "pair": [
-                { "SpecialToken": { "id": "<bos>", "type_id": 0 } },
-                { "Sequence": { "id": "A", "type_id": 0 } },
-                { "SpecialToken": { "id": "<eos>", "type_id": 0 } }
-            ],
-            "special_tokens": {
-                "<bos>": { "id": "<bos>", "ids": [2], "tokens": ["<bos>"] },
-                "<eos>": { "id": "<eos>", "ids": [1], "tokens": ["<eos>"] }
-            }
-        },
-        "decoder": null,
-        "model": { "type": "WordLevel", "vocab": vocab, "unk_token": "<unk>" }
-    });
-    std::fs::write(dir.join("tokenizer.json"), tok_json.to_string()).expect("write tokenizer.json");
-
-    let pfx = "model.language_model";
-    let mut tensors: BTreeMap<String, (Vec<usize>, Vec<u8>)> = BTreeMap::new();
-    let mut put = |name: String, shape: Vec<usize>, data: Vec<u8>| {
-        tensors.insert(name, (shape, data));
-    };
-
-    put(
-        format!("{pfx}.embed_tokens.weight"),
-        vec![EMB_VOCAB, EMB_HIDDEN],
-        det_bf16_bytes(11, EMB_VOCAB * EMB_HIDDEN, 0.15),
-    );
-    put(
-        format!("{pfx}.ple.per_layer_model_projection.weight"),
-        vec![2 * EMB_PLE, EMB_HIDDEN],
-        det_bf16_bytes(12, 2 * EMB_PLE * EMB_HIDDEN, 0.08),
-    );
-    put(
-        format!("{pfx}.ple.per_layer_projection_norm.weight"),
-        vec![EMB_PLE],
-        ones_bf16_bytes(EMB_PLE),
-    );
-    put(
-        format!("{pfx}.norm.weight"),
-        vec![EMB_HIDDEN],
-        ones_bf16_bytes(EMB_HIDDEN),
-    );
-    put(
-        format!("{pfx}.embedding_projection.weight"),
-        vec![EMB_DIM, EMB_HIDDEN],
-        det_bf16_bytes(13, EMB_DIM * EMB_HIDDEN, 0.08),
-    );
-
-    for l in 0..2 {
-        let lp = format!("{pfx}.layers.{l}");
-        let (hd, kvh) = if l == 0 { (128, 2) } else { (256, 1) };
-        let q_dim = 2 * hd;
-        let kv_dim = kvh * hd;
-        let seed = 100 + (l as u64) * 30;
-        put(
-            format!("{lp}.input_layernorm.weight"),
-            vec![EMB_HIDDEN],
-            ones_bf16_bytes(EMB_HIDDEN),
-        );
-        put(
-            format!("{lp}.self_attn.q_proj.weight"),
-            vec![q_dim, EMB_HIDDEN],
-            det_bf16_bytes(seed + 1, q_dim * EMB_HIDDEN, 0.05),
-        );
-        put(
-            format!("{lp}.self_attn.k_proj.weight"),
-            vec![kv_dim, EMB_HIDDEN],
-            det_bf16_bytes(seed + 2, kv_dim * EMB_HIDDEN, 0.05),
-        );
-        put(
-            format!("{lp}.self_attn.v_proj.weight"),
-            vec![kv_dim, EMB_HIDDEN],
-            det_bf16_bytes(seed + 3, kv_dim * EMB_HIDDEN, 0.05),
-        );
-        put(
-            format!("{lp}.self_attn.o_proj.weight"),
-            vec![EMB_HIDDEN, q_dim],
-            det_bf16_bytes(seed + 4, EMB_HIDDEN * q_dim, 0.05),
-        );
-        put(
-            format!("{lp}.self_attn.q_norm.weight"),
-            vec![hd],
-            ones_bf16_bytes(hd),
-        );
-        put(
-            format!("{lp}.self_attn.k_norm.weight"),
-            vec![hd],
-            ones_bf16_bytes(hd),
-        );
-        put(
-            format!("{lp}.post_attention_layernorm.weight"),
-            vec![EMB_HIDDEN],
-            ones_bf16_bytes(EMB_HIDDEN),
-        );
-        put(
-            format!("{lp}.pre_feedforward_layernorm.weight"),
-            vec![EMB_HIDDEN],
-            ones_bf16_bytes(EMB_HIDDEN),
-        );
-        put(
-            format!("{lp}.mlp.gate_proj.weight"),
-            vec![EMB_INTER, EMB_HIDDEN],
-            det_bf16_bytes(seed + 5, EMB_INTER * EMB_HIDDEN, 0.05),
-        );
-        put(
-            format!("{lp}.mlp.up_proj.weight"),
-            vec![EMB_INTER, EMB_HIDDEN],
-            det_bf16_bytes(seed + 6, EMB_INTER * EMB_HIDDEN, 0.05),
-        );
-        put(
-            format!("{lp}.mlp.down_proj.weight"),
-            vec![EMB_HIDDEN, EMB_INTER],
-            det_bf16_bytes(seed + 7, EMB_HIDDEN * EMB_INTER, 0.05),
-        );
-        put(
-            format!("{lp}.post_feedforward_layernorm.weight"),
-            vec![EMB_HIDDEN],
-            ones_bf16_bytes(EMB_HIDDEN),
-        );
-        put(
-            format!("{lp}.ple_block.per_layer_input_gate.weight"),
-            vec![EMB_PLE, EMB_HIDDEN],
-            det_bf16_bytes(seed + 8, EMB_PLE * EMB_HIDDEN, 0.05),
-        );
-        put(
-            format!("{lp}.ple_block.per_layer_projection.weight"),
-            vec![EMB_HIDDEN, EMB_PLE],
-            det_bf16_bytes(seed + 9, EMB_HIDDEN * EMB_PLE, 0.05),
-        );
-        put(
-            format!("{lp}.ple_block.post_per_layer_input_norm.weight"),
-            vec![EMB_HIDDEN],
-            ones_bf16_bytes(EMB_HIDDEN),
-        );
-    }
-
-    if with_vision {
-        let vp = "model.vision_tower";
-        let patch_dim = 16 * 16 * 3;
-        put(
-            format!("{vp}.patch_embedder.input_proj.weight"),
-            vec![128, patch_dim],
-            det_bf16_bytes(501, 128 * patch_dim, 0.05),
-        );
-        put(
-            format!("{vp}.patch_embedder.position_embedding_table"),
-            vec![2, 64, 128],
-            det_bf16_bytes(502, 2 * 64 * 128, 0.02),
-        );
-        put(
-            "model.embed_vision.embedding_projection.weight".to_owned(),
-            vec![EMB_HIDDEN, 128],
-            det_bf16_bytes(503, EMB_HIDDEN * 128, 0.08),
-        );
-        let lp = format!("{vp}.encoder.layers.0");
-        put(
-            format!("{lp}.input_layernorm.weight"),
-            vec![128],
-            ones_bf16_bytes(128),
-        );
-        put(
-            format!("{lp}.self_attn.q_proj.weight"),
-            vec![128, 128],
-            det_bf16_bytes(511, 128 * 128, 0.05),
-        );
-        put(
-            format!("{lp}.self_attn.k_proj.weight"),
-            vec![128, 128],
-            det_bf16_bytes(512, 128 * 128, 0.05),
-        );
-        put(
-            format!("{lp}.self_attn.v_proj.weight"),
-            vec![128, 128],
-            det_bf16_bytes(513, 128 * 128, 0.05),
-        );
-        put(
-            format!("{lp}.self_attn.o_proj.weight"),
-            vec![128, 128],
-            det_bf16_bytes(514, 128 * 128, 0.05),
-        );
-        put(
-            format!("{lp}.self_attn.q_norm.weight"),
-            vec![64],
-            ones_bf16_bytes(64),
-        );
-        put(
-            format!("{lp}.self_attn.k_norm.weight"),
-            vec![64],
-            ones_bf16_bytes(64),
-        );
-        put(
-            format!("{lp}.post_attention_layernorm.weight"),
-            vec![128],
-            ones_bf16_bytes(128),
-        );
-        put(
-            format!("{lp}.pre_feedforward_layernorm.weight"),
-            vec![128],
-            ones_bf16_bytes(128),
-        );
-        put(
-            format!("{lp}.mlp.gate_proj.weight"),
-            vec![256, 128],
-            det_bf16_bytes(515, 256 * 128, 0.05),
-        );
-        put(
-            format!("{lp}.mlp.up_proj.weight"),
-            vec![256, 128],
-            det_bf16_bytes(516, 256 * 128, 0.05),
-        );
-        put(
-            format!("{lp}.mlp.down_proj.weight"),
-            vec![128, 256],
-            det_bf16_bytes(517, 128 * 256, 0.05),
-        );
-        put(
-            format!("{lp}.post_feedforward_layernorm.weight"),
-            vec![128],
-            ones_bf16_bytes(128),
-        );
-    }
-
-    let views: Vec<(String, TensorView<'_>)> = tensors
-        .iter()
-        .map(|(k, (shape, data))| {
-            let tv = TensorView::new(Dtype::BF16, shape.clone(), data.as_slice()).expect("tv");
-            (k.clone(), tv)
-        })
-        .collect();
-    let bytes = safetensors::serialize(views, None).expect("serialize safetensors");
-    std::fs::write(dir.join("model.safetensors"), bytes).expect("write model.safetensors");
-}
 
 struct EmbedServerFixture {
     router: Router,
@@ -547,15 +86,10 @@ struct EmbedServerFixture {
 }
 
 fn try_build_embed_fixture(with_vision: bool, load_vision: bool) -> Option<EmbedServerFixture> {
-    let backend = Arc::new(tensa::DefaultBackend::open().ok()?);
+    let backend = shared_gpu_backend()?;
     let ckpt_dir = tempfile::tempdir().expect("ckpt dir");
     write_tiny_embed_checkpoint(ckpt_dir.path(), with_vision);
-    let data_dir = tempfile::tempdir().expect("data dir");
-
-    let models = ModelManager::new(Arc::new(MockDriver::default()), RuntimeConfig::default());
-    let jobs = JobManager::new();
-    let artifacts = ArtifactStore::open(data_dir.path()).expect("artifact store");
-    let mut state = TensaServerState::new(models.clone(), jobs, artifacts, "0.11.0-test");
+    let (data_dir, models, _jobs, _artifacts, mut state) = new_default_platform("0.11.0-test");
 
     let plugin = EmbeddingGemma2Plugin::new(
         backend,
@@ -580,10 +114,24 @@ fn try_build_embed_fixture(with_vision: bool, load_vision: bool) -> Option<Embed
     })
 }
 
-// --- Pure in-memory Qwen4 mock actor + Gemma4 mock executor for streaming SSE tests ---
+async fn post_embed(app: &Router, body: Value) -> (StatusCode, axum::http::HeaderMap, String) {
+    post_json(app, "/v1/embeddings", body).await
+}
 
-fn build_qwen_tokenizer() -> (Qwen4Tokenizer, HashMap<&'static str, u32>) {
-    let tokens: &[&str] = &[
+async fn post_chat(app: &Router, body: Value) -> (StatusCode, axum::http::HeaderMap, String) {
+    post_json(app, "/v1/chat/completions", body).await
+}
+
+async fn post_msg(app: &Router, body: Value) -> (StatusCode, axum::http::HeaderMap, String) {
+    post_json(app, "/v1/messages", body).await
+}
+
+async fn post_resp(app: &Router, body: Value) -> (StatusCode, axum::http::HeaderMap, String) {
+    post_json(app, "/v1/responses", body).await
+}
+
+fn build_qwen_tokenizer() -> (Qwen4Tokenizer, VocabIds) {
+    const TOKENS: &[&str] = &[
         "<unk>",
         "Thinking",
         "step",
@@ -599,329 +147,25 @@ fn build_qwen_tokenizer() -> (Qwen4Tokenizer, HashMap<&'static str, u32>) {
         "</tool_call>",
         "Done",
     ];
-    let mut vocab = serde_json::Map::new();
-    let mut ids = HashMap::new();
-    for (idx, &tok) in tokens.iter().enumerate() {
-        vocab.insert(tok.to_owned(), json!(idx));
-        ids.insert(tok, idx as u32);
-    }
-    let tok_json = json!({
-        "version": "1.0",
-        "truncation": null,
-        "padding": null,
-        "added_tokens": [],
-        "normalizer": null,
-        "pre_tokenizer": { "type": "WhitespaceSplit" },
-        "post_processor": null,
-        "decoder": null,
-        "model": { "type": "WordLevel", "vocab": vocab, "unk_token": "<unk>" }
-    });
-    let hf = Tokenizer::from_bytes(tok_json.to_string().as_bytes()).expect("wordlevel tok");
     let tpl =
         r#"{%- for message in messages -%}{{ message.role }}:{{ message.content }} {%- endfor -%}"#;
-    (Qwen4Tokenizer::from_parts(hf, tpl).expect("qwen tok"), ids)
-}
-
-fn spawn_qwen_mock_actor(reply_tokens: Vec<u32>, metrics: Arc<ServerMetrics>) -> ActorHandle {
-    let (tx, rx) = flume::unbounded::<ActorCommand>();
-    tokio::spawn(async move {
-        let mut states: HashMap<StateId, (usize, Instant)> = HashMap::new();
-        while let Ok(cmd) = rx.recv_async().await {
-            match cmd {
-                ActorCommand::Generate(req) => {
-                    if let Some(ref base_id) = req.base_state_id
-                        && !states.contains_key(base_id)
-                    {
-                        metrics.record_failure();
-                        let _ = req.tx.send(TokenEvent::Error(ActorError::not_found(format!(
-                            "state `{base_id}` not found"
-                        ))));
-                        continue;
-                    }
-                    let prompt_tokens = req.prompt_ids.len();
-                    for &tid in &reply_tokens {
-                        let _ = req.tx.send(TokenEvent::Token(tid));
-                    }
-                    let saved_state_id = if req.save_state {
-                        let id = req.requested_state_id.unwrap_or_else(StateId::generate);
-                        states.insert(
-                            id.clone(),
-                            (prompt_tokens + reply_tokens.len(), Instant::now()),
-                        );
-                        Some(id)
-                    } else {
-                        None
-                    };
-                    let mut stats = StreamGenerationStats::default();
-                    stats.prompt_tokens = prompt_tokens;
-                    stats.cached_prefix_tokens = usize::from(req.base_state_id.is_some()) * 16;
-                    stats.generated_tokens = reply_tokens.len();
-                    stats.generated_ids.clone_from(&reply_tokens);
-                    stats.ttft_secs = 0.003;
-                    stats.decode_secs = 0.012;
-                    stats.finish_reason = FinishReason::Stop;
-                    metrics.record_generation(&stats);
-                    let _ = req.tx.send(TokenEvent::Done {
-                        stats,
-                        saved_state_id,
-                    });
-                }
-                ActorCommand::Snapshot {
-                    requested_id,
-                    token_ids,
-                    reply,
-                    ..
-                } => {
-                    let id = requested_id.unwrap_or_else(StateId::generate);
-                    let tokens = token_ids.len();
-                    states.insert(id.clone(), (tokens, Instant::now()));
-                    let _ = reply.send(Ok(SnapshotResult {
-                        state_id: id,
-                        tokens,
-                        prefill_ms: 1.0,
-                        saved: None,
-                    }));
-                }
-                ActorCommand::Fork {
-                    source_id,
-                    count,
-                    reply,
-                } => {
-                    if let Some(&(tokens, _)) = states.get(&source_id) {
-                        let mut forked = Vec::with_capacity(count);
-                        for _ in 0..count {
-                            let new_id = StateId::generate();
-                            states.insert(new_id.clone(), (tokens, Instant::now()));
-                            forked.push(new_id);
-                        }
-                        let _ = reply.send(Ok(ForkResult {
-                            source_state_id: source_id,
-                            forked_state_ids: forked,
-                            tokens,
-                            fork_ms: 0.1,
-                        }));
-                    } else {
-                        let _ = reply.send(Err("not found".to_owned()));
-                    }
-                }
-                ActorCommand::ListStates { reply } => {
-                    let list = states
-                        .iter()
-                        .map(|(id, (tokens, created))| StateSummary {
-                            state_id: id.clone(),
-                            tokens: *tokens,
-                            age_secs: created.elapsed().as_secs(),
-                        })
-                        .collect();
-                    let _ = reply.send(list);
-                }
-                ActorCommand::DeleteState { state_id, reply } => {
-                    let _ = reply.send(states.remove(&state_id).is_some());
-                }
-                ActorCommand::SaveSnapshot { reply, .. } => {
-                    let _ = reply.send(Err("unsupported".to_owned()));
-                }
-                ActorCommand::LoadSnapshot { reply, .. } => {
-                    let _ = reply.send(Err("not found".to_owned()));
-                }
-                ActorCommand::ListSavedSnapshots { reply } => {
-                    let _ = reply.send(Ok(Vec::new()));
-                }
-                ActorCommand::ListContexts { reply } => {
-                    let _ = reply.send(ContextListResponse {
-                        contexts: Vec::new(),
-                        total_tokens: 0,
-                        max_tokens: 0,
-                        pinned_tokens: 0,
-                        max_pinned_tokens: 0,
-                        pin_max_frac: 0.5,
-                    });
-                }
-                ActorCommand::PinContext {
-                    context_id, reply, ..
-                }
-                | ActorCommand::UnpinContext { context_id, reply } => {
-                    let _ = reply.send(Err(ContextOpError::NotFound(context_id)));
-                }
-                ActorCommand::OffloadContext {
-                    context_id, reply, ..
-                } => {
-                    let _ = reply.send(Err(ContextOpError::NotFound(context_id)));
-                }
-                ActorCommand::DeleteContext { reply, .. } => {
-                    let _ = reply.send(false);
-                }
-                ActorCommand::Shutdown => break,
-            }
-        }
-    });
-    ActorHandle::from_parts(
-        tx,
-        EngineInfo {
-            chip_brand: "MockChip".to_owned(),
-            nax_verified: true,
-            mtp_available: true,
-            mtp_draft_depth: 2,
-            num_layers: 8,
-            vocab_size: 1024,
-            supports_vision: false,
-            image_token_id: 999,
-            vision_config: None,
-        },
-    )
-}
-
-#[derive(Debug)]
-struct MockGemma4Exec {
-    default_model: String,
-    extra_models: Vec<String>,
-    metrics: Arc<Gemma4Metrics>,
-    emit_tool_call: bool,
-    recorded_tools: Mutex<Vec<usize>>,
-}
-
-impl MockGemma4Exec {
-    fn new(metrics: Arc<Gemma4Metrics>, emit_tool_call: bool) -> Self {
-        Self {
-            default_model: "gemma4".to_owned(),
-            extra_models: vec!["gemma4-e4b".to_owned()],
-            metrics,
-            emit_tool_call,
-            recorded_tools: Mutex::new(Vec::new()),
-        }
-    }
-}
-
-impl Gemma4Executor for MockGemma4Exec {
-    fn default_model_id(&self) -> &str {
-        &self.default_model
-    }
-    fn matches_model(&self, model_id: &str) -> bool {
-        model_id == self.default_model || self.extra_models.iter().any(|m| m == model_id)
-    }
-    fn count_chat_tokens(
-        &self,
-        _model_id: String,
-        _keep_alive: Option<Duration>,
-        messages: Vec<ChatMessage>,
-        tools: Vec<ToolDefinition>,
-        _enable_thinking: bool,
-    ) -> BoxFuture<'_, Result<usize, Gemma4ApiError>> {
-        Box::pin(async move { Ok(messages.len() * 10 + tools.len() * 15 + 3) })
-    }
-    fn start_chat_stream(
-        &self,
-        input: Gemma4ChatInput,
-    ) -> BoxFuture<'_, Result<mpsc::Receiver<Gemma4StreamEvent>, Gemma4ApiError>> {
-        if let Ok(mut g) = self.recorded_tools.lock() {
-            g.push(input.tools.len());
-        }
-        let emit_tool_call = self.emit_tool_call;
-        let metrics = Arc::clone(&self.metrics);
-        Box::pin(async move {
-            let (tx, rx) = mpsc::channel(32);
-            if input.enable_thinking {
-                let _ = tx
-                    .send(Gemma4StreamEvent::Delta(StreamDelta::Thinking(
-                        "plan step".to_owned(),
-                    )))
-                    .await;
-            }
-            let (text, tool_calls, finish_reason) = if emit_tool_call {
-                let args = json!({ "city": "Osaka" });
-                let _ = tx
-                    .send(Gemma4StreamEvent::Delta(StreamDelta::ToolCall {
-                        name: "get_weather".to_owned(),
-                        arguments: args.clone(),
-                    }))
-                    .await;
-                (
-                    String::new(),
-                    vec![ToolCallRecord {
-                        name: "get_weather".to_owned(),
-                        arguments: args,
-                    }],
-                    "tool_calls".to_owned(),
-                )
-            } else {
-                let _ = tx
-                    .send(Gemma4StreamEvent::Delta(StreamDelta::Text(
-                        "Hi ".to_owned(),
-                    )))
-                    .await;
-                let _ = tx
-                    .send(Gemma4StreamEvent::Delta(StreamDelta::Text(
-                        "there".to_owned(),
-                    )))
-                    .await;
-                ("Hi there".to_owned(), Vec::new(), "stop".to_owned())
-            };
-            let res = GenerationResult {
-                text,
-                thinking: if input.enable_thinking {
-                    "plan step".to_owned()
-                } else {
-                    String::new()
-                },
-                tool_calls,
-                prompt_tokens: 24,
-                cached_prefix_tokens: 8,
-                generated_tokens: 6,
-                ttft_secs: 0.01,
-                decode_secs: 0.04,
-                finish_reason,
-                matched_stop: None,
-            };
-            metrics.record_generation(&res);
-            let _ = tx.send(Gemma4StreamEvent::Finished(res)).await;
-            Ok(rx)
-        })
-    }
-    fn start_completion_stream(
-        &self,
-        _input: Gemma4CompletionInput,
-    ) -> BoxFuture<'_, Result<mpsc::Receiver<Gemma4StreamEvent>, Gemma4ApiError>> {
-        let metrics = Arc::clone(&self.metrics);
-        Box::pin(async move {
-            let (tx, rx) = mpsc::channel(16);
-            let _ = tx
-                .send(Gemma4StreamEvent::Delta(StreamDelta::Text(
-                    "completed".to_owned(),
-                )))
-                .await;
-            let res = GenerationResult {
-                text: "completed".to_owned(),
-                thinking: String::new(),
-                tool_calls: Vec::new(),
-                prompt_tokens: 4,
-                cached_prefix_tokens: 0,
-                generated_tokens: 1,
-                ttft_secs: 0.01,
-                decode_secs: 0.01,
-                finish_reason: "stop".to_owned(),
-                matched_stop: None,
-            };
-            metrics.record_generation(&res);
-            let _ = tx.send(Gemma4StreamEvent::Finished(res)).await;
-            Ok(rx)
-        })
-    }
+    build_indexed_qwen4_tokenizer(TOKENS, "<unk>", tpl)
 }
 
 fn build_qwen_state(cfg: ServerConfig, reply_tokens: Vec<u32>) -> AppState {
     let (tokenizer, _) = build_qwen_tokenizer();
-    let rate_limiter = Arc::new(ArcSwap::from_pointee(middleware::build_rate_limiter(&cfg)));
     let metrics = Arc::new(ServerMetrics::new());
-    AppState {
-        config: Arc::new(ArcSwap::from_pointee(cfg)),
-        backend: ChatBackend::Fixed(spawn_qwen_mock_actor(reply_tokens, Arc::clone(&metrics))),
-        tokenizer: tokenizer.into(),
-        guidance: None.into(),
+    let mut acfg = MockQwenActorConfig::fixed(reply_tokens);
+    acfg.cached_prefix_on_base = 16;
+    let actor = spawn_default_qwen_actor(acfg, Arc::clone(&metrics));
+    make_qwen4_app_state(
+        cfg,
+        ChatBackend::Fixed(actor),
+        tokenizer,
         metrics,
-        concurrency: Arc::new(Semaphore::new(4)),
-        rate_limiter,
-        store: ConversationStore::open_in_memory().ok(),
-    }
+        4,
+        ConversationStore::open_in_memory().ok(),
+    )
 }
 
 fn build_unified_chat_app(
@@ -929,107 +173,16 @@ fn build_unified_chat_app(
     attach_gemma: bool,
     gemma_tool_call: bool,
 ) -> (Router, TensaServerState, tempfile::TempDir) {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let models = ModelManager::new(Arc::new(MockDriver::default()), RuntimeConfig::default());
-    let jobs = JobManager::new();
-    let artifacts = ArtifactStore::open(dir.path()).expect("artifact store");
-    let mut state = TensaServerState::new(models, jobs, artifacts, "0.11.0-test")
-        .with_chat(build_qwen_state(ServerConfig::default(), reply_tokens));
+    let (dir, _models, _jobs, _artifacts, state) = new_default_platform("0.11.0-test");
+    let mut state = state.with_chat(build_qwen_state(ServerConfig::default(), reply_tokens));
     if attach_gemma {
         let gm = Arc::new(Gemma4Metrics::new());
-        let exec = Arc::new(MockGemma4Exec::new(Arc::clone(&gm), gemma_tool_call));
+        let exec = Arc::new(MockGemma4Executor::rich(Arc::clone(&gm), gemma_tool_call));
         let gs = Gemma4AppState::with_executor(exec, gm, state.shutdown_signal());
         state = state.with_gemma_chat(gs);
     }
     let router = build_platform_router(state.clone());
     (router, state, dir)
-}
-
-async fn send_req(
-    router: &Router,
-    method: Method,
-    uri: &str,
-    headers: &[(&str, &str)],
-    body: Option<Value>,
-) -> (StatusCode, HeaderMap, String) {
-    let mut b = Request::builder().method(method).uri(uri);
-    for &(k, v) in headers {
-        b = b.header(k, v);
-    }
-    let req = if let Some(val) = body {
-        b.header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(val.to_string()))
-            .expect("req")
-    } else {
-        b.body(Body::empty()).expect("req")
-    };
-    let resp = router.clone().oneshot(req).await.expect("oneshot");
-    let status = resp.status();
-    let resp_headers = resp.headers().clone();
-    let bytes = to_bytes(resp.into_body(), 4 * 1024 * 1024)
-        .await
-        .expect("read body");
-    (
-        status,
-        resp_headers,
-        String::from_utf8_lossy(&bytes).into_owned(),
-    )
-}
-
-/// Parses standard SSE frames (`event:` + `data:`) from an HTTP response body.
-fn parse_sse_events(body: &str) -> Vec<(Option<String>, String)> {
-    let mut out = Vec::new();
-    let mut cur_event: Option<String> = None;
-    let mut cur_data: Vec<String> = Vec::new();
-    for raw_line in body.lines() {
-        let line = raw_line.trim_end_matches('\r');
-        if line.is_empty() {
-            if !cur_data.is_empty() || cur_event.is_some() {
-                out.push((cur_event.take(), cur_data.join("\n")));
-                cur_data.clear();
-            }
-            continue;
-        }
-        if line.starts_with(':') {
-            continue;
-        }
-        if let Some(ev) = line.strip_prefix("event:") {
-            cur_event = Some(ev.trim().to_owned());
-        } else if let Some(d) = line.strip_prefix("data:") {
-            cur_data.push(d.trim_start().to_owned());
-        }
-    }
-    if !cur_data.is_empty() || cur_event.is_some() {
-        out.push((cur_event, cur_data.join("\n")));
-    }
-    out
-}
-
-fn weather_tool_openai() -> Value {
-    json!({
-        "type": "function",
-        "function": {
-            "name": "get_weather",
-            "description": "Get city weather",
-            "parameters": {
-                "type": "object",
-                "properties": { "city": { "type": "string" } },
-                "required": ["city"]
-            }
-        }
-    })
-}
-
-fn weather_tool_anthropic() -> Value {
-    json!({
-        "name": "get_weather",
-        "description": "Get city weather",
-        "input_schema": {
-            "type": "object",
-            "properties": { "city": { "type": "string" } },
-            "required": ["city"]
-        }
-    })
 }
 
 // ===========================================================================
@@ -1160,9 +313,9 @@ async fn test_embed_plugin_registers_model_in_catalog_and_v1_models() {
         return;
     };
 
-    let (status, _, body) = send_req(&fx.router, Method::GET, "/v1/models", &[], None).await;
+    let (status, _, body) = get_text(&fx.router, "/v1/models").await;
     assert_eq!(status, StatusCode::OK);
-    let list: Value = serde_json::from_str(&body).expect("models json");
+    let list = parse_val(&body);
     let cards = list["data"].as_array().expect("data array");
     let emb_card = cards
         .iter()
@@ -1175,16 +328,9 @@ async fn test_embed_plugin_registers_model_in_catalog_and_v1_models() {
         .expect("capabilities");
     assert!(caps.iter().any(|c| c == "embed"));
 
-    let (s2, _, b2) = send_req(
-        &fx.router,
-        Method::GET,
-        &format!("/v1/models/{DEFAULT_EMBED_MODEL_ID}"),
-        &[],
-        None,
-    )
-    .await;
+    let (s2, _, b2) = get_text(&fx.router, &format!("/v1/models/{DEFAULT_EMBED_MODEL_ID}")).await;
     assert_eq!(s2, StatusCode::OK);
-    let single: Value = serde_json::from_str(&b2).expect("single card");
+    let single = parse_val(&b2);
     assert_eq!(single["id"], DEFAULT_EMBED_MODEL_ID);
 }
 
@@ -1193,16 +339,9 @@ async fn test_embed_http_single_string_float_returns_unit_vector_and_usage() {
     let Some(fx) = try_build_embed_fixture(false, false) else {
         return;
     };
-    let (status, _, body) = send_req(
-        &fx.router,
-        Method::POST,
-        "/v1/embeddings",
-        &[],
-        Some(json!({ "input": "hello world apple" })),
-    )
-    .await;
+    let (status, _, body) = post_embed(&fx.router, json!({ "input": "hello world apple" })).await;
     assert_eq!(status, StatusCode::OK, "body={body}");
-    let v: Value = serde_json::from_str(&body).expect("json");
+    let v = parse_val(&body);
     assert_eq!(v["object"], "list");
     assert_eq!(v["model"], DEFAULT_EMBED_MODEL_ID);
     assert_eq!(v["data"].as_array().unwrap().len(), 1);
@@ -1227,18 +366,15 @@ async fn test_embed_http_batch_strings_preserves_order_and_indices() {
     let Some(fx) = try_build_embed_fixture(false, false) else {
         return;
     };
-    let (status, _, body) = send_req(
+    let (status, _, body) = post_embed(
         &fx.router,
-        Method::POST,
-        "/v1/embeddings",
-        &[],
-        Some(json!({
+        json!({
             "input": ["costco receipt milk", "rust server", "apple orange", "costco receipt milk"]
-        })),
+        }),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "body={body}");
-    let v: Value = serde_json::from_str(&body).expect("json");
+    let v = parse_val(&body);
     let data = v["data"].as_array().unwrap();
     assert_eq!(data.len(), 4);
     for (i, item) in data.iter().enumerate() {
@@ -1264,32 +400,26 @@ async fn test_embed_http_base64_encoding_format_matches_float_bit_for_bit() {
     let Some(fx) = try_build_embed_fixture(false, false) else {
         return;
     };
-    let (sf, _, bf) = send_req(
+    let (sf, _, bf) = post_embed(
         &fx.router,
-        Method::POST,
-        "/v1/embeddings",
-        &[],
-        Some(json!({ "input": "hello rust server", "encoding_format": "float" })),
+        json!({ "input": "hello rust server", "encoding_format": "float" }),
     )
     .await;
-    let (sb, _, bb) = send_req(
+    let (sb, _, bb) = post_embed(
         &fx.router,
-        Method::POST,
-        "/v1/embeddings",
-        &[],
-        Some(json!({ "input": "hello rust server", "encoding_format": "base64" })),
+        json!({ "input": "hello rust server", "encoding_format": "base64" }),
     )
     .await;
     assert_eq!(sf, StatusCode::OK);
     assert_eq!(sb, StatusCode::OK);
 
-    let vf: Vec<f32> = serde_json::from_str::<Value>(&bf).unwrap()["data"][0]["embedding"]
+    let vf: Vec<f32> = parse_val(&bf)["data"][0]["embedding"]
         .as_array()
         .unwrap()
         .iter()
         .map(|n| n.as_f64().unwrap() as f32)
         .collect();
-    let b64_str = serde_json::from_str::<Value>(&bb).unwrap()["data"][0]["embedding"]
+    let b64_str = parse_val(&bb)["data"][0]["embedding"]
         .as_str()
         .unwrap()
         .to_owned();
@@ -1314,16 +444,12 @@ async fn test_embed_http_mrl_dimensions_truncation_and_normalize_false() {
     let Some(fx) = try_build_embed_fixture(false, false) else {
         return;
     };
-    let (_, _, full_body) = send_req(
+    let (_, _, full_body) = post_embed(
         &fx.router,
-        Method::POST,
-        "/v1/embeddings",
-        &[],
-        Some(json!({ "input": "apple milk invoice", "normalize": false })),
+        json!({ "input": "apple milk invoice", "normalize": false }),
     )
     .await;
-    let full_raw: Vec<f32> = serde_json::from_str::<Value>(&full_body).unwrap()["data"][0]
-        ["embedding"]
+    let full_raw: Vec<f32> = parse_val(&full_body)["data"][0]["embedding"]
         .as_array()
         .unwrap()
         .iter()
@@ -1331,16 +457,13 @@ async fn test_embed_http_mrl_dimensions_truncation_and_normalize_false() {
         .collect();
 
     for dim in [128_usize, 64, 32] {
-        let (s1, _, b1) = send_req(
+        let (s1, _, b1) = post_embed(
             &fx.router,
-            Method::POST,
-            "/v1/embeddings",
-            &[],
-            Some(json!({ "input": "apple milk invoice", "dimensions": dim, "normalize": false })),
+            json!({ "input": "apple milk invoice", "dimensions": dim, "normalize": false }),
         )
         .await;
         assert_eq!(s1, StatusCode::OK);
-        let trunc: Vec<f32> = serde_json::from_str::<Value>(&b1).unwrap()["data"][0]["embedding"]
+        let trunc: Vec<f32> = parse_val(&b1)["data"][0]["embedding"]
             .as_array()
             .unwrap()
             .iter()
@@ -1351,16 +474,13 @@ async fn test_embed_http_mrl_dimensions_truncation_and_normalize_false() {
             assert!((trunc[i] - full_raw[i]).abs() < 1e-5);
         }
 
-        let (s2, _, b2) = send_req(
+        let (s2, _, b2) = post_embed(
             &fx.router,
-            Method::POST,
-            "/v1/embeddings",
-            &[],
-            Some(json!({ "input": "apple milk invoice", "dimensions": dim, "normalize": true })),
+            json!({ "input": "apple milk invoice", "dimensions": dim, "normalize": true }),
         )
         .await;
         assert_eq!(s2, StatusCode::OK);
-        let normed: Vec<f32> = serde_json::from_str::<Value>(&b2).unwrap()["data"][0]["embedding"]
+        let normed: Vec<f32> = parse_val(&b2)["data"][0]["embedding"]
             .as_array()
             .unwrap()
             .iter()
@@ -1376,24 +496,16 @@ async fn test_embed_http_mrl_dimensions_zero_and_oversized_rejected_400() {
     let Some(fx) = try_build_embed_fixture(false, false) else {
         return;
     };
-    let (s0, _, _) = send_req(
+    expect_post_val(
         &fx.router,
-        Method::POST,
         "/v1/embeddings",
-        &[],
-        Some(json!({ "input": "hello", "dimensions": 0 })),
+        json!({ "input": "hello", "dimensions": 0 }),
+        StatusCode::BAD_REQUEST,
     )
     .await;
-    assert_eq!(s0, StatusCode::BAD_REQUEST);
 
-    let (s_big, _, b_big) = send_req(
-        &fx.router,
-        Method::POST,
-        "/v1/embeddings",
-        &[],
-        Some(json!({ "input": "hello", "dimensions": 9999 })),
-    )
-    .await;
+    let (s_big, _, b_big) =
+        post_embed(&fx.router, json!({ "input": "hello", "dimensions": 9999 })).await;
     assert_eq!(s_big, StatusCode::BAD_REQUEST, "body={b_big}");
 }
 
@@ -1402,41 +514,32 @@ async fn test_embed_http_task_prompt_aliases_and_document_title() {
     let Some(fx) = try_build_embed_fixture(false, false) else {
         return;
     };
-    let (sq, _, bq) = send_req(
+    let (sq, _, bq) = post_embed(
         &fx.router,
-        Method::POST,
-        "/v1/embeddings",
-        &[],
-        Some(json!({ "input": "apple milk", "task": "query" })),
+        json!({ "input": "apple milk", "task": "query" }),
     )
     .await;
-    let (sd, _, bd) = send_req(
+    let (sd, _, bd) = post_embed(
         &fx.router,
-        Method::POST,
-        "/v1/embeddings",
-        &[],
-        Some(json!({ "input": "apple milk", "prompt_name": "document", "title": "costco" })),
+        json!({ "input": "apple milk", "prompt_name": "document", "title": "costco" }),
     )
     .await;
-    let (ss, _, _) = send_req(
+    let (ss, _, _) = post_embed(
         &fx.router,
-        Method::POST,
-        "/v1/embeddings",
-        &[],
-        Some(json!({ "input": "apple milk", "promptName": "STS" })),
+        json!({ "input": "apple milk", "promptName": "STS" }),
     )
     .await;
     assert_eq!(sq, StatusCode::OK);
     assert_eq!(sd, StatusCode::OK);
     assert_eq!(ss, StatusCode::OK);
 
-    let vq: Vec<f32> = serde_json::from_str::<Value>(&bq).unwrap()["data"][0]["embedding"]
+    let vq: Vec<f32> = parse_val(&bq)["data"][0]["embedding"]
         .as_array()
         .unwrap()
         .iter()
         .map(|n| n.as_f64().unwrap() as f32)
         .collect();
-    let vd: Vec<f32> = serde_json::from_str::<Value>(&bd).unwrap()["data"][0]["embedding"]
+    let vd: Vec<f32> = parse_val(&bd)["data"][0]["embedding"]
         .as_array()
         .unwrap()
         .iter()
@@ -1444,15 +547,13 @@ async fn test_embed_http_task_prompt_aliases_and_document_title() {
         .collect();
     assert!(cosine_similarity(&vq, &vd) < 0.9999);
 
-    let (s_bad, _, _) = send_req(
+    expect_post_val(
         &fx.router,
-        Method::POST,
         "/v1/embeddings",
-        &[],
-        Some(json!({ "input": "apple", "task": "no_such_task" })),
+        json!({ "input": "apple", "task": "no_such_task" }),
+        StatusCode::BAD_REQUEST,
     )
     .await;
-    assert_eq!(s_bad, StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]
@@ -1460,54 +561,30 @@ async fn test_embed_http_pretokenized_single_and_batch_token_ids() {
     let Some(fx) = try_build_embed_fixture(false, false) else {
         return;
     };
-    let (s1, _, b1) = send_req(
-        &fx.router,
-        Method::POST,
-        "/v1/embeddings",
-        &[],
-        Some(json!({ "input": [2, 4, 5, 1] })),
-    )
-    .await;
+    let (s1, _, b1) = post_embed(&fx.router, json!({ "input": [2, 4, 5, 1] })).await;
     assert_eq!(s1, StatusCode::OK);
-    assert_eq!(
-        serde_json::from_str::<Value>(&b1).unwrap()["usage"]["prompt_tokens"],
-        4
-    );
+    assert_eq!(parse_val(&b1)["usage"]["prompt_tokens"], 4);
 
-    let (s2, _, b2) = send_req(
-        &fx.router,
-        Method::POST,
-        "/v1/embeddings",
-        &[],
-        Some(json!({ "input": [[2, 4, 1], [2, 5, 6, 1]] })),
-    )
-    .await;
+    let (s2, _, b2) = post_embed(&fx.router, json!({ "input": [[2, 4, 1], [2, 5, 6, 1]] })).await;
     assert_eq!(s2, StatusCode::OK);
-    assert_eq!(
-        serde_json::from_str::<Value>(&b2).unwrap()["usage"]["prompt_tokens"],
-        7
-    );
+    assert_eq!(parse_val(&b2)["usage"]["prompt_tokens"], 7);
 
     // Empty token sequence & out-of-vocab token rejected
-    let (se, _, _) = send_req(
+    expect_post_val(
         &fx.router,
-        Method::POST,
         "/v1/embeddings",
-        &[],
-        Some(json!({ "input": [] })),
+        json!({ "input": [] }),
+        StatusCode::BAD_REQUEST,
     )
     .await;
-    assert_eq!(se, StatusCode::BAD_REQUEST);
 
-    let (soov, _, _) = send_req(
+    expect_post_val(
         &fx.router,
-        Method::POST,
         "/v1/embeddings",
-        &[],
-        Some(json!({ "input": [2, 999999] })),
+        json!({ "input": [2, 999999] }),
+        StatusCode::BAD_REQUEST,
     )
     .await;
-    assert_eq!(soov, StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]
@@ -1518,12 +595,7 @@ async fn test_embed_http_multimodal_text_plus_png_data_uri_and_image_shorthand()
     let red = encode_solid_png_b64(32, 32, [255, 0, 0]);
     let blue = encode_solid_png_b64(32, 32, [0, 0, 255]);
 
-    let (s, _, b) = send_req(
-        &fx.router,
-        Method::POST,
-        "/v1/embeddings",
-        &[],
-        Some(json!({
+    let (s, _, b) = post_embed(&fx.router, json!({
             "input": [
                 [
                     {"type": "text", "text": "photo"},
@@ -1534,11 +606,10 @@ async fn test_embed_http_multimodal_text_plus_png_data_uri_and_image_shorthand()
                     {"type": "image", "data": blue}
                 ]
             ]
-        })),
-    )
+        }))
     .await;
     assert_eq!(s, StatusCode::OK, "body={b}");
-    let v: Value = serde_json::from_str(&b).unwrap();
+    let v = parse_val(&b);
     let v0: Vec<f32> = v["data"][0]["embedding"]
         .as_array()
         .unwrap()
@@ -1568,16 +639,13 @@ async fn test_embed_http_multimodal_ssrf_remote_urls_and_non_image_data_uri_reje
         "data:text/html;base64,PHNjcmlwdD4=",
         "   ",
     ] {
-        let (status, _, body) = send_req(
+        let (status, _, body) = post_embed(
             &fx.router,
-            Method::POST,
-            "/v1/embeddings",
-            &[],
-            Some(json!({
+            json!({
                 "input": [
                     {"type": "image_url", "image_url": {"url": bad_url}}
                 ]
-            })),
+            }),
         )
         .await;
         assert_eq!(
@@ -1593,23 +661,18 @@ async fn test_embed_http_multimodal_vision_disabled_plugin_rejects_image_400() {
     let Some(fx) = try_build_embed_fixture(true, false) else {
         return;
     };
-    let (st, _, _) = send_req(
+    expect_post_val(
         &fx.router,
-        Method::POST,
         "/v1/embeddings",
-        &[],
-        Some(json!({ "input": "hello" })),
+        json!({ "input": "hello" }),
+        StatusCode::OK,
     )
     .await;
-    assert_eq!(st, StatusCode::OK);
 
     let png = encode_solid_png_b64(32, 32, [0, 255, 0]);
-    let (si, _, bi) = send_req(
+    let (si, _, bi) = post_embed(
         &fx.router,
-        Method::POST,
-        "/v1/embeddings",
-        &[],
-        Some(json!({ "input": [{"type": "image", "data": png}] })),
+        json!({ "input": [{"type": "image", "data": png}] }),
     )
     .await;
     assert_eq!(si, StatusCode::BAD_REQUEST);
@@ -1643,14 +706,7 @@ async fn test_embed_http_validation_bounds_batch_text_parts_images_and_metadata_
         json!({ "input": "hi", "model": "m".repeat(129) }),
     ];
     for (idx, payload) in cases.into_iter().enumerate() {
-        let (status, _, body) = send_req(
-            &fx.router,
-            Method::POST,
-            "/v1/embeddings",
-            &[],
-            Some(payload),
-        )
-        .await;
+        let (status, _, body) = post_embed(&fx.router, payload).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "case {idx} body={body}");
     }
 }
@@ -1661,57 +717,37 @@ async fn test_embed_http_unknown_model_404_and_non_embed_model_400() {
         return;
     };
     // 1. Unknown model ID -> 404
-    let (s404, _, b404) = send_req(
+    let (s404, _, b404) = post_embed(
         &fx.router,
-        Method::POST,
-        "/v1/embeddings",
-        &[],
-        Some(json!({ "model": "no-such-embed-model", "input": "hi" })),
+        json!({ "model": "no-such-embed-model", "input": "hi" }),
     )
     .await;
     assert_eq!(s404, StatusCode::NOT_FOUND, "body={b404}");
 
     // 2. Registered non-embedding model -> 400
-    fx.state.models.register_model(
-        ModelDescriptor {
-            id: "dummy-tts".to_owned(),
-            family: "voxcpm".to_owned(),
-            capabilities: vec![ModelCapability::Tts],
-            estimated_bytes: 1024,
-            source_path: None,
-            default_keep_alive_s: Some(60),
-        },
-        Arc::new(StubModelLoader {
-            caps: vec![ModelCapability::Tts],
-            mem: 1024,
-        }),
+    register_stub_model(
+        &fx.state.models,
+        "dummy-tts",
+        "voxcpm",
+        ModelCapability::Tts,
+        1024,
     );
-    let (s400, _, b400) = send_req(
-        &fx.router,
-        Method::POST,
-        "/v1/embeddings",
-        &[],
-        Some(json!({ "model": "dummy-tts", "input": "hi" })),
-    )
-    .await;
+    let (s400, _, b400) =
+        post_embed(&fx.router, json!({ "model": "dummy-tts", "input": "hi" })).await;
     assert_eq!(s400, StatusCode::BAD_REQUEST, "body={b400}");
     assert!(b400.contains("does not support /v1/embeddings"));
 }
 
 #[tokio::test]
 async fn test_embed_http_broken_checkpoint_dir_returns_500_load_failed() {
-    let Ok(backend) = tensa::DefaultBackend::open() else {
+    let Some(backend) = shared_gpu_backend() else {
         return;
     };
     let empty_ckpt = tempfile::tempdir().expect("empty ckpt");
-    let data_dir = tempfile::tempdir().expect("data dir");
-    let models = ModelManager::new(Arc::new(MockDriver::default()), RuntimeConfig::default());
-    let jobs = JobManager::new();
-    let artifacts = ArtifactStore::open(data_dir.path()).expect("artifact store");
-    let mut state = TensaServerState::new(models.clone(), jobs, artifacts, "0.11.0-test");
+    let (data_dir, models, _jobs, _artifacts, mut state) = new_default_platform("0.11.0-test");
 
     let plugin = EmbeddingGemma2Plugin::new(
-        Arc::new(backend),
+        backend,
         Some(empty_ckpt.path().to_path_buf()),
         "broken-embed".to_owned(),
         false,
@@ -1728,12 +764,9 @@ async fn test_embed_http_broken_checkpoint_dir_returns_500_load_failed() {
         .expect("register");
     let router = build_unified_router_with_extensions(state, applied.extensions, None);
 
-    let (status, _, body) = send_req(
+    let (status, _, body) = post_embed(
         &router,
-        Method::POST,
-        "/v1/embeddings",
-        &[],
-        Some(json!({ "model": "broken-embed", "input": "hello" })),
+        json!({ "model": "broken-embed", "input": "hello" }),
     )
     .await;
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "body={body}");
@@ -1754,9 +787,9 @@ async fn test_embed_http_keep_alive_header_immediate_unload_lifecycle() {
     .await;
     assert_eq!(status, StatusCode::OK, "body={body}");
 
-    let (rs, _, rbody) = send_req(&fx.router, Method::GET, "/v1/runtime/models", &[], None).await;
+    let (rs, _, rbody) = get_text(&fx.router, "/v1/runtime/models").await;
     assert_eq!(rs, StatusCode::OK);
-    let parsed: Value = serde_json::from_str(&rbody).unwrap();
+    let parsed = parse_val(&rbody);
     assert!(
         parsed["models"]
             .as_array()
@@ -1788,15 +821,13 @@ async fn test_embed_http_malformed_json_missing_input_and_wrong_content_type() {
     assert_eq!(r1.status(), StatusCode::BAD_REQUEST);
 
     // Missing required `input` -> 422
-    let (s422, _, _) = send_req(
+    expect_post_val(
         &fx.router,
-        Method::POST,
         "/v1/embeddings",
-        &[],
-        Some(json!({ "model": DEFAULT_EMBED_MODEL_ID })),
+        json!({ "model": DEFAULT_EMBED_MODEL_ID }),
+        StatusCode::UNPROCESSABLE_ENTITY,
     )
     .await;
-    assert_eq!(s422, StatusCode::UNPROCESSABLE_ENTITY);
 
     // Wrong Content-Type -> 415
     let r415 = fx
@@ -1824,14 +855,8 @@ async fn test_embed_http_concurrent_requests_bounded_by_worker_semaphore() {
     for _ in 0..8 {
         let router = fx.router.clone();
         set.spawn(async move {
-            let (status, _, body) = send_req(
-                &router,
-                Method::POST,
-                "/v1/embeddings",
-                &[],
-                Some(json!({ "input": "rust server hello" })),
-            )
-            .await;
+            let (status, _, body) =
+                post_embed(&router, json!({ "input": "rust server hello" })).await;
             (status, body)
         });
     }
@@ -1839,7 +864,7 @@ async fn test_embed_http_concurrent_requests_bounded_by_worker_semaphore() {
     while let Some(res) = set.join_next().await {
         let (status, body) = res.expect("join");
         assert_eq!(status, StatusCode::OK, "body={body}");
-        let v: Value = serde_json::from_str(&body).unwrap();
+        let v = parse_val(&body);
         let emb: Vec<f32> = v["data"][0]["embedding"]
             .as_array()
             .unwrap()
@@ -1856,10 +881,7 @@ async fn test_embed_http_concurrent_requests_bounded_by_worker_semaphore() {
 
 #[tokio::test]
 async fn test_embed_history_capability_filter_accepts_embed_slug() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let models = ModelManager::new(Arc::new(MockDriver::default()), RuntimeConfig::default());
-    let jobs = JobManager::new();
-    let artifacts = ArtifactStore::open(dir.path()).expect("artifact store");
+    let (_dir, _models, _jobs, artifacts, state) = new_default_platform("0.11.0-test");
     artifacts
         .put_bytes(
             ModelCapability::Embed,
@@ -1883,19 +905,11 @@ async fn test_embed_history_capability_filter_accepts_embed_slug() {
         .await
         .expect("put chat");
 
-    let state = TensaServerState::new(models, jobs, artifacts, "0.11.0-test");
     let router = build_platform_router(state);
 
-    let (status, _, body) = send_req(
-        &router,
-        Method::GET,
-        "/v1/history?capability=embed",
-        &[],
-        None,
-    )
-    .await;
+    let (status, _, body) = get_text(&router, "/v1/history?capability=embed").await;
     assert_eq!(status, StatusCode::OK, "body={body}");
-    let v: Value = serde_json::from_str(&body).unwrap();
+    let v = parse_val(&body);
     let items = v["items"].as_array().unwrap();
     assert_eq!(items.len(), 1);
     assert_eq!(items[0]["modelId"], "embeddinggemma-2");
@@ -1912,29 +926,18 @@ async fn test_openai_sse_stream_options_include_usage_true_vs_false() {
     let (router, _, _dir) = build_unified_chat_app(reply, false, false);
 
     // include_usage: true -> final usage chunk before [DONE]
-    let (s1, h1, b1) = send_req(
+    let (ev1, _b1) = post_sse_events(
         &router,
-        Method::POST,
         "/v1/chat/completions",
-        &[],
-        Some(json!({
+        json!({
             "model": "qwen4-35b-a3b",
             "messages": [{"role": "user", "content": "hi"}],
             "stream": true,
             "stream_options": { "include_usage": true },
             "enable_thinking": false
-        })),
+        }),
     )
     .await;
-    assert_eq!(s1, StatusCode::OK);
-    assert!(
-        h1.get(header::CONTENT_TYPE)
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .contains("text/event-stream")
-    );
-    let ev1 = parse_sse_events(&b1);
     assert_eq!(ev1.last().unwrap().1, "[DONE]");
     let has_usage_1 = ev1.iter().any(|(_, d)| {
         serde_json::from_str::<Value>(d)
@@ -1944,18 +947,15 @@ async fn test_openai_sse_stream_options_include_usage_true_vs_false() {
     assert!(has_usage_1, "expected usage chunk when include_usage=true");
 
     // include_usage: false -> NO usage chunk before [DONE]
-    let (s2, _, b2) = send_req(
+    let (s2, _, b2) = post_chat(
         &router,
-        Method::POST,
-        "/v1/chat/completions",
-        &[],
-        Some(json!({
+        json!({
             "model": "qwen4-35b-a3b",
             "messages": [{"role": "user", "content": "hi"}],
             "stream": true,
             "stream_options": { "include_usage": false },
             "enable_thinking": false
-        })),
+        }),
     )
     .await;
     assert_eq!(s2, StatusCode::OK);
@@ -1978,17 +978,14 @@ async fn test_openai_sse_chunk_sequence_role_delta_finish_reason_and_done_sentin
     let reply = vec![ids["Hello"], ids["world"]];
     let (router, _, _dir) = build_unified_chat_app(reply, false, false);
 
-    let (status, _, body) = send_req(
+    let (status, _, body) = post_chat(
         &router,
-        Method::POST,
-        "/v1/chat/completions",
-        &[],
-        Some(json!({
+        json!({
             "model": "qwen4-35b-a3b",
             "messages": [{"role": "user", "content": "hi"}],
             "stream": true,
             "enable_thinking": false
-        })),
+        }),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
@@ -2022,19 +1019,17 @@ async fn test_openai_response_format_validation_all_types_and_missing_subfields_
     let (router, _, _dir) = build_unified_chat_app(vec![ids["Hello"]], false, false);
 
     // Valid: `type: "text"`
-    let (s_ok, _, _) = send_req(
+    expect_post_val(
         &router,
-        Method::POST,
         "/v1/chat/completions",
-        &[],
-        Some(json!({
+        json!({
             "model": "qwen4-35b-a3b",
             "messages": [{"role": "user", "content": "hi"}],
             "response_format": { "type": "text" }
-        })),
+        }),
+        StatusCode::OK,
     )
     .await;
-    assert_eq!(s_ok, StatusCode::OK);
 
     // Invalid subfields and unsupported types -> 400
     for bad_fmt in [
@@ -2043,16 +1038,13 @@ async fn test_openai_response_format_validation_all_types_and_missing_subfields_
         json!({ "type": "lark" }),
         json!({ "type": "xml" }),
     ] {
-        let (status, _, body) = send_req(
+        let (status, _, body) = post_chat(
             &router,
-            Method::POST,
-            "/v1/chat/completions",
-            &[],
-            Some(json!({
+            json!({
                 "model": "qwen4-35b-a3b",
                 "messages": [{"role": "user", "content": "hi"}],
                 "response_format": bad_fmt
-            })),
+            }),
         )
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "fmt={bad_fmt} body={body}");
@@ -2071,17 +1063,14 @@ async fn test_openai_tool_choice_modes_none_auto_required_named_and_invalid_400(
         json!("required"),
         json!({ "type": "function", "function": { "name": "get_weather" } }),
     ] {
-        let (s, _, b) = send_req(
+        let (s, _, b) = post_chat(
             &router,
-            Method::POST,
-            "/v1/chat/completions",
-            &[],
-            Some(json!({
+            json!({
                 "model": "qwen4-35b-a3b",
                 "messages": [{"role": "user", "content": "hi"}],
                 "tools": [weather_tool_openai()],
                 "tool_choice": choice
-            })),
+            }),
         )
         .await;
         assert_eq!(s, StatusCode::OK, "choice={choice} body={b}");
@@ -2104,17 +1093,14 @@ async fn test_openai_tool_choice_modes_none_auto_required_named_and_invalid_400(
         ),
         (json!([weather_tool_openai()]), json!("force")),
     ] {
-        let (s, _, b) = send_req(
+        let (s, _, b) = post_chat(
             &router,
-            Method::POST,
-            "/v1/chat/completions",
-            &[],
-            Some(json!({
+            json!({
                 "model": "qwen4-35b-a3b",
                 "messages": [{"role": "user", "content": "hi"}],
                 "tools": tools,
                 "tool_choice": choice
-            })),
+            }),
         )
         .await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "choice={choice} body={b}");
@@ -2127,52 +1113,44 @@ async fn test_openai_n_neq_1_rejected_400_and_max_completion_tokens_precedence()
     let (router, _, _dir) = build_unified_chat_app(vec![ids["Hello"]], false, false);
 
     for bad_n in [0_usize, 2, 5] {
-        let (s, _, _) = send_req(
+        let (s, _, _) = post_chat(
             &router,
-            Method::POST,
-            "/v1/chat/completions",
-            &[],
-            Some(json!({
+            json!({
                 "model": "qwen4-35b-a3b",
                 "messages": [{"role": "user", "content": "hi"}],
                 "n": bad_n
-            })),
+            }),
         )
         .await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "n={bad_n}");
     }
 
     // n=1 + max_completion_tokens=16 overrides max_tokens=0 -> 200 OK
-    let (s_ok, _, b_ok) = send_req(
+    let (s_ok, _, b_ok) = post_chat(
         &router,
-        Method::POST,
-        "/v1/chat/completions",
-        &[],
-        Some(json!({
+        json!({
             "model": "qwen4-35b-a3b",
             "messages": [{"role": "user", "content": "hi"}],
             "n": 1,
             "max_tokens": 0,
             "max_completion_tokens": 16
-        })),
+        }),
     )
     .await;
     assert_eq!(s_ok, StatusCode::OK, "body={b_ok}");
 
     // max_completion_tokens=0 -> 400
-    let (s_zero, _, _) = send_req(
+    expect_post_val(
         &router,
-        Method::POST,
         "/v1/chat/completions",
-        &[],
-        Some(json!({
+        json!({
             "model": "qwen4-35b-a3b",
             "messages": [{"role": "user", "content": "hi"}],
             "max_completion_tokens": 0
-        })),
+        }),
+        StatusCode::BAD_REQUEST,
     )
     .await;
-    assert_eq!(s_zero, StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]
@@ -2180,12 +1158,9 @@ async fn test_openai_seed_stop_variants_developer_role_and_invalid_role_400() {
     let (_, ids) = build_qwen_tokenizer();
     let (router, _, _dir) = build_unified_chat_app(vec![ids["Hello"]], false, false);
 
-    let (s_ok, _, b_ok) = send_req(
+    let (s_ok, _, b_ok) = post_chat(
         &router,
-        Method::POST,
-        "/v1/chat/completions",
-        &[],
-        Some(json!({
+        json!({
             "model": "qwen4-35b-a3b",
             "messages": [
                 {"role": "developer", "content": "be concise"},
@@ -2193,23 +1168,21 @@ async fn test_openai_seed_stop_variants_developer_role_and_invalid_role_400() {
             ],
             "seed": 42,
             "stop": "STOP_SINGLE"
-        })),
+        }),
     )
     .await;
     assert_eq!(s_ok, StatusCode::OK, "body={b_ok}");
 
-    let (s_bad_role, _, _) = send_req(
+    expect_post_val(
         &router,
-        Method::POST,
         "/v1/chat/completions",
-        &[],
-        Some(json!({
+        json!({
             "model": "qwen4-35b-a3b",
             "messages": [{"role": "superuser", "content": "hi"}]
-        })),
+        }),
+        StatusCode::BAD_REQUEST,
     )
     .await;
-    assert_eq!(s_bad_role, StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]
@@ -2217,71 +1190,45 @@ async fn test_openai_completions_sse_streaming_wire_format_and_empty_prompt_400(
     let (_, ids) = build_qwen_tokenizer();
     let (router, _, _dir) = build_unified_chat_app(vec![ids["Hello"], ids["world"]], false, false);
 
-    let (status, headers, body) = send_req(
+    let (events, _body) = post_sse_events(
         &router,
-        Method::POST,
         "/v1/completions",
-        &[],
-        Some(json!({
+        json!({
             "model": "qwen4-35b-a3b",
             "prompt": "Hello",
             "max_tokens": 16,
             "stream": true
-        })),
+        }),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "body={body}");
-    assert!(
-        headers
-            .get(header::CONTENT_TYPE)
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .contains("text/event-stream")
-    );
-    let events = parse_sse_events(&body);
     assert_eq!(events.last().unwrap().1, "[DONE]");
     let first: Value = serde_json::from_str(&events[0].1).unwrap();
     assert_eq!(first["object"], "text_completion");
 
-    let (se, _, _) = send_req(
+    expect_post_val(
         &router,
-        Method::POST,
         "/v1/completions",
-        &[],
-        Some(json!({ "model": "qwen4-35b-a3b", "prompt": "" })),
+        json!({ "model": "qwen4-35b-a3b", "prompt": "" }),
+        StatusCode::BAD_REQUEST,
     )
     .await;
-    assert_eq!(se, StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]
 async fn test_openai_gemma4_sse_streaming_thinking_and_tool_call_delta_framing() {
     let (router, _, _dir) = build_unified_chat_app(vec![], true, true);
-    let (status, headers, body) = send_req(
+    let (events, _body) = post_sse_events(
         &router,
-        Method::POST,
         "/v1/chat/completions",
-        &[],
-        Some(json!({
+        json!({
             "model": "gemma4",
             "messages": [{"role": "user", "content": "weather in Osaka?"}],
             "tools": [weather_tool_openai()],
             "stream": true,
             "enable_thinking": true
-        })),
+        }),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "body={body}");
-    assert!(
-        headers
-            .get(header::CONTENT_TYPE)
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .contains("text/event-stream")
-    );
-    let events = parse_sse_events(&body);
     assert_eq!(events.last().unwrap().1, "[DONE]");
     let chunks: Vec<Value> = events
         .iter()
@@ -2334,14 +1281,7 @@ async fn test_openai_gemma4_tool_choice_and_reasoning_effort_validation_400() {
             "tool_choice": { "type": "function", "function": { "name": "bad name!" } }
         }),
     ] {
-        let (s, _, b) = send_req(
-            &router,
-            Method::POST,
-            "/v1/chat/completions",
-            &[],
-            Some(payload),
-        )
-        .await;
+        let (s, _, b) = post_chat(&router, payload).await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "body={b}");
     }
 }
@@ -2450,7 +1390,7 @@ async fn test_anthropic_headers_and_system_block_arrays_roundtrip() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "body={body}");
-    let v: Value = serde_json::from_str(&body).unwrap();
+    let v = parse_val(&body);
     assert_eq!(v["type"], "message");
     assert_eq!(v["role"], "assistant");
     assert!(v["id"].as_str().unwrap().starts_with("msg_"));
@@ -2468,36 +1408,31 @@ async fn test_anthropic_thinking_modes_enabled_adaptive_disabled_budget_and_inva
         json!({ "type": "adaptive", "budget_tokens": 16384 }),
         json!({ "type": "adaptive" }),
     ] {
-        let (s, _, b) = send_req(
+        let (s, _, b) = post_msg(
             &router,
-            Method::POST,
-            "/v1/messages",
-            &[],
-            Some(json!({
+            json!({
                 "model": "qwen4-35b-a3b",
                 "max_tokens": 32,
                 "thinking": thinking,
                 "messages": [{"role": "user", "content": "hi"}]
-            })),
+            }),
         )
         .await;
         assert_eq!(s, StatusCode::OK, "thinking={thinking} body={b}");
     }
 
-    let (s_bad, _, _) = send_req(
+    expect_post_val(
         &router,
-        Method::POST,
         "/v1/messages",
-        &[],
-        Some(json!({
+        json!({
             "model": "qwen4-35b-a3b",
             "max_tokens": 32,
             "thinking": { "type": "bogus_mode" },
             "messages": [{"role": "user", "content": "hi"}]
-        })),
+        }),
+        StatusCode::BAD_REQUEST,
     )
     .await;
-    assert_eq!(s_bad, StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]
@@ -2511,18 +1446,15 @@ async fn test_anthropic_tool_choice_auto_any_none_tool_and_invalid_400() {
         json!({ "type": "any" }),
         json!({ "type": "tool", "name": "get_weather" }),
     ] {
-        let (s, _, b) = send_req(
+        let (s, _, b) = post_msg(
             &router,
-            Method::POST,
-            "/v1/messages",
-            &[],
-            Some(json!({
+            json!({
                 "model": "qwen4-35b-a3b",
                 "max_tokens": 32,
                 "tools": [weather_tool_anthropic()],
                 "tool_choice": choice,
                 "messages": [{"role": "user", "content": "hi"}]
-            })),
+            }),
         )
         .await;
         assert_eq!(s, StatusCode::OK, "choice={choice} body={b}");
@@ -2540,18 +1472,15 @@ async fn test_anthropic_tool_choice_auto_any_none_tool_and_invalid_400() {
             json!({ "type": "required" }),
         ),
     ] {
-        let (s, _, b) = send_req(
+        let (s, _, b) = post_msg(
             &router,
-            Method::POST,
-            "/v1/messages",
-            &[],
-            Some(json!({
+            json!({
                 "model": "qwen4-35b-a3b",
                 "max_tokens": 32,
                 "tools": tools,
                 "tool_choice": choice,
                 "messages": [{"role": "user", "content": "hi"}]
-            })),
+            }),
         )
         .await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "choice={choice} body={b}");
@@ -2563,12 +1492,7 @@ async fn test_anthropic_tool_use_and_tool_result_multiturn_blocks_and_is_error()
     let (_, ids) = build_qwen_tokenizer();
     let (router, _, _dir) = build_unified_chat_app(vec![ids["Done"]], false, false);
 
-    let (status, _, body) = send_req(
-        &router,
-        Method::POST,
-        "/v1/messages",
-        &[],
-        Some(json!({
+    let (status, _, body) = post_msg(&router, json!({
             "model": "qwen4-35b-a3b",
             "max_tokens": 32,
             "thinking": { "type": "disabled" },
@@ -2594,11 +1518,10 @@ async fn test_anthropic_tool_use_and_tool_result_multiturn_blocks_and_is_error()
                     ]
                 }
             ]
-        })),
-    )
+        }))
     .await;
     assert_eq!(status, StatusCode::OK, "body={body}");
-    let v: Value = serde_json::from_str(&body).unwrap();
+    let v = parse_val(&body);
     assert_eq!(v["stop_reason"], "end_turn");
 }
 
@@ -2607,36 +1530,31 @@ async fn test_anthropic_output_config_json_schema_validation_400() {
     let (_, ids) = build_qwen_tokenizer();
     let (router, _, _dir) = build_unified_chat_app(vec![ids["Hello"]], false, false);
 
-    let (s_ok, _, _) = send_req(
+    expect_post_val(
         &router,
-        Method::POST,
         "/v1/messages",
-        &[],
-        Some(json!({
+        json!({
             "model": "qwen4-35b-a3b",
             "max_tokens": 32,
             "output_config": { "format": { "type": "text" } },
             "messages": [{"role": "user", "content": "hi"}]
-        })),
+        }),
+        StatusCode::OK,
     )
     .await;
-    assert_eq!(s_ok, StatusCode::OK);
 
     for bad_cfg in [
         json!({ "format": { "type": "json_schema" } }),
         json!({ "format": { "type": "yaml" } }),
     ] {
-        let (s, _, b) = send_req(
+        let (s, _, b) = post_msg(
             &router,
-            Method::POST,
-            "/v1/messages",
-            &[],
-            Some(json!({
+            json!({
                 "model": "qwen4-35b-a3b",
                 "max_tokens": 32,
                 "output_config": bad_cfg,
                 "messages": [{"role": "user", "content": "hi"}]
-            })),
+            }),
         )
         .await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "cfg={bad_cfg} body={b}");
@@ -2648,72 +1566,61 @@ async fn test_anthropic_max_tokens_zero_overflow_and_count_tokens_errors() {
     let (_, ids) = build_qwen_tokenizer();
     let (router, _, _dir) = build_unified_chat_app(vec![ids["Hello"]], false, false);
 
-    let (sz, _, _) = send_req(
+    expect_post_val(
         &router,
-        Method::POST,
         "/v1/messages",
-        &[],
-        Some(json!({
+        json!({
             "model": "qwen4-35b-a3b",
             "max_tokens": 0,
             "messages": [{"role": "user", "content": "hi"}]
-        })),
+        }),
+        StatusCode::BAD_REQUEST,
     )
     .await;
-    assert_eq!(sz, StatusCode::BAD_REQUEST);
 
-    let (sov, _, _) = send_req(
+    expect_post_val(
         &router,
-        Method::POST,
         "/v1/messages",
-        &[],
-        Some(json!({
+        json!({
             "model": "qwen4-35b-a3b",
             "max_tokens": 500_000,
             "messages": [{"role": "user", "content": "hi"}]
-        })),
+        }),
+        StatusCode::BAD_REQUEST,
     )
     .await;
-    assert_eq!(sov, StatusCode::BAD_REQUEST);
 
-    let (sct_empty, _, _) = send_req(
+    expect_post_val(
         &router,
-        Method::POST,
         "/v1/messages/count_tokens",
-        &[],
-        Some(json!({ "model": "qwen4-35b-a3b", "messages": [] })),
+        json!({ "model": "qwen4-35b-a3b", "messages": [] }),
+        StatusCode::BAD_REQUEST,
     )
     .await;
-    assert_eq!(sct_empty, StatusCode::BAD_REQUEST);
 
-    let (sct_404, _, _) = send_req(
+    expect_post_val(
         &router,
-        Method::POST,
         "/v1/messages/count_tokens",
-        &[],
-        Some(json!({
+        json!({
             "model": "unknown-model",
             "messages": [{"role": "user", "content": "hi"}]
-        })),
+        }),
+        StatusCode::NOT_FOUND,
     )
     .await;
-    assert_eq!(sct_404, StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]
 async fn test_anthropic_gemma4_sse_streaming_and_count_tokens() {
     let (router, _, _dir) = build_unified_chat_app(vec![], true, false);
-    let (s, _, body) = send_req(
+    let (s, _, body) = post_msg(
         &router,
-        Method::POST,
-        "/v1/messages",
-        &[],
-        Some(json!({
+        json!({
             "model": "gemma4",
             "max_tokens": 32,
             "stream": true,
             "messages": [{"role": "user", "content": "hello"}]
-        })),
+        }),
     )
     .await;
     assert_eq!(s, StatusCode::OK, "body={body}");
@@ -2726,20 +1633,18 @@ async fn test_anthropic_gemma4_sse_streaming_and_count_tokens() {
     assert_eq!(names.last().copied(), Some("message_stop"));
     assert!(names.contains(&"message_delta"));
 
-    let (sc, _, bc) = send_req(
+    let (sc, _, bc) = post_json(
         &router,
-        Method::POST,
         "/v1/messages/count_tokens",
-        &[],
-        Some(json!({
+        json!({
             "model": "gemma4",
             "tools": [weather_tool_anthropic()],
             "messages": [{"role": "user", "content": "hello"}]
-        })),
+        }),
     )
     .await;
     assert_eq!(sc, StatusCode::OK);
-    let cnt: Value = serde_json::from_str(&bc).unwrap();
+    let cnt = parse_val(&bc);
     assert_eq!(cnt["input_tokens"], 28); // 1*10 + 1*15 + 3
 }
 
@@ -2752,29 +1657,17 @@ async fn test_responses_sse_full_event_lifecycle_and_monotonic_sequence_numbers(
     let (_, ids) = build_qwen_tokenizer();
     let (router, _, _dir) = build_unified_chat_app(vec![ids["Hello"], ids["world"]], false, false);
 
-    let (status, headers, body) = send_req(
+    let (events, _body) = post_sse_events(
         &router,
-        Method::POST,
         "/v1/responses",
-        &[],
-        Some(json!({
+        json!({
             "model": "qwen4-35b-a3b",
             "input": "greet me",
             "reasoning": { "effort": "off" },
             "stream": true
-        })),
+        }),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "body={body}");
-    assert!(
-        headers
-            .get(header::CONTENT_TYPE)
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .contains("text/event-stream")
-    );
-    let events = parse_sse_events(&body);
     let types: Vec<String> = events.iter().filter_map(|(ev, _)| ev.clone()).collect();
     assert_eq!(types.first().map(String::as_str), Some("response.created"));
     assert_eq!(
@@ -2812,12 +1705,9 @@ async fn test_responses_sse_reasoning_and_function_call_events() {
     ];
     let (router, _, _dir) = build_unified_chat_app(reply, false, false);
 
-    let (status, _, body) = send_req(
+    let (status, _, body) = post_resp(
         &router,
-        Method::POST,
-        "/v1/responses",
-        &[],
-        Some(json!({
+        json!({
             "model": "qwen4-35b-a3b",
             "input": "check weather",
             "reasoning": { "effort": "high" },
@@ -2828,7 +1718,7 @@ async fn test_responses_sse_reasoning_and_function_call_events() {
                 "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}
             }],
             "stream": true
-        })),
+        }),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "body={body}");
@@ -2847,68 +1737,53 @@ async fn test_responses_store_true_persists_state_and_store_false_does_not_persi
     let (router, _, _dir) = build_unified_chat_app(vec![ids["Hello"]], false, false);
 
     // 1. store: true -> follow-up with previous_response_id succeeds
-    let (s1, _, b1) = send_req(
+    let (s1, _, b1) = post_resp(
         &router,
-        Method::POST,
-        "/v1/responses",
-        &[],
-        Some(json!({
+        json!({
             "model": "qwen4-35b-a3b",
             "input": "turn 1",
             "store": true
-        })),
+        }),
     )
     .await;
     assert_eq!(s1, StatusCode::OK);
-    let r1: Value = serde_json::from_str(&b1).unwrap();
+    let r1 = parse_val(&b1);
     let id1 = r1["id"].as_str().unwrap().to_owned();
     assert!(id1.starts_with("resp_"));
 
-    let (s2, _, b2) = send_req(
+    let (s2, _, b2) = post_resp(
         &router,
-        Method::POST,
-        "/v1/responses",
-        &[],
-        Some(json!({
+        json!({
             "model": "qwen4-35b-a3b",
             "input": "turn 2",
             "previous_response_id": id1
-        })),
+        }),
     )
     .await;
     assert_eq!(s2, StatusCode::OK, "body={b2}");
-    let r2: Value = serde_json::from_str(&b2).unwrap();
+    let r2 = parse_val(&b2);
     assert_eq!(r2["previous_response_id"], id1);
 
     // 2. store: false -> state NOT persisted, follow-up fails with 404
-    let (s3, _, b3) = send_req(
+    let (s3, _, b3) = post_resp(
         &router,
-        Method::POST,
-        "/v1/responses",
-        &[],
-        Some(json!({
+        json!({
             "model": "qwen4-35b-a3b",
             "input": "ephemeral",
             "store": false
-        })),
+        }),
     )
     .await;
     assert_eq!(s3, StatusCode::OK);
-    let id3 = serde_json::from_str::<Value>(&b3).unwrap()["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let id3 = parse_val(&b3)["id"].as_str().unwrap().to_owned();
 
-    let (s4, _, b4) = send_req(
+    let (s4, _, b4) = post_resp(
         &router,
-        Method::POST,
-        "/v1/responses",
-        &[],
-        Some(json!({
+        json!({
             "model": "qwen4-35b-a3b",
             "input": "try continue ephemeral",
             "previous_response_id": id3
-        })),
+        }),
     )
     .await;
     assert_eq!(s4, StatusCode::NOT_FOUND, "body={b4}");
@@ -2919,31 +1794,26 @@ async fn test_responses_unknown_and_malformed_previous_response_id_rejected() {
     let (_, ids) = build_qwen_tokenizer();
     let (router, _, _dir) = build_unified_chat_app(vec![ids["Hello"]], false, false);
 
-    let (s404, _, _) = send_req(
+    expect_post_val(
         &router,
-        Method::POST,
         "/v1/responses",
-        &[],
-        Some(json!({
+        json!({
             "model": "qwen4-35b-a3b",
             "input": "hi",
             "previous_response_id": "resp_00000000000000000000000000000000"
-        })),
+        }),
+        StatusCode::NOT_FOUND,
     )
     .await;
-    assert_eq!(s404, StatusCode::NOT_FOUND);
 
     // Traversal / invalid chars rejected at deserialization
-    let (s_bad, _, _) = send_req(
+    let (s_bad, _, _) = post_resp(
         &router,
-        Method::POST,
-        "/v1/responses",
-        &[],
-        Some(json!({
+        json!({
             "model": "qwen4-35b-a3b",
             "input": "hi",
             "previous_response_id": "../../etc/passwd"
-        })),
+        }),
     )
     .await;
     assert!(
@@ -2961,17 +1831,14 @@ async fn test_responses_reasoning_effort_levels_and_text_format_validation_400()
     let (router, _, _dir) = build_unified_chat_app(vec![ids["Hello"]], false, false);
 
     for effort in ["off", "low", "high", "xhigh"] {
-        let (s, _, b) = send_req(
+        let (s, _, b) = post_resp(
             &router,
-            Method::POST,
-            "/v1/responses",
-            &[],
-            Some(json!({
+            json!({
                 "model": "qwen4-35b-a3b",
                 "input": "hi",
                 "reasoning": { "effort": effort },
                 "text": { "format": { "type": "text" } }
-            })),
+            }),
         )
         .await;
         assert_eq!(s, StatusCode::OK, "effort={effort} body={b}");
@@ -2983,16 +1850,13 @@ async fn test_responses_reasoning_effort_levels_and_text_format_validation_400()
         json!({ "type": "lark" }),
         json!({ "type": "csv" }),
     ] {
-        let (s, _, b) = send_req(
+        let (s, _, b) = post_resp(
             &router,
-            Method::POST,
-            "/v1/responses",
-            &[],
-            Some(json!({
+            json!({
                 "model": "qwen4-35b-a3b",
                 "input": "hi",
                 "text": { "format": bad_fmt }
-            })),
+            }),
         )
         .await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "fmt={bad_fmt} body={b}");
@@ -3004,12 +1868,7 @@ async fn test_responses_tool_choice_and_function_call_output_items_roundtrip() {
     let (_, ids) = build_qwen_tokenizer();
     let (router, _, _dir) = build_unified_chat_app(vec![ids["Done"]], false, false);
 
-    let (s, _, b) = send_req(
-        &router,
-        Method::POST,
-        "/v1/responses",
-        &[],
-        Some(json!({
+    let (s, _, b) = post_resp(&router, json!({
             "model": "qwen4-35b-a3b",
             "instructions": "You are a weather helper.",
             "tools": [{
@@ -3023,25 +1882,22 @@ async fn test_responses_tool_choice_and_function_call_output_items_roundtrip() {
                 {"type": "function_call", "call_id": "call_1", "name": "get_weather", "arguments": "{\"city\":\"Tokyo\"}"},
                 {"type": "function_call_output", "call_id": "call_1", "output": "Sunny 22C"}
             ]
-        })),
-    )
+        }))
     .await;
     assert_eq!(s, StatusCode::OK, "body={b}");
 
     // Invalid tool_choice mode rejected
-    let (sb, _, _) = send_req(
+    expect_post_val(
         &router,
-        Method::POST,
         "/v1/responses",
-        &[],
-        Some(json!({
+        json!({
             "model": "qwen4-35b-a3b",
             "input": "hi",
             "tool_choice": "always_call"
-        })),
+        }),
+        StatusCode::BAD_REQUEST,
     )
     .await;
-    assert_eq!(sb, StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]
@@ -3054,7 +1910,7 @@ async fn test_responses_max_output_tokens_overflow_and_empty_input_rejected_400(
         json!({ "model": "qwen4-35b-a3b", "input": "hi", "max_output_tokens": 0 }),
         json!({ "model": "qwen4-35b-a3b", "input": "hi", "max_output_tokens": 500_000 }),
     ] {
-        let (s, _, b) = send_req(&router, Method::POST, "/v1/responses", &[], Some(payload)).await;
+        let (s, _, b) = post_resp(&router, payload).await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "body={b}");
     }
 }
@@ -3062,16 +1918,13 @@ async fn test_responses_max_output_tokens_overflow_and_empty_input_rejected_400(
 #[tokio::test]
 async fn test_responses_gemma4_sse_streaming_emits_created_and_completed() {
     let (router, _, _dir) = build_unified_chat_app(vec![], true, false);
-    let (s, _, body) = send_req(
+    let (s, _, body) = post_resp(
         &router,
-        Method::POST,
-        "/v1/responses",
-        &[],
-        Some(json!({
+        json!({
             "model": "gemma4",
             "input": "hello gemma",
             "stream": true
-        })),
+        }),
     )
     .await;
     assert_eq!(s, StatusCode::OK, "body={body}");
@@ -3093,53 +1946,42 @@ async fn test_chat_dispatch_multi_backend_routes_explicit_models_and_404_unknown
     let (router, _, _dir) = build_unified_chat_app(vec![ids["Hello"]], true, false);
 
     // Explicit Qwen4 model
-    let (sq, _, bq) = send_req(
+    let (sq, _, bq) = post_chat(
         &router,
-        Method::POST,
-        "/v1/chat/completions",
-        &[],
-        Some(json!({
+        json!({
             "model": "qwen4-35b-a3b",
             "messages": [{"role": "user", "content": "hi"}],
             "enable_thinking": false
-        })),
+        }),
     )
     .await;
     assert_eq!(sq, StatusCode::OK);
-    assert_eq!(
-        serde_json::from_str::<Value>(&bq).unwrap()["model"],
-        "qwen4-35b-a3b"
-    );
+    assert_eq!(parse_val(&bq)["model"], "qwen4-35b-a3b");
 
     // Explicit Gemma4 secondary alias `gemma4-e4b`
-    let (sg, _, bg) = send_req(
+    let (sg, _, bg) = post_chat(
         &router,
-        Method::POST,
-        "/v1/chat/completions",
-        &[],
-        Some(json!({
+        json!({
             "model": "gemma4-e4b",
             "messages": [{"role": "user", "content": "hi"}]
-        })),
+        }),
     )
     .await;
     assert_eq!(sg, StatusCode::OK);
-    let vg: Value = serde_json::from_str(&bg).unwrap();
+    let vg = parse_val(&bg);
     assert_eq!(vg["choices"][0]["message"]["content"], "Hi there");
 
     // Unknown model when multiple backends exist -> 404
-    let (su, _, _) = send_req(
+    expect_post_val(
         &router,
-        Method::POST,
         "/v1/chat/completions",
-        &[],
-        Some(json!({
+        json!({
             "model": "nonexistent-model-xyz",
             "messages": [{"role": "user", "content": "hi"}]
-        })),
+        }),
+        StatusCode::NOT_FOUND,
     )
     .await;
-    assert_eq!(su, StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]
@@ -3149,38 +1991,24 @@ async fn test_models_catalog_merges_qwen4_aliases_and_runtime_models_deduplicate
 
     // Register a runtime model with the same ID as an alias ("qwen4-35b-a3b") AND a distinct Embed
     // model
-    state.models.register_model(
-        ModelDescriptor {
-            id: "qwen4-35b-a3b".to_owned(),
-            family: "qwen4".to_owned(),
-            capabilities: vec![ModelCapability::Chat],
-            estimated_bytes: 1024,
-            source_path: None,
-            default_keep_alive_s: Some(60),
-        },
-        Arc::new(StubModelLoader {
-            caps: vec![ModelCapability::Chat],
-            mem: 1024,
-        }),
+    register_stub_model(
+        &state.models,
+        "qwen4-35b-a3b",
+        "qwen4",
+        ModelCapability::Chat,
+        1024,
     );
-    state.models.register_model(
-        ModelDescriptor {
-            id: "embed-custom".to_owned(),
-            family: "embedding-gemma2".to_owned(),
-            capabilities: vec![ModelCapability::Embed],
-            estimated_bytes: 2048,
-            source_path: None,
-            default_keep_alive_s: Some(60),
-        },
-        Arc::new(StubModelLoader {
-            caps: vec![ModelCapability::Embed],
-            mem: 2048,
-        }),
+    register_stub_model(
+        &state.models,
+        "embed-custom",
+        "embedding-gemma2",
+        ModelCapability::Embed,
+        2048,
     );
 
-    let (status, _, body) = send_req(&router, Method::GET, "/v1/models", &[], None).await;
+    let (status, _, body) = get_text(&router, "/v1/models").await;
     assert_eq!(status, StatusCode::OK);
-    let v: Value = serde_json::from_str(&body).unwrap();
+    let v = parse_val(&body);
     let ids_list: Vec<&str> = v["data"]
         .as_array()
         .unwrap()
@@ -3198,10 +2026,8 @@ async fn test_models_catalog_merges_qwen4_aliases_and_runtime_models_deduplicate
     assert!(unique.contains("embed-custom"));
 
     // Direct lookup of both alias and runtime model works; unknown returns 404
-    let (s1, _, _) = send_req(&router, Method::GET, "/v1/models/embed-custom", &[], None).await;
-    assert_eq!(s1, StatusCode::OK);
-    let (s404, _, _) = send_req(&router, Method::GET, "/v1/models/does-not-exist", &[], None).await;
-    assert_eq!(s404, StatusCode::NOT_FOUND);
+    expect_get(&router, "/v1/models/embed-custom", StatusCode::OK).await;
+    expect_get(&router, "/v1/models/does-not-exist", StatusCode::NOT_FOUND).await;
 }
 
 #[tokio::test]
@@ -3210,26 +2036,20 @@ async fn test_metrics_prometheus_exposition_format_syntax_and_dual_backend_aggre
     let (router, _, _dir) = build_unified_chat_app(vec![ids["Hello"]], true, false);
 
     // Trigger one Qwen4 request and one Gemma4 request
-    let (sq, _, _) = send_req(
+    let (sq, _, _) = post_chat(
         &router,
-        Method::POST,
-        "/v1/chat/completions",
-        &[],
-        Some(json!({ "model": "qwen4-35b-a3b", "messages": [{"role": "user", "content": "hi"}] })),
+        json!({ "model": "qwen4-35b-a3b", "messages": [{"role": "user", "content": "hi"}] }),
     )
     .await;
-    let (sg, _, _) = send_req(
+    let (sg, _, _) = post_chat(
         &router,
-        Method::POST,
-        "/v1/chat/completions",
-        &[],
-        Some(json!({ "model": "gemma4", "messages": [{"role": "user", "content": "hi"}] })),
+        json!({ "model": "gemma4", "messages": [{"role": "user", "content": "hi"}] }),
     )
     .await;
     assert_eq!(sq, StatusCode::OK);
     assert_eq!(sg, StatusCode::OK);
 
-    let (sm, headers, body) = send_req(&router, Method::GET, "/metrics", &[], None).await;
+    let (sm, headers, body) = get_text(&router, "/metrics").await;
     assert_eq!(sm, StatusCode::OK);
     assert_eq!(
         headers.get(header::CONTENT_TYPE).unwrap().to_str().unwrap(),
@@ -3282,43 +2102,48 @@ async fn test_metrics_prometheus_exposition_format_syntax_and_dual_backend_aggre
 
 #[tokio::test]
 async fn test_metrics_not_mounted_when_no_chat_backend_attached() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let models = ModelManager::new(Arc::new(MockDriver::default()), RuntimeConfig::default());
-    let jobs = JobManager::new();
-    let artifacts = ArtifactStore::open(dir.path()).expect("artifact store");
-    let router = build_platform_router(TensaServerState::new(models, jobs, artifacts, "0.11.0"));
+    let (_dir, _models, _jobs, _artifacts, state) = new_default_platform("0.11.0");
+    let router = build_platform_router(state);
 
-    let (status, _, _) = send_req(&router, Method::GET, "/metrics", &[], None).await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
+    expect_get(&router, "/metrics", StatusCode::NOT_FOUND).await;
+}
+
+fn new_d25_platform(
+    version: &'static str,
+) -> (
+    tempfile::TempDir,
+    tensa_runtime::ModelManager,
+    tensa_runtime::JobManager,
+    tensa_runtime::ArtifactStore,
+    TensaServerState,
+) {
+    new_platform_bundle(
+        Arc::new(MockMemoryDriver::named(
+            "MockGPU-D25",
+            16 * 1024 * 1024 * 1024,
+        )),
+        RuntimeConfig::default(),
+        version,
+    )
 }
 
 #[tokio::test]
 async fn test_runtime_status_json_schema_and_field_types_under_load_and_unload() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let models = ModelManager::new(Arc::new(MockDriver::default()), RuntimeConfig::default());
+    let (_dir, models, _jobs, _artifacts, state) = new_d25_platform("0.11.0");
     let mem_bytes = 256 * 1024 * 1024;
-    models.register_model(
-        ModelDescriptor {
-            id: "schema-embed".to_owned(),
-            family: "embedding-gemma2".to_owned(),
-            capabilities: vec![ModelCapability::Embed],
-            estimated_bytes: mem_bytes,
-            source_path: None,
-            default_keep_alive_s: Some(300),
-        },
-        Arc::new(StubModelLoader {
-            caps: vec![ModelCapability::Embed],
-            mem: mem_bytes,
-        }),
+    register_stub_model(
+        &models,
+        "schema-embed",
+        "embedding-gemma2",
+        ModelCapability::Embed,
+        mem_bytes,
     );
-    let jobs = JobManager::new();
-    let artifacts = ArtifactStore::open(dir.path()).expect("artifact store");
-    let router = build_platform_router(TensaServerState::new(models, jobs, artifacts, "0.11.0"));
+    let router = build_platform_router(state);
 
     // Before load
-    let (s0, _, b0) = send_req(&router, Method::GET, "/v1/runtime/status", &[], None).await;
+    let (s0, _, b0) = get_text(&router, "/v1/runtime/status").await;
     assert_eq!(s0, StatusCode::OK);
-    let st0: Value = serde_json::from_str(&b0).unwrap();
+    let st0 = parse_val(&b0);
     assert_eq!(st0["deviceName"], "MockGPU-D25");
     assert_eq!(st0["backend"], "metal");
     assert_eq!(st0["metalTier"], "metal4");
@@ -3329,98 +2154,73 @@ async fn test_runtime_status_json_schema_and_field_types_under_load_and_unload()
     assert_eq!(st0["registeredModels"], 1);
 
     // Load
-    let (sl, _, _) = send_req(
+    expect_post_val(
         &router,
-        Method::POST,
         "/v1/runtime/models/load",
-        &[],
-        Some(json!({ "modelId": "schema-embed", "pin": false })),
+        json!({ "modelId": "schema-embed", "pin": false }),
+        StatusCode::OK,
     )
     .await;
-    assert_eq!(sl, StatusCode::OK);
 
-    let (_, _, b1) = send_req(&router, Method::GET, "/v1/runtime/status", &[], None).await;
-    let st1: Value = serde_json::from_str(&b1).unwrap();
+    let (_, _, b1) = get_text(&router, "/v1/runtime/status").await;
+    let st1 = parse_val(&b1);
     assert_eq!(st1["loadedModels"], 1);
     assert_eq!(st1["trackedModelBytes"], mem_bytes);
 
     // Unload
-    let (su, _, _) = send_req(
+    expect_post_val(
         &router,
-        Method::POST,
         "/v1/runtime/models/unload",
-        &[],
-        Some(json!({ "modelId": "schema-embed" })),
+        json!({ "modelId": "schema-embed" }),
+        StatusCode::OK,
     )
     .await;
-    assert_eq!(su, StatusCode::OK);
 
-    let (_, _, b2) = send_req(&router, Method::GET, "/v1/runtime/status", &[], None).await;
-    let st2: Value = serde_json::from_str(&b2).unwrap();
+    let (_, _, b2) = get_text(&router, "/v1/runtime/status").await;
+    let st2 = parse_val(&b2);
     assert_eq!(st2["loadedModels"], 0);
     assert_eq!(st2["trackedModelBytes"], 0);
 }
 
 #[tokio::test]
 async fn test_runtime_models_unload_invalid_body_unknown_404_and_busy_model_409() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let models = ModelManager::new(Arc::new(MockDriver::default()), RuntimeConfig::default());
-    models.register_model(
-        ModelDescriptor {
-            id: "busy-model".to_owned(),
-            family: "embedding-gemma2".to_owned(),
-            capabilities: vec![ModelCapability::Embed],
-            estimated_bytes: 1024,
-            source_path: None,
-            default_keep_alive_s: Some(300),
-        },
-        Arc::new(StubModelLoader {
-            caps: vec![ModelCapability::Embed],
-            mem: 1024,
-        }),
+    let (_dir, models, _jobs, _artifacts, state) = new_default_platform("0.11.0");
+    register_stub_model(
+        &models,
+        "busy-model",
+        "embedding-gemma2",
+        ModelCapability::Embed,
+        1024,
     );
-    let jobs = JobManager::new();
-    let artifacts = ArtifactStore::open(dir.path()).expect("artifact store");
-    let router = build_platform_router(TensaServerState::new(
-        models.clone(),
-        jobs,
-        artifacts,
-        "0.11.0",
-    ));
+    let router = build_platform_router(state);
 
     // Missing both modelId and all: true -> 400
-    let (s400, _, _) = send_req(
+    expect_post_val(
         &router,
-        Method::POST,
         "/v1/runtime/models/unload",
-        &[],
-        Some(json!({})),
+        json!({}),
+        StatusCode::BAD_REQUEST,
     )
     .await;
-    assert_eq!(s400, StatusCode::BAD_REQUEST);
 
     // Unknown model -> 404
-    let (s404, _, _) = send_req(
+    expect_post_val(
         &router,
-        Method::POST,
         "/v1/runtime/models/unload",
-        &[],
-        Some(json!({ "modelId": "missing" })),
+        json!({ "modelId": "missing" }),
+        StatusCode::NOT_FOUND,
     )
     .await;
-    assert_eq!(s404, StatusCode::NOT_FOUND);
 
     // Active lease held -> 409 Conflict (`model_busy`)
     let _lease = models
         .acquire("busy-model", AcquireOptions::default())
         .await
         .expect("acquire lease");
-    let (s409, _, b409) = send_req(
+    let (s409, _, b409) = post_json(
         &router,
-        Method::POST,
         "/v1/runtime/models/unload",
-        &[],
-        Some(json!({ "modelId": "busy-model" })),
+        json!({ "modelId": "busy-model" }),
     )
     .await;
     assert_eq!(s409, StatusCode::CONFLICT, "body={b409}");
@@ -3429,50 +2229,31 @@ async fn test_runtime_models_unload_invalid_body_unknown_404_and_busy_model_409(
 
 #[tokio::test]
 async fn test_runtime_load_memory_budget_exceeded_returns_503_with_retry_after() {
-    let dir = tempfile::tempdir().expect("tempdir");
     let cfg = RuntimeConfig {
         memory_budget_bytes: Some(1000),
         ..RuntimeConfig::default()
     };
-    let models = ModelManager::new(Arc::new(MockDriver::default()), cfg);
+    let (_dir, models, _jobs, _artifacts, state) =
+        new_platform_bundle(Arc::new(MockMemoryDriver::default()), cfg, "0.11.0");
     for (id, sz) in [("m1", 700_u64), ("m2", 700_u64)] {
-        models.register_model(
-            ModelDescriptor {
-                id: id.to_owned(),
-                family: "embedding-gemma2".to_owned(),
-                capabilities: vec![ModelCapability::Embed],
-                estimated_bytes: sz,
-                source_path: None,
-                default_keep_alive_s: Some(300),
-            },
-            Arc::new(StubModelLoader {
-                caps: vec![ModelCapability::Embed],
-                mem: sz,
-            }),
-        );
+        register_stub_model(&models, id, "embedding-gemma2", ModelCapability::Embed, sz);
     }
-    let jobs = JobManager::new();
-    let artifacts = ArtifactStore::open(dir.path()).expect("artifact store");
-    let router = build_platform_router(TensaServerState::new(models, jobs, artifacts, "0.11.0"));
+    let router = build_platform_router(state);
 
     // Pin m1 so it cannot be evicted
-    let (s1, _, _) = send_req(
+    expect_post_val(
         &router,
-        Method::POST,
         "/v1/runtime/models/load",
-        &[],
-        Some(json!({ "modelId": "m1", "pin": true })),
+        json!({ "modelId": "m1", "pin": true }),
+        StatusCode::OK,
     )
     .await;
-    assert_eq!(s1, StatusCode::OK);
 
     // Loading m2 exceeds 1000-byte budget -> 503 + Retry-After
-    let (s2, h2, b2) = send_req(
+    let (s2, h2, b2) = post_json(
         &router,
-        Method::POST,
         "/v1/runtime/models/load",
-        &[],
-        Some(json!({ "modelId": "m2", "pin": false })),
+        json!({ "modelId": "m2", "pin": false }),
     )
     .await;
     assert_eq!(s2, StatusCode::SERVICE_UNAVAILABLE, "body={b2}");
@@ -3482,11 +2263,7 @@ async fn test_runtime_load_memory_budget_exceeded_returns_503_with_retry_after()
 
 #[tokio::test]
 async fn test_sse_shutdown_signal_terminates_runtime_events_stream_cleanly() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let models = ModelManager::new(Arc::new(MockDriver::default()), RuntimeConfig::default());
-    let jobs = JobManager::new();
-    let artifacts = ArtifactStore::open(dir.path()).expect("artifact store");
-    let state = TensaServerState::new(models, jobs, artifacts, "0.11.0");
+    let (_dir, _models, _jobs, _artifacts, state) = new_d25_platform("0.11.0");
     let shutdown = state.shutdown_signal();
     let router = build_platform_router(state);
 
@@ -3498,7 +2275,7 @@ async fn test_sse_shutdown_signal_terminates_runtime_events_stream_cleanly() {
 
     let (status, headers, body) = tokio::time::timeout(
         Duration::from_secs(2),
-        send_req(&router, Method::GET, "/v1/runtime/events", &[], None),
+        get_text(&router, "/v1/runtime/events"),
     )
     .await
     .expect("SSE stream did not terminate after shutdown signal");
@@ -3522,11 +2299,7 @@ async fn test_sse_shutdown_signal_terminates_runtime_events_stream_cleanly() {
 
 #[tokio::test]
 async fn test_resolve_model_for_capability_prefers_explicit_falls_back_or_503() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let models = ModelManager::new(Arc::new(MockDriver::default()), RuntimeConfig::default());
-    let jobs = JobManager::new();
-    let artifacts = ArtifactStore::open(dir.path()).expect("artifact store");
-    let state = TensaServerState::new(models.clone(), jobs, artifacts, "0.11.0");
+    let (_dir, models, _jobs, _artifacts, state) = new_default_platform("0.11.0");
 
     // 1. No models -> 503 with custom error code and hint
     let err_resp = resolve_model_for_capability(
@@ -3544,34 +2317,14 @@ async fn test_resolve_model_for_capability_prefers_explicit_falls_back_or_503() 
     assert!(err_str.contains("install embeddinggemma-2"));
 
     // 2. Register an Embed model and a TTS model
-    models.register_model(
-        ModelDescriptor {
-            id: "emb-1".to_owned(),
-            family: "embedding-gemma2".to_owned(),
-            capabilities: vec![ModelCapability::Embed],
-            estimated_bytes: 1024,
-            source_path: None,
-            default_keep_alive_s: Some(60),
-        },
-        Arc::new(StubModelLoader {
-            caps: vec![ModelCapability::Embed],
-            mem: 1024,
-        }),
+    register_stub_model(
+        &models,
+        "emb-1",
+        "embedding-gemma2",
+        ModelCapability::Embed,
+        1024,
     );
-    models.register_model(
-        ModelDescriptor {
-            id: "tts-1".to_owned(),
-            family: "voxcpm".to_owned(),
-            capabilities: vec![ModelCapability::Tts],
-            estimated_bytes: 1024,
-            source_path: None,
-            default_keep_alive_s: Some(60),
-        },
-        Arc::new(StubModelLoader {
-            caps: vec![ModelCapability::Tts],
-            mem: 1024,
-        }),
-    );
+    register_stub_model(&models, "tts-1", "voxcpm", ModelCapability::Tts, 1024);
 
     // Explicit matching model honored
     let id1 = resolve_model_for_capability(

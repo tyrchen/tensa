@@ -20,14 +20,31 @@ pub const VOCOS_24K_HF_REPO: &str = "charactr/vocos-mel-24khz";
 /// (`<snapshot>/F5TTS_v1_Base/`).
 #[must_use]
 pub fn resolve_f5_checkpoint_files(dir: &Path) -> Option<(PathBuf, PathBuf)> {
-    for base in [dir.to_path_buf(), dir.join("F5TTS_v1_Base")] {
-        let model = base.join("model_1250000.safetensors");
-        let vocab = base.join("vocab.txt");
-        if model.is_file() && vocab.is_file() {
-            return Some((model, vocab));
-        }
+    [dir.to_path_buf(), dir.join("F5TTS_v1_Base")]
+        .into_iter()
+        .map(|base| {
+            (
+                base.join("model_1250000.safetensors"),
+                base.join("vocab.txt"),
+            )
+        })
+        .find(|(model, vocab)| model.is_file() && vocab.is_file())
+}
+
+fn tensa_model_cache_dirs(subdir: &str) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(home) = dirs::home_dir() {
+        dirs.push(
+            home.join(".cache")
+                .join("tensa")
+                .join("models")
+                .join(subdir),
+        );
     }
-    None
+    if let Some(cache) = dirs::cache_dir() {
+        dirs.push(cache.join("tensa").join("models").join(subdir));
+    }
+    dirs
 }
 
 fn find_hf_snapshot_file(repo: &str, rel_paths: &[&str]) -> Option<PathBuf> {
@@ -77,22 +94,11 @@ fn find_hf_snapshot_file(repo: &str, rel_paths: &[&str]) -> Option<PathBuf> {
 /// Resolves the default F5-TTS v1 Base checkpoint directory from local Tensa or HF caches.
 #[must_use]
 pub fn default_f5_model_dir() -> Option<PathBuf> {
-    let mut candidates = Vec::new();
-    if let Some(home) = dirs::home_dir() {
-        candidates.push(
-            home.join(".cache")
-                .join("tensa")
-                .join("models")
-                .join("f5-tts-v1-base"),
-        );
-    }
-    if let Some(cache) = dirs::cache_dir() {
-        candidates.push(cache.join("tensa").join("models").join("f5-tts-v1-base"));
-    }
-    for dir in candidates {
-        if resolve_f5_checkpoint_files(&dir).is_some() {
-            return Some(dir);
-        }
+    if let Some(dir) = tensa_model_cache_dirs("f5-tts-v1-base")
+        .into_iter()
+        .find(|d| resolve_f5_checkpoint_files(d).is_some())
+    {
+        return Some(dir);
     }
     find_hf_snapshot_file(
         F5_TTS_HF_REPO,
@@ -118,28 +124,11 @@ pub fn resolve_vocos_file(explicit: Option<&Path>) -> Option<PathBuf> {
             return Some(nested);
         }
     }
-    if let Some(home) = dirs::home_dir() {
-        let p = home
-            .join(".cache")
-            .join("tensa")
-            .join("models")
-            .join("vocos-mel-24khz")
-            .join("model.safetensors");
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-    if let Some(cache) = dirs::cache_dir() {
-        let p = cache
-            .join("tensa")
-            .join("models")
-            .join("vocos-mel-24khz")
-            .join("model.safetensors");
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-    find_hf_snapshot_file(VOCOS_24K_HF_REPO, &["model.safetensors"])
+    tensa_model_cache_dirs("vocos-mel-24khz")
+        .into_iter()
+        .map(|d| d.join("model.safetensors"))
+        .find(|p| p.is_file())
+        .or_else(|| find_hf_snapshot_file(VOCOS_24K_HF_REPO, &["model.safetensors"]))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

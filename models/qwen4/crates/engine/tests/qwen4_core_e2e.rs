@@ -11,6 +11,8 @@
     clippy::disallowed_types
 )]
 
+mod common;
+
 use std::{
     collections::{HashMap, HashSet},
     error::Error as StdError,
@@ -19,6 +21,10 @@ use std::{
     str::FromStr,
 };
 
+use common::{
+    assert_validation_field, load_yaml_config, mm_msg, mm_text, msg, profile_settings_of,
+    valid_server_config,
+};
 use secrecy::SecretString;
 use serde_json::json;
 use tensa_qwen4::core::{
@@ -30,27 +36,6 @@ use tensa_qwen4::core::{
     SamplingParams, ServerConfig, StateId, ToolCall, ToolDefinition, VERSION, VirtualModelAlias,
     VisionLoadPolicy, VocabFilter, default_aliases,
 };
-
-fn valid_server_config() -> ServerConfig {
-    let mut cfg = ServerConfig::default();
-    cfg.model_dir = PathBuf::from("/models/qwen4-35b-a3b");
-    cfg
-}
-
-fn assert_validation_field<T: std::fmt::Debug>(
-    res: tensa_qwen4::core::Result<T>,
-    expected_field: &str,
-) {
-    match res {
-        Err(CoreError::Validation { field, .. }) => {
-            assert_eq!(
-                field, expected_field,
-                "unexpected validation field: got `{field}`, expected `{expected_field}`"
-            );
-        }
-        other => panic!("expected CoreError::Validation for `{expected_field}`, got {other:?}"),
-    }
-}
 
 #[test]
 fn test_core_version_and_boundary_constants_consistency() {
@@ -645,13 +630,7 @@ fn test_core_tool_call_and_tool_definition_defaults_and_serde() {
 
 #[test]
 fn test_core_chat_message_optional_fields_skip_serializing() {
-    let minimal = ChatMessage {
-        role: "user".to_owned(),
-        content: "hello".to_owned(),
-        reasoning_content: None,
-        tool_calls: Vec::new(),
-        tool_call_id: None,
-    };
+    let minimal = msg("user", "hello");
     let val = serde_json::to_value(&minimal).expect("ser minimal");
     assert!(val.get("reasoning_content").is_none());
     assert!(val.get("tool_calls").is_none());
@@ -720,25 +699,16 @@ fn test_core_multimodal_chat_message_conversion_and_plain_text_projection() {
     assert!(!mm_empty.has_images());
     assert_eq!(mm_empty.to_plain_text_message(), empty_msg);
 
-    let mm = MultimodalChatMessage {
-        role: "user".to_owned(),
-        parts: vec![
-            MultimodalPart::Text {
-                text: "Compare ".to_owned(),
-            },
+    let mm = mm_msg(
+        "user",
+        vec![
+            mm_text("Compare "),
             MultimodalPart::Image,
-            MultimodalPart::Text {
-                text: " and ".to_owned(),
-            },
+            mm_text(" and "),
             MultimodalPart::Image,
-            MultimodalPart::Text {
-                text: ".".to_owned(),
-            },
+            mm_text("."),
         ],
-        reasoning_content: None,
-        tool_calls: Vec::new(),
-        tool_call_id: None,
-    };
+    );
     assert!(mm.has_images());
     let plain = mm.to_plain_text_message();
     assert_eq!(plain.content, "Compare  and .");
@@ -860,10 +830,7 @@ fn test_core_server_config_defaults_and_path_resolution() {
 
 #[test]
 fn test_core_server_config_yaml_load_camel_case_and_empty_aliases_fallback() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let yaml_path = dir.path().join("server.yaml");
-    std::fs::write(
-        &yaml_path,
+    let cfg = load_yaml_config(
         r#"
 listenAddr: "127.0.0.1:9090"
 modelDir: "/weights/qwen4"
@@ -880,9 +847,7 @@ corsAllowedOrigins:
 aliases: {}
 "#,
     )
-    .expect("write yaml");
-
-    let cfg = ServerConfig::load(Some(&yaml_path)).expect("load valid yaml");
+    .expect("load valid yaml");
     assert_eq!(cfg.listen_addr, SocketAddr::from(([127, 0, 0, 1], 9090)));
     assert_eq!(cfg.model_dir, PathBuf::from("/weights/qwen4"));
     assert_eq!(cfg.wired_limit_gib, 36);
@@ -899,14 +864,13 @@ aliases: {}
     assert!(cfg.validate().is_ok());
 
     // Malformed YAML returns `CoreError::Config`.
-    let bad_path = dir.path().join("bad.yaml");
-    std::fs::write(&bad_path, "listenAddr: [unclosed\n").expect("write bad yaml");
     assert!(matches!(
-        ServerConfig::load(Some(&bad_path)),
+        load_yaml_config("listenAddr: [unclosed\n"),
         Err(CoreError::Config(_))
     ));
 
     // Missing YAML file returns `CoreError::Config`.
+    let dir = tempfile::tempdir().expect("tempdir");
     assert!(matches!(
         ServerConfig::load(Some(&dir.path().join("missing.yaml"))),
         Err(CoreError::Config(_))
@@ -915,43 +879,38 @@ aliases: {}
 
 #[test]
 fn test_core_server_config_yaml_profile_precedence_and_partial_overrides() {
-    let dir = tempfile::tempdir().expect("tempdir");
-
     // 1. Profile alone populates all 5 settings.
-    let compact_only = dir.path().join("compact.yaml");
-    std::fs::write(
-        &compact_only,
-        "modelDir: /weights/qwen4\nprofile: compact\n",
-    )
-    .expect("write compact yaml");
-    let c1 = ServerConfig::load(Some(&compact_only)).expect("load compact");
+    let c1 =
+        load_yaml_config("modelDir: /weights/qwen4\nprofile: compact\n").expect("load compact");
     assert_eq!(c1.profile, Some(RuntimeProfile::Compact));
-    assert_eq!(c1.dense_bits, DenseBits::Bits4);
-    assert_eq!(c1.vocab_filter, VocabFilter::ZhEn);
-    assert_eq!(c1.lm_head_bits, LmHeadBits::Bits4);
-    assert_eq!(c1.ple_bits, PleBits::Bits3);
-    assert!(!c1.ple_resident);
+    assert_eq!(
+        profile_settings_of(&c1),
+        (
+            DenseBits::Bits4,
+            VocabFilter::ZhEn,
+            LmHeadBits::Bits4,
+            PleBits::Bits3,
+            false,
+        )
+    );
 
     // 2. Explicit individual YAML keys override only their corresponding fields.
-    let overridden = dir.path().join("override.yaml");
-    std::fs::write(
-        &overridden,
-        r#"
-modelDir: /weights/qwen4
-profile: compact
-vocabFilter: all
-pleResident: true
-denseBits: bits6
-"#,
+    let c2 = load_yaml_config(
+        "modelDir: /weights/qwen4\nprofile: compact\nvocabFilter: all\npleResident: \
+         true\ndenseBits: bits6\n",
     )
-    .expect("write override yaml");
-    let c2 = ServerConfig::load(Some(&overridden)).expect("load override");
+    .expect("load override");
     assert_eq!(c2.profile, Some(RuntimeProfile::Compact));
-    assert_eq!(c2.dense_bits, DenseBits::Bits6);
-    assert_eq!(c2.vocab_filter, VocabFilter::All);
-    assert_eq!(c2.lm_head_bits, LmHeadBits::Bits4);
-    assert_eq!(c2.ple_bits, PleBits::Bits3);
-    assert!(c2.ple_resident);
+    assert_eq!(
+        profile_settings_of(&c2),
+        (
+            DenseBits::Bits6,
+            VocabFilter::All,
+            LmHeadBits::Bits4,
+            PleBits::Bits3,
+            true,
+        )
+    );
 }
 
 #[test]
@@ -965,16 +924,7 @@ fn test_core_server_config_apply_profile_transitions_all_four_presets() {
     ] {
         cfg.apply_profile(profile);
         assert_eq!(cfg.profile, Some(profile));
-        assert_eq!(
-            (
-                cfg.dense_bits,
-                cfg.vocab_filter,
-                cfg.lm_head_bits,
-                cfg.ple_bits,
-                cfg.ple_resident
-            ),
-            profile.resolved_settings()
-        );
+        assert_eq!(profile_settings_of(&cfg), profile.resolved_settings());
     }
 }
 
@@ -1097,40 +1047,39 @@ fn test_core_server_config_validate_operational_numeric_bounds() {
 
 #[test]
 fn test_core_server_config_validate_alias_bounds_rejection() {
-    let mut cfg = valid_server_config();
-    cfg.aliases
-        .get_mut("qwen4-instant")
-        .expect("instant")
-        .default_temperature = 2.5;
-    assert_validation_field(cfg.validate(), "aliases.default_temperature");
-
-    let mut cfg2 = valid_server_config();
-    cfg2.aliases
-        .get_mut("qwen4-instant")
-        .expect("instant")
-        .default_temperature = f32::NAN;
-    assert_validation_field(cfg2.validate(), "aliases.default_temperature");
-
-    let mut cfg3 = valid_server_config();
-    cfg3.aliases
-        .get_mut("qwen4-reasoner")
-        .expect("reasoner")
-        .default_top_p = 0.0;
-    assert_validation_field(cfg3.validate(), "aliases.default_top_p");
-
-    let mut cfg4 = valid_server_config();
-    cfg4.aliases
-        .get_mut("qwen4-reasoner")
-        .expect("reasoner")
-        .default_max_tokens = 0;
-    assert_validation_field(cfg4.validate(), "aliases.default_max_tokens");
-
-    let mut cfg5 = valid_server_config();
-    cfg5.aliases
-        .get_mut("qwen4-35b-a3b")
-        .expect("default")
-        .default_max_tokens = MAX_GENERATION_TOKENS + 1;
-    assert_validation_field(cfg5.validate(), "aliases.default_max_tokens");
+    type AliasMutator = fn(&mut VirtualModelAlias);
+    let cases: [(&str, AliasMutator, &str); 5] = [
+        (
+            "qwen4-instant",
+            |a| a.default_temperature = 2.5,
+            "aliases.default_temperature",
+        ),
+        (
+            "qwen4-instant",
+            |a| a.default_temperature = f32::NAN,
+            "aliases.default_temperature",
+        ),
+        (
+            "qwen4-reasoner",
+            |a| a.default_top_p = 0.0,
+            "aliases.default_top_p",
+        ),
+        (
+            "qwen4-reasoner",
+            |a| a.default_max_tokens = 0,
+            "aliases.default_max_tokens",
+        ),
+        (
+            "qwen4-35b-a3b",
+            |a| a.default_max_tokens = MAX_GENERATION_TOKENS + 1,
+            "aliases.default_max_tokens",
+        ),
+    ];
+    for (alias_name, mutate, field) in cases {
+        let mut cfg = valid_server_config();
+        mutate(cfg.aliases.get_mut(alias_name).expect(alias_name));
+        assert_validation_field(cfg.validate(), field);
+    }
 }
 
 #[test]

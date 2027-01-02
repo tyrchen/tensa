@@ -16,8 +16,11 @@
     clippy::cast_precision_loss
 )]
 
+mod common;
+
 use std::collections::HashMap;
 
+use common::{apply_rope_cpu as apply_shared_rope_cpu, dot_f64};
 use half::bf16;
 use tensa_ltx::{
     gemma::{
@@ -26,24 +29,6 @@ use tensa_ltx::{
     },
     metal_runtime::MetalError,
 };
-
-fn apply_shared_rope_cpu(x: &[f64], cos: &[f32], sin: &[f32]) -> Vec<f64> {
-    let half = x.len() / 2;
-    let mut out = vec![0.0f64; x.len()];
-    for i in 0..half {
-        let a = x[i];
-        let b = x[half + i];
-        let c = f64::from(cos[i]);
-        let s = f64::from(sin[i]);
-        out[i] = a * c - b * s;
-        out[half + i] = b * c + a * s;
-    }
-    out
-}
-
-fn dot_f64(a: &[f64], b: &[f64]) -> f64 {
-    a.iter().zip(b.iter()).map(|(x, y)| x * y).sum()
-}
 
 // ============================================================================
 // Cross-Platform CPU Tests (15 tests)
@@ -546,8 +531,6 @@ fn gemma_eq_rope_unit_norm_conservation_high_theta_seq_1024() {
 #[cfg(all(target_os = "macos", not(feature = "cuda")))]
 mod metal_e2e {
     use std::{
-        collections::BTreeMap,
-        fs,
         path::PathBuf,
         sync::{Arc, OnceLock},
     };
@@ -559,382 +542,35 @@ mod metal_e2e {
         metal_runtime::{MetalContext, MetalOps},
     };
 
-    fn bf16_bytes(vals: &[f32]) -> Vec<u8> {
-        vals.iter()
-            .flat_map(|&v| bf16::from_f32(v).to_bits().to_le_bytes())
-            .collect()
-    }
+    use crate::common::{
+        ckpt::{GemmaCkptSpec, LinearMode, rich_unicode_tokenizer_json, write_gemma_ckpt},
+        cosine_sim_bf16,
+    };
 
-    fn f32_bytes(vals: &[f32]) -> Vec<u8> {
-        vals.iter().flat_map(|v| v.to_le_bytes()).collect()
-    }
-
-    fn cosine_sim_bf16(a: &[bf16], b: &[bf16]) -> f64 {
-        let (mut dot, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
-        for (&x, &y) in a.iter().zip(b.iter()) {
-            let (xd, yd) = (f64::from(x.to_f32()), f64::from(y.to_f32()));
-            dot += xd * yd;
-            na += xd * xd;
-            nb += yd * yd;
-        }
-        dot / (na.sqrt() * nb.sqrt() + 1e-12)
-    }
-
-    fn cpu_fwht_block(data: &mut [f64], group_size: usize) {
-        let inv_sqrt = 1.0 / (group_size as f64).sqrt();
-        let is_pow4 =
-            group_size >= 4 && group_size.is_power_of_two() && (group_size & 0x5555_5555) != 0;
-        for chunk in data.chunks_exact_mut(group_size) {
-            if is_pow4 {
-                let mut stride = 1;
-                while stride < group_size {
-                    for base in (0..group_size).step_by(stride * 4) {
-                        for off in 0..stride {
-                            let a = chunk[base + off];
-                            let b = chunk[base + off + stride];
-                            let c = chunk[base + off + 2 * stride];
-                            let d = chunk[base + off + 3 * stride];
-                            let s = (a + b) + (c + d);
-                            chunk[base + off] = s - 2.0 * d;
-                            chunk[base + off + stride] = s - 2.0 * c;
-                            chunk[base + off + 2 * stride] = s - 2.0 * b;
-                            chunk[base + off + 3 * stride] = s - 2.0 * a;
-                        }
-                    }
-                    stride <<= 2;
-                }
-            } else {
-                let mut stride = 1;
-                while stride < group_size {
-                    for base in (0..group_size).step_by(stride * 2) {
-                        for off in 0..stride {
-                            let a = chunk[base + off];
-                            let b = chunk[base + off + stride];
-                            chunk[base + off] = a + b;
-                            chunk[base + off + stride] = a - b;
-                        }
-                    }
-                    stride <<= 1;
-                }
-            }
-            for v in chunk.iter_mut() {
-                *v *= inv_sqrt;
-            }
-        }
-    }
-
-    fn rich_unicode_tokenizer_json() -> Vec<u8> {
-        serde_json::json!({
-            "version": "1.0",
-            "truncation": null,
-            "padding": null,
-            "added_tokens": [
-                {"id": 0, "content": "<pad>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
-                {"id": 1, "content": "<unk>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
-                {"id": 2, "content": "<bos>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}
-            ],
-            "normalizer": null,
-            "pre_tokenizer": {"type": "Whitespace"},
-            "post_processor": null,
-            "decoder": null,
-            "model": {
-                "type": "WordLevel",
-                "vocab": {
-                    "<pad>": 0, "<unk>": 1, "<bos>": 2,
-                    "a": 3, "red": 4, "fox": 5, "runs": 6, "fast": 7,
-                    "ocean": 8, "waves": 9, "sunset": 10, "mountain": 11, "sky": 12,
-                    "红狐狸": 13, "海浪": 14, "落日": 15, "星河": 16,
-                    "🦊": 17, "🌊": 18, "🔥": 19, "✨": 20,
-                    "café": 21, "naïve": 22, "résumé": 23
-                },
-                "unk_token": "<unk>"
-            }
-        })
-        .to_string()
-        .into_bytes()
-    }
-
-    fn write_gemma_ckpt(
+    fn write_gemma_equiv_ckpt(
         dir: &TempDir,
         filename: &str,
         use_convrot: bool,
         k_eq_v: bool,
         layer_scalar: f32,
     ) -> PathBuf {
-        let (vocab, hidden, inter, n_heads, v_dim, a_dim) = (32, 64, 128, 2, 64, 32);
-        let total_in = hidden * 3; // embed + 2 layers
-
-        let gemma_cfg = serde_json::json!({
-            "text_config": {
-                "vocab_size": vocab,
-                "hidden_size": hidden,
-                "intermediate_size": inter,
-                "num_hidden_layers": 2,
-                "num_attention_heads": n_heads,
-                "num_key_value_heads": 2,
-                "head_dim": 32,
-                "global_head_dim": 64,
-                "num_global_key_value_heads": 1,
-                "attention_k_eq_v": k_eq_v,
-                "sliding_window": 4,
-                "rms_norm_eps": 1e-6,
-                "bos_token_id": 2,
-                "pad_token_id": 0,
-                "layer_types": ["sliding_attention", "full_attention"],
-                "rope_parameters": {
-                    "sliding_attention": {"rope_theta": 10000.0, "rope_type": "default"},
-                    "full_attention": {"rope_theta": 1000000.0, "partial_rotary_factor": 0.25, "rope_type": "proportional"}
-                }
-            }
-        });
-
-        struct Writer {
-            payload: Vec<u8>,
-            header: BTreeMap<String, serde_json::Value>,
-        }
-        impl Writer {
-            fn add(&mut self, name: &str, dtype: &str, shape: Vec<usize>, bytes: Vec<u8>) {
-                let start = self.payload.len();
-                self.payload.extend_from_slice(&bytes);
-                let end = self.payload.len();
-                self.header.insert(
-                    name.to_owned(),
-                    serde_json::json!({"dtype": dtype, "shape": shape, "data_offsets": [start, end]}),
-                );
-            }
-            fn add_linear_matched(
-                &mut self,
-                prefix: &str,
-                out_f: usize,
-                in_f: usize,
-                seed: usize,
-                convrot: bool,
-            ) {
-                // Full-rank deterministic SplitMix64 weights (avoids rank-2 sine degeneracy).
-                let mut state = (seed as u64)
-                    .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-                    .wrapping_add(0xD1B5_4A32_D192_ED03);
-                let w_f32: Vec<f32> = (0..out_f * in_f)
-                    .map(|_| {
-                        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-                        let mut z = state;
-                        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-                        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-                        z ^= z >> 31;
-                        let u = ((z >> 11) as f64) / ((1u64 << 53) as f64);
-                        ((u * 2.0 - 1.0) as f32) * 0.12
-                    })
-                    .collect();
-                if convrot && in_f.is_multiple_of(64) {
-                    let mut w_rot: Vec<f64> = w_f32.iter().map(|&v| f64::from(v)).collect();
-                    for row in w_rot.chunks_exact_mut(in_f) {
-                        cpu_fwht_block(row, 64);
-                    }
-                    let mut w_i8 = vec![0u8; out_f * in_f];
-                    let mut scales = vec![0.0f32; out_f];
-                    for r in 0..out_f {
-                        let row = &w_rot[r * in_f..(r + 1) * in_f];
-                        let max_abs = row.iter().map(|v| v.abs()).fold(0.0f64, f64::max).max(1e-8);
-                        let sc = (max_abs / 127.0) as f32;
-                        scales[r] = sc;
-                        for c in 0..in_f {
-                            #[allow(clippy::cast_possible_truncation)]
-                            let q = (row[c] / f64::from(sc)).round().clamp(-127.0, 127.0) as i8;
-                            w_i8[r * in_f + c] = q as u8;
-                        }
-                    }
-                    let cq =
-                        br#"{"format":"int8_tensorwise","convrot":true,"convrot_groupsize":64}"#
-                            .to_vec();
-                    self.add(&format!("{prefix}.weight"), "I8", vec![out_f, in_f], w_i8);
-                    self.add(
-                        &format!("{prefix}.weight_scale"),
-                        "F32",
-                        vec![out_f, 1],
-                        f32_bytes(&scales),
-                    );
-                    self.add(&format!("{prefix}.comfy_quant"), "U8", vec![cq.len()], cq);
-                } else {
-                    self.add(
-                        &format!("{prefix}.weight"),
-                        "BF16",
-                        vec![out_f, in_f],
-                        bf16_bytes(&w_f32),
-                    );
-                }
-            }
-        }
-
-        let mut w = Writer {
-            payload: Vec::new(),
-            header: BTreeMap::new(),
-        };
-        w.header.insert(
-            "__metadata__".to_owned(),
-            serde_json::json!({"gemma_config": gemma_cfg.to_string()}),
-        );
-        let tb = rich_unicode_tokenizer_json();
-        w.add("tokenizer_json", "U8", vec![tb.len()], tb);
-
-        let mut emb_state = 0x1234_5678_9ABC_DEF0u64;
-        let emb: Vec<f32> = (0..vocab * hidden)
-            .map(|_| {
-                emb_state = emb_state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-                let mut z = emb_state;
-                z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-                z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-                z ^= z >> 31;
-                let u = ((z >> 11) as f64) / ((1u64 << 53) as f64);
-                ((u * 2.0 - 1.0) as f32) * 0.35
-            })
-            .collect();
-        w.add(
-            "model.embed_tokens.weight",
-            "BF16",
-            vec![vocab, hidden],
-            bf16_bytes(&emb),
-        );
-
-        for (i, is_full) in [(0usize, false), (1usize, true)] {
-            let hd = if is_full { 64 } else { 32 };
-            let kv_h = if is_full { 1 } else { 2 };
-            let p = format!("model.layers.{i}");
-            let sbase = (i + 1) * 100;
-            for ln in [
-                "input_layernorm",
-                "post_attention_layernorm",
-                "pre_feedforward_layernorm",
-                "post_feedforward_layernorm",
-            ] {
-                w.add(
-                    &format!("{p}.{ln}.weight"),
-                    "BF16",
-                    vec![hidden],
-                    bf16_bytes(&vec![1.0; hidden]),
-                );
-            }
-            w.add(
-                &format!("{p}.self_attn.q_norm.weight"),
-                "BF16",
-                vec![hd],
-                bf16_bytes(&vec![1.0; hd]),
-            );
-            w.add(
-                &format!("{p}.self_attn.k_norm.weight"),
-                "BF16",
-                vec![hd],
-                bf16_bytes(&vec![1.0; hd]),
-            );
-            w.add(
-                &format!("{p}.layer_scalar"),
-                "BF16",
-                vec![1],
-                bf16_bytes(&[layer_scalar]),
-            );
-            w.add_linear_matched(
-                &format!("{p}.self_attn.q_proj"),
-                n_heads * hd,
-                hidden,
-                sbase + 1,
-                use_convrot,
-            );
-            w.add_linear_matched(
-                &format!("{p}.self_attn.k_proj"),
-                kv_h * hd,
-                hidden,
-                sbase + 2,
-                use_convrot,
-            );
-            if !is_full || !k_eq_v {
-                w.add_linear_matched(
-                    &format!("{p}.self_attn.v_proj"),
-                    kv_h * hd,
-                    hidden,
-                    sbase + 3,
-                    use_convrot,
-                );
-            }
-            w.add_linear_matched(
-                &format!("{p}.self_attn.o_proj"),
-                hidden,
-                n_heads * hd,
-                sbase + 4,
-                use_convrot,
-            );
-            w.add_linear_matched(
-                &format!("{p}.mlp.gate_proj"),
-                inter,
-                hidden,
-                sbase + 5,
-                use_convrot,
-            );
-            w.add_linear_matched(
-                &format!("{p}.mlp.up_proj"),
-                inter,
-                hidden,
-                sbase + 6,
-                use_convrot,
-            );
-            w.add_linear_matched(
-                &format!("{p}.mlp.down_proj"),
-                hidden,
-                inter,
-                sbase + 7,
-                use_convrot,
-            );
-        }
-
-        w.add(
-            "model.norm.weight",
-            "BF16",
-            vec![hidden],
-            bf16_bytes(&vec![1.0; hidden]),
-        );
-        let mut proj_v_state = 0x5000_0001u64;
-        let pv: Vec<f32> = (0..v_dim * total_in)
-            .map(|_| {
-                proj_v_state = proj_v_state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-                let mut z = proj_v_state;
-                z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-                z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-                z ^= z >> 31;
-                let u = ((z >> 11) as f64) / ((1u64 << 53) as f64);
-                ((u * 2.0 - 1.0) as f32) * 0.03
-            })
-            .collect();
-        let mut proj_a_state = 0x5000_0002u64;
-        let pa: Vec<f32> = (0..a_dim * total_in)
-            .map(|_| {
-                proj_a_state = proj_a_state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-                let mut z = proj_a_state;
-                z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-                z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-                z ^= z >> 31;
-                let u = ((z >> 11) as f64) / ((1u64 << 53) as f64);
-                ((u * 2.0 - 1.0) as f32) * 0.03
-            })
-            .collect();
-        w.add(
-            "text_embedding_projection.video_aggregate_embed.weight",
-            "BF16",
-            vec![v_dim, total_in],
-            bf16_bytes(&pv),
-        );
-        w.add(
-            "text_embedding_projection.audio_aggregate_embed.weight",
-            "BF16",
-            vec![a_dim, total_in],
-            bf16_bytes(&pa),
-        );
-
-        let hdr = serde_json::to_vec(&w.header).expect("hdr");
-        let mut out = Vec::with_capacity(8 + hdr.len() + w.payload.len());
-        out.extend_from_slice(&(hdr.len() as u64).to_le_bytes());
-        out.extend_from_slice(&hdr);
-        out.extend_from_slice(&w.payload);
-        let path = dir.path().join(filename);
-        fs::write(&path, out).expect("write");
-        path
+        write_gemma_ckpt(
+            dir,
+            &GemmaCkptSpec {
+                filename,
+                num_layers: 2,
+                v_dim: 64,
+                a_dim: 32,
+                sliding_window: 4,
+                k_eq_v,
+                layer_scalar,
+                tokenizer_bytes: Some(rich_unicode_tokenizer_json()),
+                linear_mode: LinearMode::MatchedSplitMix {
+                    convrot: use_convrot,
+                },
+                full_rank_embed: true,
+            },
+        )
     }
 
     struct GemmaFixture {
@@ -951,9 +587,9 @@ mod metal_e2e {
             let dir = tempfile::tempdir().expect("dir");
             let ctx = Arc::new(MetalContext::new().expect("ctx"));
             let ops = Arc::new(MetalOps::new(Arc::clone(&ctx)).expect("ops"));
-            let p_bf16 = write_gemma_ckpt(&dir, "gemma_bf16.st", false, true, 0.9);
-            let p_rot = write_gemma_ckpt(&dir, "gemma_rot.st", true, true, 0.9);
-            let p_sep = write_gemma_ckpt(&dir, "gemma_sep_v.st", false, false, 1.0);
+            let p_bf16 = write_gemma_equiv_ckpt(&dir, "gemma_bf16.st", false, true, 0.9);
+            let p_rot = write_gemma_equiv_ckpt(&dir, "gemma_rot.st", true, true, 0.9);
+            let p_sep = write_gemma_equiv_ckpt(&dir, "gemma_sep_v.st", false, false, 1.0);
             GemmaFixture {
                 _dir: dir,
                 ctx: Arc::clone(&ctx),

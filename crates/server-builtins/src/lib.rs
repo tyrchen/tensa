@@ -70,6 +70,8 @@ pub mod inkling2;
 #[cfg(feature = "llada3-live")]
 #[doc(hidden)]
 pub mod llada3_live;
+#[cfg(any(feature = "tts", feature = "music", feature = "video"))]
+pub(crate) mod media_common;
 #[cfg(feature = "mla")]
 #[doc(hidden)]
 pub mod mla_lm;
@@ -158,12 +160,6 @@ pub(crate) const fn cuda_graph_bucket(b: usize) -> usize {
     feature = "nemotron",
     feature = "blueprint",
     feature = "mla",
-    feature = "asr",
-    feature = "tts",
-    feature = "music",
-    feature = "video",
-    feature = "image",
-    feature = "svg",
     feature = "train"
 ))]
 use std::sync::Arc;
@@ -245,13 +241,29 @@ pub trait TensaServerStateExt: Sized {
     fn with_causal_lm(self, causal_lm: causal_lm::CausalLmService) -> Self;
 }
 
+macro_rules! impl_chat_ext {
+    ($($(#[$attr:meta])* fn $method:ident($arg:ident: $state_ty:ty, $bridge:path);)*) => {
+        $(
+            $(#[$attr])*
+            fn $method(mut self, $arg: $state_ty) -> Self {
+                let app = Arc::new($arg);
+                self.insert_extension_arc(Arc::clone(&app));
+                self.chat_backends.push(Arc::new($bridge(app)));
+                self
+            }
+        )*
+    };
+}
+
 impl TensaServerStateExt for TensaServerState {
     #[cfg(feature = "qwen4")]
     fn with_chat(mut self, chat: qwen4::AppState) -> Self {
         let app = Arc::new(chat);
         self.insert_extension_arc(Arc::clone(&app));
-        let backend = Arc::new(chat_bridges::Qwen4ChatBackend::new(Arc::clone(&app)));
-        self.chat_backends.push(backend);
+        self.chat_backends
+            .push(Arc::new(chat_bridges::Qwen4ChatBackend::new(Arc::clone(
+                &app,
+            ))));
         self.health_contributors
             .push(Arc::new(chat_bridges::Qwen4HealthContributor::new(
                 Arc::clone(&app),
@@ -261,67 +273,21 @@ impl TensaServerStateExt for TensaServerState {
         self
     }
 
-    #[cfg(feature = "gemma4")]
-    fn with_gemma_chat(mut self, gemma_chat: gemma4::Gemma4AppState) -> Self {
-        let app = Arc::new(gemma_chat);
-        self.insert_extension_arc(Arc::clone(&app));
-        self.chat_backends
-            .push(Arc::new(chat_bridges::Gemma4ChatBackend::new(app)));
-        self
-    }
-
-    #[cfg(feature = "inkling2")]
-    fn with_inkling2_chat(mut self, inkling2_chat: inkling2::Inkling2AppState) -> Self {
-        let app = Arc::new(inkling2_chat);
-        self.insert_extension_arc(Arc::clone(&app));
-        self.chat_backends
-            .push(Arc::new(chat_bridges::Inkling2ChatBackend::new(app)));
-        self
-    }
-
-    #[cfg(feature = "nemotron")]
-    fn with_nemotron_chat(mut self, nemotron_chat: nemotron::NemotronAppState) -> Self {
-        let app = Arc::new(nemotron_chat);
-        self.insert_extension_arc(Arc::clone(&app));
-        self.chat_backends
-            .push(Arc::new(chat_bridges::NemotronChatBackend::new(app)));
-        self
-    }
-
-    #[cfg(feature = "blueprint")]
-    fn with_blueprint_chat(mut self, blueprint_chat: blueprint_lm::BlueprintLmAppState) -> Self {
-        let app = Arc::new(blueprint_chat);
-        self.insert_extension_arc(Arc::clone(&app));
-        self.chat_backends
-            .push(Arc::new(chat_bridges::BlueprintLmChatBackend::new(app)));
-        self
-    }
-
-    #[cfg(feature = "mla")]
-    fn with_mla_chat(mut self, mla_chat: mla_lm::MlaLmAppState) -> Self {
-        let app = Arc::new(mla_chat);
-        self.insert_extension_arc(Arc::clone(&app));
-        self.chat_backends
-            .push(Arc::new(chat_bridges::MlaLmChatBackend::new(app)));
-        self
-    }
-
-    #[cfg(feature = "train")]
-    fn with_train(mut self, train: train::TrainSessionManager) -> Self {
-        let mgr = Arc::new(train);
-        self.insert_extension_arc(Arc::clone(&mgr));
-        self.chat_backends
-            .push(Arc::new(chat_bridges::MountedTrainChatBackend::new(mgr)));
-        self
-    }
-
-    #[cfg(feature = "train")]
-    fn with_causal_lm(mut self, causal_lm: causal_lm::CausalLmService) -> Self {
-        let svc = Arc::new(causal_lm);
-        self.insert_extension_arc(Arc::clone(&svc));
-        self.chat_backends
-            .push(Arc::new(chat_bridges::CausalLmChatBackend::new(svc)));
-        self
+    impl_chat_ext! {
+        #[cfg(feature = "gemma4")]
+        fn with_gemma_chat(gemma_chat: gemma4::Gemma4AppState, chat_bridges::Gemma4ChatBackend::new);
+        #[cfg(feature = "inkling2")]
+        fn with_inkling2_chat(inkling2_chat: inkling2::Inkling2AppState, chat_bridges::Inkling2ChatBackend::new);
+        #[cfg(feature = "nemotron")]
+        fn with_nemotron_chat(nemotron_chat: nemotron::NemotronAppState, chat_bridges::NemotronChatBackend::new);
+        #[cfg(feature = "blueprint")]
+        fn with_blueprint_chat(blueprint_chat: blueprint_lm::BlueprintLmAppState, chat_bridges::BlueprintLmChatBackend::new);
+        #[cfg(feature = "mla")]
+        fn with_mla_chat(mla_chat: mla_lm::MlaLmAppState, chat_bridges::MlaLmChatBackend::new);
+        #[cfg(feature = "train")]
+        fn with_train(train: train::TrainSessionManager, chat_bridges::MountedTrainChatBackend::new);
+        #[cfg(feature = "train")]
+        fn with_causal_lm(causal_lm: causal_lm::CausalLmService, chat_bridges::CausalLmChatBackend::new);
     }
 }
 
@@ -361,104 +327,63 @@ pub fn build_full_platform_router(
     build_unified_router_with_extensions(state, extensions, studio_fallback)
 }
 
-#[cfg(any(
-    feature = "qwen4",
-    feature = "gemma4",
-    feature = "inkling2",
-    feature = "blueprint",
-    feature = "mla",
-    feature = "asr",
-    feature = "tts",
-    feature = "music",
-    feature = "video",
-    feature = "image",
-    feature = "svg",
-    feature = "train"
-))]
+#[allow(unused_mut)]
 fn apply_builtin_extensions(
     state: &TensaServerState,
     mut extensions: RouterExtensions,
 ) -> RouterExtensions {
+    let _ = state;
+    let bump_max_body = |ext: &mut RouterExtensions, limit: usize| {
+        ext.max_body_bytes = Some(ext.max_body_bytes.map_or(limit, |cur| cur.max(limit)));
+    };
+    let _ = &bump_max_body;
+
     #[cfg(feature = "qwen4")]
     if let Some(chat_state) = state.extension::<qwen4::AppState>() {
-        let limit = chat_state.config.load().max_body_bytes;
-        extensions.max_body_bytes = Some(
-            extensions
-                .max_body_bytes
-                .map_or(limit, |cur| cur.max(limit)),
-        );
+        bump_max_body(&mut extensions, chat_state.config.load().max_body_bytes);
         extensions
             .v1_routers
             .push(qwen4::build_proprietary_v1_router(
                 chat_state.as_ref().clone(),
             ));
     }
-
     #[cfg(feature = "gemma4")]
-    if let Some(gemma_state) = state.extension::<gemma4::Gemma4AppState>() {
-        let limit = gemma_state.max_body_bytes;
-        extensions.max_body_bytes = Some(
-            extensions
-                .max_body_bytes
-                .map_or(limit, |cur| cur.max(limit)),
-        );
+    if let Some(s) = state.extension::<gemma4::Gemma4AppState>() {
+        bump_max_body(&mut extensions, s.max_body_bytes);
     }
-
     #[cfg(feature = "inkling2")]
-    if let Some(ink_state) = state.extension::<inkling2::Inkling2AppState>() {
-        let limit = ink_state.max_body_bytes;
-        extensions.max_body_bytes = Some(
-            extensions
-                .max_body_bytes
-                .map_or(limit, |cur| cur.max(limit)),
-        );
+    if let Some(s) = state.extension::<inkling2::Inkling2AppState>() {
+        bump_max_body(&mut extensions, s.max_body_bytes);
     }
-
     #[cfg(feature = "blueprint")]
-    if let Some(bp_state) = state.extension::<blueprint_lm::BlueprintLmAppState>() {
-        let limit = bp_state.max_body_bytes;
-        extensions.max_body_bytes = Some(
-            extensions
-                .max_body_bytes
-                .map_or(limit, |cur| cur.max(limit)),
-        );
+    if let Some(s) = state.extension::<blueprint_lm::BlueprintLmAppState>() {
+        bump_max_body(&mut extensions, s.max_body_bytes);
     }
-
     #[cfg(feature = "mla")]
-    if let Some(mla_state) = state.extension::<mla_lm::MlaLmAppState>() {
-        let limit = mla_state.max_body_bytes;
-        extensions.max_body_bytes = Some(
-            extensions
-                .max_body_bytes
-                .map_or(limit, |cur| cur.max(limit)),
-        );
+    if let Some(s) = state.extension::<mla_lm::MlaLmAppState>() {
+        bump_max_body(&mut extensions, s.max_body_bytes);
     }
 
     #[cfg(feature = "asr")]
     extensions
         .v1_routers
         .push(asr::build_asr_v1_router(state.clone()));
-
     #[cfg(feature = "tts")]
     extensions
         .v1_routers
         .push(tts::build_tts_v1_router(state.clone()));
-
     #[cfg(feature = "music")]
     extensions
         .v1_routers
         .push(music::build_music_v1_router(state.clone()));
-
     #[cfg(feature = "video")]
     extensions
         .v1_routers
         .push(video::build_video_v1_router(state.clone()));
-
     #[cfg(feature = "image")]
     extensions
         .v1_routers
         .push(image::build_image_v1_router(state.clone()));
-
     #[cfg(feature = "svg")]
     extensions
         .v1_routers
@@ -469,38 +394,15 @@ fn apply_builtin_extensions(
         extensions
             .v1_routers
             .push(train::build_train_v1_router(state.clone()));
-        if causal_lm_service(state).is_some() {
-            extensions
-                .v1_routers
-                .push(causal_lm::build_causal_lm_v1_router(state.clone(), false));
-        } else {
-            extensions
-                .v1_routers
-                .push(train::workbench::build_standalone_lm_router(state.clone()));
-        }
+        extensions
+            .v1_routers
+            .push(if causal_lm_service(state).is_some() {
+                causal_lm::build_causal_lm_v1_router(state.clone(), false)
+            } else {
+                train::workbench::build_standalone_lm_router(state.clone())
+            });
     }
 
-    extensions
-}
-
-#[cfg(not(any(
-    feature = "qwen4",
-    feature = "gemma4",
-    feature = "inkling2",
-    feature = "blueprint",
-    feature = "mla",
-    feature = "asr",
-    feature = "tts",
-    feature = "music",
-    feature = "video",
-    feature = "image",
-    feature = "svg",
-    feature = "train"
-)))]
-fn apply_builtin_extensions(
-    _state: &TensaServerState,
-    extensions: RouterExtensions,
-) -> RouterExtensions {
     extensions
 }
 

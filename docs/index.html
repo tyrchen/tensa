@@ -6,7 +6,7 @@
     <title>tensa — Pure-Rust Native GPU Inference &amp; Training</title>
     <meta
       name="description"
-      content="Run 22 multimodal model families and fine-tune or RL-train LLMs natively on Apple Silicon (Metal) and NVIDIA GPUs (CUDA) with one Rust binary. Zero Python, zero PyTorch."
+      content="Run 24 multimodal model families and fine-tune or RL-train LLMs natively on Apple Silicon (Metal) and NVIDIA GPUs (CUDA) with one Rust binary. Zero Python, zero PyTorch."
     />
     <script>
       try {
@@ -29,7 +29,7 @@
             </svg>
             <span>tensa</span>
           </a>
-          <a class="ver-chip" href="https://github.com/tyrchen/tensa/releases/latest" target="_blank" rel="noreferrer">v0.21.0</a>
+          <a class="ver-chip" href="https://github.com/tyrchen/tensa/releases/latest" target="_blank" rel="noreferrer">v2027.1.0</a>
         </div>
         <nav class="nav-links" aria-label="Primary">
           <a href="index.html" class="nav-active" data-i18n="nav_overview">Overview</a>
@@ -71,7 +71,7 @@
               One binary for local multimodal inference (LLMs, realtime voice, ASR, TTS, music, video, images, SVG) and LLM post-training (SFT, DPO, GRPO, Model Router, Context Cartridge). Starts at 0.00 GiB GPU memory and releases everything when idle.
             </p>
             <div class="hero-actions">
-              <a class="btn-primary" href="inference.html" data-i18n="cta_inf">Inference (22 Models) →</a>
+              <a class="btn-primary" href="inference.html" data-i18n="cta_inf">Inference (24 Models) →</a>
               <a class="btn-secondary" href="training.html" data-i18n="cta_trn">Native Training →</a>
               <a class="btn-secondary" href="benchmarks.html" data-i18n="cta_bench">2027-01 Benchmarks</a>
               <a class="btn-secondary" href="api.html" data-i18n="cta_api">API &amp; CLI Reference</a>
@@ -99,7 +99,7 @@
             <div class="stage-kicker" data-i18n="cap_kicker">Inference &amp; Training</div>
             <h2 data-i18n="cap_title">One runtime for serving and fine-tuning.</h2>
             <p data-i18n="cap_desc">
-              Serve 22 model families over OpenAI and Anthropic APIs, or fine-tune and RL-train dense LLMs on the same machine—no Python environment, no PyTorch, and no separate inference server.
+              Serve 24 model families over OpenAI and Anthropic APIs, or fine-tune and RL-train dense LLMs on the same machine—no Python environment, no PyTorch, and no separate inference server.
             </p>
           </div>
 
@@ -107,7 +107,7 @@
             <!-- Inference -->
             <div class="card">
               <span class="badge badge-metal" data-i18n="inf_badge">INFERENCE</span>
-              <h3 data-i18n="inf_h3">22 model families, loaded on demand</h3>
+              <h3 data-i18n="inf_h3">24 model families, loaded on demand</h3>
               <p data-i18n="inf_p">
                 Chat &amp; multimodal vision LLMs (Qwen4, Nemotron-H, Qwen3, Gemma 4, Inkling-2), full-duplex voice agents, text/vision routing, 10 ms ASR, 48 kHz TTS &amp; voice cloning, stereo music, video, images, and SVG vectorization.
               </p>
@@ -281,7 +281,7 @@ curl -sf -X POST http://127.0.0.1:8420/v1/train/sessions \
               <div>
                 <span class="badge badge-metal" data-i18n="n1_b">SERVE MODELS</span>
                 <h3 data-i18n="n1_h">Run LLMs, voice, music &amp; video locally</h3>
-                <p data-i18n="n1_p">Browse all 22 supported model families, compare throughput against vLLM, Ollama, mlx-vlm and faster-whisper, and copy per-model commands.</p>
+                <p data-i18n="n1_p">Browse all 24 supported model families, compare throughput against vLLM, Ollama, mlx-vlm and faster-whisper, and copy per-model commands.</p>
               </div>
               <strong style="color:var(--metal)" data-i18n="n1_cta">Inference guide →</strong>
             </a>
@@ -334,8 +334,8 @@ curl -sf -X POST http://127.0.0.1:8420/v1/train/sessions \
         nav_rel: "版本发布",
         hero_kicker: "纯 Rust · Apple Silicon (Metal) 与 NVIDIA GPU (CUDA)",
         hero_title: '在本地 GPU 上直接推理与训练。<br /><span class="hero-accent">无需 Python，无需 PyTorch。</span>',
-        hero_lead: "一个原生二进制，同时覆盖 22 类多模态推理（Qwen4 / Nemotron-H / Qwen3 / Gemma 4 图文大语言模型、实时语音、ASR、TTS、音乐、视频、生图、SVG）与大语言模型后训练（SFT、DPO、GRPO、模型路由、上下文压缩）。启动空载 0.00 GiB，空闲自动释放显存。",
-        cta_inf: "多模态推理（22 类模型）→",
+        hero_lead: "一个原生二进制，同时覆盖 24 类多模态推理（Qwen4 / Nemotron-H / Qwen3 / Gemma 4 图文大语言模型、实时语音、ASR、TTS、音乐、视频、生图、SVG）与大语言模型后训练（SFT、DPO、GRPO、模型路由、上下文压缩）。启动空载 0.00 GiB，空闲自动释放显存。",
+        cta_inf: "多模态推理（24 类模型）→",
         cta_trn: "原生 GPU 训练 →",
         cta_bench: "2027-01 性能基准",
         cta_api: "API 与 CLI 参考",
@@ -345,7 +345,7 @@ curl -sf -X POST http://127.0.0.1:8420/v1/train/sessions \
         cap_title: "一套运行时，覆盖本地推理与微调。",
         cap_desc: "对外提供兼容 OpenAI 与 Anthropic 的本地模型服务，也可以直接在同一台机器上做微调与强化学习——不需要配置 Python 环境、不需要装 PyTorch，也不用额外部署推理进程。",
         inf_badge: "多模态推理",
-        inf_h3: "22 类模型，按需加载、用完即放",
+        inf_h3: "24 类模型，按需加载、用完即放",
         inf_p: "覆盖对话与多模态视觉大语言模型（Qwen4、Nemotron-H、Qwen3、Gemma 4、Inkling-2）、全双工实时语音、图文路由决策、10 ms 语音识别、48 kHz 语音合成与克隆、立体声音乐、视频、文生图和图像转 SVG。",
         inf_li1: "<strong>2027-01 A100 直面对决 vLLM 0.36.0</strong>：<code>Qwen3-1.7B</code> BF16 冷启动快 <code>16.96×</code>（<code>8.81 s</code> vs <code>149.4 s</code>）、显存省 <code>4.79×</code>、B=1 解码 <code>254.9 tok/s</code>（<code>1.11×</code> vLLM）、FP8 KV <code>batch-infer</code> 达 <code>11,643 tok/s</code>；<code>Nemotron-30B-NVFP4</code> B=16 异构 <code>1,524.5 tok/s</code>（<code>+10.6%</code> vLLM）；<code>Qwen4-35B</code> 在 A100-80GB 达 <code>2,431.6 tok/s</code>（<code>1.23–2.10×</code> vLLM）。",
         inf_li2: "<strong>百万 Token 长上下文</strong>：<code>PagedQ4Nvme</code> 在 <code>1,048,000</code> token 下总 KV 占用恒定 <code>456.2 MiB</code>，NVMe 快照冷重载仅 <code>291.7 ms</code>（比重新预填充快 <code>9,268×</code>）。",
@@ -381,7 +381,7 @@ curl -sf -X POST http://127.0.0.1:8420/v1/train/sessions \
         next_title: "选一个场景直接开始。",
         n1_b: "本地推理",
         n1_h: "在本地跑大模型、语音、音乐和视频",
-        n1_p: "查看全部 22 类支持模型、与 vLLM / Ollama / mlx-vlm / faster-whisper 的实测对比，以及对应命令行用法。",
+        n1_p: "查看全部 24 类支持模型、与 vLLM / Ollama / mlx-vlm / faster-whisper 的实测对比，以及对应命令行用法。",
         n1_cta: "进入推理指南 →",
         n2_b: "微调与强化学习",
         n2_h: "在 Mac 或单卡 GPU 上微调模型",

@@ -81,7 +81,8 @@ impl<B: Backend> Qwen4Kernels<B> {
         )
     }
 
-    /// Encodes fused SwiGLU over concatenated `gate_up[S, 2*I] -> out[S, I]`.
+    /// Encodes fused SwiGLU over concatenated `gate_up[S, 2*I] -> out[S, I]` via `tensa-ops`
+    /// `SharedDenseBf16Ops::swiglu_split_bf16`.
     ///
     /// # Errors
     ///
@@ -94,18 +95,14 @@ impl<B: Backend> Qwen4Kernels<B> {
         s: u32,
         inter_dim: u32,
     ) -> Result<()> {
-        #[repr(C)]
-        #[derive(Clone, Copy)]
-        struct SwigluParams {
-            s: u32,
-            i: u32,
-        }
-        batch.set_kernel(&self.swiglu_split)?;
-        batch.set_buffer(0, gate_up)?;
-        batch.set_buffer(1, out)?;
-        batch.set_bytes(2, &SwigluParams { s, i: inter_dim })?;
-        let tg_x = (inter_dim as usize).min(256);
-        batch.dispatch_threads((inter_dim as usize, s as usize, 1), (tg_x, 1, 1))
+        let Some(ops) = &self.ops else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "swiglu_split_last",
+                reason: "tensa-ops dense_bf16 library unavailable on this backend".to_owned(),
+            });
+        };
+        ops.dense_bf16
+            .swiglu_split_bf16(batch, gate_up, out, s as usize, inter_dim as usize)
     }
 
     /// Encodes mega-fused `S = 1` Hyper-Connections `scale_silu + up_proj + post_mix + inject`
@@ -402,8 +399,8 @@ impl<B: Backend> Qwen4Kernels<B> {
         batch.dispatch_threadgroups((tg_x, tg_y, 1), (32, 4, 1))
     }
 
-    /// Encodes full-vector BF16 RMSNorm `[S, D]` (used by MTP `pre_fc_norm_embedding` &
-    /// `pre_fc_norm_hidden`).
+    /// Encodes full-vector BF16 RMSNorm `[S, D]` via `tensa-ops` `SharedDenseBf16Ops::rmsnorm_bf16`
+    /// (used by MTP `pre_fc_norm_embedding` & `pre_fc_norm_hidden`).
     ///
     /// # Errors
     ///
@@ -418,18 +415,13 @@ impl<B: Backend> Qwen4Kernels<B> {
         d: u32,
         eps: f32,
     ) -> Result<()> {
-        #[repr(C)]
-        #[derive(Clone, Copy)]
-        struct FullRmsParams {
-            s: u32,
-            d: u32,
-            eps: f32,
-        }
-        batch.set_kernel(&self.rms_norm_full)?;
-        batch.set_buffer(0, x)?;
-        batch.set_buffer(1, w)?;
-        batch.set_buffer(2, out)?;
-        batch.set_bytes(3, &FullRmsParams { s, d, eps })?;
-        batch.dispatch_threadgroups((1, s as usize, 1), (256, 1, 1))
+        let Some(ops) = &self.ops else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "rms_norm_full",
+                reason: "tensa-ops dense_bf16 library unavailable on this backend".to_owned(),
+            });
+        };
+        ops.dense_bf16
+            .rmsnorm_bf16(batch, x, w, out, s as usize, d as usize, eps)
     }
 }

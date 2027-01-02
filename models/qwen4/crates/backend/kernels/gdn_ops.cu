@@ -495,74 +495,99 @@ Q4_KERNEL gdn_conv_silu_qknorm_gbeta_native(Q4_GRID_PARAM, const bfloat* __restr
     }
 }
 
-// 2. Packed gated DeltaNet recurrence; each warp owns NR = 4 consecutive Dv rows of one value
-//    head, 4 state columns per lane. state_in and state_out may alias (in-place update).
-//    dispatch_threads grid (32, ceil(D / 4), HV), threadgroup (32, 4, 1).
-Q4_KERNEL gdn_gated_delta_step_native(Q4_GRID_PARAM, const bfloat* __restrict__ q, const bfloat* __restrict__ k,
-                                      const bfloat* __restrict__ v, const float* __restrict__ g,
-                                      const float* __restrict__ beta, const float* state_in,
-                                      bfloat* __restrict__ y_out, float* state_out, const gdn_detail::GdnParams p) {
-    using namespace gdn_detail;
-    constexpr uint NR = 4;
+namespace gdn_detail {
+template <int STATE_FMT>
+__device__ __forceinline__ void gdn_gated_delta_step_impl(
+    const bfloat* __restrict__ q,
+    const bfloat* __restrict__ k,
+    const bfloat* __restrict__ v,
+    const float* __restrict__ g,
+    const float* __restrict__ beta,
+    const void* state_in,
+    bfloat* __restrict__ y_out,
+    void* state_out,
+    const GdnParams& p,
+    uint3 gid
+) {
+    constexpr uint NR = 4u;
     const uint lane = thread_index_in_simdgroup();
-    const uint3 gid = thread_position_in_grid();
     const uint dv0 = gid.y * NR;
     const uint hv = gid.z;
-    // Warp-uniform exit.
-    if (!q4_in_grid(q4_threads_per_grid) || dv0 >= p.D || hv >= p.HV) return;
+    if (dv0 >= p.D || hv >= p.HV) return;
 
-    const uint ratio = p.HV / p.HK;
-    const uint hk = hv / ratio;
+    const uint hk = hv / (p.HV / p.HK);
     const uint dk = p.D;
     const uint k_stride = p.HK * dk;
     const uint v_stride = p.HV * dk;
-
     const size_t st_head_base = size_t(hv) * size_t(dk) * size_t(dk);
+
     float st[NR][4];
 #pragma unroll
-    for (uint r = 0; r < NR; ++r) {
-        const size_t row_off = st_head_base + size_t(dv0 + r) * size_t(dk) + lane * 4;
-        const float4 sv = *reinterpret_cast<const float4*>(state_in + row_off);
+    for (uint r = 0u; r < NR; ++r) {
+        const size_t row_off = st_head_base + size_t(dv0 + r) * size_t(dk) + lane * 4u;
+        const float4 sv = load_state4_cs<STATE_FMT>(state_in, row_off, hv, dv0 + r, p.HV, dk);
         st[r][0] = sv.x; st[r][1] = sv.y; st[r][2] = sv.z; st[r][3] = sv.w;
     }
 
-    for (uint t = 0; t < p.S; ++t) {
+    for (uint t = 0u; t < p.S; ++t) {
         const float gt = g[size_t(t) * size_t(p.HV) + hv];
         const float bt = beta[size_t(t) * size_t(p.HV) + hv];
-
-        const size_t qk_off = size_t(t) * size_t(k_stride) + size_t(hk) * size_t(dk) + lane * 4;
+        const size_t qk_off = size_t(t) * size_t(k_stride) + size_t(hk) * size_t(dk) + lane * 4u;
         const F4 q4 = load_bf4(q + qk_off);
         const F4 k4 = load_bf4(k + qk_off);
         const float qv[4] = {q4.x, q4.y, q4.z, q4.w};
         const float kv[4] = {k4.x, k4.y, k4.z, k4.w};
-
         const size_t v_base = size_t(t) * size_t(v_stride) + size_t(hv) * size_t(dk) + dv0;
 
 #pragma unroll
-        for (uint r = 0; r < NR; ++r) {
-            // Decay + read projection kv_mem = dot(state_row, k).
+        for (uint r = 0u; r < NR; ++r) {
             st[r][0] *= gt; st[r][1] *= gt; st[r][2] *= gt; st[r][3] *= gt;
             const float kv_part = fmaf(st[r][0], kv[0], fmaf(st[r][1], kv[1], fmaf(st[r][2], kv[2], st[r][3] * kv[3])));
-            const float kv_mem = simd_sum(kv_part);
-            const float delta = (float(v[v_base + r]) - kv_mem) * bt;
-
-            // Rank-1 state update + output readout y = dot(state_row, q).
+            const float delta = (float(v[v_base + r]) - simd_sum(kv_part)) * bt;
             st[r][0] = fmaf(kv[0], delta, st[r][0]);
             st[r][1] = fmaf(kv[1], delta, st[r][1]);
             st[r][2] = fmaf(kv[2], delta, st[r][2]);
             st[r][3] = fmaf(kv[3], delta, st[r][3]);
-
             const float y_part = fmaf(st[r][0], qv[0], fmaf(st[r][1], qv[1], fmaf(st[r][2], qv[2], st[r][3] * qv[3])));
             const float y_val = simd_sum(y_part);
-            if (lane == 0) y_out[v_base + r] = bfloat(y_val);
+            if (lane == 0u) y_out[v_base + r] = bfloat(y_val);
         }
     }
 
 #pragma unroll
-    for (uint r = 0; r < NR; ++r) {
-        const size_t row_off = st_head_base + size_t(dv0 + r) * size_t(dk) + lane * 4;
-        *reinterpret_cast<float4*>(state_out + row_off) = make_float4(st[r][0], st[r][1], st[r][2], st[r][3]);
+    for (uint r = 0u; r < NR; ++r) {
+        const size_t row_off = st_head_base + size_t(dv0 + r) * size_t(dk) + lane * 4u;
+        store_state4_cs<STATE_FMT>(state_out, row_off, hv, dv0 + r, p.HV, dk, lane,
+                                   st[r][0], st[r][1], st[r][2], st[r][3]);
     }
+}
+}  // namespace gdn_detail
+
+// 2. Packed gated DeltaNet recurrence (FP32 / FP16 / INT8); each warp owns NR = 4 Dv rows.
+Q4_KERNEL gdn_gated_delta_step_native(Q4_GRID_PARAM, const bfloat* __restrict__ q, const bfloat* __restrict__ k,
+                                      const bfloat* __restrict__ v, const float* __restrict__ g,
+                                      const float* __restrict__ beta, const float* state_in,
+                                      bfloat* __restrict__ y_out, float* state_out, const gdn_detail::GdnParams p) {
+    if (!q4_in_grid(q4_threads_per_grid)) return;
+    gdn_detail::gdn_gated_delta_step_impl<0>(q, k, v, g, beta, state_in, y_out, state_out, p, thread_position_in_grid());
+}
+
+Q4_KERNEL gdn_gated_delta_step_fp16_native(Q4_GRID_PARAM, const bfloat* __restrict__ q, const bfloat* __restrict__ k,
+                                           const bfloat* __restrict__ v, const float* __restrict__ g,
+                                           const float* __restrict__ beta, const ushort* state_in,
+                                           bfloat* __restrict__ y_out, ushort* state_out,
+                                           const gdn_detail::GdnParams p) {
+    if (!q4_in_grid(q4_threads_per_grid)) return;
+    gdn_detail::gdn_gated_delta_step_impl<1>(q, k, v, g, beta, state_in, y_out, state_out, p, thread_position_in_grid());
+}
+
+Q4_KERNEL gdn_gated_delta_step_int8_native(Q4_GRID_PARAM, const bfloat* __restrict__ q, const bfloat* __restrict__ k,
+                                           const bfloat* __restrict__ v, const float* __restrict__ g,
+                                           const float* __restrict__ beta, const uchar* state_in,
+                                           bfloat* __restrict__ y_out, uchar* state_out,
+                                           const gdn_detail::GdnParams p) {
+    if (!q4_in_grid(q4_threads_per_grid)) return;
+    gdn_detail::gdn_gated_delta_step_impl<2>(q, k, v, g, beta, state_in, y_out, state_out, p, thread_position_in_grid());
 }
 
 // 3. Gated RMSNorm reading the gate z directly from the fused in_proj.
@@ -953,306 +978,8 @@ Q4_KERNEL_BOUNDS(256, 4) gdn_step_norm_gated_batched_native(
     }
 }
 
-// 7. Fused Batched K=1 MTP Verify DeltaNet Step + Gated RMSNorm (`gdn_step_norm_gated_verify2_batched_native`):
-//    Processes `[B accepted tokens | B speculative draft tokens]` (`2 * B` total rows) with ONE
-//    single streaming read of `rec_state` per `(hv, b)` head:
-//      - Token 0 (index `b`): updates `st_cur` in registers -> writes accepted post-tok0 state
-//        in-place to `slots[b].rec_state` -> writes `s_y0`
-//      - Token 1 (index `B + b`): updates the SAME register state -> writes speculative post-tok1
-//        state to `slots[b].spec_state` (O(1) pointer-swapped on accept, zero-cost no-op on reject!)
-//        -> writes `s_y1`
-//      - Warps 0 and 1 run gated RMSNorm concurrently for token 0 and token 1!
-//    Saves 25% GDN HBM bandwidth per token vs non-MTP and eliminates all GDN rollback kernels.
-//    dispatch_threadgroups grid (1, HV, B), block (32, 8, 1), `p.S = B`.
-Q4_KERNEL_BOUNDS(256, 4) gdn_step_norm_gated_verify2_batched_native(
-    Q4_GRID_PARAM,
-    const bfloat* __restrict__ q,
-    const bfloat* __restrict__ k,
-    const bfloat* __restrict__ v,
-    const float* __restrict__ g,
-    const float* __restrict__ beta,
-    const gdn_detail::GdnVerify2SlotDesc* __restrict__ slots,
-    const bfloat* __restrict__ proj_all,
-    const bfloat* __restrict__ norm_w,
-    bfloat* __restrict__ out,
-    const gdn_detail::GdnParams p
-) {
-    using namespace gdn_detail;
-    (void)q4_threads_per_grid;
-    __shared__ float s_y0[128u];
-    __shared__ float s_y1[128u];
-
-    const uint3 tgid = threadgroup_position_in_grid();
-    const uint hv = tgid.y;
-    const uint b = tgid.z;
-    const uint B = p.S;
-    if (hv >= p.HV || b >= B) {
-        return;
-    }
-
-    const uint lane = thread_index_in_simdgroup();
-    const uint warp = simdgroup_index_in_threadgroup();
-    const uint ratio = p.HV / p.HK;
-    const uint hk = hv / ratio;
-    const uint dk = p.D;  // 128
-
-    const GdnVerify2SlotDesc desc = slots[b];
-    float* state = reinterpret_cast<float*>(desc.rec_state);
-    float* spec_state = reinterpret_cast<float*>(desc.spec_state);
-
-    const uint b1 = B + b;
-    const float gt0 = g[size_t(b) * size_t(p.HV) + hv];
-    const float bt0 = beta[size_t(b) * size_t(p.HV) + hv];
-    const float gt1 = g[size_t(b1) * size_t(p.HV) + hv];
-    const float bt1 = beta[size_t(b1) * size_t(p.HV) + hv];
-
-    const size_t qk_off0 = (size_t(b) * size_t(p.HK) + size_t(hk)) * size_t(dk) + lane * 4u;
-    const size_t qk_off1 = (size_t(b1) * size_t(p.HK) + size_t(hk)) * size_t(dk) + lane * 4u;
-    const F4 q0_4 = load_bf4(q + qk_off0);
-    const F4 k0_4 = load_bf4(k + qk_off0);
-    const F4 q1_4 = load_bf4(q + qk_off1);
-    const F4 k1_4 = load_bf4(k + qk_off1);
-    const float qv0[4] = {q0_4.x, q0_4.y, q0_4.z, q0_4.w};
-    const float kv0[4] = {k0_4.x, k0_4.y, k0_4.z, k0_4.w};
-    const float qv1[4] = {q1_4.x, q1_4.y, q1_4.z, q1_4.w};
-    const float kv1[4] = {k1_4.x, k1_4.y, k1_4.z, k1_4.w};
-
-    const size_t st_head_base = size_t(hv) * size_t(dk) * size_t(dk);
-    const size_t v_head_base0 = (size_t(b) * size_t(p.HV) + size_t(hv)) * size_t(dk);
-    const size_t v_head_base1 = (size_t(b1) * size_t(p.HV) + size_t(hv)) * size_t(dk);
-
-    const uint dv_warp_base = warp * 16u;
-    float st_cur[4][4];
-#pragma unroll
-    for (uint r = 0u; r < 4u; ++r) {
-        const size_t row_off = st_head_base + size_t(dv_warp_base + r) * size_t(dk) + lane * 4u;
-        const float4 sv = __ldcs(reinterpret_cast<const float4*>(state + row_off));
-        st_cur[r][0] = sv.x;
-        st_cur[r][1] = sv.y;
-        st_cur[r][2] = sv.z;
-        st_cur[r][3] = sv.w;
-    }
-
-#pragma unroll
-    for (uint ch = 0u; ch < 4u; ++ch) {
-        const uint dv0 = dv_warp_base + ch * 4u;
-        float st_nxt[4][4];
-        if (ch + 1u < 4u) {
-            const uint dv_n = dv_warp_base + (ch + 1u) * 4u;
-#pragma unroll
-            for (uint r = 0u; r < 4u; ++r) {
-                const size_t row_off = st_head_base + size_t(dv_n + r) * size_t(dk) + lane * 4u;
-                const float4 sv = __ldcs(reinterpret_cast<const float4*>(state + row_off));
-                st_nxt[r][0] = sv.x;
-                st_nxt[r][1] = sv.y;
-                st_nxt[r][2] = sv.z;
-                st_nxt[r][3] = sv.w;
-            }
-        }
-#pragma unroll
-        for (uint r = 0u; r < 4u; ++r) {
-            const size_t row_off = st_head_base + size_t(dv0 + r) * size_t(dk) + lane * 4u;
-            // Step 0: accepted token `b`
-            st_cur[r][0] *= gt0;
-            st_cur[r][1] *= gt0;
-            st_cur[r][2] *= gt0;
-            st_cur[r][3] *= gt0;
-            const float kv0_part = fmaf(st_cur[r][0], kv0[0], fmaf(st_cur[r][1], kv0[1], fmaf(st_cur[r][2], kv0[2], st_cur[r][3] * kv0[3])));
-            const float delta0 = (float(v[v_head_base0 + dv0 + r]) - simd_sum(kv0_part)) * bt0;
-            st_cur[r][0] = fmaf(kv0[0], delta0, st_cur[r][0]);
-            st_cur[r][1] = fmaf(kv0[1], delta0, st_cur[r][1]);
-            st_cur[r][2] = fmaf(kv0[2], delta0, st_cur[r][2]);
-            st_cur[r][3] = fmaf(kv0[3], delta0, st_cur[r][3]);
-            const float y0_part = fmaf(st_cur[r][0], qv0[0], fmaf(st_cur[r][1], qv0[1], fmaf(st_cur[r][2], qv0[2], st_cur[r][3] * qv0[3])));
-            const float y0_val = simd_sum(y0_part);
-            if (lane == 0u) {
-                s_y0[dv0 + r] = float(bfloat(y0_val));
-            }
-            __stcs(reinterpret_cast<float4*>(state + row_off),
-                   make_float4(st_cur[r][0], st_cur[r][1], st_cur[r][2], st_cur[r][3]));
-
-            // Step 1: speculative draft token `B + b` (directly from registers — zero extra read!)
-            st_cur[r][0] *= gt1;
-            st_cur[r][1] *= gt1;
-            st_cur[r][2] *= gt1;
-            st_cur[r][3] *= gt1;
-            const float kv1_part = fmaf(st_cur[r][0], kv1[0], fmaf(st_cur[r][1], kv1[1], fmaf(st_cur[r][2], kv1[2], st_cur[r][3] * kv1[3])));
-            const float delta1 = (float(v[v_head_base1 + dv0 + r]) - simd_sum(kv1_part)) * bt1;
-            st_cur[r][0] = fmaf(kv1[0], delta1, st_cur[r][0]);
-            st_cur[r][1] = fmaf(kv1[1], delta1, st_cur[r][1]);
-            st_cur[r][2] = fmaf(kv1[2], delta1, st_cur[r][2]);
-            st_cur[r][3] = fmaf(kv1[3], delta1, st_cur[r][3]);
-            const float y1_part = fmaf(st_cur[r][0], qv1[0], fmaf(st_cur[r][1], qv1[1], fmaf(st_cur[r][2], qv1[2], st_cur[r][3] * qv1[3])));
-            const float y1_val = simd_sum(y1_part);
-            if (lane == 0u) {
-                s_y1[dv0 + r] = float(bfloat(y1_val));
-            }
-            __stcs(reinterpret_cast<float4*>(spec_state + row_off),
-                   make_float4(st_cur[r][0], st_cur[r][1], st_cur[r][2], st_cur[r][3]));
-        }
-        if (ch + 1u < 4u) {
-#pragma unroll
-            for (uint r = 0u; r < 4u; ++r) {
-                st_cur[r][0] = st_nxt[r][0];
-                st_cur[r][1] = st_nxt[r][1];
-                st_cur[r][2] = st_nxt[r][2];
-                st_cur[r][3] = st_nxt[r][3];
-            }
-        }
-    }
-    threadgroup_barrier_all();
-
-    // Warp 0 finishes gated RMSNorm for token 0 (`b`); Warp 1 finishes token 1 (`B + b`) in parallel!
-    if (warp < 2u) {
-        const uint tok_idx = (warp == 0u) ? b : b1;
-        const float* sy = (warp == 0u) ? s_y0 : s_y1;
-        const size_t v_base = (warp == 0u) ? v_head_base0 : v_head_base1;
-        const uint d_off = lane * 4u;
-        const float x0 = sy[d_off + 0u];
-        const float x1 = sy[d_off + 1u];
-        const float x2 = sy[d_off + 2u];
-        const float x3 = sy[d_off + 3u];
-        const float sq = fmaf(x0, x0, fmaf(x1, x1, fmaf(x2, x2, x3 * x3)));
-        const float inv_rms = rsqrtf(simd_sum(sq) / float(dk) + p.eps);
-
-        const size_t z_base = size_t(tok_idx) * size_t(p.in_stride) + size_t(p.z_off) + size_t(hv) * size_t(dk);
-        const F4 gv = load_bf4(proj_all + z_base + d_off);
-        const F4 nw = load_bf4(norm_w + d_off);
-        const float x4[4] = {x0, x1, x2, x3};
-        const float g4[4] = {gv.x, gv.y, gv.z, gv.w};
-        const float n4[4] = {nw.x, nw.y, nw.z, nw.w};
-        float res[4];
-#pragma unroll
-        for (uint i = 0u; i < 4u; ++i) {
-            const float sig = 1.0f / (1.0f + expf(-g4[i]));
-            const float act = (p.use_sigmoid != 0u) ? sig : (g4[i] * sig);
-            res[i] = (x4[i] * inv_rms * n4[i]) * act;
-        }
-        store_bf4(out + v_base + d_off, res[0], res[1], res[2], res[3]);
-    }
-}
-
-// 2b. FP16-storage / FP32-compute packed gated DeltaNet recurrence (prefill & solo decode).
-Q4_KERNEL gdn_gated_delta_step_fp16_native(Q4_GRID_PARAM, const bfloat* __restrict__ q, const bfloat* __restrict__ k,
-                                           const bfloat* __restrict__ v, const float* __restrict__ g,
-                                           const float* __restrict__ beta, const ushort* state_in,
-                                           bfloat* __restrict__ y_out, ushort* state_out,
-                                           const gdn_detail::GdnParams p) {
-    using namespace gdn_detail;
-    constexpr uint NR = 4;
-    const uint lane = thread_index_in_simdgroup();
-    const uint3 gid = thread_position_in_grid();
-    const uint dv0 = gid.y * NR;
-    const uint hv = gid.z;
-    if (!q4_in_grid(q4_threads_per_grid) || dv0 >= p.D || hv >= p.HV) return;
-
-    const uint ratio = p.HV / p.HK;
-    const uint hk = hv / ratio;
-    const uint dk = p.D;
-    const uint k_stride = p.HK * dk;
-    const uint v_stride = p.HV * dk;
-    const size_t st_head_base = size_t(hv) * size_t(dk) * size_t(dk);
-
-    float st[NR][4];
-#pragma unroll
-    for (uint r = 0; r < NR; ++r) {
-        const size_t row_off = st_head_base + size_t(dv0 + r) * size_t(dk) + lane * 4;
-        const float4 sv = load_state4_fp16_cs(state_in, row_off);
-        st[r][0] = sv.x; st[r][1] = sv.y; st[r][2] = sv.z; st[r][3] = sv.w;
-    }
-
-    for (uint t = 0; t < p.S; ++t) {
-        const float gt = g[size_t(t) * size_t(p.HV) + hv];
-        const float bt = beta[size_t(t) * size_t(p.HV) + hv];
-        const size_t qk_off = size_t(t) * size_t(k_stride) + size_t(hk) * size_t(dk) + lane * 4;
-        const F4 q4 = load_bf4(q + qk_off);
-        const F4 k4 = load_bf4(k + qk_off);
-        const float qv[4] = {q4.x, q4.y, q4.z, q4.w};
-        const float kv[4] = {k4.x, k4.y, k4.z, k4.w};
-        const size_t v_base = size_t(t) * size_t(v_stride) + size_t(hv) * size_t(dk) + dv0;
-
-#pragma unroll
-        for (uint r = 0; r < NR; ++r) {
-            st[r][0] *= gt; st[r][1] *= gt; st[r][2] *= gt; st[r][3] *= gt;
-            const float kv_part = fmaf(st[r][0], kv[0], fmaf(st[r][1], kv[1], fmaf(st[r][2], kv[2], st[r][3] * kv[3])));
-            const float delta = (float(v[v_base + r]) - simd_sum(kv_part)) * bt;
-            st[r][0] = fmaf(kv[0], delta, st[r][0]);
-            st[r][1] = fmaf(kv[1], delta, st[r][1]);
-            st[r][2] = fmaf(kv[2], delta, st[r][2]);
-            st[r][3] = fmaf(kv[3], delta, st[r][3]);
-            const float y_part = fmaf(st[r][0], qv[0], fmaf(st[r][1], qv[1], fmaf(st[r][2], qv[2], st[r][3] * qv[3])));
-            const float y_val = simd_sum(y_part);
-            if (lane == 0) y_out[v_base + r] = bfloat(y_val);
-        }
-    }
-
-#pragma unroll
-    for (uint r = 0; r < NR; ++r) {
-        const size_t row_off = st_head_base + size_t(dv0 + r) * size_t(dk) + lane * 4;
-        store_state4_fp16_cs(state_out, row_off, st[r][0], st[r][1], st[r][2], st[r][3]);
-    }
-}
-
-// 2c. Per-row INT8-storage / FP32-compute packed gated DeltaNet recurrence (prefill & solo decode).
-Q4_KERNEL gdn_gated_delta_step_int8_native(Q4_GRID_PARAM, const bfloat* __restrict__ q, const bfloat* __restrict__ k,
-                                           const bfloat* __restrict__ v, const float* __restrict__ g,
-                                           const float* __restrict__ beta, const uchar* state_in,
-                                           bfloat* __restrict__ y_out, uchar* state_out,
-                                           const gdn_detail::GdnParams p) {
-    using namespace gdn_detail;
-    constexpr uint NR = 4;
-    const uint lane = thread_index_in_simdgroup();
-    const uint3 gid = thread_position_in_grid();
-    const uint dv0 = gid.y * NR;
-    const uint hv = gid.z;
-    if (!q4_in_grid(q4_threads_per_grid) || dv0 >= p.D || hv >= p.HV) return;
-
-    const uint ratio = p.HV / p.HK;
-    const uint hk = hv / ratio;
-    const uint dk = p.D;
-    const uint k_stride = p.HK * dk;
-    const uint v_stride = p.HV * dk;
-    const size_t st_head_base = size_t(hv) * size_t(dk) * size_t(dk);
-
-    float st[NR][4];
-#pragma unroll
-    for (uint r = 0; r < NR; ++r) {
-        const size_t row_off = st_head_base + size_t(dv0 + r) * size_t(dk) + lane * 4;
-        const float4 sv = load_state4_int8_cs(state_in, row_off, hv, dv0 + r, p.HV, dk);
-        st[r][0] = sv.x; st[r][1] = sv.y; st[r][2] = sv.z; st[r][3] = sv.w;
-    }
-
-    for (uint t = 0; t < p.S; ++t) {
-        const float gt = g[size_t(t) * size_t(p.HV) + hv];
-        const float bt = beta[size_t(t) * size_t(p.HV) + hv];
-        const size_t qk_off = size_t(t) * size_t(k_stride) + size_t(hk) * size_t(dk) + lane * 4;
-        const F4 q4 = load_bf4(q + qk_off);
-        const F4 k4 = load_bf4(k + qk_off);
-        const float qv[4] = {q4.x, q4.y, q4.z, q4.w};
-        const float kv[4] = {k4.x, k4.y, k4.z, k4.w};
-        const size_t v_base = size_t(t) * size_t(v_stride) + size_t(hv) * size_t(dk) + dv0;
-
-#pragma unroll
-        for (uint r = 0; r < NR; ++r) {
-            st[r][0] *= gt; st[r][1] *= gt; st[r][2] *= gt; st[r][3] *= gt;
-            const float kv_part = fmaf(st[r][0], kv[0], fmaf(st[r][1], kv[1], fmaf(st[r][2], kv[2], st[r][3] * kv[3])));
-            const float delta = (float(v[v_base + r]) - simd_sum(kv_part)) * bt;
-            st[r][0] = fmaf(kv[0], delta, st[r][0]);
-            st[r][1] = fmaf(kv[1], delta, st[r][1]);
-            st[r][2] = fmaf(kv[2], delta, st[r][2]);
-            st[r][3] = fmaf(kv[3], delta, st[r][3]);
-            const float y_part = fmaf(st[r][0], qv[0], fmaf(st[r][1], qv[1], fmaf(st[r][2], qv[2], st[r][3] * qv[3])));
-            const float y_val = simd_sum(y_part);
-            if (lane == 0) y_out[v_base + r] = bfloat(y_val);
-        }
-    }
-
-#pragma unroll
-    for (uint r = 0; r < NR; ++r) {
-        const size_t row_off = st_head_base + size_t(dv0 + r) * size_t(dk) + lane * 4;
-        store_state4_int8_cs(state_out, row_off, hv, dv0 + r, p.HV, dk, lane, st[r][0], st[r][1], st[r][2], st[r][3]);
-    }
-}
+// 7. Fused Batched K=1 MTP Verify DeltaNet Step + Gated RMSNorm (FP32) is instantiated
+//    below via `gdn_verify2_batched_impl<0>` alongside the FP16 and INT8 variants.
 
 namespace gdn_detail {
 
@@ -2616,6 +2343,18 @@ Q4_KERNEL_BOUNDS(256, 4) gdn_fused_step_batched_int8_native(
         proj_all, slots, conv_w, a_log, dt_bias, norm_w, out, p, threadgroup_position_in_grid());
 }
 
+Q4_KERNEL_BOUNDS(256, 4) gdn_step_norm_gated_verify2_batched_native(
+    Q4_GRID_PARAM,
+    const bfloat* __restrict__ q, const bfloat* __restrict__ k, const bfloat* __restrict__ v,
+    const float* __restrict__ g, const float* __restrict__ beta,
+    const gdn_detail::GdnVerify2SlotDesc* __restrict__ slots,
+    const bfloat* __restrict__ proj_all, const bfloat* __restrict__ norm_w,
+    bfloat* __restrict__ out, const gdn_detail::GdnParams p
+) {
+    (void)q4_threads_per_grid;
+    gdn_detail::gdn_verify2_batched_impl<0>(q, k, v, g, beta, slots, proj_all, norm_w, out, p, threadgroup_position_in_grid());
+}
+
 Q4_KERNEL_BOUNDS(256, 4) gdn_step_norm_gated_verify2_batched_fp16_native(
     Q4_GRID_PARAM,
     const bfloat* __restrict__ q,
@@ -2919,8 +2658,132 @@ Q4_KERNEL gdn_conv_silu_qknorm_gbeta_tree_w8_native(
     }
 }
 
-// 9b. FP32 Topological Tree Gated-Delta Recurrence (`W <= 8`, `D = 128`, read-only state!).
-//     Grid: (32, D, HV), Block: (32, 4, 1) -> 4 value rows/CTA, 16 KiB SMEM, 0 barriers!
+namespace gdn_detail {
+template <int STATE_FMT>
+__device__ __forceinline__ void gdn_gated_delta_step_tree_w8_impl(
+    const bfloat* __restrict__ q,
+    const bfloat* __restrict__ k,
+    const bfloat* __restrict__ v,
+    const float* __restrict__ g,
+    const float* __restrict__ beta,
+    const void* __restrict__ state_in,
+    bfloat* __restrict__ y_out,
+    const GdnParams& p,
+    const SpecTreeMetaW8& tree,
+    uint3 tid,
+    uint3 gid
+) {
+    __shared__ float st_tg[4u * 8u * 128u];
+    const uint lane = thread_index_in_simdgroup();
+    const uint dv = gid.y;
+    const uint hv = gid.z;
+    if (dv >= p.D || hv >= p.HV) return;
+
+    const uint hk = hv / (p.HV / p.HK);
+    const uint dk = p.D;
+    const uint k_stride = p.HK * dk;
+    const uint v_stride = p.HV * dk;
+    const uint w_lim = min(tree.width, 8u);
+
+    float* my = st_tg + (size_t(tid.y) * 8u * 128u) + size_t(lane) * 4u;
+    const size_t row_off = (size_t(hv) * size_t(dk) + size_t(dv)) * size_t(dk) + size_t(lane) * 4u;
+    const float4 base = load_state4_cs<STATE_FMT>(state_in, row_off, hv, dv, p.HV, dk);
+
+    for (uint t = 0u; t < w_lim; ++t) {
+        const int par = tree.parent[t];
+        float sx, sy, sz, sw;
+        if (par < 0) {
+            sx = base.x; sy = base.y; sz = base.z; sw = base.w;
+        } else {
+            const size_t po = size_t(par) * 128u;
+            sx = my[po + 0u]; sy = my[po + 1u]; sz = my[po + 2u]; sw = my[po + 3u];
+        }
+
+        const float gt = g[size_t(t) * size_t(p.HV) + hv];
+        const float bt = beta[size_t(t) * size_t(p.HV) + hv];
+        const size_t qk_off = size_t(t) * size_t(k_stride) + size_t(hk) * size_t(dk) + size_t(lane) * 4u;
+        const F4 qv = load_bf4(q + qk_off);
+        const F4 kv = load_bf4(k + qk_off);
+
+        sx *= gt; sy *= gt; sz *= gt; sw *= gt;
+        const float kv_part = fmaf(sx, kv.x, fmaf(sy, kv.y, fmaf(sz, kv.z, sw * kv.w)));
+        const float kv_mem = simd_sum(kv_part);
+        const size_t v_idx = size_t(t) * size_t(v_stride) + size_t(hv) * size_t(dk) + dv;
+        const float delta = (float(v[v_idx]) - kv_mem) * bt;
+        sx = fmaf(kv.x, delta, sx);
+        sy = fmaf(kv.y, delta, sy);
+        sz = fmaf(kv.z, delta, sz);
+        sw = fmaf(kv.w, delta, sw);
+        const float y_part = fmaf(sx, qv.x, fmaf(sy, qv.y, fmaf(sz, qv.z, sw * qv.w)));
+        const float y_val = simd_sum(y_part);
+        if (lane == 0u) y_out[v_idx] = bfloat(y_val);
+        const size_t co = size_t(t) * 128u;
+        my[co + 0u] = sx; my[co + 1u] = sy; my[co + 2u] = sz; my[co + 3u] = sw;
+    }
+}
+
+template <int STATE_FMT>
+__device__ __forceinline__ void gdn_gated_delta_replay_rows_impl(
+    const bfloat* __restrict__ k,
+    const bfloat* __restrict__ v,
+    const float* __restrict__ g,
+    const float* __restrict__ beta,
+    void* __restrict__ state_inout,
+    const GdnParams& p,
+    const SpecTreeMetaW8& tree,
+    uint3 gid
+) {
+    constexpr uint NR = 4u;
+    const uint lane = thread_index_in_simdgroup();
+    const uint dv0 = gid.y * NR;
+    const uint hv = gid.z;
+    if (dv0 >= p.D || hv >= p.HV) return;
+
+    const uint hk = hv / (p.HV / p.HK);
+    const uint dk = p.D;
+    const uint k_stride = p.HK * dk;
+    const uint v_stride = p.HV * dk;
+    const uint n_acc = min(tree.accepted_len, 8u);
+
+    const size_t st_head_base = size_t(hv) * size_t(dk) * size_t(dk);
+    float st[NR][4];
+#pragma unroll
+    for (uint r = 0u; r < NR; ++r) {
+        const size_t row_off = st_head_base + size_t(dv0 + r) * size_t(dk) + lane * 4u;
+        const float4 sv = load_state4_cs<STATE_FMT>(state_inout, row_off, hv, dv0 + r, p.HV, dk);
+        st[r][0] = sv.x; st[r][1] = sv.y; st[r][2] = sv.z; st[r][3] = sv.w;
+    }
+
+    for (uint step = 0u; step < n_acc; ++step) {
+        const uint t = tree.accepted_rows[step];
+        const float gt = g[size_t(t) * size_t(p.HV) + hv];
+        const float bt = beta[size_t(t) * size_t(p.HV) + hv];
+        const size_t qk_off = size_t(t) * size_t(k_stride) + size_t(hk) * size_t(dk) + lane * 4u;
+        const F4 kv = load_bf4(k + qk_off);
+        const size_t v_base = size_t(t) * size_t(v_stride) + size_t(hv) * size_t(dk) + dv0;
+
+#pragma unroll
+        for (uint r = 0u; r < NR; ++r) {
+            st[r][0] *= gt; st[r][1] *= gt; st[r][2] *= gt; st[r][3] *= gt;
+            const float kv_part = fmaf(st[r][0], kv.x, fmaf(st[r][1], kv.y, fmaf(st[r][2], kv.z, st[r][3] * kv.w)));
+            const float delta = (float(v[v_base + r]) - simd_sum(kv_part)) * bt;
+            st[r][0] = fmaf(kv.x, delta, st[r][0]);
+            st[r][1] = fmaf(kv.y, delta, st[r][1]);
+            st[r][2] = fmaf(kv.z, delta, st[r][2]);
+            st[r][3] = fmaf(kv.w, delta, st[r][3]);
+        }
+    }
+
+#pragma unroll
+    for (uint r = 0u; r < NR; ++r) {
+        const size_t row_off = st_head_base + size_t(dv0 + r) * size_t(dk) + lane * 4u;
+        store_state4_cs<STATE_FMT>(state_inout, row_off, hv, dv0 + r, p.HV, dk, lane,
+                                   st[r][0], st[r][1], st[r][2], st[r][3]);
+    }
+}
+}  // namespace gdn_detail
+
+// 9b-c. FP32 / INT8 Topological Tree Gated-Delta Recurrence (`W <= 8`, `D = 128`, read-only state!).
 Q4_KERNEL gdn_gated_delta_step_tree_w8_native(
     Q4_GRID_PARAM,
     const bfloat* __restrict__ q,
@@ -2933,64 +2796,12 @@ Q4_KERNEL gdn_gated_delta_step_tree_w8_native(
     const gdn_detail::GdnParams p,
     const gdn_detail::SpecTreeMetaW8 tree
 ) {
-    using namespace gdn_detail;
-    __shared__ float st_tg[4u * 8u * 128u];
     if (!q4_in_grid(q4_threads_per_grid)) return;
-    const uint lane = thread_index_in_simdgroup();
-    const uint3 tid = thread_position_in_threadgroup();
-    const uint3 gid = thread_position_in_grid();
-    const uint dv = gid.y;
-    const uint hv = gid.z;
-    if (dv >= p.D || hv >= p.HV) {
-        return;
-    }
-
-    const uint hk = hv / (p.HV / p.HK);
-    const uint dk = p.D;
-    const uint k_stride = p.HK * dk;
-    const uint v_stride = p.HV * dk;
-    const uint w_lim = min(tree.width, 8u);
-
-    float* my = st_tg + (size_t(tid.y) * 8u * 128u) + size_t(lane) * 4u;
-    const size_t row_off = (size_t(hv) * size_t(dk) + size_t(dv)) * size_t(dk) + size_t(lane) * 4u;
-    const float4 base = __ldcs(reinterpret_cast<const float4*>(state_in + row_off));
-
-    for (uint t = 0u; t < w_lim; ++t) {
-        const int par = tree.parent[t];
-        float sx, sy, sz, sw;
-        if (par < 0) {
-            sx = base.x; sy = base.y; sz = base.z; sw = base.w;
-        } else {
-            const size_t po = size_t(par) * 128u;
-            sx = my[po + 0u]; sy = my[po + 1u]; sz = my[po + 2u]; sw = my[po + 3u];
-        }
-
-        const float gt = g[size_t(t) * size_t(p.HV) + hv];
-        const float bt = beta[size_t(t) * size_t(p.HV) + hv];
-        const size_t qk_off = size_t(t) * size_t(k_stride) + size_t(hk) * size_t(dk) + size_t(lane) * 4u;
-        const F4 qv = load_bf4(q + qk_off);
-        const F4 kv = load_bf4(k + qk_off);
-
-        sx *= gt; sy *= gt; sz *= gt; sw *= gt;
-        const float kv_part = fmaf(sx, kv.x, fmaf(sy, kv.y, fmaf(sz, kv.z, sw * kv.w)));
-        const float kv_mem = simd_sum(kv_part);
-        const size_t v_idx = size_t(t) * size_t(v_stride) + size_t(hv) * size_t(dk) + dv;
-        const float delta = (float(v[v_idx]) - kv_mem) * bt;
-        sx = fmaf(kv.x, delta, sx);
-        sy = fmaf(kv.y, delta, sy);
-        sz = fmaf(kv.z, delta, sz);
-        sw = fmaf(kv.w, delta, sw);
-        const float y_part = fmaf(sx, qv.x, fmaf(sy, qv.y, fmaf(sz, qv.z, sw * qv.w)));
-        const float y_val = simd_sum(y_part);
-        if (lane == 0u) {
-            y_out[v_idx] = bfloat(y_val);
-        }
-        const size_t co = size_t(t) * 128u;
-        my[co + 0u] = sx; my[co + 1u] = sy; my[co + 2u] = sz; my[co + 3u] = sw;
-    }
+    gdn_detail::gdn_gated_delta_step_tree_w8_impl<0>(
+        q, k, v, g, beta, state_in, y_out, p, tree, thread_position_in_threadgroup(), thread_position_in_grid()
+    );
 }
 
-// 9c. INT8 Topological Tree Gated-Delta Recurrence (`W <= 8`, `D = 128`, read-only state!).
 Q4_KERNEL gdn_gated_delta_step_int8_tree_w8_native(
     Q4_GRID_PARAM,
     const bfloat* __restrict__ q,
@@ -3003,65 +2814,13 @@ Q4_KERNEL gdn_gated_delta_step_int8_tree_w8_native(
     const gdn_detail::GdnParams p,
     const gdn_detail::SpecTreeMetaW8 tree
 ) {
-    using namespace gdn_detail;
-    __shared__ float st_tg[4u * 8u * 128u];
     if (!q4_in_grid(q4_threads_per_grid)) return;
-    const uint lane = thread_index_in_simdgroup();
-    const uint3 tid = thread_position_in_threadgroup();
-    const uint3 gid = thread_position_in_grid();
-    const uint dv = gid.y;
-    const uint hv = gid.z;
-    if (dv >= p.D || hv >= p.HV) {
-        return;
-    }
-
-    const uint hk = hv / (p.HV / p.HK);
-    const uint dk = p.D;
-    const uint k_stride = p.HK * dk;
-    const uint v_stride = p.HV * dk;
-    const uint w_lim = min(tree.width, 8u);
-
-    float* my = st_tg + (size_t(tid.y) * 8u * 128u) + size_t(lane) * 4u;
-    const size_t row_off = (size_t(hv) * size_t(dk) + size_t(dv)) * size_t(dk) + size_t(lane) * 4u;
-    const float4 base = load_state4_int8_cs(state_in, row_off, hv, dv, p.HV, dk);
-
-    for (uint t = 0u; t < w_lim; ++t) {
-        const int par = tree.parent[t];
-        float sx, sy, sz, sw;
-        if (par < 0) {
-            sx = base.x; sy = base.y; sz = base.z; sw = base.w;
-        } else {
-            const size_t po = size_t(par) * 128u;
-            sx = my[po + 0u]; sy = my[po + 1u]; sz = my[po + 2u]; sw = my[po + 3u];
-        }
-
-        const float gt = g[size_t(t) * size_t(p.HV) + hv];
-        const float bt = beta[size_t(t) * size_t(p.HV) + hv];
-        const size_t qk_off = size_t(t) * size_t(k_stride) + size_t(hk) * size_t(dk) + size_t(lane) * 4u;
-        const F4 qv = load_bf4(q + qk_off);
-        const F4 kv = load_bf4(k + qk_off);
-
-        sx *= gt; sy *= gt; sz *= gt; sw *= gt;
-        const float kv_part = fmaf(sx, kv.x, fmaf(sy, kv.y, fmaf(sz, kv.z, sw * kv.w)));
-        const float kv_mem = simd_sum(kv_part);
-        const size_t v_idx = size_t(t) * size_t(v_stride) + size_t(hv) * size_t(dk) + dv;
-        const float delta = (float(v[v_idx]) - kv_mem) * bt;
-        sx = fmaf(kv.x, delta, sx);
-        sy = fmaf(kv.y, delta, sy);
-        sz = fmaf(kv.z, delta, sz);
-        sw = fmaf(kv.w, delta, sw);
-        const float y_part = fmaf(sx, qv.x, fmaf(sy, qv.y, fmaf(sz, qv.z, sw * qv.w)));
-        const float y_val = simd_sum(y_part);
-        if (lane == 0u) {
-            y_out[v_idx] = bfloat(y_val);
-        }
-        const size_t co = size_t(t) * 128u;
-        my[co + 0u] = sx; my[co + 1u] = sy; my[co + 2u] = sz; my[co + 3u] = sw;
-    }
+    gdn_detail::gdn_gated_delta_step_tree_w8_impl<2>(
+        q, k, v, g, beta, state_in, y_out, p, tree, thread_position_in_threadgroup(), thread_position_in_grid()
+    );
 }
 
-// 9d. Indexed-Row GDN State Replay (FP32, state-only update skipping `y_out` write!).
-//     Grid: (32, D / 4, HV), Block: (32, 4, 1).
+// 9d-e. Indexed-Row GDN State Replay (FP32 / INT8, state-only update!).
 Q4_KERNEL gdn_gated_delta_replay_rows_native(
     Q4_GRID_PARAM,
     const bfloat* __restrict__ q,
@@ -3073,62 +2832,13 @@ Q4_KERNEL gdn_gated_delta_replay_rows_native(
     const gdn_detail::GdnParams p,
     const gdn_detail::SpecTreeMetaW8 tree
 ) {
-    using namespace gdn_detail;
     (void)q;
     if (!q4_in_grid(q4_threads_per_grid)) return;
-    constexpr uint NR = 4u;
-    const uint lane = thread_index_in_simdgroup();
-    const uint3 gid = thread_position_in_grid();
-    const uint dv0 = gid.y * NR;
-    const uint hv = gid.z;
-    if (dv0 >= p.D || hv >= p.HV) {
-        return;
-    }
-
-    const uint hk = hv / (p.HV / p.HK);
-    const uint dk = p.D;
-    const uint k_stride = p.HK * dk;
-    const uint v_stride = p.HV * dk;
-    const uint n_acc = min(tree.accepted_len, 8u);
-
-    const size_t st_head_base = size_t(hv) * size_t(dk) * size_t(dk);
-    float st[NR][4];
-#pragma unroll
-    for (uint r = 0u; r < NR; ++r) {
-        const size_t row_off = st_head_base + size_t(dv0 + r) * size_t(dk) + lane * 4u;
-        const float4 sv = __ldcs(reinterpret_cast<const float4*>(state_inout + row_off));
-        st[r][0] = sv.x; st[r][1] = sv.y; st[r][2] = sv.z; st[r][3] = sv.w;
-    }
-
-    for (uint step = 0u; step < n_acc; ++step) {
-        const uint t = tree.accepted_rows[step];
-        const float gt = g[size_t(t) * size_t(p.HV) + hv];
-        const float bt = beta[size_t(t) * size_t(p.HV) + hv];
-        const size_t qk_off = size_t(t) * size_t(k_stride) + size_t(hk) * size_t(dk) + lane * 4u;
-        const F4 kv = load_bf4(k + qk_off);
-        const size_t v_base = size_t(t) * size_t(v_stride) + size_t(hv) * size_t(dk) + dv0;
-
-#pragma unroll
-        for (uint r = 0u; r < NR; ++r) {
-            st[r][0] *= gt; st[r][1] *= gt; st[r][2] *= gt; st[r][3] *= gt;
-            const float kv_part = fmaf(st[r][0], kv.x, fmaf(st[r][1], kv.y, fmaf(st[r][2], kv.z, st[r][3] * kv.w)));
-            const float delta = (float(v[v_base + r]) - simd_sum(kv_part)) * bt;
-            st[r][0] = fmaf(kv.x, delta, st[r][0]);
-            st[r][1] = fmaf(kv.y, delta, st[r][1]);
-            st[r][2] = fmaf(kv.z, delta, st[r][2]);
-            st[r][3] = fmaf(kv.w, delta, st[r][3]);
-        }
-    }
-
-#pragma unroll
-    for (uint r = 0u; r < NR; ++r) {
-        const size_t row_off = st_head_base + size_t(dv0 + r) * size_t(dk) + lane * 4u;
-        __stcs(reinterpret_cast<float4*>(state_inout + row_off),
-               make_float4(st[r][0], st[r][1], st[r][2], st[r][3]));
-    }
+    gdn_detail::gdn_gated_delta_replay_rows_impl<0>(
+        k, v, g, beta, state_inout, p, tree, thread_position_in_grid()
+    );
 }
 
-// 9e. Indexed-Row GDN State Replay (INT8, state-only update!).
 Q4_KERNEL gdn_gated_delta_replay_rows_int8_native(
     Q4_GRID_PARAM,
     const bfloat* __restrict__ q,
@@ -3140,57 +2850,9 @@ Q4_KERNEL gdn_gated_delta_replay_rows_int8_native(
     const gdn_detail::GdnParams p,
     const gdn_detail::SpecTreeMetaW8 tree
 ) {
-    using namespace gdn_detail;
     (void)q;
     if (!q4_in_grid(q4_threads_per_grid)) return;
-    constexpr uint NR = 4u;
-    const uint lane = thread_index_in_simdgroup();
-    const uint3 gid = thread_position_in_grid();
-    const uint dv0 = gid.y * NR;
-    const uint hv = gid.z;
-    if (dv0 >= p.D || hv >= p.HV) {
-        return;
-    }
-
-    const uint hk = hv / (p.HV / p.HK);
-    const uint dk = p.D;
-    const uint k_stride = p.HK * dk;
-    const uint v_stride = p.HV * dk;
-    const uint n_acc = min(tree.accepted_len, 8u);
-
-    const size_t st_head_base = size_t(hv) * size_t(dk) * size_t(dk);
-    float st[NR][4];
-#pragma unroll
-    for (uint r = 0u; r < NR; ++r) {
-        const size_t row_off = st_head_base + size_t(dv0 + r) * size_t(dk) + lane * 4u;
-        const float4 sv = load_state4_int8_cs(state_inout, row_off, hv, dv0 + r, p.HV, dk);
-        st[r][0] = sv.x; st[r][1] = sv.y; st[r][2] = sv.z; st[r][3] = sv.w;
-    }
-
-    for (uint step = 0u; step < n_acc; ++step) {
-        const uint t = tree.accepted_rows[step];
-        const float gt = g[size_t(t) * size_t(p.HV) + hv];
-        const float bt = beta[size_t(t) * size_t(p.HV) + hv];
-        const size_t qk_off = size_t(t) * size_t(k_stride) + size_t(hk) * size_t(dk) + lane * 4u;
-        const F4 kv = load_bf4(k + qk_off);
-        const size_t v_base = size_t(t) * size_t(v_stride) + size_t(hv) * size_t(dk) + dv0;
-
-#pragma unroll
-        for (uint r = 0u; r < NR; ++r) {
-            st[r][0] *= gt; st[r][1] *= gt; st[r][2] *= gt; st[r][3] *= gt;
-            const float kv_part = fmaf(st[r][0], kv.x, fmaf(st[r][1], kv.y, fmaf(st[r][2], kv.z, st[r][3] * kv.w)));
-            const float delta = (float(v[v_base + r]) - simd_sum(kv_part)) * bt;
-            st[r][0] = fmaf(kv.x, delta, st[r][0]);
-            st[r][1] = fmaf(kv.y, delta, st[r][1]);
-            st[r][2] = fmaf(kv.z, delta, st[r][2]);
-            st[r][3] = fmaf(kv.w, delta, st[r][3]);
-        }
-    }
-
-#pragma unroll
-    for (uint r = 0u; r < NR; ++r) {
-        const size_t row_off = st_head_base + size_t(dv0 + r) * size_t(dk) + lane * 4u;
-        store_state4_int8_cs(state_inout, row_off, hv, dv0 + r, p.HV, dk, lane,
-                             st[r][0], st[r][1], st[r][2], st[r][3]);
-    }
+    gdn_detail::gdn_gated_delta_replay_rows_impl<2>(
+        k, v, g, beta, state_inout, p, tree, thread_position_in_grid()
+    );
 }

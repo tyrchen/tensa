@@ -3,7 +3,6 @@
 #![forbid(unsafe_code)]
 
 use std::{
-    any::Any,
     collections::BTreeMap,
     fmt,
     path::{Path, PathBuf},
@@ -11,8 +10,9 @@ use std::{
 };
 
 use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
+use tensa::ops::LoadTimeQuantBits;
 use tensa_core::Backend;
-use tensa_qwen3::CausalQwen3;
+use tensa_model_kit::BlueprintDecoderModel;
 use tensa_runtime::{
     LoadedModel, ModelCapability, ModelDescriptor, ModelLoader, Result as RuntimeResult,
     RuntimeError,
@@ -33,9 +33,6 @@ pub const Z_IMAGE_DEFAULT_STEPS: usize = 8;
 
 /// Default prompt sequence length limit for the in-process Qwen3 text conditioner.
 const DEFAULT_Z_IMAGE_MAX_PROMPT_TOKENS: usize = 512;
-
-/// Default KV slot capacity for the in-process Qwen3 text conditioner.
-const DEFAULT_Z_IMAGE_CONDITIONER_KV_SLOTS: usize = 1024;
 
 /// Default prompt token length when using the deterministic offline conditioner fallback.
 const DEFAULT_PRECOMPUTED_SEQ_LEN: usize = 16;
@@ -310,45 +307,40 @@ fn load_pipeline_for_backend(
     .into_iter()
     .find(|p| p.is_file());
 
+    macro_rules! load_pipe {
+        ($cond:expr, $kind:expr) => {{
+            #[cfg(all(target_os = "macos", not(feature = "cuda")))]
+            let pipeline =
+                ZImagePipeline::load_with_metal_context(backend, weights_path, config, $cond)
+                    .map_err(|e| load_err(format!("failed to load Z-Image Metal pipeline: {e}")))?;
+
+            #[cfg(feature = "cuda")]
+            let pipeline =
+                ZImagePipeline::load_with_cuda_context(backend, weights_path, config, $cond)
+                    .map_err(|e| load_err(format!("failed to load Z-Image CUDA pipeline: {e}")))?;
+
+            return Ok((pipeline, $kind));
+        }};
+    }
+
     if let (Some(te_dir), Some(tok_path)) = (text_encoder_dir, tokenizer_path) {
-        #[cfg(all(target_os = "macos", not(feature = "cuda")))]
-        let causal = CausalQwen3::load_with_metal_context(
-            Arc::clone(&backend),
-            &te_dir,
-            DEFAULT_Z_IMAGE_CONDITIONER_KV_SLOTS,
-        )
-        .map_err(|e| load_err(format!("failed to load Z-Image Qwen3 text encoder: {e}")))?;
-
-        #[cfg(feature = "cuda")]
-        let causal = CausalQwen3::load_with_cuda_context(
-            Arc::clone(&backend),
-            &te_dir,
-            DEFAULT_Z_IMAGE_CONDITIONER_KV_SLOTS,
-        )
-        .map_err(|e| load_err(format!("failed to load Z-Image Qwen3 text encoder: {e}")))?;
-
-        let conditioner = Arc::new(
-            Qwen3TextConditioner::from_tokenizer_file(
+        let text_encoder = Arc::new(
+            BlueprintDecoderModel::load_from_dir(
                 Arc::clone(&backend),
-                causal,
-                &tok_path,
-                DEFAULT_Z_IMAGE_MAX_PROMPT_TOKENS,
-                config.cap_feat_dim,
+                &te_dir,
+                LoadTimeQuantBits::None,
             )
-            .map_err(|e| load_err(format!("failed to build Z-Image Qwen3 conditioner: {e}")))?,
+            .map_err(|e| load_err(format!("failed to load Z-Image Qwen3 text encoder: {e}")))?,
         );
-
-        #[cfg(all(target_os = "macos", not(feature = "cuda")))]
-        let pipeline =
-            ZImagePipeline::load_with_metal_context(backend, weights_path, config, conditioner)
-                .map_err(|e| load_err(format!("failed to load Z-Image Metal pipeline: {e}")))?;
-
-        #[cfg(feature = "cuda")]
-        let pipeline =
-            ZImagePipeline::load_with_cuda_context(backend, weights_path, config, conditioner)
-                .map_err(|e| load_err(format!("failed to load Z-Image CUDA pipeline: {e}")))?;
-
-        return Ok((pipeline, "qwen3"));
+        let cond = Qwen3TextConditioner::from_tokenizer_file(
+            Arc::clone(&backend),
+            text_encoder,
+            &tok_path,
+            DEFAULT_Z_IMAGE_MAX_PROMPT_TOKENS,
+            config.cap_feat_dim,
+        )
+        .map_err(|e| load_err(format!("failed to build Z-Image Qwen3 conditioner: {e}")))?;
+        load_pipe!(Arc::new(cond), "qwen3");
     }
 
     tracing::warn!(
@@ -357,30 +349,17 @@ fn load_pipeline_for_backend(
         "Z-Image checkpoint has no `text_encoder/` + `tokenizer.json`; using deterministic \
          precomputed conditioner"
     );
-    let conditioner = Arc::new(
-        PrecomputedConditioner::deterministic(
-            Arc::clone(&backend),
-            DEFAULT_PRECOMPUTED_SEQ_LEN,
-            config.cap_feat_dim,
-        )
-        .map_err(|e| {
-            load_err(format!(
-                "failed to build precomputed Z-Image conditioner: {e}"
-            ))
-        })?,
-    );
-
-    #[cfg(all(target_os = "macos", not(feature = "cuda")))]
-    let pipeline =
-        ZImagePipeline::load_with_metal_context(backend, weights_path, config, conditioner)
-            .map_err(|e| load_err(format!("failed to load Z-Image Metal pipeline: {e}")))?;
-
-    #[cfg(feature = "cuda")]
-    let pipeline =
-        ZImagePipeline::load_with_cuda_context(backend, weights_path, config, conditioner)
-            .map_err(|e| load_err(format!("failed to load Z-Image CUDA pipeline: {e}")))?;
-
-    Ok((pipeline, "precomputed"))
+    let cond = PrecomputedConditioner::deterministic(
+        Arc::clone(&backend),
+        DEFAULT_PRECOMPUTED_SEQ_LEN,
+        config.cap_feat_dim,
+    )
+    .map_err(|e| {
+        load_err(format!(
+            "failed to build precomputed Z-Image conditioner: {e}"
+        ))
+    })?;
+    load_pipe!(Arc::new(cond), "precomputed")
 }
 
 /// Resident `Tongyi-MAI/Z-Image-Turbo` (6B S3-DiT) image generation model managed by
@@ -541,23 +520,7 @@ impl Drop for LoadedZImage {
     }
 }
 
-impl LoadedModel for LoadedZImage {
-    fn memory_bytes(&self) -> u64 {
-        self.memory_bytes
-    }
-
-    fn capabilities(&self) -> &[ModelCapability] {
-        &self.capabilities
-    }
-
-    fn runtime_metadata(&self) -> BTreeMap<String, String> {
-        self.runtime_metadata.clone()
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-}
+crate::impl_loaded_chat_model!(LoadedZImage);
 
 /// On-demand [`ModelLoader`] for `Tongyi-MAI/Z-Image-Turbo` sharing a single
 /// [`tensa::DefaultBackend`].

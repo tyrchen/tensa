@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
+use tensa_model_kit::diffusion::{FlowMatchConfig, FlowMatchEulerScheduler};
 
 use crate::{FluxError, Result};
 
@@ -152,16 +153,15 @@ impl ImageGenConfig {
         (self.height / 16) * (self.width / 16)
     }
 
-    /// Builds the linear Rectified Flow sigma schedule `[1.0, ..., 0.0]` of length `steps + 1`.
+    /// Builds the linear Rectified Flow sigma schedule `[1.0, ..., 0.0]` of length `steps + 1`
+    /// backed by [`FlowMatchEulerScheduler`].
     #[must_use]
-    #[allow(clippy::cast_precision_loss)]
     pub fn sigma_schedule(&self) -> Vec<f32> {
         if self.steps == 4 {
             return SCHNELL_4STEP_SIGMAS.to_vec();
         }
-        (0..=self.steps)
-            .map(|i| 1.0 - (i as f32 / self.steps as f32))
-            .collect()
+        FlowMatchEulerScheduler::new(FlowMatchConfig::default(), self.steps.max(1), None)
+            .map_or_else(|_| SCHNELL_4STEP_SIGMAS.to_vec(), |s| s.sigmas().to_vec())
     }
 }
 

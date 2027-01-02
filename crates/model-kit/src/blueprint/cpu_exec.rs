@@ -2,14 +2,17 @@
 //! matching the BF16 GPU datapath (`exec.rs`) when `B` is `DeviceKind::Cpu`.
 #![forbid(unsafe_code)]
 
-use tensa_core::Backend;
+use half::bf16;
+use tensa_core::{Backend, DeviceBuffer, dequantize_mlx_affine_f32};
 use tensa_ops::{RuntimeLoraOverlay, SharedLinearWeight};
 
 use super::{
-    exec::host_softmax_topk,
+    BlueprintInput, BlueprintOutput, BlueprintReadout,
     lora::{BlueprintLoraOverlay, LayerLoraOverlay},
     spec::{ChannelMixerSpec, DecoderBlueprint, MoeRouterSpec, PosEncodingSpec},
-    weights::{BlueprintWeights, ChannelWeights, DenseFfnWeights, ProjWeight},
+    weights::{
+        BlueprintEmbedWeights, BlueprintWeights, ChannelWeights, DenseFfnWeights, ProjWeight,
+    },
 };
 use crate::{
     cpu_ref::{
@@ -78,29 +81,115 @@ fn dense_ffn_cpu<B: Backend>(
     )
 }
 
+fn read_embed_table_f32<B: Backend>(
+    dev: &B,
+    embed: &BlueprintEmbedWeights<B>,
+    vocab_size: usize,
+    hidden_size: usize,
+) -> Result<Vec<f32>> {
+    match embed {
+        BlueprintEmbedWeights::Bf16(buf) => read_bf16(dev, buf, vocab_size * hidden_size),
+        BlueprintEmbedWeights::MlxQuant(SharedLinearWeight::Quant(qw)) => {
+            let read_bf16_vec = |buf: &B::Buffer| -> Result<Vec<bf16>> {
+                let mut raw = vec![0_u8; buf.len_bytes()];
+                dev.read_device_bytes_at(buf, 0, &mut raw)?;
+                Ok(raw
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|&c| bf16::from_le_bytes(c))
+                    .collect())
+            };
+            let mut w_raw = vec![0_u8; qw.w_q.len_bytes()];
+            dev.read_device_bytes_at(&qw.w_q, 0, &mut w_raw)?;
+            Ok(dequantize_mlx_affine_f32(
+                &w_raw,
+                &read_bf16_vec(&qw.scales)?,
+                &read_bf16_vec(&qw.biases)?,
+                vocab_size,
+                hidden_size,
+                qw.bits,
+                qw.group_size,
+            )?)
+        }
+        BlueprintEmbedWeights::MlxQuant(_) => Err(ModelKitError::InvalidInput(
+            "unsupported quantized embedding weight variant on CPU".into(),
+        )),
+    }
+}
+
+pub(crate) fn host_softmax_topk(
+    logits: &[f32],
+    m: usize,
+    num_experts: usize,
+    top_k: usize,
+    norm_topk_prob: bool,
+) -> (Vec<u32>, Vec<f32>) {
+    let mut idxs = Vec::with_capacity(m * top_k);
+    let mut ws = Vec::with_capacity(m * top_k);
+    for t in 0..m {
+        let row = &logits[t * num_experts..(t + 1) * num_experts];
+        let max_v = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let mut probs: Vec<(usize, f32)> = row
+            .iter()
+            .enumerate()
+            .map(|(e, &v)| (e, (v - max_v).exp()))
+            .collect();
+        let sum: f32 = probs.iter().map(|(_, p)| *p).sum();
+        let inv = if sum > 0.0 { 1.0 / sum } else { 0.0 };
+        for (_, p) in &mut probs {
+            *p *= inv;
+        }
+        probs.sort_by(|(ea, pa), (eb, pb)| pb.total_cmp(pa).then_with(|| ea.cmp(eb)));
+        let top = &probs[..top_k.min(probs.len())];
+        let top_sum: f32 = top.iter().map(|(_, p)| *p).sum();
+        let scale = if norm_topk_prob && top_sum > 0.0 {
+            1.0 / top_sum
+        } else {
+            1.0
+        };
+        for &(e, p) in top {
+            idxs.push(u32::try_from(e).unwrap_or(0));
+            ws.push(p * scale);
+        }
+    }
+    (idxs, ws)
+}
+
 /// Runs prefill or single-token decode on a CPU backend, mutating `kv_cache` in-place and
-/// returning the final-position FP32 logits `[vocab_size]`.
+/// returning the requested [`BlueprintOutput`].
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn forward_cpu<B: Backend>(
     dev: &B,
     bp: &DecoderBlueprint,
     weights: &BlueprintWeights<B>,
     lora: Option<&BlueprintLoraOverlay<B>>,
     kv_cache: &mut UnifiedKvCache<B>,
-    tokens: &[u32],
+    input: BlueprintInput<'_>,
     start_pos: usize,
-) -> Result<Vec<f32>> {
-    let m = tokens.len();
+    readout: BlueprintReadout,
+    bidirectional: bool,
+) -> Result<BlueprintOutput> {
+    let m = input.len();
     let d = bp.hidden_size;
     let v_size = bp.vocab_size;
 
-    let embed_tbl = read_bf16(dev, &weights.embed_tokens, v_size * d)?;
-    let mut state = vec![0.0_f32; m * d];
-    for (t, &tok) in tokens.iter().enumerate() {
-        let tid = (tok as usize).min(v_size.saturating_sub(1));
-        for c in 0..d {
-            state[t * d + c] = round_bf16(embed_tbl[tid * d + c] * bp.embed_scale);
+    let mut embed_tbl_opt = None;
+    let mut state = match input {
+        BlueprintInput::Tokens(tokens) => {
+            let tbl = read_embed_table_f32(dev, &weights.embed_tokens, v_size, d)?;
+            let mut s = vec![0.0_f32; m * d];
+            for (t, &tok) in tokens.iter().enumerate() {
+                let tid = (tok as usize).min(v_size.saturating_sub(1));
+                for c in 0..d {
+                    s[t * d + c] = round_bf16(tbl[tid * d + c] * bp.embed_scale);
+                }
+            }
+            embed_tbl_opt = Some(tbl);
+            s
         }
-    }
+        BlueprintInput::EmbedsBf16(embeds, _) => embeds.iter().map(|v| v.to_f32()).collect(),
+    };
 
     for (l_idx, (layer_bp, lw)) in bp.layers.iter().zip(&weights.layers).enumerate() {
         let eps = layer_bp.norm.eps();
@@ -179,13 +268,18 @@ pub(crate) fn forward_cpu<B: Backend>(
         let mut attn_out = vec![0.0_f32; m * n_heads * hd];
         let mut slots = Vec::new();
         for t in 0..m {
-            let pos = start_pos + t;
-            let lo = match layer_bp.token_mixer.window_size() {
-                Some(win) => pos.saturating_add(1).saturating_sub(win),
-                None => 0,
+            let (lo, hi) = if bidirectional {
+                (0, m.saturating_sub(1))
+            } else {
+                let pos = start_pos + t;
+                let lo = match layer_bp.token_mixer.window_size() {
+                    Some(win) => pos.saturating_add(1).saturating_sub(win),
+                    None => 0,
+                };
+                (lo, pos)
             };
             slots.clear();
-            for s_pos in lo..=pos {
+            for s_pos in lo..=hi {
                 slots.push(kv_cache.slot_for_pos(l_idx, s_pos)?);
             }
             for h in 0..n_heads {
@@ -316,30 +410,71 @@ pub(crate) fn forward_cpu<B: Backend>(
         add_residual_bf16_inplace(&mut state, &ffn_out);
     }
 
-    let last_row = &state[(m - 1) * d..m * d];
-    let normed_last = rmsnorm_device_bf16(
-        dev,
-        last_row,
-        &weights.final_norm,
-        1,
-        d,
-        bp.final_norm.eps(),
-    )?;
-
-    let head_w = match &weights.lm_head {
-        Some(SharedLinearWeight::Bf16 { buf, .. }) => read_bf16(dev, buf, v_size * d)?,
-        Some(_) => {
-            return Err(ModelKitError::InvalidInput(
-                "CPU blueprint path expects BF16 lm_head".to_owned(),
-            ));
+    match readout {
+        BlueprintReadout::KvOnly => Ok(BlueprintOutput::None),
+        BlueprintReadout::LastHidden => {
+            let last_row = &state[(m - 1) * d..m * d];
+            let normed_last = rmsnorm_device_bf16(
+                dev,
+                last_row,
+                &weights.final_norm,
+                1,
+                d,
+                bp.final_norm.eps(),
+            )?;
+            Ok(BlueprintOutput::Floats(normed_last))
         }
-        None => embed_tbl,
-    };
-    let mut logits = matmul_nt_f32(&normed_last, &head_w, None, 1, d, v_size, true);
-    if let Some(cap) = bp.final_logit_softcap {
-        for val in &mut logits {
-            *val = round_bf16(cap * (*val / cap).tanh());
+        BlueprintReadout::AllHidden => {
+            let normed_all =
+                rmsnorm_device_bf16(dev, &state, &weights.final_norm, m, d, bp.final_norm.eps())?;
+            Ok(BlueprintOutput::Floats(normed_all))
+        }
+        BlueprintReadout::LastLogits | BlueprintReadout::AllArgmax => {
+            let head_w = match &weights.lm_head {
+                Some(SharedLinearWeight::Bf16 { buf, .. }) => read_bf16(dev, buf, v_size * d)?,
+                Some(_) => {
+                    return Err(ModelKitError::InvalidInput(
+                        "CPU blueprint path expects BF16 lm_head".to_owned(),
+                    ));
+                }
+                None => match embed_tbl_opt {
+                    Some(tbl) => tbl,
+                    None => read_embed_table_f32(dev, &weights.embed_tokens, v_size, d)?,
+                },
+            };
+            let rows = if readout == BlueprintReadout::AllArgmax {
+                m
+            } else {
+                1
+            };
+            let src = if rows == 1 {
+                &state[(m - 1) * d..m * d]
+            } else {
+                &state
+            };
+            let normed =
+                rmsnorm_device_bf16(dev, src, &weights.final_norm, rows, d, bp.final_norm.eps())?;
+            let mut logits = matmul_nt_f32(&normed, &head_w, None, rows, d, v_size, true);
+            if let Some(cap) = bp.final_logit_softcap {
+                for val in &mut logits {
+                    *val = round_bf16(cap * (*val / cap).tanh());
+                }
+            }
+            if readout == BlueprintReadout::AllArgmax {
+                let mut ids = Vec::with_capacity(rows);
+                for r in 0..rows {
+                    let row = &logits[r * v_size..(r + 1) * v_size];
+                    let best = row
+                        .iter()
+                        .enumerate()
+                        .max_by(|(_, a), (_, b)| a.total_cmp(b))
+                        .map_or(0, |(idx, _)| u32::try_from(idx).unwrap_or(0));
+                    ids.push(best);
+                }
+                Ok(BlueprintOutput::Tokens(ids))
+            } else {
+                Ok(BlueprintOutput::Floats(logits))
+            }
         }
     }
-    Ok(logits)
 }

@@ -4,25 +4,21 @@
 #![forbid(unsafe_code)]
 
 use std::{
-    any::Any,
+    ops::ControlFlow,
     path::PathBuf,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
-    thread::{self, JoinHandle},
-    time::{Duration, Instant},
+    thread::JoinHandle,
+    time::Duration,
 };
 
-use tensa_core::Backend;
 use tensa_cosyvoice3::{
-    BiStreamSession, CosyVoice3Engine, CosyVoice3Error, StreamEvent, SynthesisRequest,
+    BiStreamSession, CloseReason, CosyVoice3Engine, CosyVoice3Error, StreamEvent, SynthesisRequest,
     SynthesisStats, audio::encode_wav_pcm16_bytes,
 };
-use tensa_runtime::{
-    LoadedModel, ModelCapability, ModelDescriptor, ModelLoader, Result as RuntimeResult,
-    RuntimeError,
-};
+use tensa_runtime::{ModelCapability, Result as RuntimeResult};
 use tensa_voxcpm::core::{
     VoiceAudioKind, VoiceName, VoiceStore,
     audio::{
@@ -31,6 +27,11 @@ use tensa_voxcpm::core::{
     },
 };
 use tokio::sync::{mpsc, oneshot};
+
+use crate::media_common::{
+    actor_rpc, define_model_loader, f32_pcm_to_s16le, impl_loaded_model, send_stream_event_bounded,
+    spawn_gpu_actor,
+};
 
 /// Slow-consumer backpressure ceiling before aborting a stalled stream (`clade:DES-526` §8 #6).
 const STREAM_BACKPRESSURE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -41,18 +42,23 @@ pub fn default_voices_dir() -> PathBuf {
     VoiceStore::default_dir().join("cosyvoice3")
 }
 
+fn read_voice_store_entry(store: &VoiceStore, voice_id: &str) -> Option<(Vec<u8>, Option<String>)> {
+    let vname = VoiceName::parse(voice_id).ok()?;
+    let audio = store
+        .read_audio_bytes(&vname, VoiceAudioKind::Reference)
+        .or_else(|_| store.read_audio_bytes(&vname, VoiceAudioKind::Prompt))
+        .ok()?;
+    let prompt_text = store.get(&vname).ok().and_then(|m| m.prompt_text);
+    Some((audio, prompt_text))
+}
+
 /// Resolves a saved voice's reference WAV bytes + optional transcript from the shared
 /// [`VoiceStore`] when not yet cached in `.cv3_voice`.
 pub async fn load_voice_store_fallback(voice_id: &str) -> Option<(Vec<u8>, Option<String>)> {
-    let vname = VoiceName::parse(voice_id).ok()?;
+    let voice_id = voice_id.to_owned();
     tokio::task::spawn_blocking(move || {
         let store = VoiceStore::open(VoiceStore::default_dir()).ok()?;
-        let audio = store
-            .read_audio_bytes(&vname, VoiceAudioKind::Reference)
-            .or_else(|_| store.read_audio_bytes(&vname, VoiceAudioKind::Prompt))
-            .ok()?;
-        let prompt_text = store.get(&vname).ok().and_then(|m| m.prompt_text);
-        Some((audio, prompt_text))
+        read_voice_store_entry(&store, &voice_id)
     })
     .await
     .ok()
@@ -61,11 +67,6 @@ pub async fn load_voice_store_fallback(voice_id: &str) -> Option<(Vec<u8>, Optio
 
 /// Resolves a default saved voice for sessions (such as `WS /v1/realtime`) that omit an explicit
 /// `voice` parameter.
-///
-/// Resolution order:
-/// 1. `TENSA_COSYVOICE3_DEFAULT_VOICE` environment variable (from [`VoiceStore`] or `.cv3_voice`).
-/// 2. Saved `"default"` voice in [`VoiceStore`], otherwise the first saved voice alphabetically.
-/// 3. Pre-encoded `"default.cv3_voice"` or first `.cv3_voice` file in [`default_voices_dir`].
 pub async fn load_default_voice_fallback() -> Option<(String, Option<Vec<u8>>, Option<String>)> {
     let env_voice = std::env::var("TENSA_COSYVOICE3_DEFAULT_VOICE")
         .ok()
@@ -77,23 +78,17 @@ pub async fn load_default_voice_fallback() -> Option<(String, Option<Vec<u8>>, O
 
         let try_voice_id = |vid: &str| -> Option<(String, Option<Vec<u8>>, Option<String>)> {
             if let Some(ref s) = store
-                && let Ok(vname) = VoiceName::parse(vid)
-                && let Ok(audio) = s
-                    .read_audio_bytes(&vname, VoiceAudioKind::Reference)
-                    .or_else(|_| s.read_audio_bytes(&vname, VoiceAudioKind::Prompt))
+                && let Some((audio, prompt_text)) = read_voice_store_entry(s, vid)
             {
-                let prompt_text = s.get(&vname).ok().and_then(|m| m.prompt_text);
                 return Some((vid.to_owned(), Some(audio), prompt_text));
             }
-            if cv3_dir.join(format!("{vid}.cv3_voice")).is_file() {
-                return Some((vid.to_owned(), None, None));
-            }
-            None
+            cv3_dir
+                .join(format!("{vid}.cv3_voice"))
+                .is_file()
+                .then(|| (vid.to_owned(), None, None))
         };
 
-        if let Some(ref preferred) = env_voice
-            && let Some(found) = try_voice_id(preferred)
-        {
+        if let Some(found) = env_voice.as_deref().and_then(try_voice_id) {
             return Some(found);
         }
         if let Some(found) = try_voice_id("default") {
@@ -103,31 +98,26 @@ pub async fn load_default_voice_fallback() -> Option<(String, Option<Vec<u8>>, O
             && let Ok(mut list) = s.list()
         {
             list.sort_by(|a, b| a.name.as_str().cmp(b.name.as_str()));
-            for item in list {
-                if let Some(found) = try_voice_id(item.name.as_str()) {
-                    return Some(found);
-                }
+            if let Some(found) = list
+                .into_iter()
+                .find_map(|item| try_voice_id(item.name.as_str()))
+            {
+                return Some(found);
             }
         }
         #[allow(clippy::disallowed_methods)] // executed inside tokio::task::spawn_blocking
-        if let Ok(entries) = std::fs::read_dir(&cv3_dir) {
-            let mut stems: Vec<String> = entries
-                .filter_map(Result::ok)
-                .filter_map(|e| {
-                    let p = e.path();
-                    if p.extension().and_then(|ext| ext.to_str()) == Some("cv3_voice") {
-                        p.file_stem().and_then(|s| s.to_str()).map(str::to_owned)
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-            stems.sort();
-            if let Some(first) = stems.into_iter().next() {
-                return Some((first, None, None));
-            }
-        }
-        None
+        let mut stems: Vec<String> = std::fs::read_dir(&cv3_dir)
+            .ok()?
+            .filter_map(Result::ok)
+            .filter_map(|e| {
+                let p = e.path();
+                (p.extension().and_then(|ext| ext.to_str()) == Some("cv3_voice"))
+                    .then(|| p.file_stem().and_then(|s| s.to_str()).map(str::to_owned))
+                    .flatten()
+            })
+            .collect();
+        stems.sort();
+        stems.into_iter().next().map(|first| (first, None, None))
     })
     .await
     .ok()
@@ -186,52 +176,42 @@ impl CosyVoice3ActorHandle {
     /// Runs full offline synthesis on the dedicated GPU actor thread.
     ///
     /// # Errors
-    ///
     /// Returns [`CosyVoice3HttpError`] if the worker stopped, validation fails, or synthesis fails.
     pub async fn synthesize(
         &self,
         request: SynthesisRequest,
         cancel: Arc<AtomicBool>,
     ) -> Result<(Vec<f32>, SynthesisStats), CosyVoice3HttpError> {
-        let (reply_tx, reply_rx) = oneshot::channel();
-        self.tx
-            .send(CosyCommand::Synthesize {
+        actor_rpc(
+            &self.tx,
+            "CosyVoice3",
+            |reply| CosyCommand::Synthesize {
                 request: Box::new(request),
                 cancel,
-                reply: reply_tx,
-            })
-            .await
-            .map_err(|_| {
-                CosyVoice3HttpError::Internal("CosyVoice3 GPU worker stopped".to_owned())
-            })?;
-        reply_rx.await.map_err(|_| {
-            CosyVoice3HttpError::Internal("CosyVoice3 GPU worker dropped reply".to_owned())
-        })?
+                reply,
+            },
+            CosyVoice3HttpError::Internal,
+        )
+        .await
     }
 
     /// Symmetrically deletes a cached `.cv3_voice` profile from the actor's memory and disk cache.
     ///
     /// # Errors
-    ///
     /// Returns an error string if the worker stopped or deletion fails.
     pub async fn delete_voice(&self, voice_id: String) -> Result<bool, String> {
-        let (reply_tx, reply_rx) = oneshot::channel();
-        self.tx
-            .send(CosyCommand::DeleteVoice {
-                voice_id,
-                reply: reply_tx,
-            })
-            .await
-            .map_err(|_| "CosyVoice3 GPU worker stopped".to_owned())?;
-        reply_rx
-            .await
-            .map_err(|_| "CosyVoice3 GPU worker dropped reply".to_owned())?
+        actor_rpc(
+            &self.tx,
+            "CosyVoice3",
+            |reply| CosyCommand::DeleteVoice { voice_id, reply },
+            |e| e,
+        )
+        .await
     }
 
     /// Starts native 24 kHz chunked streaming synthesis on the dedicated GPU actor thread.
     ///
     /// # Errors
-    ///
     /// Returns an error string if the worker channel is closed.
     pub async fn synthesize_stream(
         &self,
@@ -248,6 +228,32 @@ impl CosyVoice3ActorHandle {
             .await
             .map_err(|_| "CosyVoice3 GPU worker stopped".to_owned())?;
         Ok(stream_rx)
+    }
+}
+
+struct ActiveCancelSlot<'a>(&'a Mutex<Option<Arc<AtomicBool>>>);
+
+impl<'a> ActiveCancelSlot<'a> {
+    fn arm(
+        slot: &'a Mutex<Option<Arc<AtomicBool>>>,
+        cancel: &Arc<AtomicBool>,
+        shutdown: &AtomicBool,
+    ) -> Self {
+        if let Ok(mut guard) = slot.lock() {
+            *guard = Some(Arc::clone(cancel));
+        }
+        if shutdown.load(Ordering::Acquire) {
+            cancel.store(true, Ordering::Release);
+        }
+        Self(slot)
+    }
+}
+
+impl Drop for ActiveCancelSlot<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.0.lock() {
+            *guard = None;
+        }
     }
 }
 
@@ -269,7 +275,6 @@ impl LoadedCosyVoice3 {
     /// Spawns a dedicated `cosyvoice3-gpu` OS thread loading `model_dir`.
     ///
     /// # Errors
-    ///
     /// Returns [`RuntimeError::LoadFailed`] on weight load or thread spawn failure.
     pub fn spawn_on(
         backend: Arc<tensa::DefaultBackend>,
@@ -278,144 +283,88 @@ impl LoadedCosyVoice3 {
         voices_dir: Option<PathBuf>,
         estimated_floor_bytes: u64,
     ) -> RuntimeResult<Self> {
-        let (tx, mut rx) = mpsc::channel::<CosyCommand>(16);
-        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(u64, u32), String>>(1);
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let shutdown_bg = Arc::clone(&shutdown);
         let active_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>> = Arc::new(Mutex::new(None));
         let active_cancel_bg = Arc::clone(&active_cancel);
 
-        let join = thread::Builder::new()
-            .name("cosyvoice3-gpu".to_owned())
-            .spawn(move || {
+        let actor = spawn_gpu_actor(
+            backend,
+            &model_id,
+            "cosyvoice3-gpu",
+            move |backend| {
                 #[cfg(all(any(target_os = "macos", target_os = "ios"), not(feature = "cuda")))]
-                let engine_res = CosyVoice3Engine::from_pretrained_metal(
-                    Arc::clone(&backend),
+                let engine = CosyVoice3Engine::from_pretrained_metal(
+                    Arc::clone(backend),
                     &model_dir,
                     voices_dir,
-                );
+                )
+                .map_err(|e| e.to_string())?;
                 #[cfg(feature = "cuda")]
-                let engine_res = CosyVoice3Engine::from_pretrained_cuda(
-                    Arc::clone(&backend),
+                let engine = CosyVoice3Engine::from_pretrained_cuda(
+                    Arc::clone(backend),
                     &model_dir,
                     voices_dir,
-                );
+                )
+                .map_err(|e| e.to_string())?;
                 #[cfg(not(any(target_os = "macos", target_os = "ios", feature = "cuda")))]
-                let engine_res = CosyVoice3Engine::from_pretrained(&model_dir, voices_dir);
+                let engine = CosyVoice3Engine::from_pretrained(&model_dir, voices_dir)
+                    .map_err(|e| e.to_string())?;
 
-                let mut engine = match engine_res {
-                    Ok(e) => {
-                        let mem = e.residency_bytes().max(estimated_floor_bytes);
-                        let sr = e.sample_rate();
-                        tracing::info!(
-                            backend = e.backend_name(),
-                            residency_mib = mem / (1024 * 1024),
-                            "cosyvoice3-gpu actor loaded checkpoint onto GPU"
-                        );
-                        if ready_tx.send(Ok((mem, sr))).is_err() {
-                            backend.with_autoreleasepool(|| drop(e));
-                            return;
-                        }
-                        e
-                    }
-                    Err(err) => {
-                        let _ = ready_tx.send(Err(err.to_string()));
-                        return;
-                    }
-                };
-
-                while !shutdown_bg.load(Ordering::Acquire) {
-                    let Some(cmd) = rx.blocking_recv() else {
-                        break;
-                    };
-                    match cmd {
-                        CosyCommand::Shutdown => break,
-                        CosyCommand::Synthesize {
-                            request,
-                            cancel,
-                            reply,
-                        } => {
-                            if let Ok(mut slot) = active_cancel_bg.lock() {
-                                *slot = Some(Arc::clone(&cancel));
-                            }
-                            if shutdown_bg.load(Ordering::Acquire) {
-                                cancel.store(true, Ordering::Release);
-                            }
-                            let res = engine.synthesize(&request, &cancel).map_err(|e| match e {
-                                CosyVoice3Error::Validation { .. } | CosyVoice3Error::Audio(_) => {
-                                    CosyVoice3HttpError::BadRequest(e.to_string())
-                                }
-                                other => CosyVoice3HttpError::Internal(other.to_string()),
-                            });
-                            if let Ok(mut slot) = active_cancel_bg.lock() {
-                                *slot = None;
-                            }
-                            let _ = reply.send(res);
-                        }
-                        CosyCommand::SynthesizeStream {
-                            request,
-                            cancel,
-                            stream_tx,
-                        } => {
-                            if let Ok(mut slot) = active_cancel_bg.lock() {
-                                *slot = Some(Arc::clone(&cancel));
-                            }
-                            if shutdown_bg.load(Ordering::Acquire) {
-                                cancel.store(true, Ordering::Release);
-                            }
-                            run_streaming_command(
-                                &mut engine,
-                                &request,
-                                &cancel,
-                                &shutdown_bg,
-                                &stream_tx,
-                            );
-                            if let Ok(mut slot) = active_cancel_bg.lock() {
-                                *slot = None;
-                            }
-                        }
-                        CosyCommand::DeleteVoice { voice_id, reply } => {
-                            let res = engine
-                                .delete_voice_profile(&voice_id)
-                                .map_err(|e| e.to_string());
-                            let _ = reply.send(res);
-                        }
-                    }
-                }
-
-                backend.with_autoreleasepool(|| {
-                    drop(engine);
-                });
+                let mem = engine.residency_bytes().max(estimated_floor_bytes);
+                let sr = engine.sample_rate();
                 tracing::info!(
-                    allocated_mib = backend.current_allocated_bytes() / (1024 * 1024),
-                    "cosyvoice3-gpu actor shut down cleanly and reclaimed GPU memory"
+                    backend = engine.backend_name(),
+                    residency_mib = mem / (1024 * 1024),
+                    "cosyvoice3-gpu actor loaded checkpoint onto GPU"
                 );
-            })
-            .map_err(|err| RuntimeError::LoadFailed {
-                id: model_id.clone(),
-                reason: format!("failed to spawn cosyvoice3-gpu thread: {err}"),
-            })?;
+                Ok((engine, (mem, sr)))
+            },
+            move |engine, cmd, shutdown_bg| match cmd {
+                CosyCommand::Shutdown => false,
+                CosyCommand::Synthesize {
+                    request,
+                    cancel,
+                    reply,
+                } => {
+                    let _guard = ActiveCancelSlot::arm(&active_cancel_bg, &cancel, shutdown_bg);
+                    let res = engine.synthesize(&request, &cancel).map_err(|e| match e {
+                        CosyVoice3Error::Validation { .. } | CosyVoice3Error::Audio(_) => {
+                            CosyVoice3HttpError::BadRequest(e.to_string())
+                        }
+                        other => CosyVoice3HttpError::Internal(other.to_string()),
+                    });
+                    let _ = reply.send(res);
+                    true
+                }
+                CosyCommand::SynthesizeStream {
+                    request,
+                    cancel,
+                    stream_tx,
+                } => {
+                    let _guard = ActiveCancelSlot::arm(&active_cancel_bg, &cancel, shutdown_bg);
+                    run_streaming_command(engine, &request, &cancel, shutdown_bg, &stream_tx);
+                    true
+                }
+                CosyCommand::DeleteVoice { voice_id, reply } => {
+                    let _ = reply.send(
+                        engine
+                            .delete_voice_profile(&voice_id)
+                            .map_err(|e| e.to_string()),
+                    );
+                    true
+                }
+            },
+        )?;
 
-        let (memory_bytes, sample_rate) = ready_rx
-            .recv()
-            .map_err(|_| RuntimeError::LoadFailed {
-                id: model_id.clone(),
-                reason: "cosyvoice3-gpu thread exited before readiness".to_owned(),
-            })?
-            .map_err(|reason| RuntimeError::LoadFailed {
-                id: model_id.clone(),
-                reason,
-            })?;
-
+        let (memory_bytes, sample_rate) = actor.ready;
         Ok(Self {
             handle: CosyVoice3ActorHandle {
-                tx,
+                tx: actor.tx,
                 sample_rate,
                 model_id,
             },
-            shutdown,
+            shutdown: actor.shutdown,
             active_cancel,
-            join: Some(join),
+            join: Some(actor.join),
             memory_bytes,
             capabilities: vec![ModelCapability::Tts],
         })
@@ -428,32 +377,6 @@ impl LoadedCosyVoice3 {
     }
 }
 
-fn send_stream_event_bounded(
-    stream_tx: &mpsc::Sender<StreamEvent>,
-    mut event: StreamEvent,
-    cancel: &AtomicBool,
-    shutdown: &AtomicBool,
-) -> bool {
-    let deadline = Instant::now() + STREAM_BACKPRESSURE_TIMEOUT;
-    loop {
-        if shutdown.load(Ordering::Acquire) || cancel.load(Ordering::Acquire) {
-            return false;
-        }
-        match stream_tx.try_send(event) {
-            Ok(()) => return true,
-            Err(mpsc::error::TrySendError::Closed(_)) => return false,
-            Err(mpsc::error::TrySendError::Full(returned)) => {
-                if Instant::now() >= deadline {
-                    tracing::warn!("cosyvoice3-gpu stream consumer exceeded 10 s backpressure cap");
-                    return false;
-                }
-                event = returned;
-                thread::sleep(Duration::from_millis(5));
-            }
-        }
-    }
-}
-
 fn run_streaming_command(
     engine: &mut CosyVoice3Engine,
     request: &SynthesisRequest,
@@ -461,110 +384,62 @@ fn run_streaming_command(
     shutdown: &AtomicBool,
     stream_tx: &mpsc::Sender<StreamEvent>,
 ) {
-    let profile = match engine.resolve_voice_profile(request) {
-        Ok(p) => p,
-        Err(err) => {
-            let _ = send_stream_event_bounded(
-                stream_tx,
-                StreamEvent::Error(err.to_string()),
-                cancel,
-                shutdown,
-            );
-            return;
-        }
-    };
-    let mut sess = match BiStreamSession::open(
-        engine,
-        profile,
-        request.prompt_text.as_deref(),
-        request.instruct.as_deref(),
-        request.sampling.clone(),
-        request.seed,
-    ) {
-        Ok(s) => s,
-        Err(err) => {
-            let _ = send_stream_event_bounded(
-                stream_tx,
-                StreamEvent::Error(err.to_string()),
-                cancel,
-                shutdown,
-            );
-            return;
-        }
-    };
-
-    if shutdown.load(Ordering::Acquire) || cancel.load(Ordering::Acquire) {
-        sess.abort(tensa_cosyvoice3::CloseReason::Cancelled);
-        return;
-    }
-
-    let mut consumer_alive = true;
-    let push_res = sess.push_text_with(engine, &request.text, cancel, |chunk| {
-        if send_stream_event_bounded(stream_tx, StreamEvent::Chunk(chunk), cancel, shutdown) {
-            std::ops::ControlFlow::Continue(())
-        } else {
-            consumer_alive = false;
-            let reason = if shutdown.load(Ordering::Acquire) || cancel.load(Ordering::Acquire) {
-                tensa_cosyvoice3::CloseReason::Cancelled
-            } else {
-                tensa_cosyvoice3::CloseReason::SlowConsumer
-            };
-            std::ops::ControlFlow::Break(reason)
-        }
-    });
-    if let Err(err) = push_res {
-        let _ = send_stream_event_bounded(
+    let send_evt = |evt: StreamEvent| {
+        send_stream_event_bounded(
             stream_tx,
-            StreamEvent::Error(err.to_string()),
-            cancel,
+            evt,
+            Some(cancel),
             shutdown,
-        );
-        return;
-    }
-    if !consumer_alive {
-        return;
-    }
+            STREAM_BACKPRESSURE_TIMEOUT,
+        )
+    };
+    let is_aborted = || shutdown.load(Ordering::Acquire) || cancel.load(Ordering::Acquire);
+    let consumer_alive = std::cell::Cell::new(true);
 
-    if let Err(err) = sess.begin_drain() {
-        let _ = send_stream_event_bounded(
-            stream_tx,
-            StreamEvent::Error(err.to_string()),
-            cancel,
-            shutdown,
-        );
-        return;
-    }
-    let finish_res = sess.finish_with(engine, cancel, |chunk| {
-        if send_stream_event_bounded(stream_tx, StreamEvent::Chunk(chunk), cancel, shutdown) {
-            std::ops::ControlFlow::Continue(())
-        } else {
-            consumer_alive = false;
-            let reason = if shutdown.load(Ordering::Acquire) || cancel.load(Ordering::Acquire) {
-                tensa_cosyvoice3::CloseReason::Cancelled
-            } else {
-                tensa_cosyvoice3::CloseReason::SlowConsumer
-            };
-            std::ops::ControlFlow::Break(reason)
+    let mut run = || -> Result<Option<SynthesisStats>, CosyVoice3Error> {
+        let profile = engine.resolve_voice_profile(request)?;
+        let mut sess = BiStreamSession::open(
+            engine,
+            profile,
+            request.prompt_text.as_deref(),
+            request.instruct.as_deref(),
+            request.sampling.clone(),
+            request.seed,
+        )?;
+        if is_aborted() {
+            sess.abort(CloseReason::Cancelled);
+            return Ok(None);
         }
-    });
-    match finish_res {
-        Ok(stats) => {
-            if consumer_alive {
-                let _ = send_stream_event_bounded(
-                    stream_tx,
-                    StreamEvent::Done(stats),
-                    cancel,
-                    shutdown,
-                );
+        let mut forward = |chunk| {
+            if send_evt(StreamEvent::Chunk(chunk)) {
+                ControlFlow::Continue(())
+            } else {
+                consumer_alive.set(false);
+                let reason = if is_aborted() {
+                    CloseReason::Cancelled
+                } else {
+                    tracing::warn!("cosyvoice3-gpu stream consumer exceeded 10 s backpressure cap");
+                    CloseReason::SlowConsumer
+                };
+                ControlFlow::Break(reason)
             }
+        };
+        sess.push_text_with(engine, &request.text, cancel, &mut forward)?;
+        if !consumer_alive.get() {
+            return Ok(None);
         }
+        sess.begin_drain()?;
+        let stats = sess.finish_with(engine, cancel, &mut forward)?;
+        Ok(consumer_alive.get().then_some(stats))
+    };
+
+    match run() {
+        Ok(Some(stats)) => {
+            let _ = send_evt(StreamEvent::Done(stats));
+        }
+        Ok(None) => {}
         Err(err) => {
-            let _ = send_stream_event_bounded(
-                stream_tx,
-                StreamEvent::Error(err.to_string()),
-                cancel,
-                shutdown,
-            );
+            let _ = send_evt(StreamEvent::Error(err.to_string()));
         }
     }
 }
@@ -584,63 +459,31 @@ impl Drop for LoadedCosyVoice3 {
     }
 }
 
-impl LoadedModel for LoadedCosyVoice3 {
-    fn memory_bytes(&self) -> u64 {
-        self.memory_bytes
-    }
+impl_loaded_model!(LoadedCosyVoice3, |_s| {
+    std::collections::BTreeMap::from([("sample_rate".to_owned(), "24000Hz".to_owned())])
+});
 
-    fn capabilities(&self) -> &[ModelCapability] {
-        &self.capabilities
-    }
-
-    fn runtime_metadata(&self) -> std::collections::BTreeMap<String, String> {
-        std::collections::BTreeMap::from([("sample_rate".to_owned(), "24000Hz".to_owned())])
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-}
-
-/// On-demand [`ModelLoader`] for Fun-CosyVoice 3.0 sharing the daemon's [`tensa::DefaultBackend`].
-#[derive(Debug)]
-pub struct CosyVoice3Loader {
-    backend: Arc<tensa::DefaultBackend>,
-    model_dir: PathBuf,
-    voices_dir: Option<PathBuf>,
-}
-
-impl CosyVoice3Loader {
-    /// Creates a new Fun-CosyVoice 3.0 loader bound to `backend`.
-    #[must_use]
-    pub const fn new(
+define_model_loader! {
+    /// On-demand [`tensa_runtime::ModelLoader`] for Fun-CosyVoice 3.0 sharing the daemon's
+    /// [`tensa::DefaultBackend`].
+    pub struct CosyVoice3Loader {
         backend: Arc<tensa::DefaultBackend>,
         model_dir: PathBuf,
         voices_dir: Option<PathBuf>,
-    ) -> Self {
-        Self {
-            backend,
-            model_dir,
-            voices_dir,
-        }
     }
-}
-
-impl ModelLoader for CosyVoice3Loader {
-    fn load(&self, desc: &ModelDescriptor) -> RuntimeResult<Box<dyn LoadedModel>> {
+    load(this, desc) => {
         let dir = desc
             .source_path
             .clone()
-            .unwrap_or_else(|| self.model_dir.clone());
-        let voices_dir = self.voices_dir.clone().unwrap_or_else(default_voices_dir);
-        let loaded = LoadedCosyVoice3::spawn_on(
-            Arc::clone(&self.backend),
+            .unwrap_or_else(|| this.model_dir.clone());
+        let voices_dir = this.voices_dir.clone().unwrap_or_else(default_voices_dir);
+        LoadedCosyVoice3::spawn_on(
+            Arc::clone(&this.backend),
             desc.id.clone(),
             dir,
             Some(voices_dir),
             desc.estimated_bytes,
-        )?;
-        Ok(Box::new(loaded))
+        )
     }
 }
 
@@ -691,7 +534,6 @@ impl CosyVoice3TimePitch {
     /// Validates ranges and constructs a streaming time-pitch processor for `sample_rate`.
     ///
     /// # Errors
-    ///
     /// Returns [`CosyVoice3HttpError::BadRequest`] if `speed` or `pitch_semitones` is out of range,
     /// or [`CosyVoice3HttpError::Internal`] if AudioToolbox initialization fails.
     pub fn into_processor(
@@ -724,7 +566,6 @@ impl CosyVoice3TimePitch {
 /// Executes a `/v1/audio/speech` request against a resident [`CosyVoice3ActorHandle`].
 ///
 /// # Errors
-///
 /// Returns an error description if synthesis or WAV encoding fails.
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 pub async fn synthesize_cosyvoice3(
@@ -763,20 +604,12 @@ pub async fn synthesize_cosyvoice3(
         stats.rtf
     };
 
-    let (payload, content_type, ext) = match format {
-        "pcm" => {
-            let mut bytes = Vec::with_capacity(pcm.len() * 2);
-            for s in &pcm {
-                let v = (s.clamp(-1.0, 1.0) * 32_767.0).round() as i16;
-                bytes.extend_from_slice(&v.to_le_bytes());
-            }
-            (bytes, "audio/pcm", "pcm")
-        }
-        _ => {
-            let wav = encode_wav_pcm16_bytes(&pcm, stats.sample_rate)
-                .map_err(|e| CosyVoice3HttpError::Internal(format!("wav encode failed: {e}")))?;
-            (wav, "audio/wav", "wav")
-        }
+    let (payload, content_type, ext) = if format == "pcm" {
+        (f32_pcm_to_s16le(&pcm), "audio/pcm", "pcm")
+    } else {
+        let wav = encode_wav_pcm16_bytes(&pcm, stats.sample_rate)
+            .map_err(|e| CosyVoice3HttpError::Internal(format!("wav encode failed: {e}")))?;
+        (wav, "audio/wav", "wav")
     };
 
     Ok(CosyVoice3HttpOutcome {

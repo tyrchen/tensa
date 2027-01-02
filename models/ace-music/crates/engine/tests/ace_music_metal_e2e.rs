@@ -8,10 +8,19 @@
 #![forbid(unsafe_code)]
 #![allow(clippy::expect_used)]
 
-use std::{io::Write as _, sync::Arc};
+mod common;
 
+use std::sync::Arc;
+
+use common::{
+    bf16_bytes, det_f32, f16_bytes, f32_bytes, max_abs_bf16, max_abs_f16, max_abs_f32,
+    metal_harness::{
+        cpu_add_rmsnorm_offset, cpu_conv_transpose2d_f16_f64, cpu_conv2d_f16_f64, cpu_gdn_scan,
+        cpu_gemm_bf16,
+    },
+    to_bf16, to_f16, write_safetensors,
+};
 use half::{bf16, f16};
-use tempfile::NamedTempFile;
 use tensa_ace_music::{
     core::WeightPrecision,
     metal_runtime::{
@@ -43,165 +52,14 @@ use tensa_ace_music::{
     },
 };
 
-fn det_f32(seed: u64, len: usize, scale: f32) -> Vec<f32> {
-    let mut s = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
-    (0..len)
-        .map(|_| {
-            s = s.wrapping_add(0x9E37_79B9_7F4A_7C15);
-            let mut z = s;
-            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-            z ^= z >> 31;
-            let u = ((z >> 11) as f64) / ((1u64 << 53) as f64);
-            ((u * 2.0 - 1.0) as f32) * scale
-        })
-        .collect()
-}
-
-fn to_bf16(v: &[f32]) -> Vec<bf16> {
-    v.iter().map(|&x| bf16::from_f32(x)).collect()
-}
-
-fn to_f16(v: &[f32]) -> Vec<f16> {
-    v.iter().map(|&x| f16::from_f32(x)).collect()
-}
-
-fn max_abs_bf16(got: &[bf16], expected: &[f64]) -> f64 {
-    got.iter()
-        .zip(expected.iter())
-        .map(|(a, &b)| (f64::from(a.to_f32()) - b).abs())
-        .fold(0.0f64, f64::max)
-}
-
-fn max_abs_f16(got: &[f16], expected: &[f64]) -> f64 {
-    got.iter()
-        .zip(expected.iter())
-        .map(|(a, &b)| (f64::from(a.to_f32()) - b).abs())
-        .fold(0.0f64, f64::max)
-}
-
-fn max_abs_f32(got: &[f32], expected: &[f64]) -> f64 {
-    got.iter()
-        .zip(expected.iter())
-        .map(|(&a, &b)| (f64::from(a) - b).abs())
-        .fold(0.0f64, f64::max)
-}
-
-fn cpu_gemm_bf16(
-    x: &[bf16],
-    w: &[bf16],
-    bias: Option<&[bf16]>,
-    m: usize,
-    k: usize,
-    n: usize,
-) -> Vec<f64> {
-    let mut out = vec![0.0f64; m * n];
-    for r in 0..m {
-        for c in 0..n {
-            let mut acc = bias.map_or(0.0, |b| f64::from(b[c].to_f32()));
-            for p in 0..k {
-                acc += f64::from(x[r * k + p].to_f32()) * f64::from(w[c * k + p].to_f32());
-            }
-            out[r * n + c] = acc;
-        }
-    }
-    out
-}
-
-fn write_safetensors(tensors: &[(&str, &str, &[usize], Vec<u8>)]) -> NamedTempFile {
-    let mut header = serde_json::Map::new();
-    let mut payload = Vec::new();
-    for (name, dtype, shape, bytes) in tensors {
-        let start = payload.len();
-        payload.extend_from_slice(bytes);
-        let end = payload.len();
-        header.insert(
-            (*name).to_owned(),
-            serde_json::json!({
-                "dtype": dtype,
-                "shape": shape,
-                "data_offsets": [start, end],
-            }),
-        );
-    }
-    let hb = serde_json::to_vec(&header).expect("ser");
-    let mut f = NamedTempFile::new().expect("tmp");
-    f.write_all(&(hb.len() as u64).to_le_bytes()).expect("len");
-    f.write_all(&hb).expect("hdr");
-    f.write_all(&payload).expect("payload");
-    f.flush().expect("flush");
-    f
-}
-
-fn cpu_gdn_scan(
-    mixed: &[bf16],
-    b_raw: &[bf16],
-    a_raw: &[bf16],
-    a_log: &[f32],
-    dt_bias: &[f32],
-    init_state: &[f32],
-    p: GdnScanParams,
-) -> (Vec<f64>, Vec<f64>) {
-    let conv_dim = p.num_k_heads * p.head_k_dim * 2 + p.num_v_heads * p.head_v_dim;
-    let q_total = p.num_k_heads * p.head_k_dim;
-    let q_scale = 1.0 / (p.head_k_dim as f64).sqrt();
-    let mut state: Vec<f64> = init_state.iter().map(|&v| f64::from(v)).collect();
-    let mut committed = state.clone();
-    let mut out = vec![0.0f64; p.seq_len * p.num_v_heads * p.head_v_dim];
-
-    for t in 0..p.seq_len {
-        for hv in 0..p.num_v_heads {
-            let hk = hv / (p.num_v_heads / p.num_k_heads);
-            let row = t * conv_dim;
-            let q_s = &mixed[row + hk * p.head_k_dim..row + (hk + 1) * p.head_k_dim];
-            let k_s =
-                &mixed[row + q_total + hk * p.head_k_dim..row + q_total + (hk + 1) * p.head_k_dim];
-            let v_s = &mixed[row + 2 * q_total + hv * p.head_v_dim
-                ..row + 2 * q_total + (hv + 1) * p.head_v_dim];
-
-            let q_sq: f64 = q_s.iter().map(|v| f64::from(v.to_f32()).powi(2)).sum();
-            let k_sq: f64 = k_s.iter().map(|v| f64::from(v.to_f32()).powi(2)).sum();
-            let q_hat: Vec<f64> = q_s
-                .iter()
-                .map(|v| f64::from(v.to_f32()) / (q_sq + 1e-6).sqrt() * q_scale)
-                .collect();
-            let k_hat: Vec<f64> = k_s
-                .iter()
-                .map(|v| f64::from(v.to_f32()) / (k_sq + 1e-6).sqrt())
-                .collect();
-
-            let b = f64::from(b_raw[t * p.num_v_heads + hv].to_f32());
-            let a = f64::from(a_raw[t * p.num_v_heads + hv].to_f32());
-            let beta = 1.0 / (1.0 + (-b).exp());
-            let sp_in = a + f64::from(dt_bias[hv]);
-            let sp = if sp_in > 20.0 {
-                sp_in
-            } else {
-                (1.0 + sp_in.exp()).ln()
-            };
-            let gamma = (-f64::from(a_log[hv]).exp() * sp).exp();
-
-            let s_off = hv * p.head_k_dim * p.head_v_dim;
-            for dv in 0..p.head_v_dim {
-                let mut kv_dot = 0.0f64;
-                for dk in 0..p.head_k_dim {
-                    kv_dot += state[s_off + dk * p.head_v_dim + dv] * k_hat[dk];
-                }
-                let delta = beta * (f64::from(v_s[dv].to_f32()) - gamma * kv_dot);
-                let mut y = 0.0f64;
-                for dk in 0..p.head_k_dim {
-                    let idx = s_off + dk * p.head_v_dim + dv;
-                    state[idx] = gamma * state[idx] + k_hat[dk] * delta;
-                    y += state[idx] * q_hat[dk];
-                }
-                out[(t * p.num_v_heads + hv) * p.head_v_dim + dv] = y;
-            }
-        }
-        if t + 1 == p.commit_len {
-            committed.clone_from(&state);
-        }
-    }
-    (out, committed)
+fn run_linear_bf16(ctx: &MetalContext, x: &[bf16], w: &LinearWeight, m: usize) -> Vec<bf16> {
+    let n = w.out_features();
+    let xb = ctx.buffer_from_slice(x).expect("x");
+    let yb = ctx.alloc_buffer(m * n * 2).expect("y");
+    let batch = ctx.begin_batch().expect("batch");
+    encode_linear(ctx, &batch, xb.as_slice(), w, yb.as_slice(), m).expect("enc");
+    batch.commit_and_wait().expect("wait");
+    yb.read_vec::<bf16>(0, m * n).expect("read")
 }
 
 #[test]
@@ -268,38 +126,13 @@ fn metal_e2e_safetensors_sharded_flex_and_quantized_loaders() {
     let w_f16 = to_f16(&det_f32(4, 32 * 4, 0.3));
 
     let shard1 = write_safetensors(&[
-        (
-            "a.weight",
-            "BF16",
-            &[5, 32],
-            w_a_bf16.iter().flat_map(|v| v.to_le_bytes()).collect(),
-        ),
-        (
-            "a.bias",
-            "BF16",
-            &[5],
-            bias_bf16.iter().flat_map(|v| v.to_le_bytes()).collect(),
-        ),
-        (
-            "f32.vec",
-            "F32",
-            &[5],
-            bias_f32.iter().flat_map(|v| v.to_le_bytes()).collect(),
-        ),
+        ("a.weight", "BF16", &[5, 32], bf16_bytes(&w_a_bf16)),
+        ("a.bias", "BF16", &[5], bf16_bytes(&bias_bf16)),
+        ("f32.vec", "F32", &[5], f32_bytes(&bias_f32)),
     ]);
     let shard2 = write_safetensors(&[
-        (
-            "b.weight",
-            "BF16",
-            &[7, 32],
-            w_b_bf16.iter().flat_map(|v| v.to_le_bytes()).collect(),
-        ),
-        (
-            "conv1x1.weight",
-            "F16",
-            &[32, 4, 1],
-            w_f16.iter().flat_map(|v| v.to_le_bytes()).collect(),
-        ),
+        ("b.weight", "BF16", &[7, 32], bf16_bytes(&w_b_bf16)),
+        ("conv1x1.weight", "F16", &[32, 4, 1], f16_bytes(&w_f16)),
     ]);
 
     let reader = SafetensorsReader::open_sharded(&[
@@ -467,13 +300,7 @@ fn metal_e2e_int8_g32_linear_prime_rows_and_n_parity() {
 
             let b_buf = with_bias.then(|| ctx.buffer_from_slice(&b).expect("b"));
             let w_q8 = quantize_bf16_to_int8_g32(&ctx, &w, n, k, b_buf).expect("q8");
-            let xb = ctx.buffer_from_slice(&x).expect("x");
-            let yb = ctx.alloc_buffer(m * n * 2).expect("y");
-
-            let batch = ctx.begin_batch().expect("batch");
-            encode_linear(&ctx, &batch, xb.as_slice(), &w_q8, yb.as_slice(), m).expect("enc");
-            batch.commit_and_wait().expect("wait");
-            let got = yb.read_vec::<bf16>(0, m * n).expect("read");
+            let got = run_linear_bf16(&ctx, &x, &w_q8, m);
             let err = max_abs_bf16(&got, &expected);
             assert!(
                 err < 6e-2,
@@ -499,13 +326,7 @@ fn metal_e2e_int4_g32_linear_prime_rows_and_n_parity() {
 
         let b_buf = with_bias.then(|| ctx.buffer_from_slice(&b).expect("b"));
         let w_q4 = quantize_bf16_to_int4_g32(&ctx, &w, n, k, b_buf).expect("q4");
-        let xb = ctx.buffer_from_slice(&x).expect("x");
-        let yb = ctx.alloc_buffer(m * n * 2).expect("y");
-
-        let batch = ctx.begin_batch().expect("batch");
-        encode_linear(&ctx, &batch, xb.as_slice(), &w_q4, yb.as_slice(), m).expect("enc");
-        batch.commit_and_wait().expect("wait");
-        let got = yb.read_vec::<bf16>(0, m * n).expect("read");
+        let got = run_linear_bf16(&ctx, &x, &w_q4, m);
         let err = max_abs_bf16(&got, &expected);
         assert!(
             err < 0.3,
@@ -578,21 +399,7 @@ fn metal_e2e_rmsnorm_offset_and_add_rmsnorm_prime_and_vec4_dims() {
         let b = to_bf16(&det_f32(22 + dim as u64, rows * dim, 0.6));
         let w = to_bf16(&det_f32(23 + dim as u64, dim, 0.3));
 
-        let mut exp_res = vec![0.0f64; rows * dim];
-        let mut exp_norm = vec![0.0f64; rows * dim];
-        for r in 0..rows {
-            let mut sum_sq = 0.0f64;
-            for d in 0..dim {
-                let s = f64::from(a[r * dim + d].to_f32()) + f64::from(b[r * dim + d].to_f32());
-                exp_res[r * dim + d] = s;
-                sum_sq += s * s;
-            }
-            let inv = (sum_sq / (dim as f64) + f64::from(eps)).sqrt().recip();
-            for d in 0..dim {
-                exp_norm[r * dim + d] =
-                    exp_res[r * dim + d] * inv * (1.0 + f64::from(w[d].to_f32()));
-            }
-        }
+        let (exp_res, exp_norm) = cpu_add_rmsnorm_offset(&a, &b, &w, rows, dim, eps);
 
         let ab = ctx.buffer_from_slice(&a).expect("a");
         let bb = ctx.buffer_from_slice(&b).expect("b");
@@ -1793,34 +1600,7 @@ fn metal_e2e_decoder_conv2d_direct_k1_and_im2col_paths_parity() {
             0.15,
         ));
         let bias = det_f32(172, p.c_out, 0.1);
-
-        let mut expected = vec![0.0f64; p.time_len * p.freq_bins * p.c_out];
-        for t in 0..p.time_len {
-            for f in 0..p.freq_bins {
-                for co in 0..p.c_out {
-                    let mut acc = if with_bias { f64::from(bias[co]) } else { 0.0 };
-                    for kt in 0..p.k_t {
-                        let it = (t + kt) as isize - p.pad_t as isize;
-                        if it < 0 || it >= p.time_len as isize {
-                            continue;
-                        }
-                        for kf in 0..p.k_f {
-                            let if_i = (f + kf) as isize - p.pad_f as isize;
-                            if if_i < 0 || if_i >= p.freq_bins as isize {
-                                continue;
-                            }
-                            let x_base = ((it as usize) * p.freq_bins + (if_i as usize)) * p.c_in;
-                            let w_base = ((co * p.k_t + kt) * p.k_f + kf) * p.c_in;
-                            for ci in 0..p.c_in {
-                                acc += f64::from(x[x_base + ci].to_f32())
-                                    * f64::from(w[w_base + ci].to_f32());
-                            }
-                        }
-                    }
-                    expected[(t * p.freq_bins + f) * p.c_out + co] = acc;
-                }
-            }
-        }
+        let expected = cpu_conv2d_f16_f64(&x, &w, with_bias.then_some(bias.as_slice()), p);
 
         let xb = ctx.buffer_from_slice(&x).expect("x");
         let wb = ctx.buffer_from_slice(&w).expect("w");
@@ -1890,8 +1670,6 @@ fn metal_e2e_decoder_conv_transpose2d_direct_and_nax_strides_and_shortcut() {
     ];
 
     for (p, with_sc) in cases {
-        let out_t = p.in_t * p.stride_t;
-        let out_f = p.in_f * p.stride_f;
         let x = to_f16(&det_f32(180 + p.c_in as u64, p.in_t * p.in_f * p.c_in, 0.2));
         let w = to_f16(&det_f32(
             181 + p.stride_f as u64,
@@ -1900,48 +1678,13 @@ fn metal_e2e_decoder_conv_transpose2d_direct_and_nax_strides_and_shortcut() {
         ));
         let bias = det_f32(182, p.c_out, 0.08);
         let sc = to_f16(&det_f32(183, p.in_t * p.in_f * p.c_out, 0.2));
-
-        let mut expected = vec![0.0f64; out_t * out_f * p.c_out];
-        for ot in 0..out_t {
-            for of in 0..out_f {
-                for co in 0..p.c_out {
-                    let mut v = f64::from(bias[co]);
-                    if with_sc {
-                        let st = ot / p.stride_t;
-                        let sf = of / p.stride_f;
-                        v += f64::from(sc[(st * p.in_f + sf) * p.c_out + co].to_f32());
-                    }
-                    expected[(ot * out_f + of) * p.c_out + co] = v;
-                }
-            }
-        }
-        for it in 0..p.in_t {
-            for if_i in 0..p.in_f {
-                for kt in 0..p.k_t {
-                    let ot_s = (it * p.stride_t + kt) as isize - p.pad_t as isize;
-                    if ot_s < 0 || ot_s >= out_t as isize {
-                        continue;
-                    }
-                    let ot = ot_s as usize;
-                    for kf in 0..p.k_f {
-                        let of_s = (if_i * p.stride_f + kf) as isize - p.pad_f as isize;
-                        if of_s < 0 || of_s >= out_f as isize {
-                            continue;
-                        }
-                        let of = of_s as usize;
-                        for co in 0..p.c_out {
-                            for ci in 0..p.c_in {
-                                let xv = f64::from(x[(it * p.in_f + if_i) * p.c_in + ci].to_f32());
-                                let wv = f64::from(
-                                    w[(((co * p.k_t + kt) * p.k_f + kf) * p.c_in) + ci].to_f32(),
-                                );
-                                expected[(ot * out_f + of) * p.c_out + co] += xv * wv;
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        let expected = cpu_conv_transpose2d_f16_f64(
+            &x,
+            &w,
+            Some(bias.as_slice()),
+            with_sc.then_some(sc.as_slice()),
+            p,
+        );
 
         let xb = ctx.buffer_from_slice(&x).expect("x");
         let wb = ctx.buffer_from_slice(&w).expect("w");
@@ -2015,231 +1758,145 @@ fn metal_e2e_all_kernel_bounds_alignment_and_error_guards() {
     );
 
     // Alignment and buffer-size rejections.
-    assert!(matches!(
-        encode_add_bf16(
-            &ctx,
-            &batch,
-            unaligned_odd,
-            big.as_slice(),
-            big.as_slice(),
-            8
-        ),
-        Err(MetalError::Shape(_))
+    let assert_shape =
+        |res: Result<(), MetalError>| assert!(matches!(res, Err(MetalError::Shape(_))));
+    let b = big.as_slice();
+    let s = small.as_slice();
+    assert_shape(encode_add_bf16(&ctx, &batch, unaligned_odd, b, b, 8));
+    assert_shape(encode_add_bf16(&ctx, &batch, s, s, s, 64));
+    assert_shape(encode_rmsnorm_offset_bf16(
+        &ctx, &batch, b, b, b, 1, 0, 1e-6,
     ));
-    assert!(matches!(
-        encode_add_bf16(
-            &ctx,
-            &batch,
-            small.as_slice(),
-            small.as_slice(),
-            small.as_slice(),
-            64
-        ),
-        Err(MetalError::Shape(_))
+    assert_shape(encode_rmsnorm_offset_bf16(
+        &ctx, &batch, b, b, b, 1, 8, -1.0,
     ));
-    assert!(matches!(
-        encode_rmsnorm_offset_bf16(
-            &ctx,
-            &batch,
-            big.as_slice(),
-            big.as_slice(),
-            big.as_slice(),
-            1,
-            0,
-            1e-6
-        ),
-        Err(MetalError::Shape(_))
-    ));
-    assert!(matches!(
-        encode_rmsnorm_offset_bf16(
-            &ctx,
-            &batch,
-            big.as_slice(),
-            big.as_slice(),
-            big.as_slice(),
-            1,
-            8,
-            -1.0
-        ),
-        Err(MetalError::Shape(_))
-    ));
-    assert!(matches!(
-        encode_loop_ortho_inject_bf16(
-            &ctx,
-            &batch,
-            big.as_slice(),
-            big.as_slice(),
-            big.as_slice(),
-            big.as_slice(),
-            1,
-            8,
-            Some(0.0),
-        ),
-        Err(MetalError::Shape(_))
+    assert_shape(encode_loop_ortho_inject_bf16(
+        &ctx,
+        &batch,
+        b,
+        b,
+        b,
+        b,
+        1,
+        8,
+        Some(0.0),
     ));
 
     // DiT kernel error guards.
-    assert!(matches!(
-        encode_dit_refiner_add_bf16(
-            &ctx,
-            &batch,
-            big.as_slice(),
-            big.as_slice(),
-            0,
-            2,
-            8,
-            f32::NAN
-        ),
-        Err(MetalError::Shape(_))
+    assert_shape(encode_dit_refiner_add_bf16(
+        &ctx,
+        &batch,
+        b,
+        b,
+        0,
+        2,
+        8,
+        f32::NAN,
     ));
-    assert!(matches!(
-        encode_dit_extract_gdn_audio_q_bf16(
-            &ctx,
-            &batch,
-            big.as_slice(),
-            big.as_slice(),
-            4,
-            16,
-            8,
-            3,
-            2,
-            false,
-        ),
-        Err(MetalError::Shape(_))
+    assert_shape(encode_dit_extract_gdn_audio_q_bf16(
+        &ctx, &batch, b, b, 4, 16, 8, 3, 2, false,
     ));
 
     // GDN / Conv1d / RoPE / KV / SDPA error guards.
-    assert!(matches!(
-        encode_causal_conv1d_silu_bf16(
-            &ctx,
-            &batch,
-            big.as_slice(),
-            big.as_slice(),
-            big.as_slice(),
-            big.as_slice(),
-            CausalConv1dParams {
-                seq_len: 2,
-                channels: 4,
-                kernel_size: 9,
-                has_state: false,
-                update_state: false,
-                reverse: false,
-            },
-        ),
-        Err(MetalError::Shape(_))
+    assert_shape(encode_causal_conv1d_silu_bf16(
+        &ctx,
+        &batch,
+        b,
+        b,
+        b,
+        b,
+        CausalConv1dParams {
+            seq_len: 2,
+            channels: 4,
+            kernel_size: 9,
+            has_state: false,
+            update_state: false,
+            reverse: false,
+        },
     ));
-    assert!(matches!(
-        encode_gdn_recurrent_scan_f32(
-            &ctx,
-            &batch,
-            big.as_slice(),
-            big.as_slice(),
-            big.as_slice(),
-            big.as_slice(),
-            big.as_slice(),
-            big.as_slice(),
-            big.as_slice(),
-            GdnScanParams {
-                seq_len: 2,
-                commit_len: 3, // commit_len > seq_len
-                num_k_heads: 1,
-                num_v_heads: 1,
-                head_k_dim: 32,
-                head_v_dim: 32,
-            },
-        ),
-        Err(MetalError::Shape(_))
+    assert_shape(encode_gdn_recurrent_scan_f32(
+        &ctx,
+        &batch,
+        b,
+        b,
+        b,
+        b,
+        b,
+        b,
+        b,
+        GdnScanParams {
+            seq_len: 2,
+            commit_len: 3, // commit_len > seq_len
+            num_k_heads: 1,
+            num_v_heads: 1,
+            head_k_dim: 32,
+            head_v_dim: 32,
+        },
     ));
-    assert!(matches!(
-        encode_partial_rope_bf16(&ctx, &batch, big.as_slice(), 2, 1, 16, 7, 0, 10_000.0),
-        Err(MetalError::Shape(_))
+    assert_shape(encode_partial_rope_bf16(
+        &ctx, &batch, b, 2, 1, 16, 7, 0, 10_000.0,
     ));
-    assert!(matches!(
-        encode_kv_cache_write_bf16(&ctx, &batch, big.as_slice(), big.as_slice(), 4, 8, 6, 8),
-        Err(MetalError::Shape(_))
-    ));
-    assert!(matches!(
-        encode_sdpa_gqa_gated_bf16(
-            &ctx,
-            &batch,
-            big.as_slice(),
-            big.as_slice(),
-            big.as_slice(),
-            None,
-            big.as_slice(),
-            SdpaParams {
-                l_q: 2,
-                l_k: 2,
-                num_q_heads: 5,
-                num_kv_heads: 2, // 5 not divisible by 2
-                head_dim: 16,
-                scale: 0.25,
-                is_causal: false,
-                q_offset: 0,
-            },
-        ),
-        Err(MetalError::Shape(_))
+    assert_shape(encode_kv_cache_write_bf16(&ctx, &batch, b, b, 4, 8, 6, 8));
+    assert_shape(encode_sdpa_gqa_gated_bf16(
+        &ctx,
+        &batch,
+        b,
+        b,
+        b,
+        None,
+        b,
+        SdpaParams {
+            l_q: 2,
+            l_k: 2,
+            num_q_heads: 5,
+            num_kv_heads: 2, // 5 not divisible by 2
+            head_dim: 16,
+            scale: 0.25,
+            is_causal: false,
+            q_offset: 0,
+        },
     ));
 
     // Decoder kernel error guards.
-    assert!(matches!(
-        encode_conv1d_k1_f32(
-            &ctx,
-            &batch,
-            big.as_slice(),
-            big.as_slice(),
-            None,
-            big.as_slice(),
-            2,
-            0,
-            4
-        ),
-        Err(MetalError::Shape(_))
+    assert_shape(encode_conv1d_k1_f32(&ctx, &batch, b, b, None, b, 2, 0, 4));
+    assert_shape(encode_conv2d_direct_f16(
+        &ctx,
+        &batch,
+        b,
+        b,
+        None,
+        b,
+        Conv2dParams {
+            time_len: 2,
+            freq_bins: 2,
+            c_in: 0,
+            c_out: 4,
+            k_t: 3,
+            k_f: 3,
+            pad_t: 1,
+            pad_f: 1,
+        },
     ));
-    assert!(matches!(
-        encode_conv2d_direct_f16(
-            &ctx,
-            &batch,
-            big.as_slice(),
-            big.as_slice(),
-            None,
-            big.as_slice(),
-            Conv2dParams {
-                time_len: 2,
-                freq_bins: 2,
-                c_in: 0,
-                c_out: 4,
-                k_t: 3,
-                k_f: 3,
-                pad_t: 1,
-                pad_f: 1,
-            },
-        ),
-        Err(MetalError::Shape(_))
-    ));
-    assert!(matches!(
-        encode_conv_transpose2d_phase_f16(
-            &ctx,
-            &batch,
-            big.as_slice(),
-            big.as_slice(),
-            None,
-            None,
-            big.as_slice(),
-            ConvTranspose2dParams {
-                in_t: 2,
-                in_f: 2,
-                c_in: 4,
-                c_out: 4,
-                k_t: 3,
-                k_f: 3,
-                stride_t: 0,
-                stride_f: 2,
-                pad_t: 1,
-                pad_f: 1,
-            },
-        ),
-        Err(MetalError::Shape(_))
+    assert_shape(encode_conv_transpose2d_phase_f16(
+        &ctx,
+        &batch,
+        b,
+        b,
+        None,
+        None,
+        b,
+        ConvTranspose2dParams {
+            in_t: 2,
+            in_f: 2,
+            c_in: 4,
+            c_out: 4,
+            k_t: 3,
+            k_f: 3,
+            stride_t: 0,
+            stride_f: 2,
+            pad_t: 1,
+            pad_f: 1,
+        },
     ));
 
     batch.commit_and_wait().expect("empty commit");

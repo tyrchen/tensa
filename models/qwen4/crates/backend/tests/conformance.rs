@@ -624,15 +624,16 @@ mod metal {
             |xs: &[f32]| -> Vec<u16> { xs.iter().map(|&v| bf16::from_f32(v).to_bits()).collect() };
         let quant_bf16 = |v: f32| bf16::from_f32(v).to_f32();
 
-        // 1. `dflash_capture_slice_f32`
+        // 1. `dflash_capture_slice_bf16`
         {
             let (s, d, num_cap, cap_idx) = (3_u32, 64_u32, 4_u32, 2_u32);
             let src_f32: Vec<f32> = (0..(s * d)).map(|_| quant_bf16(next_f32())).collect();
-            let src_buf = ctx.buffer_from_slice(&to_bf16(&src_f32))?;
+            let src_bits = to_bf16(&src_f32);
+            let src_buf = ctx.buffer_from_slice(&src_bits)?;
             let dst_buf =
-                ctx.alloc_zeroed_buffer((s * num_cap * d * 4) as usize, Placement::Host)?;
+                ctx.alloc_zeroed_buffer((s * num_cap * d * 2) as usize, Placement::Host)?;
             let mut b = ctx.begin_batch()?;
-            pipes.dflash_capture_slice_f32(
+            pipes.dflash_capture_slice_bf16(
                 &mut b,
                 src_buf.view(),
                 dst_buf.view(),
@@ -644,31 +645,29 @@ mod metal {
                 },
             )?;
             b.commit_and_wait()?;
-            let mut got = vec![0.0_f32; (s * num_cap * d) as usize];
+            let mut got = vec![0_u16; (s * num_cap * d) as usize];
             dst_buf.read_into(&mut got)?;
             for si in 0..s as usize {
                 for di in 0..d as usize {
                     let off = (si * (num_cap as usize) + (cap_idx as usize)) * (d as usize) + di;
-                    assert_eq!(got[off], src_f32[si * (d as usize) + di]);
+                    assert_eq!(got[off], src_bits[si * (d as usize) + di]);
                 }
             }
         }
 
-        // 2. `dflash_rms_norm`
+        // 2. `dflash_rms_norm_bf16` (backed by `tensa-ops` `SharedDenseBf16Ops::rmsnorm_bf16`)
         {
             let (m, dim, eps) = (4_u32, 128_u32, 1e-6_f32);
-            let x: Vec<f32> = (0..(m * dim)).map(|_| next_f32()).collect();
+            let x: Vec<f32> = (0..(m * dim)).map(|_| quant_bf16(next_f32())).collect();
             let w: Vec<f32> = (0..dim).map(|_| quant_bf16(0.8 + next_f32())).collect();
-            let xb = ctx.buffer_from_slice(&x)?;
+            let xb = ctx.buffer_from_slice(&to_bf16(&x))?;
             let wb = ctx.buffer_from_slice(&to_bf16(&w))?;
-            let y_f32 = ctx.alloc_zeroed_buffer((m * dim * 4) as usize, Placement::Host)?;
             let y_bf16 = ctx.alloc_zeroed_buffer((m * dim * 2) as usize, Placement::Host)?;
             let mut b = ctx.begin_batch()?;
-            pipes.dflash_rms_norm(
+            pipes.dflash_rms_norm_bf16(
                 &mut b,
                 xb.view(),
                 wb.view(),
-                y_f32.view(),
                 y_bf16.view(),
                 DFlashNormParams {
                     m,
@@ -678,29 +677,32 @@ mod metal {
                 },
             )?;
             b.commit_and_wait()?;
-            let mut got = vec![0.0_f32; (m * dim) as usize];
-            y_f32.read_into(&mut got)?;
+            let mut got = vec![0_u16; (m * dim) as usize];
+            y_bf16.read_into(&mut got)?;
             for row in 0..m as usize {
                 let slice = &x[row * (dim as usize)..(row + 1) * (dim as usize)];
                 let ss: f32 = slice.iter().map(|v| v * v).sum();
                 let inv = 1.0 / (ss / (dim as f32) + eps).sqrt();
                 for c in 0..dim as usize {
                     let exp = slice[c] * inv * w[c];
+                    let gv = bf16::from_bits(got[row * (dim as usize) + c]).to_f32();
                     assert!(
-                        (got[row * (dim as usize) + c] - exp).abs() < 1e-5,
-                        "rms_norm mismatch at ({row},{c})"
+                        (gv - exp).abs() < 1e-2,
+                        "rms_norm_bf16 mismatch at ({row},{c}): got={gv} ref={exp}"
                     );
                 }
             }
         }
 
-        // 3. `dflash_conv_prepare` & `dflash_conv_res_norm`
+        // 3. `dflash_conv_prepare_bf16` & `dflash_conv_res_norm_bf16`
         {
             let (hidden, length, ks, gs, eps) = (128_u32, 4_u32, 3_u32, 32_u32, 1e-6_f32);
             let groups = hidden / gs;
-            let x: Vec<f32> = (0..(length * hidden)).map(|_| next_f32()).collect();
+            let x: Vec<f32> = (0..(length * hidden))
+                .map(|_| quant_bf16(next_f32()))
+                .collect();
             let dyn_w: Vec<f32> = (0..(length * 2 * ks * groups))
-                .map(|_| next_f32())
+                .map(|_| quant_bf16(next_f32()))
                 .collect();
             let base_k: Vec<f32> = (0..(2 * ks * hidden))
                 .map(|_| quant_bf16(next_f32()))
@@ -708,25 +710,21 @@ mod metal {
             let h_init: Vec<f32> = (0..(length * hidden)).map(|_| next_f32()).collect();
             let norm_w: Vec<f32> = (0..hidden).map(|_| quant_bf16(1.0 + next_f32())).collect();
 
-            let xb = ctx.buffer_from_slice(&x)?;
-            let db = ctx.buffer_from_slice(&dyn_w)?;
+            let xb = ctx.buffer_from_slice(&to_bf16(&x))?;
+            let db = ctx.buffer_from_slice(&to_bf16(&dyn_w))?;
             let kb = ctx.buffer_from_slice(&to_bf16(&base_k))?;
-            let prep_f32 =
-                ctx.alloc_zeroed_buffer((length * hidden * 4) as usize, Placement::Host)?;
             let prep_bf16 =
                 ctx.alloc_zeroed_buffer((length * hidden * 2) as usize, Placement::Host)?;
             let h_buf = ctx.buffer_from_slice(&h_init)?;
             let nwb = ctx.buffer_from_slice(&to_bf16(&norm_w))?;
-            let nf32 = ctx.alloc_zeroed_buffer((length * hidden * 4) as usize, Placement::Host)?;
             let nbf16 = ctx.alloc_zeroed_buffer((length * hidden * 2) as usize, Placement::Host)?;
 
             let mut b = ctx.begin_batch()?;
-            pipes.dflash_conv_prepare(
+            pipes.dflash_conv_prepare_bf16(
                 &mut b,
                 xb.view(),
                 db.view(),
                 kb.view(),
-                prep_f32.view(),
                 prep_bf16.view(),
                 DFlashConvParams {
                     hidden,
@@ -740,14 +738,13 @@ mod metal {
                 },
             )?;
             b.barrier()?;
-            pipes.dflash_conv_res_norm(
+            pipes.dflash_conv_res_norm_bf16(
                 &mut b,
-                prep_f32.view(),
+                prep_bf16.view(),
                 db.view(),
                 kb.view(),
                 h_buf.view(),
                 nwb.view(),
-                nf32.view(),
                 nbf16.view(),
                 DFlashConvParams {
                     hidden,
@@ -762,8 +759,8 @@ mod metal {
             )?;
             b.commit_and_wait()?;
 
-            let mut got_prep = vec![0.0_f32; (length * hidden) as usize];
-            prep_f32.read_into(&mut got_prep)?;
+            let mut got_prep = vec![0_u16; (length * hidden) as usize];
+            prep_bf16.read_into(&mut got_prep)?;
             let mut ref_prep = vec![0.0_f32; (length * hidden) as usize];
             for t in 0..length as usize {
                 for c in 0..hidden as usize {
@@ -776,12 +773,14 @@ mod metal {
                             acc += (bk + dw) * x[(t - o) * (hidden as usize) + c];
                         }
                     }
-                    ref_prep[t * (hidden as usize) + c] = acc;
-                    assert!((got_prep[t * (hidden as usize) + c] - acc).abs() < 1e-5);
+                    let q_acc = quant_bf16(acc);
+                    ref_prep[t * (hidden as usize) + c] = q_acc;
+                    let gv = bf16::from_bits(got_prep[t * (hidden as usize) + c]).to_f32();
+                    assert!((gv - q_acc).abs() < 1e-2);
                 }
             }
-            let mut got_norm = vec![0.0_f32; (length * hidden) as usize];
-            nf32.read_into(&mut got_norm)?;
+            let mut got_norm = vec![0_u16; (length * hidden) as usize];
+            nbf16.read_into(&mut got_norm)?;
             for t in 1..length as usize {
                 let mut h_row = vec![0.0_f32; hidden as usize];
                 let mut ss = 0.0_f32;
@@ -803,15 +802,16 @@ mod metal {
                 let inv = 1.0 / (ss / (hidden as f32) + eps).sqrt();
                 for c in 0..hidden as usize {
                     let exp = h_row[c] * inv * norm_w[c];
+                    let gv = bf16::from_bits(got_norm[(t - 1) * (hidden as usize) + c]).to_f32();
                     assert!(
-                        (got_norm[(t - 1) * (hidden as usize) + c] - exp).abs() < 1e-4,
-                        "conv_res_norm mismatch at ({t},{c})"
+                        (gv - exp).abs() < 2e-2,
+                        "conv_res_norm_bf16 mismatch at ({t},{c}): got={gv} ref={exp}"
                     );
                 }
             }
         }
 
-        // 4. `dflash_ctx_kv_write` + `dflash_attn_gqa`
+        // 4. `dflash_ctx_kv_write_bf16` + `dflash_attn_gqa_bf16`
         {
             let (nq, nk, hd, ring_cap, window, total_ctx, block_len) =
                 (4_u32, 2_u32, 64_u32, 16_u32, 8_u32, 10_u32, 4_u32);
@@ -819,39 +819,37 @@ mod metal {
             let kv_dim = (nk * hd) as usize;
             let q_dim = (nq * hd) as usize;
             let ck: Vec<f32> = (0..(total_ctx as usize) * kv_dim)
-                .map(|_| next_f32())
+                .map(|_| quant_bf16(next_f32()))
                 .collect();
             let cv: Vec<f32> = (0..(total_ctx as usize) * kv_dim)
-                .map(|_| next_f32())
+                .map(|_| quant_bf16(next_f32()))
                 .collect();
             let q_in: Vec<f32> = (0..(block_len as usize) * q_dim)
-                .map(|_| next_f32())
+                .map(|_| quant_bf16(next_f32()))
                 .collect();
             let pk_in: Vec<f32> = (0..(block_len as usize) * kv_dim)
-                .map(|_| next_f32())
+                .map(|_| quant_bf16(next_f32()))
                 .collect();
             let pv_in: Vec<f32> = (0..(block_len as usize) * kv_dim)
-                .map(|_| next_f32())
+                .map(|_| quant_bf16(next_f32()))
                 .collect();
             let q_norm: Vec<f32> = (0..hd).map(|_| quant_bf16(0.9 + next_f32())).collect();
             let k_norm: Vec<f32> = (0..hd).map(|_| quant_bf16(0.9 + next_f32())).collect();
 
             let kv_ring =
-                ctx.alloc_zeroed_buffer(2 * (ring_cap as usize) * kv_dim * 4, Placement::Host)?;
-            let ck_b = ctx.buffer_from_slice(&ck)?;
-            let cv_b = ctx.buffer_from_slice(&cv)?;
-            let q_b = ctx.buffer_from_slice(&q_in)?;
-            let pk_b = ctx.buffer_from_slice(&pk_in)?;
-            let pv_b = ctx.buffer_from_slice(&pv_in)?;
+                ctx.alloc_zeroed_buffer(2 * (ring_cap as usize) * kv_dim * 2, Placement::Host)?;
+            let ck_b = ctx.buffer_from_slice(&to_bf16(&ck))?;
+            let cv_b = ctx.buffer_from_slice(&to_bf16(&cv))?;
+            let q_b = ctx.buffer_from_slice(&to_bf16(&q_in))?;
+            let pk_b = ctx.buffer_from_slice(&to_bf16(&pk_in))?;
+            let pv_b = ctx.buffer_from_slice(&to_bf16(&pv_in))?;
             let qn_b = ctx.buffer_from_slice(&to_bf16(&q_norm))?;
             let kn_b = ctx.buffer_from_slice(&to_bf16(&k_norm))?;
-            let out_f32 =
-                ctx.alloc_zeroed_buffer((block_len as usize) * q_dim * 4, Placement::Host)?;
             let out_bf16 =
                 ctx.alloc_zeroed_buffer((block_len as usize) * q_dim * 2, Placement::Host)?;
 
             let mut b = ctx.begin_batch()?;
-            pipes.dflash_ctx_kv_write(
+            pipes.dflash_ctx_kv_write_bf16(
                 &mut b,
                 ck_b.view(),
                 cv_b.view(),
@@ -869,13 +867,12 @@ mod metal {
                 },
             )?;
             b.barrier()?;
-            pipes.dflash_attn_gqa(
+            pipes.dflash_attn_gqa_bf16(
                 &mut b,
                 q_b.view(),
                 kv_ring.view(),
                 pk_b.view(),
                 pv_b.view(),
-                out_f32.view(),
                 out_bf16.view(),
                 qn_b.view(),
                 kn_b.view(),
@@ -913,8 +910,8 @@ mod metal {
                 out
             };
 
-            let mut got_attn = vec![0.0_f32; (block_len as usize) * q_dim];
-            out_f32.read_into(&mut got_attn)?;
+            let mut got_attn = vec![0_u16; (block_len as usize) * q_dim];
+            out_bf16.read_into(&mut got_attn)?;
             let scale = 1.0 / (hd as f32).sqrt();
             for bi in 0..block_len as usize {
                 for h in 0..nq as usize {
@@ -971,69 +968,67 @@ mod metal {
                             .map(|(&w, v)| w * v[d_i])
                             .sum::<f32>()
                             / denom;
-                        let g_v = got_attn[bi * q_dim + h * (hd as usize) + d_i];
+                        let g_v = bf16::from_bits(got_attn[bi * q_dim + h * (hd as usize) + d_i])
+                            .to_f32();
                         assert!(
-                            (g_v - ref_v).abs() < 1e-4,
-                            "attn_gqa mismatch at b={bi} h={h} d={d_i}: got={g_v} ref={ref_v}"
+                            (g_v - ref_v).abs() < 2e-2,
+                            "attn_gqa_bf16 mismatch at b={bi} h={h} d={d_i}: got={g_v} ref={ref_v}"
                         );
                     }
                 }
             }
         }
 
-        // 5. `dflash_bf16_gemm` + `dflash_swiglu_elem`
+        // 5. `dflash_bf16_gemm` + `dflash_swiglu_elem_bf16` (backed by `tensa-ops`
+        //    `SharedDenseBf16Ops`)
         {
             let (m, n, k) = (5_u32, 37_u32, 64_u32);
-            let x: Vec<f32> = (0..(m * k)).map(|_| next_f32()).collect();
+            let x: Vec<f32> = (0..(m * k)).map(|_| quant_bf16(next_f32())).collect();
             let w: Vec<f32> = (0..(n * k)).map(|_| quant_bf16(next_f32())).collect();
-            let xb = ctx.buffer_from_slice(&x)?;
+            let xb = ctx.buffer_from_slice(&to_bf16(&x))?;
             let wb = ctx.buffer_from_slice(&to_bf16(&w))?;
-            let yf = ctx.alloc_zeroed_buffer((m * n * 4) as usize, Placement::Host)?;
             let yb = ctx.alloc_zeroed_buffer((m * n * 2) as usize, Placement::Host)?;
-            let swf = ctx.alloc_zeroed_buffer((m * n * 4) as usize, Placement::Host)?;
             let swb = ctx.alloc_zeroed_buffer((m * n * 2) as usize, Placement::Host)?;
             let mut b = ctx.begin_batch()?;
             pipes.dflash_bf16_gemm(
                 &mut b,
                 xb.view(),
                 wb.view(),
-                yf.view(),
+                yb.view(),
                 yb.view(),
                 DFlashGemmParams {
                     m,
                     n,
                     k,
-                    x_is_bf16: 0,
-                    out_is_bf16: 1,
+                    x_is_bf16: 1,
+                    out_is_bf16: 2,
                     pad0: 0,
                 },
             )?;
             b.barrier()?;
-            pipes.dflash_swiglu_elem(
-                &mut b,
-                yf.view(),
-                yf.view(),
-                swf.view(),
-                swb.view(),
-                m * n,
-            )?;
+            pipes.dflash_swiglu_elem_bf16(&mut b, yb.view(), yb.view(), swb.view(), m * n)?;
             b.commit_and_wait()?;
-            let mut got_y = vec![0.0_f32; (m * n) as usize];
-            let mut got_sw = vec![0.0_f32; (m * n) as usize];
-            yf.read_into(&mut got_y)?;
-            swf.read_into(&mut got_sw)?;
+            let mut got_y = vec![0_u16; (m * n) as usize];
+            let mut got_sw = vec![0_u16; (m * n) as usize];
+            yb.read_into(&mut got_y)?;
+            swb.read_into(&mut got_sw)?;
             for mi in 0..m as usize {
                 for ni in 0..n as usize {
                     let mut ref_y = 0.0_f32;
                     for ki in 0..k as usize {
                         ref_y += x[mi * (k as usize) + ki] * w[ni * (k as usize) + ki];
                     }
-                    let gy = got_y[mi * (n as usize) + ni];
-                    assert!((gy - ref_y).abs() < 1e-4, "gemm mismatch ({mi},{ni})");
-                    let ref_sw = (ref_y / (1.0 + (-ref_y).exp())) * ref_y;
+                    let gy = bf16::from_bits(got_y[mi * (n as usize) + ni]).to_f32();
                     assert!(
-                        (got_sw[mi * (n as usize) + ni] - ref_sw).abs() < 1e-4,
-                        "swiglu mismatch ({mi},{ni})"
+                        (gy - ref_y).abs() < 2e-2,
+                        "gemm mismatch ({mi},{ni}): got={gy} ref={ref_y}"
+                    );
+                    let qy = quant_bf16(ref_y);
+                    let ref_sw = (qy / (1.0 + (-qy).exp())) * qy;
+                    let gsw = bf16::from_bits(got_sw[mi * (n as usize) + ni]).to_f32();
+                    assert!(
+                        (gsw - ref_sw).abs() < 2e-2,
+                        "swiglu_bf16 mismatch ({mi},{ni}): got={gsw} ref={ref_sw}"
                     );
                 }
             }
@@ -1140,347 +1135,6 @@ mod metal {
                         "subset topk val mismatch row={d_row} k={ki}"
                     );
                 }
-            }
-        }
-
-        // 7. Zero-conversion native BF16 pipeline (`clade:DES-474` Phase 1) vs FP32 reference!
-        {
-            let (m, dim, ks, gs, nq, nk, hd, ring_cap, window, total_ctx) = (
-                4_u32, 128_u32, 2_u32, 32_u32, 4_u32, 2_u32, 64_u32, 16_u32, 8_u32, 10_u32,
-            );
-            let groups = dim / gs;
-            let (eps, theta) = (1e-6_f32, 10_000.0_f32);
-            let x_f32: Vec<f32> = (0..(m * dim)).map(|_| quant_bf16(next_f32())).collect();
-            let w_f32: Vec<f32> = (0..dim).map(|_| quant_bf16(0.9 + next_f32())).collect();
-            let dyn_f32: Vec<f32> = (0..(m * 2 * ks * groups))
-                .map(|_| quant_bf16(next_f32()))
-                .collect();
-            let base_f32: Vec<f32> = (0..(2 * ks * dim))
-                .map(|_| quant_bf16(next_f32()))
-                .collect();
-            let h_init: Vec<f32> = (0..(m * dim)).map(|_| next_f32()).collect();
-
-            // 7a. capture_slice_bf16
-            let cap_dst_bf16 =
-                ctx.alloc_zeroed_buffer((m * 3 * dim * 2) as usize, Placement::Host)?;
-            let x_bf16_b = ctx.buffer_from_slice(&to_bf16(&x_f32))?;
-            let w_bf16_b = ctx.buffer_from_slice(&to_bf16(&w_f32))?;
-            let dyn_bf16_b = ctx.buffer_from_slice(&to_bf16(&dyn_f32))?;
-            let base_bf16_b = ctx.buffer_from_slice(&to_bf16(&base_f32))?;
-
-            let norm_out_bf16 = ctx.alloc_zeroed_buffer((m * dim * 2) as usize, Placement::Host)?;
-            let prep_out_bf16 = ctx.alloc_zeroed_buffer((m * dim * 2) as usize, Placement::Host)?;
-            let sw_out_bf16 = ctx.alloc_zeroed_buffer((m * dim * 2) as usize, Placement::Host)?;
-            let h_f32_ref = ctx.buffer_from_slice(&h_init)?;
-            let h_f32_bf16 = ctx.buffer_from_slice(&h_init)?;
-            let crn_ref_f32 = ctx.alloc_zeroed_buffer((m * dim * 4) as usize, Placement::Host)?;
-            let crn_ref_bf16 = ctx.alloc_zeroed_buffer((m * dim * 2) as usize, Placement::Host)?;
-            let crn_got_bf16 = ctx.alloc_zeroed_buffer((m * dim * 2) as usize, Placement::Host)?;
-
-            let x_f32_b = ctx.buffer_from_slice(&x_f32)?;
-            let dyn_f32_b = ctx.buffer_from_slice(&dyn_f32)?;
-            let norm_ref_f32 = ctx.alloc_zeroed_buffer((m * dim * 4) as usize, Placement::Host)?;
-            let norm_ref_bf16 = ctx.alloc_zeroed_buffer((m * dim * 2) as usize, Placement::Host)?;
-            let prep_ref_f32 = ctx.alloc_zeroed_buffer((m * dim * 4) as usize, Placement::Host)?;
-            let prep_ref_bf16 = ctx.alloc_zeroed_buffer((m * dim * 2) as usize, Placement::Host)?;
-            let sw_ref_f32 = ctx.alloc_zeroed_buffer((m * dim * 4) as usize, Placement::Host)?;
-            let sw_ref_bf16 = ctx.alloc_zeroed_buffer((m * dim * 2) as usize, Placement::Host)?;
-
-            let mut b = ctx.begin_batch()?;
-            pipes.dflash_capture_slice_bf16(
-                &mut b,
-                x_bf16_b.view(),
-                cap_dst_bf16.view(),
-                DFlashCaptureParams {
-                    s: m,
-                    d: dim,
-                    num_captures: 3,
-                    cap_idx: 1,
-                },
-            )?;
-            pipes.dflash_rms_norm(
-                &mut b,
-                x_f32_b.view(),
-                w_bf16_b.view(),
-                norm_ref_f32.view(),
-                norm_ref_bf16.view(),
-                DFlashNormParams {
-                    m,
-                    dim,
-                    out_bf16: 1,
-                    eps,
-                },
-            )?;
-            pipes.dflash_rms_norm_bf16(
-                &mut b,
-                x_bf16_b.view(),
-                w_bf16_b.view(),
-                norm_out_bf16.view(),
-                DFlashNormParams {
-                    m,
-                    dim,
-                    out_bf16: 1,
-                    eps,
-                },
-            )?;
-            pipes.dflash_conv_prepare(
-                &mut b,
-                x_f32_b.view(),
-                dyn_f32_b.view(),
-                base_bf16_b.view(),
-                prep_ref_f32.view(),
-                prep_ref_bf16.view(),
-                DFlashConvParams {
-                    hidden: dim,
-                    length: m,
-                    ks,
-                    group_size: gs,
-                    set: 0,
-                    skip_first: 0,
-                    write_bf16: 1,
-                    eps,
-                },
-            )?;
-            pipes.dflash_conv_prepare_bf16(
-                &mut b,
-                x_bf16_b.view(),
-                dyn_bf16_b.view(),
-                base_bf16_b.view(),
-                prep_out_bf16.view(),
-                DFlashConvParams {
-                    hidden: dim,
-                    length: m,
-                    ks,
-                    group_size: gs,
-                    set: 0,
-                    skip_first: 0,
-                    write_bf16: 1,
-                    eps,
-                },
-            )?;
-            pipes.dflash_conv_res_norm(
-                &mut b,
-                x_f32_b.view(),
-                dyn_f32_b.view(),
-                base_bf16_b.view(),
-                h_f32_ref.view(),
-                w_bf16_b.view(),
-                crn_ref_f32.view(),
-                crn_ref_bf16.view(),
-                DFlashConvParams {
-                    hidden: dim,
-                    length: m,
-                    ks,
-                    group_size: gs,
-                    set: 1,
-                    skip_first: 1,
-                    write_bf16: 1,
-                    eps,
-                },
-            )?;
-            pipes.dflash_conv_res_norm_bf16(
-                &mut b,
-                x_bf16_b.view(),
-                dyn_bf16_b.view(),
-                base_bf16_b.view(),
-                h_f32_bf16.view(),
-                w_bf16_b.view(),
-                crn_got_bf16.view(),
-                DFlashConvParams {
-                    hidden: dim,
-                    length: m,
-                    ks,
-                    group_size: gs,
-                    set: 1,
-                    skip_first: 1,
-                    write_bf16: 1,
-                    eps,
-                },
-            )?;
-            pipes.dflash_swiglu_elem(
-                &mut b,
-                x_f32_b.view(),
-                x_f32_b.view(),
-                sw_ref_f32.view(),
-                sw_ref_bf16.view(),
-                m * dim,
-            )?;
-            pipes.dflash_swiglu_elem_bf16(
-                &mut b,
-                x_bf16_b.view(),
-                x_bf16_b.view(),
-                sw_out_bf16.view(),
-                m * dim,
-            )?;
-            b.commit_and_wait()?;
-
-            let mut cap_got = vec![0_u16; (m * 3 * dim) as usize];
-            cap_dst_bf16.read_into(&mut cap_got)?;
-            let x_bits = to_bf16(&x_f32);
-            for si in 0..m as usize {
-                for di in 0..dim as usize {
-                    assert_eq!(
-                        cap_got[(si * 3 + 1) * (dim as usize) + di],
-                        x_bits[si * (dim as usize) + di]
-                    );
-                }
-            }
-            for (name, ref_b, got_b, len) in [
-                (
-                    "rms_norm_bf16",
-                    &norm_ref_bf16,
-                    &norm_out_bf16,
-                    (m * dim) as usize,
-                ),
-                (
-                    "conv_prepare_bf16",
-                    &prep_ref_bf16,
-                    &prep_out_bf16,
-                    (m * dim) as usize,
-                ),
-                (
-                    "conv_res_norm_bf16",
-                    &crn_ref_bf16,
-                    &crn_got_bf16,
-                    ((m - 1) * dim) as usize,
-                ),
-                (
-                    "swiglu_elem_bf16",
-                    &sw_ref_bf16,
-                    &sw_out_bf16,
-                    (m * dim) as usize,
-                ),
-            ] {
-                let mut rv = vec![0_u16; len];
-                let mut gv = vec![0_u16; len];
-                ref_b.read_into(&mut rv)?;
-                got_b.read_into(&mut gv)?;
-                assert_eq!(
-                    gv, rv,
-                    "{name} must be BIT-EXACT vs FP32 kernel on BF16 inputs"
-                );
-            }
-
-            // 7b. ctx_kv_write_bf16 + attn_gqa_bf16 vs FP32 ring attention
-            let kv_dim = (nk * hd) as usize;
-            let q_dim = (nq * hd) as usize;
-            let ck: Vec<f32> = (0..(total_ctx as usize) * kv_dim)
-                .map(|_| quant_bf16(next_f32()))
-                .collect();
-            let cv: Vec<f32> = (0..(total_ctx as usize) * kv_dim)
-                .map(|_| quant_bf16(next_f32()))
-                .collect();
-            let q_in: Vec<f32> = (0..(m as usize) * q_dim)
-                .map(|_| quant_bf16(next_f32()))
-                .collect();
-            let pk_in: Vec<f32> = (0..(m as usize) * kv_dim)
-                .map(|_| quant_bf16(next_f32()))
-                .collect();
-            let pv_in: Vec<f32> = (0..(m as usize) * kv_dim)
-                .map(|_| quant_bf16(next_f32()))
-                .collect();
-            let qn: Vec<f32> = (0..hd).map(|_| quant_bf16(0.9 + next_f32())).collect();
-            let kn: Vec<f32> = (0..hd).map(|_| quant_bf16(0.9 + next_f32())).collect();
-
-            let kv_ring_f32 =
-                ctx.alloc_zeroed_buffer(2 * (ring_cap as usize) * kv_dim * 4, Placement::Device)?;
-            let kv_ring_bf16 =
-                ctx.alloc_zeroed_buffer(2 * (ring_cap as usize) * kv_dim * 2, Placement::Device)?;
-            let ck_f = ctx.buffer_from_slice(&ck)?;
-            let cv_f = ctx.buffer_from_slice(&cv)?;
-            let q_f = ctx.buffer_from_slice(&q_in)?;
-            let pk_f = ctx.buffer_from_slice(&pk_in)?;
-            let pv_f = ctx.buffer_from_slice(&pv_in)?;
-            let ck_b = ctx.buffer_from_slice(&to_bf16(&ck))?;
-            let cv_b = ctx.buffer_from_slice(&to_bf16(&cv))?;
-            let q_b = ctx.buffer_from_slice(&to_bf16(&q_in))?;
-            let pk_b = ctx.buffer_from_slice(&to_bf16(&pk_in))?;
-            let pv_b = ctx.buffer_from_slice(&to_bf16(&pv_in))?;
-            let qn_b = ctx.buffer_from_slice(&to_bf16(&qn))?;
-            let kn_b = ctx.buffer_from_slice(&to_bf16(&kn))?;
-            let out_ref_f32 = ctx.alloc_zeroed_buffer((m as usize) * q_dim * 4, Placement::Host)?;
-            let out_ref_bf16 =
-                ctx.alloc_zeroed_buffer((m as usize) * q_dim * 2, Placement::Host)?;
-            let out_got_bf16 =
-                ctx.alloc_zeroed_buffer((m as usize) * q_dim * 2, Placement::Host)?;
-
-            let rope_p = DFlashRopeParams {
-                count: total_ctx,
-                nq,
-                nk,
-                hd,
-                ring_cap,
-                pos_base: 0,
-                eps,
-                theta,
-            };
-            let attn_p = DFlashAttnParams {
-                block_len: m,
-                nq,
-                nk,
-                hd,
-                ring_cap,
-                window,
-                total_ctx,
-                causal: 1,
-                out_bf16: 1,
-                eps,
-                theta,
-                pad0: 0,
-            };
-            let mut b2 = ctx.begin_batch()?;
-            pipes.dflash_ctx_kv_write(
-                &mut b2,
-                ck_f.view(),
-                cv_f.view(),
-                kn_b.view(),
-                kv_ring_f32.view(),
-                rope_p,
-            )?;
-            pipes.dflash_ctx_kv_write_bf16(
-                &mut b2,
-                ck_b.view(),
-                cv_b.view(),
-                kn_b.view(),
-                kv_ring_bf16.view(),
-                rope_p,
-            )?;
-            b2.barrier()?;
-            pipes.dflash_attn_gqa(
-                &mut b2,
-                q_f.view(),
-                kv_ring_f32.view(),
-                pk_f.view(),
-                pv_f.view(),
-                out_ref_f32.view(),
-                out_ref_bf16.view(),
-                qn_b.view(),
-                kn_b.view(),
-                attn_p,
-            )?;
-            pipes.dflash_attn_gqa_bf16(
-                &mut b2,
-                q_b.view(),
-                kv_ring_bf16.view(),
-                pk_b.view(),
-                pv_b.view(),
-                out_got_bf16.view(),
-                qn_b.view(),
-                kn_b.view(),
-                attn_p,
-            )?;
-            b2.commit_and_wait()?;
-
-            let mut ref_a = vec![0.0_f32; (m as usize) * q_dim];
-            let mut got_a = vec![0_u16; (m as usize) * q_dim];
-            out_ref_f32.read_into(&mut ref_a)?;
-            out_got_bf16.read_into(&mut got_a)?;
-            for (i, (&rv, &gb)) in ref_a.iter().zip(&got_a).enumerate() {
-                let gv = bf16::from_bits(gb).to_f32();
-                assert!(
-                    (gv - rv).abs() < 2e-2,
-                    "attn_gqa_bf16 mismatch at {i}: got={gv} ref={rv}"
-                );
             }
         }
 

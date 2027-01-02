@@ -10,8 +10,8 @@
 //!   `InProcessConditioner`, `apply_cfg`, `try_build_2d_patch_positions`).
 //! - [`tensa_model_kit::ModelWeightLoader::open_auto`] (SafeTensors BF16/F16/F32, 2D Block-FP8
 //!   `128x128`, MLX affine Q4/Q8, and native packed GGUF).
-//! - [`tensa_qwen3::CausalQwen3`] wrapped as [`Qwen3TextConditioner`] for in-process prompt
-//!   conditioning.
+//! - [`tensa_model_kit::BlueprintDecoderModel`] wrapped as [`Qwen3TextConditioner`] for in-process
+//!   prompt conditioning.
 #![forbid(unsafe_code)]
 
 pub mod conditioner;

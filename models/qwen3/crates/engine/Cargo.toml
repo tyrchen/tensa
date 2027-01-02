@@ -14,7 +14,7 @@ categories = ["science", "algorithms"]
 
 [features]
 default = []
-cuda = ["dep:tensa-cuda", "tensa-ops/cuda"]
+cuda = ["dep:tensa-cuda", "tensa-model-kit/cuda", "tensa-ops/cuda"]
 
 [dependencies]
 half.workspace = true
@@ -23,7 +23,8 @@ serde.workspace = true
 serde_json.workspace = true
 tensa-core.workspace = true
 tensa-cuda = { workspace = true, optional = true }
-tensa-ops = { workspace = true, default-features = false, features = ["infer-f16"] }
+tensa-model-kit.workspace = true
+tensa-ops = { workspace = true, default-features = false, features = ["infer-bf16", "infer-f16"] }
 thiserror.workspace = true
 
 [target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]

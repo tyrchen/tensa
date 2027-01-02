@@ -14,6 +14,8 @@
     clippy::disallowed_types
 )]
 
+mod common;
+
 use std::{
     collections::{HashMap, HashSet},
     error::Error as StdError,
@@ -23,6 +25,7 @@ use std::{
     thread,
 };
 
+use common::{assert_validation_field, load_yaml_config, profile_settings_of, valid_server_config};
 use secrecy::SecretString;
 use serde_json::json;
 use tensa_qwen4::core::{
@@ -33,27 +36,6 @@ use tensa_qwen4::core::{
     ResponseConstraint, RuntimeProfile, SamplingParams, ServerConfig, StateId, ToolCall,
     ToolDefinition, VirtualModelAlias, VisionLoadPolicy, VocabFilter, default_aliases,
 };
-
-fn valid_server_config() -> ServerConfig {
-    let mut cfg = ServerConfig::default();
-    cfg.model_dir = PathBuf::from("/models/qwen4-35b-a3b");
-    cfg
-}
-
-fn assert_validation_field<T: std::fmt::Debug>(
-    res: tensa_qwen4::core::Result<T>,
-    expected_field: &str,
-) {
-    match res {
-        Err(CoreError::Validation { field, .. }) => {
-            assert_eq!(
-                field, expected_field,
-                "unexpected validation field: got `{field}`, expected `{expected_field}`"
-            );
-        }
-        other => panic!("expected CoreError::Validation for `{expected_field}`, got {other:?}"),
-    }
-}
 
 #[test]
 fn test_adv_state_id_unicode_confusables_control_chars_and_bidi_rejection() {
@@ -192,29 +174,21 @@ fn test_adv_sampling_params_signaling_and_quiet_nan_neg_inf_all_float_fields() {
     ];
 
     for bad in weird_floats {
-        let mut p = SamplingParams::default();
-        p.temperature = bad;
-        assert_validation_field(p.validate(), "temperature");
-
-        let mut p = SamplingParams::default();
-        p.top_p = bad;
-        assert_validation_field(p.validate(), "top_p");
-
-        let mut p = SamplingParams::default();
-        p.min_p = bad;
-        assert_validation_field(p.validate(), "min_p");
-
-        let mut p = SamplingParams::default();
-        p.repetition_penalty = bad;
-        assert_validation_field(p.validate(), "repetition_penalty");
-
-        let mut p = SamplingParams::default();
-        p.presence_penalty = bad;
-        assert_validation_field(p.validate(), "presence_penalty");
-
-        let mut p = SamplingParams::default();
-        p.frequency_penalty = bad;
-        assert_validation_field(p.validate(), "frequency_penalty");
+        for (mutate, field) in [
+            (
+                (|p: &mut SamplingParams, v| p.temperature = v) as fn(&mut SamplingParams, f32),
+                "temperature",
+            ),
+            (|p, v| p.top_p = v, "top_p"),
+            (|p, v| p.min_p = v, "min_p"),
+            (|p, v| p.repetition_penalty = v, "repetition_penalty"),
+            (|p, v| p.presence_penalty = v, "presence_penalty"),
+            (|p, v| p.frequency_penalty = v, "frequency_penalty"),
+        ] {
+            let mut p = SamplingParams::default();
+            mutate(&mut p, bad);
+            assert_validation_field(p.validate(), field);
+        }
     }
 }
 
@@ -940,15 +914,12 @@ fn test_adv_server_config_resolve_alias_bracket_injection_and_edge_cases() {
 
 #[test]
 fn test_adv_server_config_yaml_profile_individual_override_guards_all_five_fields() {
-    let dir = tempfile::tempdir().expect("tempdir");
-
     // `profile: fast` sets (Bits4, ZhEn, Bits4, Native, false).
     // Override each of the 5 fields individually in separate YAML files to prove every `has_*`
     // guard works independently.
     let cases = [
         (
-            "dense.yaml",
-            "modelDir: /m\nprofile: fast\ndenseBits: native\n",
+            "denseBits: native",
             (
                 DenseBits::Native,
                 VocabFilter::ZhEn,
@@ -958,8 +929,7 @@ fn test_adv_server_config_yaml_profile_individual_override_guards_all_five_field
             ),
         ),
         (
-            "vocab.yaml",
-            "modelDir: /m\nprofile: fast\nvocabFilter: all\n",
+            "vocabFilter: all",
             (
                 DenseBits::Bits4,
                 VocabFilter::All,
@@ -969,8 +939,7 @@ fn test_adv_server_config_yaml_profile_individual_override_guards_all_five_field
             ),
         ),
         (
-            "lmhead.yaml",
-            "modelDir: /m\nprofile: fast\nlmHeadBits: native\n",
+            "lmHeadBits: native",
             (
                 DenseBits::Bits4,
                 VocabFilter::ZhEn,
@@ -980,8 +949,7 @@ fn test_adv_server_config_yaml_profile_individual_override_guards_all_five_field
             ),
         ),
         (
-            "ple.yaml",
-            "modelDir: /m\nprofile: fast\npleBits: bits3\n",
+            "pleBits: bits3",
             (
                 DenseBits::Bits4,
                 VocabFilter::ZhEn,
@@ -991,8 +959,7 @@ fn test_adv_server_config_yaml_profile_individual_override_guards_all_five_field
             ),
         ),
         (
-            "pleres.yaml",
-            "modelDir: /m\nprofile: fast\npleResident: true\n",
+            "pleResident: true",
             (
                 DenseBits::Bits4,
                 VocabFilter::ZhEn,
@@ -1003,31 +970,21 @@ fn test_adv_server_config_yaml_profile_individual_override_guards_all_five_field
         ),
     ];
 
-    for (fname, yaml, want) in cases {
-        let path = dir.path().join(fname);
-        std::fs::write(&path, yaml).expect("write yaml");
-        let cfg = ServerConfig::load(Some(&path)).expect("load yaml");
+    for (override_line, want) in cases {
+        let cfg = load_yaml_config(&format!("modelDir: /m\nprofile: fast\n{override_line}\n"))
+            .expect("load yaml");
         assert_eq!(cfg.profile, Some(RuntimeProfile::Fast));
         assert_eq!(
-            (
-                cfg.dense_bits,
-                cfg.vocab_filter,
-                cfg.lm_head_bits,
-                cfg.ple_bits,
-                cfg.ple_resident
-            ),
+            profile_settings_of(&cfg),
             want,
-            "failed override guard in {fname}"
+            "failed override guard for `{override_line}`"
         );
     }
 }
 
 #[test]
 fn test_adv_server_config_yaml_legacy_bool_paged_kv_dflash2_and_secret_api_key() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let path = dir.path().join("full.yaml");
-    std::fs::write(
-        &path,
+    let cfg = load_yaml_config(
         r#"
 modelDir: "/models/qwen4"
 qwen4PagedKv: true
@@ -1042,9 +999,7 @@ webDir: "/srv/web"
 apiKey: "yaml-secret-xyz-999"
 "#,
     )
-    .expect("write full yaml");
-
-    let cfg = ServerConfig::load(Some(&path)).expect("load full yaml");
+    .expect("load full yaml");
     assert_eq!(cfg.qwen4_paged_kv, PagedKvPolicy::On);
     assert!(cfg.ple_disk);
     assert!(cfg.allow_missing_nax);
@@ -1058,23 +1013,14 @@ apiKey: "yaml-secret-xyz-999"
     assert!(!format!("{cfg:?}").contains("yaml-secret-xyz-999"));
     assert!(cfg.validate().is_ok());
 
-    let off_path = dir.path().join("off.yaml");
-    std::fs::write(&off_path, "modelDir: /m\nqwen4PagedKv: false\n").expect("write off");
-    let off_cfg = ServerConfig::load(Some(&off_path)).expect("load off");
+    let off_cfg = load_yaml_config("modelDir: /m\nqwen4PagedKv: false\n").expect("load off");
     assert_eq!(off_cfg.qwen4_paged_kv, PagedKvPolicy::Off);
 }
 
 #[test]
 fn test_adv_server_config_yaml_empty_file_comments_only_and_type_errors() {
-    let dir = tempfile::tempdir().expect("tempdir");
-
-    for (name, content) in [
-        ("empty.yaml", ""),
-        ("comments.yaml", "# only a comment\n   \n# another\n"),
-    ] {
-        let p = dir.path().join(name);
-        std::fs::write(&p, content).expect("write");
-        let cfg = ServerConfig::load(Some(&p)).expect("empty/comment yaml loads defaults");
+    for content in ["", "# only a comment\n   \n# another\n"] {
+        let cfg = load_yaml_config(content).expect("empty/comment yaml loads defaults");
         assert_eq!(cfg.aliases.len(), 3);
         assert_validation_field(cfg.validate(), "model_dir");
     }
@@ -1090,10 +1036,8 @@ fn test_adv_server_config_yaml_empty_file_comments_only_and_type_errors() {
     .into_iter()
     .enumerate()
     {
-        let p = dir.path().join(format!("bad_{idx}.yaml"));
-        std::fs::write(&p, bad_yaml).expect("write bad");
         assert!(
-            matches!(ServerConfig::load(Some(&p)), Err(CoreError::Config(_))),
+            matches!(load_yaml_config(bad_yaml), Err(CoreError::Config(_))),
             "bad yaml #{idx} should fail with CoreError::Config"
         );
     }
@@ -1101,10 +1045,7 @@ fn test_adv_server_config_yaml_empty_file_comments_only_and_type_errors() {
 
 #[test]
 fn test_adv_server_config_yaml_custom_aliases_preserved_and_validated() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let p = dir.path().join("custom_aliases.yaml");
-    std::fs::write(
-        &p,
+    let cfg = load_yaml_config(
         r#"
 modelDir: "/models/qwen4"
 aliases:
@@ -1117,17 +1058,14 @@ aliases:
     allowEffortOverride: false
 "#,
     )
-    .expect("write");
-    let cfg = ServerConfig::load(Some(&p)).expect("load custom aliases");
+    .expect("load custom aliases");
     assert_eq!(cfg.aliases.len(), 1);
     assert!(cfg.aliases.contains_key("my-fast-bot"));
     assert!(!cfg.aliases.contains_key("qwen4-instant"));
     assert!(cfg.validate().is_ok());
 
     // Invalid custom alias inside YAML fails `validate()`.
-    let bad = dir.path().join("bad_alias.yaml");
-    std::fs::write(
-        &bad,
+    let bad_cfg = load_yaml_config(
         r#"
 modelDir: "/models/qwen4"
 aliases:
@@ -1136,8 +1074,7 @@ aliases:
     defaultTemperature: 3.5
 "#,
     )
-    .expect("write bad alias");
-    let bad_cfg = ServerConfig::load(Some(&bad)).expect("loads before validate");
+    .expect("loads before validate");
     assert_validation_field(bad_cfg.validate(), "aliases.default_temperature");
 }
 
@@ -1179,36 +1116,10 @@ fn test_adv_server_config_apply_profile_pairwise_transitions_and_idempotence() {
         for p2 in RuntimeProfile::ALL {
             cfg.apply_profile(p1);
             cfg.apply_profile(p2);
-            let snapshot = (
-                cfg.profile,
-                cfg.dense_bits,
-                cfg.vocab_filter,
-                cfg.lm_head_bits,
-                cfg.ple_bits,
-                cfg.ple_resident,
-            );
-            assert_eq!(
-                (
-                    cfg.dense_bits,
-                    cfg.vocab_filter,
-                    cfg.lm_head_bits,
-                    cfg.ple_bits,
-                    cfg.ple_resident
-                ),
-                p2.resolved_settings()
-            );
+            let snapshot = (cfg.profile, profile_settings_of(&cfg));
+            assert_eq!(profile_settings_of(&cfg), p2.resolved_settings());
             cfg.apply_profile(p2);
-            assert_eq!(
-                (
-                    cfg.profile,
-                    cfg.dense_bits,
-                    cfg.vocab_filter,
-                    cfg.lm_head_bits,
-                    cfg.ple_bits,
-                    cfg.ple_resident
-                ),
-                snapshot
-            );
+            assert_eq!((cfg.profile, profile_settings_of(&cfg)), snapshot);
         }
     }
 }

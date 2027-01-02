@@ -250,46 +250,28 @@ import pathlib, sys
 
 ALLOWLIST = {
     "models/ace-music/crates/engine/cuda/decoder_ops.cu",
-    "models/ace-music/crates/engine/cuda/dense_ops.cu",
-    "models/ace-music/crates/engine/cuda/dit_ops.cu",
     "models/ace-music/crates/engine/cuda/gdn_attn_ops.cu",
     "models/ace-music/crates/engine/shaders/decoder_ops.metal",
-    "models/ace-music/crates/engine/shaders/dense_ops.metal",
-    "models/ace-music/crates/engine/shaders/dit_ops.metal",
     "models/ace-music/crates/engine/shaders/gdn_attn_ops.metal",
-    "models/cohere-asr/crates/engine/cuda/align_ops.cu",
     "models/cohere-asr/crates/engine/cuda/conformer_ops.cu",
-    "models/cohere-asr/crates/engine/cuda/decoder_ops.cu",
-    "models/cohere-asr/crates/engine/cuda/dense_ops.cu",
-    "models/cohere-asr/crates/engine/shaders/align_ops.metal",
     "models/cohere-asr/crates/engine/shaders/conformer_ops.metal",
-    "models/cohere-asr/crates/engine/shaders/decoder_ops.metal",
-    "models/cohere-asr/crates/engine/shaders/dense_ops.metal",
     "models/fish-realtime/crates/engine/kernels/fish_audio.cu",
     "models/fish-realtime/crates/engine/shaders/fish_audio.metal",
     "models/gemma4/crates/backbone/kernels/gemma4.cu",
     "models/gemma4/crates/backbone/shaders/gemma4.metal",
     "models/groova/crates/engine/cuda/groova_kernels.cu",
     "models/groova/crates/engine/shaders/groova_kernels.metal",
-    "models/index-tts/crates/engine/cuda/asr_f16_ops.cu",
-    "models/index-tts/crates/engine/cuda/attention_ops.cu",
     "models/index-tts/crates/engine/cuda/conv_audio_ops.cu",
-    "models/index-tts/crates/engine/cuda/dense_ops.cu",
-    "models/index-tts/crates/engine/shaders/asr_f16_ops.metal",
-    "models/index-tts/crates/engine/shaders/attention_ops.metal",
     "models/index-tts/crates/engine/shaders/conv_audio_ops.metal",
-    "models/index-tts/crates/engine/shaders/dense_ops.metal",
     "models/inkling2/crates/engine/cuda/inkling2_fa.cu",
     "models/inkling2/crates/engine/cuda/inkling2_ops.cu",
     "models/inkling2/crates/engine/shaders/inkling2_fa.metal",
     "models/inkling2/crates/engine/shaders/inkling2_ops.metal",
     "models/ltx/crates/engine/cuda/attention_ops.cu",
     "models/ltx/crates/engine/cuda/linear_ops.cu",
-    "models/ltx/crates/engine/cuda/norm_elem_ops.cu",
     "models/ltx/crates/engine/cuda/vae_ops.cu",
     "models/ltx/crates/engine/shaders/attention_ops.metal",
     "models/ltx/crates/engine/shaders/linear_ops.metal",
-    "models/ltx/crates/engine/shaders/norm_elem_ops.metal",
     "models/ltx/crates/engine/shaders/vae_ops.metal",
     "models/movieroll/crates/engine/cuda/movieroll_kernels.cu",
     "models/movieroll/crates/engine/shaders/movieroll_kernels.metal",
@@ -320,15 +302,9 @@ ALLOWLIST = {
     "models/qwen4/crates/backend/shaders/requantize.metal",
     "models/qwen4/crates/backend/shaders/sampler.metal",
     "models/qwen4/crates/backend/shaders/vision_ops.metal",
-    "models/unlimited-svg/crates/engine/cuda/moe_ops.cu",
     "models/unlimited-svg/crates/engine/cuda/vision_ops.cu",
-    "models/unlimited-svg/crates/engine/shaders/moe_ops.metal",
     "models/unlimited-svg/crates/engine/shaders/vision_ops.metal",
-    "models/voxcpm/crates/engine/cuda/attention_ops.cu",
-    "models/voxcpm/crates/engine/cuda/audio_vae_ops.cu",
     "models/voxcpm/crates/engine/cuda/dense_ops.cu",
-    "models/voxcpm/crates/engine/shaders/attention_ops.metal",
-    "models/voxcpm/crates/engine/shaders/audio_vae_ops.metal",
     "models/voxcpm/crates/engine/shaders/dense_ops.metal",
     "models/wan/crates/engine/cuda/wan_kernels.cu",
     "models/wan/crates/engine/shaders/wan_kernels.metal",
@@ -676,4 +652,13 @@ cosyvoice3-golden-synthetic:
 bench-llada3-live:
 	cargo run --release -p tensa-llada3-live --example llada3_live_bench
 
-.PHONY: build bench-quant bench-ops bench-kernels bench-decode bench-mtp bench-inkling2 bench-nemotron bench-llada3-live golden-check golden-record web-install web-dev web-build build-cli install package-release package-release-linux-cuda package-release-linux-arm64-cuda serve cuda-kernels-check cuda-sync cuda-test cuda-bench-kernels cuda-golden-check cuda-golden-record check fmt lint test audit ci doc-backend check-agent-sync check-hub-safety check-model-shader-ratchet check-boundaries-static check-lifecycle check-cuda-nvrtc check-crate-metadata release-plan semver-check publish-crates release update-submodule cosyvoice3-convert cosyvoice3-golden-synthetic
+test-cpu-kernels-wasm:
+	@TDIR=$$(cargo metadata --no-deps --format-version 1 | python3 -c "import json,sys; print(json.load(sys.stdin)['target_directory'])"); \
+	WASM="$$TDIR/wasm32-unknown-unknown/release/examples/wasm_selftest.wasm"; \
+	RUSTFLAGS="-C target-feature=+simd128" cargo build --release --target wasm32-unknown-unknown --no-default-features -p tensa-cpu-kernels --example wasm_selftest && \
+	(if command -v wasmtime >/dev/null 2>&1; then wasmtime --wasm simd --invoke main "$$WASM" 0 0; else node -e "const fs=require('fs'); WebAssembly.instantiate(fs.readFileSync('$$WASM')).then(r=>{if(r.instance.exports.main(0,0)!==0)process.exit(1)})"; fi) && \
+	RUSTFLAGS="-C target-feature=+simd128,+relaxed-simd" cargo build --release --target wasm32-unknown-unknown --no-default-features -p tensa-cpu-kernels --example wasm_selftest && \
+	(if command -v wasmtime >/dev/null 2>&1; then wasmtime --wasm simd,relaxed-simd --invoke main "$$WASM" 0 0; else node -e "const fs=require('fs'); WebAssembly.instantiate(fs.readFileSync('$$WASM')).then(r=>{if(r.instance.exports.main(0,0)!==0)process.exit(1)})"; fi) && \
+	echo "tensa-cpu-kernels wasm32 (+simd128 & +relaxed-simd) selftest OK"
+
+.PHONY: build bench-quant bench-ops bench-kernels bench-decode bench-mtp bench-inkling2 bench-nemotron bench-llada3-live test-cpu-kernels-wasm golden-check golden-record web-install web-dev web-build build-cli install package-release package-release-linux-cuda package-release-linux-arm64-cuda serve cuda-kernels-check cuda-sync cuda-test cuda-bench-kernels cuda-golden-check cuda-golden-record check fmt lint test audit ci doc-backend check-agent-sync check-hub-safety check-model-shader-ratchet check-boundaries-static check-lifecycle check-cuda-nvrtc check-crate-metadata release-plan semver-check publish-crates release update-submodule cosyvoice3-convert cosyvoice3-golden-synthetic
