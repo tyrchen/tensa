@@ -1,7 +1,7 @@
 [package]
 name = "tensa-mla-lm"
 description = "Backend-generic Metal / CUDA / CPU native Multi-Head Latent Attention (MLA) and DeepSeekMoE inference engine for DeepSeek-V2-Lite, Moonlight-16B-A3B, and DeepSeek-V3/R1"
-version = "0.20.0"
+version = "0.20.1"
 authors.workspace = true
 edition.workspace = true
 license-file.workspace = true
